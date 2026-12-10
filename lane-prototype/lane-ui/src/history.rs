@@ -224,15 +224,24 @@ fn recent_indices(plays: &[Play]) -> Vec<i32> {
     let mut tracks = HashSet::new();
     let mut albums = HashSet::new();
     let mut rows = Vec::new();
+    let mut items = 0;
     for play in plays {
-        let include = match &play.source {
+        // Electron counts albums toward its 20 distinct recent items, but
+        // excludes album entries from the History shortcut and My Vibe seeds.
+        match &play.source {
             Source::Album(id) => {
-                if albums.insert(id.as_str()) { tracks.insert(play.index); true } else { false }
+                if albums.insert(id.as_str()) {
+                    tracks.insert(play.index);
+                    items += 1;
+                }
             }
-            _ => tracks.insert(play.index),
-        };
-        if include { rows.push(play.index as i32); }
-        if rows.len() == 20 { break; }
+            _ if tracks.insert(play.index) => {
+                rows.push(play.index as i32);
+                items += 1;
+            }
+            _ => {}
+        }
+        if items == 20 { break; }
     }
     rows
 }
@@ -326,7 +335,7 @@ mod tests {
     #[test]
     fn recent_shortcut_deduplicates_album_contexts() {
         let rows = recent_indices(&[play(1, 0, Source::Album("a".into())), play(2, 1, Source::Album("a".into())), play(1, 2, Source::Track), play(3, 3, Source::Track)]);
-        assert_eq!(rows, vec![1,3]);
+        assert_eq!(rows, vec![3]);
     }
     #[test]
     fn repeats_count_but_group_tracks_are_unique() {

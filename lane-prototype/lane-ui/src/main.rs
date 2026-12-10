@@ -506,7 +506,7 @@ impl State {
 
     fn vibe_profile(&self, character: vibe_taste::Character, mood: vibe_taste::Mood, language: vibe_language::Language) -> vibe_session::Profile {
         let liked = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:")).take(300).cloned().collect();
-        let history = self.history_model.iter().take(200).filter_map(|row| self.track(row.index as usize).cloned()).collect();
+        let history = self.history_recent.iter().filter_map(|&index| self.track(index as usize).cloned()).collect();
         let popular = self.popular.iter().chain(&self.trending).take(40).filter_map(|&index| self.track(index).cloned()).collect();
         vibe_session::Profile::new(liked, history, popular, character, mood, language)
     }
