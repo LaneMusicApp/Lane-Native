@@ -412,6 +412,81 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     timer
 }
 
+// Dedicated fixed-size offline lower-Home interaction test. Synthetic release
+// IDs exist only in this test, and action callbacks never touch the account.
+pub fn start_home_lower(ui: &MainWindow) -> Timer {
+    let app = ui.global::<App>();
+    let mut releases: Vec<_> = app.get_release_model().iter().collect();
+    let targets: Vec<_> = releases.iter_mut().enumerate().map(|(index, row)| {
+        row.index = index as i32;
+        crate::CollectionRow {
+            kind: crate::collections::ALBUM,
+            id: format!("fixture-release-{index}").into(),
+            title: row.title.clone(),
+            subtitle: row.subtitle.clone(),
+            cover_slot: row.cover_slot,
+            ..Default::default()
+        }
+    }).collect();
+    app.set_release_model(slint::ModelRc::new(slint::VecModel::from(releases)));
+    app.set_release_targets(slint::ModelRc::new(slint::VecModel::from(targets)));
+    let chart_index = app.get_weekly_chart().row_data(0).expect("weekly chart").index;
+    assert!(chart_index >= 0);
+    let release = Rc::new(Cell::new(-1));
+    let artist = Rc::new(Cell::new(-1));
+    let play = Rc::new(Cell::new(-1));
+    let queue = Rc::new(Cell::new(-1));
+    app.on_open_release({ let action = release.clone(); move |index| action.set(index) });
+    app.on_open_chart_artist({ let action = artist.clone(); move |index| action.set(index) });
+    app.on_play_chart({ let action = play.clone(); move |index| action.set(index) });
+    app.on_enqueue_track({ let action = queue.clone(); move |index, _| action.set(index) });
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        match step {
+            0 => {
+                let size = ui.window().size();
+                assert_eq!((size.width, size.height), (1920, 1164));
+                app.set_scroll_offset(-1400.0);
+            }
+            1 => {
+                assert!((-app.get_scroll_offset() - 1400.0).abs() < 5.0);
+                click(ui.window(), 170.0, 205.0);
+            }
+            2 => {
+                assert_eq!(release.get(), 0, "release card must open selected release");
+                click(ui.window(), 140.0, 685.0);
+            }
+            3 => {
+                assert_eq!(artist.get(), chart_index, "artist must open the selected track's artist");
+                assert_eq!(play.get(), -1, "artist link must not start playback");
+                app.invoke_set_double_click_queues(true);
+            }
+            4 => {
+                click(ui.window(), 170.0, 515.0);
+                click(ui.window(), 170.0, 515.0);
+            }
+            5 => {
+                assert_eq!(queue.get(), chart_index, "double-click queues selected chart track");
+                assert_eq!(play.get(), -1, "queued track must not replace playback");
+                app.invoke_set_double_click_queues(false);
+            }
+            6 => { click(ui.window(), 170.0, 515.0); }
+            7 => {
+                assert_eq!(play.get(), chart_index, "single click plays selected chart track");
+                println!("HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true");
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, Box<dyn std::error::Error>> {
     // Never write test media into someone's normal library.
     if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {

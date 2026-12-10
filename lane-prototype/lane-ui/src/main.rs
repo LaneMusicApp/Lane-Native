@@ -348,6 +348,7 @@ impl State {
         app.set_release_status("".into());
         app.set_release_loading(false);
         app.set_release_opening(-1);
+        app.set_release_saving(-1);
         app.set_release_open_error("".into());
         app.set_weekly_loading(false);
         app.set_all_time_loading(false);
@@ -1128,6 +1129,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
+    }
+    if options.scenario == "home-lower-smoke" && seed_fixture_history {
+        timers.push(visible_smoke::start_home_lower(&ui));
     }
     if options.scenario == "local-smoke" {
         timers.push(visible_smoke::start_local(&ui, state.clone())?);

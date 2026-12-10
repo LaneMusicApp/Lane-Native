@@ -934,3 +934,21 @@ mod public_profile_tests {
         assert!(!valid_profile_query(&"a".repeat(65), false));
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires public network; no credentials or account writes"]
+fn live_home_catalog_smoke() {
+    let catalog = Catalog::new().expect("public catalog client");
+    for (period, window) in [("weekly", ChartWindow::Week), ("all-time", ChartWindow::AllTime)] {
+        let entries = catalog.chart(window).expect("public Lane chart");
+        assert!(!entries.is_empty(), "{period} chart is empty");
+        assert!(entries.len() <= 20);
+        assert!(entries.iter().all(|entry| !entry.track.id.is_empty() && !entry.track.title.is_empty()));
+        assert!(entries.windows(2).all(|pair| pair[0].track.play_count >= pair[1].track.play_count));
+        println!("LIVE_HOME_CHART {period} count={}", entries.len());
+    }
+    let apple = catalog.apple_chart("ru", 50).expect("public Apple chart");
+    assert!(!apple.is_empty());
+    println!("LIVE_HOME_APPLE count={}", apple.len());
+}

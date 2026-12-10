@@ -134,6 +134,28 @@ jobs:
           fi
           grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
       - if: runner.os == 'Linux'
+        name: Exercise lower Home cards (offline click smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_PARITY: '1'
+          LANE_UI_SCENARIO: home-lower-smoke
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LANE_UI_WINDOW_SIZE: '1920x1164'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui | tee home-lower-smoke.log
+          grep -F 'HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true' home-lower-smoke.log
+      - if: runner.os == 'Linux'
+        name: Verify live public Home feeds (read-only network smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        continue-on-error: true
+        run: cargo test --locked -p lane-platform live_home_catalog_smoke -- --ignored --nocapture
+      - if: runner.os == 'Linux'
         name: Capture the native Home screen
         working-directory: lane-prototype
         timeout-minutes: 2

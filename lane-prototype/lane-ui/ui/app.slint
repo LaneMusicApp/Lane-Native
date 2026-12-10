@@ -189,6 +189,7 @@ export global App {
     in property <string> release-status;
     in property <bool> release-loading: false;
     in property <int> release-opening: -1;
+    in property <int> release-saving: -1;
     in property <string> release-open-error;
     in property <bool> weekly-loading: false;
     in property <bool> all-time-loading: false;
@@ -2112,7 +2113,7 @@ component HomeShelfCard inherits Rectangle {
                     clicked => { release-menu.close(); App.open-collection(App.release-targets[root.entry.index]); }
                 }
                 Button {
-                    text: "Save to Library"; enabled: root.valid-release && Auth.enabled && !Auth.busy;
+                    text: "Save to Library"; enabled: root.valid-release && Auth.enabled && !Auth.busy && App.release-saving < 0;
                     clicked => { release-menu.close(); App.save-release(root.entry.index); }
                 }
                 Button {
@@ -2182,7 +2183,7 @@ component HomeShelf inherits Rectangle {
             if root.near-viewport && self.x + self.width + shelf.content-x > -175px
                 && self.x + shelf.content-x < shelf.width + 175px: HomeShelfCard {
                 entry: card;
-                busy: root.releases && card.index >= 0 && App.release-opening == card.index;
+                busy: root.releases && card.index >= 0 && (App.release-opening == card.index || App.release-saving == card.index);
                 track-actions: root.track-actions;
                 release-actions: root.releases;
                 open => { root.open(card); }

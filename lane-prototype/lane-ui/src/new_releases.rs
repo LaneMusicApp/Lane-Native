@@ -160,6 +160,7 @@ pub(crate) struct Controller {
     next_refresh: Option<Instant>,
     candidates: HashMap<String, Candidate>,
     opening: Option<Opening>,
+    saving: Option<PendingSave>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 struct Candidate {
@@ -181,7 +182,11 @@ impl Candidate {
     fn fallback_to_album(self) -> bool { self.count <= 0.0 && !self.single }
 }
 
-enum OpenResult { Play(Track), Album, Unavailable, Save(lane_core::catalog::Album), SaveUnavailable }
+enum OpenResult { Play(Track), Album, Unavailable }
+struct PendingSave {
+    target: CollectionRow,
+    receiver: Receiver<Result<lane_core::catalog::Album, String>>,
+}
 struct Opening {
     target: CollectionRow,
     session: u64,
@@ -272,14 +277,33 @@ fn poll_open(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
         }
         OpenResult::Album => crate::collections::open_home_release(ui, state, target),
         OpenResult::Unavailable => app.set_release_open_error(format!("Track unavailable: {}", target.title).into()),
-        OpenResult::Save(album) => {
+
+    }
+}
+
+// A library mutation is independent of the current playback session and page.
+fn poll_save(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
+    let auth = ui.global::<Auth>();
+    if auth.get_busy() { return; }
+    let Some(saving) = controller.saving.as_ref() else { return };
+    let result = match saving.receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Disconnected) => Err("Album lookup stopped".into()),
+        Err(TryRecvError::Empty) => return,
+    };
+    let target = controller.saving.take().unwrap().target;
+    let app = ui.global::<App>();
+    app.set_release_saving(-1);
+    match result {
+        Ok(album) => {
+            if state.saved_albums.iter().any(|entry| entry.id == target.id) { return; }
             if let Some(commands) = &state.account_commands {
-                crate::account::begin(&ui.global::<Auth>(), commands,
+                crate::account::begin(&auth, commands,
                     crate::account::Command::SaveCollection(lane_core::catalog::SearchResult::Album(album), true),
                     "Updating Library…");
             }
         }
-        OpenResult::SaveUnavailable => app.set_release_open_error(format!("Album unavailable: {}", target.title).into()),
+        Err(_) => app.set_release_open_error(format!("Album unavailable: {}", target.title).into()),
     }
 }
 
@@ -294,21 +318,21 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Ok(position) = usize::try_from(index) else { return };
             let Some(target) = app.get_release_targets().row_data(position) else { return };
             let mut state = state.borrow_mut();
-            if app.get_page() != 0 || ui.global::<Auth>().get_busy() || state.account_commands.is_none() { return; }
+            if app.get_page() != 0 || ui.global::<Auth>().get_busy() || state.account_commands.is_none() || state.releases.saving.is_some() { return; }
             if state.saved_albums.iter().any(|entry| entry.id == target.id) { return; }
             let Some(catalog) = state.catalog.clone() else { return };
             let (id, title) = (target.id.to_string(), target.title.to_string());
             let (sender, receiver) = mpsc::sync_channel(1);
             std::thread::spawn(move || {
                 let result = match catalog.details(DetailKind::Album, &id) {
-                    Ok(Details::Album(detail)) if detail.album.id == id && normalized(&detail.album.title) == normalized(&title) => OpenResult::Save(detail.album),
-                    _ => OpenResult::SaveUnavailable,
+                    Ok(Details::Album(detail)) if detail.album.id == id && normalized(&detail.album.title) == normalized(&title) => Ok(detail.album),
+                    _ => Err("Album verification failed".to_owned()),
                 };
                 let _ = sender.send(result);
             });
             app.set_release_open_error("".into());
-            state.releases.opening = Some(Opening { target, session: state.desktop.player.queue().session(), receiver });
-            app.set_release_opening(index);
+            state.releases.saving = Some(PendingSave { target, receiver });
+            app.set_release_saving(index);
         }
     });
     ui.global::<App>().on_open_release(move |index| {
@@ -368,6 +392,10 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, toda
         let position = app.get_release_targets().iter().position(|target| target.id == opening.target.id);
         app.set_release_opening(position.map_or(-1, |index| index as i32));
     }
+    if let Some(saving) = &controller.saving {
+        let position = app.get_release_targets().iter().position(|target| target.id == saving.target.id);
+        app.set_release_saving(position.map_or(-1, |index| index as i32));
+    }
 }
 
 pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
@@ -388,6 +416,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
         if let Some(owner) = owner.as_deref() { controller.cache = read_cache(owner); }
         controller.owner = owner;
     }
+    poll_save(ui, state, &mut controller);
     poll_open(ui, state, &mut controller);
     let at = now();
     let today = at / 86400;
