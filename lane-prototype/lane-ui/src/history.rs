@@ -4,7 +4,7 @@ use super::{App, HistoryDayRow, HistoryGroupRow, MainWindow, State};
 use chrono::{DateTime, Days, Local, NaiveDate};
 use lane_core::account::{HistoryContext, HistoryItem, Page};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::collections::HashMap;
+use std::{collections::{HashMap, HashSet}, time::Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -60,6 +60,7 @@ impl Source {
 
 #[derive(Clone)]
 pub(super) struct Play {
+    event_id: String,
     index: usize,
     at: DateTime<Local>,
     source: Source,
@@ -187,25 +188,80 @@ fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
     ui.global::<App>().set_history_days(ModelRc::new(VecModel::from(days)));
 }
 
-pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<HistoryItem>, append: bool) {
-    if !append {
-        state.history_plays.clear();
-        state.history_seen.clear();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageMode { Initial, Older, Refresh }
+
+/// Replace overlapping event records on refresh, including updated durations.
+/// Keep loaded older pages only when the new leading page joins the old history.
+fn merge_page(previous: &mut Vec<Play>, previous_cursor: &mut Option<String>, mut incoming: Vec<Play>, next_cursor: Option<String>, mode: PageMode) {
+    let incoming_ids: HashSet<_> = incoming.iter().map(|p| p.event_id.as_str()).collect();
+    let overlaps = previous.iter().any(|p| incoming_ids.contains(p.event_id.as_str()));
+    match mode {
+        PageMode::Initial => { previous.clear(); *previous_cursor = next_cursor; }
+        PageMode::Older => { *previous_cursor = next_cursor; }
+        PageMode::Refresh if !overlaps || next_cursor.is_none() => {
+            previous.clear();
+            *previous_cursor = next_cursor;
+        }
+        PageMode::Refresh => {
+            // Records missing from the new top page may have been deleted, but
+            // keep older records outside its time range and the older cursor.
+            if let Some(oldest) = incoming.iter().map(|p| p.at).min() {
+                previous.retain(|p| p.at <= oldest || incoming_ids.contains(p.event_id.as_str()));
+            }
+        }
     }
+    previous.retain(|p| !incoming_ids.contains(p.event_id.as_str()));
+    drop(incoming_ids);
+    incoming.sort_by(|a, b| b.at.cmp(&a.at));
+    let mut seen = HashSet::new();
+    incoming.retain(|p| seen.insert(p.event_id.clone()));
+    previous.extend(incoming);
+    previous.sort_by(|a, b| b.at.cmp(&a.at));
+}
+
+fn recent_indices(plays: &[Play]) -> Vec<i32> {
+    let mut tracks = HashSet::new();
+    let mut albums = HashSet::new();
+    let mut rows = Vec::new();
+    for play in plays {
+        let include = match &play.source {
+            Source::Album(id) => {
+                if albums.insert(id.as_str()) { tracks.insert(play.index); true } else { false }
+            }
+            _ => tracks.insert(play.index),
+        };
+        if include { rows.push(play.index as i32); }
+        if rows.len() == 20 { break; }
+    }
+    rows
+}
+
+pub(super) fn recent_from_flat(model: &VecModel<super::TrackRow>) -> Vec<i32> {
+    let mut seen = HashSet::new();
+    model.iter().filter_map(|row| seen.insert(row.index).then_some(row.index)).take(20).collect()
+}
+
+pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<HistoryItem>, mode: PageMode) {
     let mut records = Vec::new();
     let mut tracks = Vec::new();
     for item in page.items {
-        if !state.history_seen.insert(item.id) { continue; }
         let Ok(at) = DateTime::parse_from_rfc3339(&item.listened_at) else { continue };
+        let track: lane_core::client_track::Track = item.track.into();
         let source = Source::from_context(item.context.as_ref(), |id| state.mixes.iter().any(|m| m.id == id));
-        records.push((at.with_timezone(&Local), source, item.played_duration_ms));
-        tracks.push(item.track.into());
+        let source = if source == Source::Track && item.context.as_ref().is_some_and(|c| c.kind == "album") {
+            track.album.as_ref().filter(|album| !album.id.is_empty()).map_or(source, |album| Source::Album(album.id.clone()))
+        } else { source };
+        records.push((item.id, at.with_timezone(&Local), source, item.played_duration_ms));
+        tracks.push(track);
     }
     let indices = state.register_tracks(tracks);
-    state.history_plays.extend(indices.into_iter().zip(records).map(|(index, (at, source, played_ms))| Play { index, at, source, played_ms }));
-    state.history_plays.sort_by(|a, b| b.at.cmp(&a.at));
+    let incoming = indices.into_iter().zip(records).map(|(index, (event_id, at, source, played_ms))| Play { event_id, index, at, source, played_ms }).collect();
+    merge_page(&mut state.history_plays, &mut state.history_cursor, incoming, page.next_cursor, mode);
     state.history_model.set_vec(state.history_plays.iter().map(|p| state.track_row(p.index)).collect::<Vec<_>>());
-    state.history_cursor = page.next_cursor;
+    state.history_recent = recent_indices(&state.history_plays);
+    state.shown_history_signature = None;
+    if mode != PageMode::Older { state.history_last_fetch = Some(Instant::now()); }
     let app = ui.global::<App>();
     app.set_history_more(state.history_cursor.is_some());
     app.set_history_loading(false);
@@ -227,6 +283,7 @@ pub(super) fn refresh_titles(ui: &MainWindow, state: &mut State) {
 pub(super) fn publish_fixture(ui: &MainWindow, state: &State) {
     let now = Local::now();
     let plays = state.history_model.iter().enumerate().map(|(i, row)| Play {
+        event_id: format!("fixture-{i}"),
         index: row.index as usize,
         at: now - chrono::Duration::minutes(i as i64 * 4),
         source: if i < 3 { Source::Vibe } else { Source::Liked },
@@ -239,7 +296,7 @@ pub(super) fn publish_fixture(ui: &MainWindow, state: &State) {
 mod tests {
     use super::*;
     fn play(index: usize, minute: i64, source: Source) -> Play {
-        Play { index, at: chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 10, 12, 0, 0).single().unwrap() - chrono::Duration::minutes(minute), source, played_ms: 60_000.0 }
+        Play { event_id: format!("{index}-{minute}"), index, at: chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 10, 12, 0, 0).single().unwrap() - chrono::Duration::minutes(minute), source, played_ms: 60_000.0 }
     }
     #[test]
     fn native_and_electron_sources_are_compatible() {
@@ -251,6 +308,25 @@ mod tests {
         assert_eq!(classify("playlist", "server-mix"), Source::Mix("server-mix".into()));
         assert_eq!(classify("playlist", "country-mix-RU"), Source::Country("country-mix-RU".into()));
         assert_eq!(classify("album", "album-1"), Source::Album("album-1".into()));
+    }
+    #[test]
+    fn refresh_updates_duration_without_losing_older_pages() {
+        let mut previous = vec![play(1, 1, Source::Liked), play(2, 2, Source::Track), play(3, 3, Source::Track)];
+        let mut cursor = Some("older".into());
+        let mut updated = play(1, 1, Source::Liked);
+        updated.played_ms = 180_000.0;
+        merge_page(&mut previous, &mut cursor, vec![play(4, 0, Source::Vibe), updated], Some("new-page".into()), PageMode::Refresh);
+        assert_eq!(previous.iter().map(|p| p.index).collect::<Vec<_>>(), vec![4,1,2,3]);
+        assert_eq!(previous[1].played_ms, 180_000.0);
+        assert_eq!(cursor.as_deref(), Some("older"));
+        merge_page(&mut previous, &mut cursor, vec![play(9, -100, Source::Track)], Some("reset".into()), PageMode::Refresh);
+        assert_eq!(previous.len(), 1);
+        assert_eq!(cursor.as_deref(), Some("reset"));
+    }
+    #[test]
+    fn recent_shortcut_deduplicates_album_contexts() {
+        let rows = recent_indices(&[play(1, 0, Source::Album("a".into())), play(2, 1, Source::Album("a".into())), play(1, 2, Source::Track), play(3, 3, Source::Track)]);
+        assert_eq!(rows, vec![1,3]);
     }
     #[test]
     fn repeats_count_but_group_tracks_are_unique() {

@@ -724,6 +724,15 @@ impl AccountClient {
         Ok(self.history_window(None)?.items)
     }
 
+    pub fn history_page(&mut self, cursor: Option<&str>, limit: usize) -> Result<Page<HistoryItem>, Error> {
+        let mut url = self.api_url(&["v1", "me", "history"])?;
+        url.query_pairs_mut().append_pair("limit", &limit.clamp(1, 100).to_string());
+        if let Some(cursor) = cursor { url.query_pairs_mut().append_pair("cursor", cursor); }
+        let mut page: Page<HistoryItem> = self.get(url.clone())?;
+        for item in &mut page.items { resolve_cover(&url, &mut item.track); }
+        Ok(page)
+    }
+
     pub fn history_window(&mut self, start_cursor: Option<&str>) -> Result<Page<HistoryItem>, Error> {
         let mut url = self.api_url(&["v1", "me", "history"])?;
         let mut items = Vec::new();

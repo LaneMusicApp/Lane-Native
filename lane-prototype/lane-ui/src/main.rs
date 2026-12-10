@@ -103,17 +103,17 @@ fn sync_history_shortcut(ui: &MainWindow, state: &mut State) {
     // real artwork for thumbnails. A change to any of them invalidates the
     // shortcut, even when the most recent track is unchanged.
     let mut signature = [(-1, 0); 20];
-    let mut seen = HashSet::new();
-    let recent: Vec<_> = state.history_model.iter().filter(|row| seen.insert(row.index)).take(20).collect();
-    for (position, row) in recent.iter().enumerate() {
-        let slot = usize::try_from(row.index).ok().and_then(|i| state.track_cover_slots.row_data(i)).unwrap_or(0);
-        signature[position] = (row.index, slot);
+    for (position, &index) in state.history_recent.iter().take(20).enumerate() {
+        let slot = usize::try_from(index).ok().and_then(|i| state.track_cover_slots.row_data(i)).unwrap_or(0);
+        signature[position] = (index, slot);
     }
     if state.shown_history_signature == Some(signature) { return; }
     state.shown_history_signature = Some(signature);
     let mut artists: Vec<String> = Vec::new();
     let mut thumbs = Vec::new();
-    for (position, row) in recent.into_iter().enumerate() {
+    for (position, &index) in state.history_recent.iter().take(20).enumerate() {
+        let Ok(index) = usize::try_from(index) else { continue };
+        let row = state.track_row(index);
         let first = row.artists.split(',').next().unwrap_or_default().trim();
         if artists.len() < 3 && !first.is_empty() && !artists.iter().any(|name| name.eq_ignore_ascii_case(first)) {
             artists.push(first.to_string());
@@ -198,7 +198,8 @@ struct State {
     queue_model: Rc<VecModel<QueueRow>>,
     history_model: Rc<VecModel<TrackRow>>,
     history_plays: Vec<history::Play>,
-    history_seen: HashSet<String>,
+    history_recent: Vec<i32>,
+    history_last_fetch: Option<Instant>,
     history_cursor: Option<String>,
     mixes: Vec<home::MixCard>,
     has_server_mixes: bool,
@@ -313,7 +314,8 @@ impl State {
         self.search_results.clear();
         self.history_model.set_vec(Vec::new());
         self.history_plays.clear();
-        self.history_seen.clear();
+        self.history_recent.clear();
+        self.history_last_fetch = None;
         self.history_cursor = None;
         ui.global::<App>().set_history_more(false);
         ui.global::<App>().set_history_loading(false);
@@ -972,7 +974,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue_model: queue_model.clone(),
         history_model: history_model.clone(),
         history_plays: Vec::new(),
-        history_seen: HashSet::new(),
+        history_recent: Vec::new(),
+        history_last_fetch: None,
         history_cursor: None,
         mixes,
         has_server_mixes: false,
@@ -1036,6 +1039,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|&i| state.track_cover_slots.row_data(i).is_some_and(|slot| slot > 0))
                 .take(6).map(|i| state.track_row(i)).collect();
             state.history_model.set_vec(rows);
+            state.history_recent = history::recent_from_flat(&state.history_model);
+            state.shown_history_signature = None;
             history::publish_fixture(&ui, &state);
         }
         ui.global::<App>().set_tags_enabled(state.catalog.is_some() && state.desktop.player.preferences.tags_enabled);
@@ -1200,6 +1205,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
                     .filter(|row| row.index != index as i32).take(99).collect();
                 history.insert(0, state.track_row(index));
                 state.history_model.set_vec(history);
+                state.history_recent = history::recent_from_flat(&state.history_model);
+                state.shown_history_signature = None;
             }
         }
     }
@@ -1740,6 +1747,17 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         shell.set_settings_open(false);
                         if let Ok(mut state) = state.try_borrow_mut() {
                             state.desktop.player.fullscreen = false;
+                            if (page == 0 || page == 5) && app.get_page() != page
+                                && !ui.global::<Auth>().get_locked() && !app.get_history_loading()
+                                && !ui.global::<Auth>().get_busy()
+                                && state.history_last_fetch.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+                                if let Some(commands) = &state.account_commands
+                                    && commands.send(account::Command::RefreshHistory).is_ok() {
+                                    state.history_last_fetch = Some(Instant::now());
+                                    app.set_history_loading(true);
+                                    app.set_history_error("".into());
+                                }
+                            }
                             if page == 10 && app.get_page() != 10 {
                                 state.local_media.invalidate();
                                 app.set_local_tracks(ModelRc::default());

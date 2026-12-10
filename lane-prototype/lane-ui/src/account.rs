@@ -30,6 +30,7 @@ pub(crate) enum Command {
     Login(String, Zeroizing<String>),
     Sync,
     HistoryMore(String),
+    RefreshHistory,
     FlushPlayback,
     Logout,
     Playlist(String),
@@ -55,7 +56,7 @@ enum Event {
     LikesFailed(&'static str, bool),
     LikesCurrent,
     LocalLikes(Vec<Track>),
-    History(lane_core::account::Page<HistoryItem>, bool),
+    History(lane_core::account::Page<HistoryItem>, crate::history::PageMode),
     HistoryFailed(&'static str),
     Mixes(Vec<DailyMix>),
     Playlists(Vec<UserPlaylist>),
@@ -149,9 +150,25 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 result
             }
             Command::Sync => client.me().map(Some),
+            Command::RefreshHistory => {
+                if client.has_session() && !account_owner.is_empty() {
+                    playback_delivery.deliver(&mut client, &account_owner);
+                    match client.history_page(None, 60) {
+                        Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Refresh)); }
+                        Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
+                    }
+                } else {
+                    let _ = events.send(Event::HistoryFailed(Error::Expired.message()));
+                }
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
             Command::HistoryMore(cursor) => {
                 match client.history_window(Some(&cursor)) {
-                    Ok(page) => { let _ = events.send(Event::History(page, true)); }
+                    Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Older)); }
                     Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
                 }
                 if !client.has_session() {
@@ -416,7 +433,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| Some(Event::SavedCollections(DetailKind::Album, value)));
         read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| Some(Event::SavedCollections(DetailKind::Artist, value)));
         read_section!("History", client.history_window(None), |value| Some(Event::History(
-            value, false
+            value, crate::history::PageMode::Initial
         )));
         read_section!("Daily Mixes", client.mixes(), |value| Some(Event::Mixes(
             value
@@ -984,8 +1001,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             app.set_history_loading(false);
             app.set_history_error(error.into());
         }
-        Event::History(page, append) => {
-            crate::history::publish_account(ui, state, page, append);
+        Event::History(page, mode) => {
+            crate::history::publish_account(ui, state, page, mode);
             super::sync_history_shortcut(ui, state);
             if !state.has_server_mixes {
                 state.mixes = crate::home::account_mix_cards(state);
