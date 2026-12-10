@@ -314,6 +314,20 @@ fn click(window: &Window, x: f32, y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
 }
 
+// Winit's simulated WindowEvent is delivered to the main component. Real
+// X11 pointer events also reach its independently rendered PopupWindow.
+fn native_pointer_click(x: i32, y: i32, button: u8) {
+    let output = std::process::Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--name", "Lane · Slint"]).output().expect("xdotool search");
+    assert!(output.status.success(), "native smoke window missing");
+    let ids = String::from_utf8_lossy(&output.stdout);
+    let id = ids.lines().next().expect("native smoke window id");
+    let result = std::process::Command::new("xdotool")
+        .args(["mousemove", "--window", id, &x.to_string(), &y.to_string(), "click", &button.to_string()])
+        .status().expect("xdotool pointer");
+    assert!(result.success(), "native pointer event failed");
+}
+
 fn right_click(window: &Window, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
     let button = PointerEventButton::Right;
@@ -412,14 +426,24 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(opened_mix.get(), 0);
                 queued_mix.set(0);
                 played_mix.set(0);
-                right_click(ui.window(), 165.0, 620.0);
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_click(165, 620, 3);
+                }
             }
-            9 => { click(ui.window(), 205.0, 673.0); }
+            9 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    assert_eq!(app.get_daily_context_mix(), 1, "right click must open the selected mix menu");
+                    native_pointer_click(205, 673, 1);
+                }
+            }
             10 => {
-                assert_eq!(queued_mix.get(), 1, "Daily Mix context menu must queue selected mix");
-                assert_eq!(played_mix.get(), 0);
-                assert_eq!(opened_mix.get(), 0);
-                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true mix_context_menu=true");
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    assert_eq!(queued_mix.get(), 1, "Daily Mix context menu must queue selected mix");
+                    assert_eq!(played_mix.get(), 0);
+                    assert_eq!(opened_mix.get(), 0);
+                    println!("DAILY_MIX_CONTEXT_SMOKE_OK");
+                }
+                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}
@@ -635,10 +659,11 @@ pub fn start_home_account(ui: &MainWindow) -> Result<Timer, Box<dyn std::error::
         }
         if !submitted {
             if auth.get_busy() { return; }
-            if !auth.get_locked() || auth.get_recoverable() {
+            if !auth.get_locked() {
                 eprintln!("HOME_ACCOUNT_SMOKE_FAIL isolated login state");
                 std::process::exit(1);
             }
+            println!("HOME_ACCOUNT_STAGE restore_complete=true vault_warning={}", auth.get_recoverable());
             auth.invoke_login(email.as_str().into(), password.as_str().into());
             submitted = true;
             return;

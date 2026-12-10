@@ -175,6 +175,7 @@ export global App {
     in-out property <int> track-count: 0;
     in-out property <string> status-text: "Ready";
     in property <[MixRow]> mix-model;
+    in-out property <int> daily-context-mix: -1;
     in-out property <string> mix-title;
     in property <[TrendRow]> trends-russia;
     in property <[TrendRow]> trends-world;
@@ -1743,6 +1744,7 @@ component DailyMixCard inherits Rectangle {
                 pending-open.stop();
                 root.menu-x = self.mouse-x;
                 root.menu-y = self.mouse-y;
+                App.daily-context-mix = root.mix.index;
                 menu.show();
             }
         }
@@ -1776,6 +1778,7 @@ component DailyMixCard inherits Rectangle {
                         mouse-cursor: MouseCursor.pointer;
                         clicked => {
                             menu.close();
+                            App.daily-context-mix = -1;
                             if entry.queue { App.enqueue-mix(root.mix.index); }
                             else { App.play-mix(root.mix.index, 0); }
                         }
