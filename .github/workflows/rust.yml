@@ -132,7 +132,7 @@ jobs:
           else
             ./target/release/lane-ui | tee home-smoke.log
           fi
-          grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true' home-smoke.log
+          grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
       - if: runner.os == 'Linux'
         name: Capture the native Home screen
         working-directory: lane-prototype

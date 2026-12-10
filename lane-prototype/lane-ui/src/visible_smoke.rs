@@ -1,5 +1,5 @@
 //! Drives the real Slint window through public pointer/key events.
-use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}};
 
 use slint::{
     ComponentHandle, LogicalPosition, Model, PhysicalSize, Timer, TimerMode, Window,
@@ -327,6 +327,9 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
 pub fn start_home(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
+    let queued_mix = Rc::new(Cell::new(0));
+    let played_mix = Rc::new(Cell::new(0));
+    let opened_mix = Rc::new(Cell::new(0));
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -370,11 +373,36 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.invoke_nav(0);
                 assert_eq!(app.get_page(), 0);
                 assert!((app.get_scroll_offset() + 180.0).abs() < 1.0);
+                // Intercept only this isolated fixture's playback callbacks.
+                // Drive the real Daily Mix card with clicks rather than calling
+                // the callback directly: no audio/network or account mutation.
+                app.on_enqueue_mix({ let queued = queued_mix.clone(); move |mix| queued.set(mix) });
+                app.on_play_mix({ let played = played_mix.clone(); move |mix, _| played.set(mix) });
+                app.on_open_mix({ let opened = opened_mix.clone(); move |mix| opened.set(mix) });
+                app.set_scroll_offset(0.0);
                 app.invoke_set_double_click_queues(true);
                 assert!(app.get_double_click_queues());
+            }
+            4 => {
+                click(ui.window(), 165.0, 620.0);
+                click(ui.window(), 165.0, 620.0);
+            }
+            5 => {
+                assert_eq!(queued_mix.get(), 1);
+                assert_eq!(played_mix.get(), 0);
+                assert_eq!(opened_mix.get(), 0);
                 app.invoke_set_double_click_queues(false);
                 assert!(!app.get_double_click_queues());
-                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true");
+            }
+            6 => {}
+            7 => {
+                click(ui.window(), 165.0, 620.0);
+                click(ui.window(), 165.0, 620.0);
+            }
+            8 => {
+                assert_eq!(played_mix.get(), 1);
+                assert_eq!(opened_mix.get(), 0);
+                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}

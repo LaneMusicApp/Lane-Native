@@ -56,7 +56,10 @@ fn fetch(catalog: &Catalog, world: bool) -> Feed {
     (merge(charts), count)
 }
 
-fn day() -> u64 { now() / 86400 }
+fn day() -> u64 {
+    let local = chrono::Local::now();
+    (local.timestamp() + i64::from(local.offset().local_minus_utc())).max(0) as u64 / 86400
+}
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -86,14 +89,22 @@ struct Match { track: Option<Track>, at: u64 }
 struct Cache {
     snapshots: [Snapshot; 2],
     matches: HashMap<String, Match>,
+    #[serde(default)]
+    matcher_version: u32,
 }
 impl Cache {
     fn read() -> Self {
-        crate::desktop::profile_dir().ok().and_then(|path| {
+        let mut cache: Self = crate::desktop::profile_dir().ok().and_then(|path| {
             let path = path.join("public-trends-v1.json");
             if std::fs::metadata(&path).ok()?.len() > 8 * 1024 * 1024 { return None; }
             serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-        }).unwrap_or_default()
+        }).unwrap_or_default();
+        if cache.matcher_version < 2 {
+            // Previous exact-only matching cached false negatives for a day.
+            cache.matches.retain(|_, entry| entry.track.is_some());
+            cache.matcher_version = 2;
+        }
+        cache
     }
     fn save(&mut self) {
         if self.matches.len() > 800 {
@@ -121,7 +132,7 @@ struct Region {
 
 struct Resolve {
     id: String,
-    receiver: Receiver<Option<Track>>,
+    receiver: Receiver<Result<Option<Track>, String>>,
 }
 
 #[derive(Default)]
@@ -133,21 +144,15 @@ pub(crate) struct Controller {
     play: Option<(usize, String, u64)>,
     likes: HashSet<usize>,
     failed_at: Option<Instant>,
+    match_retry: HashMap<String, Instant>,
 }
 
-fn match_song(catalog: &Catalog, song: &AppleSong) -> Option<Track> {
-    let title = key(&song.title);
-    let artist = key(&song.artist);
-    let mut track = catalog.vibe_song_search(&format!("{} {}", song.title, song.artist))
-        .into_iter().find(|track| {
-            key(&track.title) == title && !artist.is_empty()
-                && (key(&track.artists) == artist || track.artist_list.as_ref()
-                    .is_some_and(|credits| credits.iter().any(|credit| key(&credit.name) == artist)))
-                && track.duration_ms > 0.0 && track.catalog_unavailable != Some(true)
-                && !matches!(track.music_video_type.as_deref(), Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC"))
-        })?;
-    if track.cover_url.is_empty() { track.cover_url.clone_from(&song.cover); }
-    Some(track)
+fn match_song(catalog: &Catalog, song: &AppleSong) -> Result<Option<Track>, String> {
+    let mut matched = catalog.chart_track(&song.title, &song.artist)?;
+    if let Some(track) = &mut matched {
+        if track.cover_url.is_empty() { track.cover_url.clone_from(&song.cover); }
+    }
+    Ok(matched)
 }
 
 fn publish(ui: &MainWindow, state: &mut State, charts: &Controller, region: usize) {
@@ -166,11 +171,11 @@ fn publish(ui: &MainWindow, state: &mut State, charts: &Controller, region: usiz
 }
 
 fn play_resolved(ui: &MainWindow, state: &mut State, charts: &Controller, region: usize, id: &str) -> bool {
-    let Some(position) = charts.regions[region].songs.iter().position(|song| song.id == id) else { return false };
-    if !charts.resolved.contains_key(id) { return false; }
-    let queue: Vec<_> = charts.regions[region].songs.iter().skip(position)
+    let Some(&target) = charts.resolved.get(id) else { return false };
+    let queue: Vec<_> = charts.regions[region].songs.iter()
         .filter_map(|song| charts.resolved.get(&song.id).copied()).collect();
-    state.play_catalog(&queue, 0, if region == 0 { "trends:russia" } else { "trends:world" });
+    let Some(position) = queue.iter().position(|index| *index == target) else { return false };
+    state.play_catalog(&queue, position, if region == 0 { "trends:russia" } else { "trends:world" });
     crate::publish_player(ui, state);
     true
 }
@@ -181,6 +186,7 @@ pub(crate) fn play(ui: &MainWindow, state: &mut State, world: bool, position: i3
     let handled = if let Some(song) = charts.regions[region].songs.get(position as usize) {
         let id = song.id.clone();
         charts.failed_at = None;
+        charts.match_retry.remove(&id);
         if !play_resolved(ui, state, &charts, region, &id) {
             charts.play = Some((region, id, state.desktop.player.queue().session()));
         }
@@ -227,12 +233,27 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     }
     if let Some(pending) = charts.pending.as_ref() {
         let result = match pending.receiver.try_recv() {
-            Ok(track) => Some(track), Err(TryRecvError::Disconnected) => Some(None), Err(TryRecvError::Empty) => None,
+            Ok(track) => Some(track), Err(TryRecvError::Disconnected) => Some(Err("Chart lookup stopped".into())), Err(TryRecvError::Empty) => None,
         };
-        if let Some(track) = result {
+        if let Some(result) = result {
             let pending = charts.pending.take().unwrap();
-            charts.cache.as_mut().unwrap().matches.insert(pending.id, Match { track, at: now() });
-            save = true;
+            match result {
+                Ok(track) => {
+                    charts.match_retry.remove(&pending.id);
+                    charts.cache.as_mut().unwrap().matches.insert(pending.id, Match { track, at: now() });
+                    save = true;
+                }
+                Err(_) => {
+                    charts.match_retry.insert(pending.id.clone(), Instant::now());
+                    if charts.match_retry.len() > 120 {
+                        charts.match_retry.retain(|_, last| last.elapsed() < RETRY);
+                    }
+                    if charts.play.as_ref().is_some_and(|(_, id, _)| id == &pending.id) {
+                        charts.play = None;
+                        charts.failed_at = Some(Instant::now());
+                    }
+                }
+            }
         }
     }
     for i in 0..2 {
@@ -259,7 +280,8 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     if (app.get_page() == 0 || charts.play.is_some()) && charts.pending.is_none() {
         let requested = charts.play.as_ref().and_then(|(region, id, _)| charts.regions[*region].songs.iter().find(|song| &song.id == id));
         let candidate = requested.or_else(|| charts.regions[selected].songs.iter().take(if app.get_trends_expanded() { usize::MAX } else { 10 })
-            .find(|song| !charts.cache.as_ref().unwrap().known(&song.id))).cloned();
+            .find(|song| !charts.cache.as_ref().unwrap().known(&song.id)
+                && charts.match_retry.get(&song.id).is_none_or(|last| last.elapsed() >= RETRY))).cloned();
         if let Some(song) = candidate {
             let id = song.id.clone();
             let (tx, rx) = mpsc::channel();

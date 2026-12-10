@@ -1,0 +1,215 @@
+//! Conservative cross-provider recording match for Apple chart rows.
+//! Unlike exact string equality, ignore presentation-only punctuation and
+//! metadata suffixes. Never silently substitute a remix, concert or video.
+use lane_core::client_track::Track;
+
+pub(crate) fn is_playable(track: &Track) -> bool {
+    !track.id.is_empty() && track.duration_ms.is_finite() && track.duration_ms > 0.0
+        && track.catalog_unavailable != Some(true)
+        && !matches!(track.music_video_type.as_deref(), Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC"))
+}
+
+fn normalize(value: &str) -> String {
+    let chars: String = value.chars().flat_map(char::to_lowercase)
+        .map(|c| if c == 'ё' { 'е' } else if c.is_alphanumeric() { c } else { ' ' }).collect();
+    chars.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn phrase(text: &str, word: &str) -> bool {
+    let text = text.as_bytes();
+    let word = word.as_bytes();
+    if word.is_empty() || word.len() > text.len() { return false; }
+    text.windows(word.len()).enumerate().any(|(i, part)| part == word
+        && (i == 0 || text[i - 1] == b' ')
+        && (i + word.len() == text.len() || text[i + word.len()] == b' '))
+}
+
+fn versions(title: &str) -> u32 {
+    const TAGS: &[&[&str]] = &[
+        &["remix", "remixed", "ремикс", "rmx"], &["vip", "v i p"], &["flip", "флип"],
+        &["bootleg", "бутлег"], &["mashup", "mash up", "мешап", "мэшап"],
+        &["edit", "эдит"], &["slowed", "слоу"], &["reverb", "реверб"],
+        &["sped up", "speed up", "spedup", "speedup", "спид ап", "спидап"],
+        &["nightcore", "найткор"], &["instrumental", "инструментал"],
+        &["acoustic", "акустика"], &["live", "лайв", "концерт"],
+        &["cover", "кавер"], &["bass boosted", "bass boost", "басс буст"],
+        &["karaoke", "караоке"],
+    ];
+    let title = normalize(title);
+    TAGS.iter().enumerate().fold(0, |mask, (i, names)| {
+        if names.iter().any(|name| phrase(&title, name)) { mask | (1 << i) } else { mask }
+    })
+}
+
+fn presentation_suffix(value: &str) -> bool {
+    let value = normalize(value);
+    let first = value.split_whitespace().next().unwrap_or_default();
+    if ["feat", "ft", "featuring"].contains(&first) { return true; }
+    matches!(value.as_str(), "official audio" | "official video" | "official music video" | "audio"
+        | "lyrics" | "lyric video" | "music video" | "visualizer" | "official visualizer"
+        | "album version" | "single version" | "original mix")
+        || (versions(&value) == 0 && value.split_whitespace().all(|word| {
+            word.chars().all(|c| c.is_ascii_digit()) || matches!(word, "remaster" | "remastered" | "ремастеринг" | "remastering")
+        }) && (phrase(&value, "remaster") || phrase(&value, "remastered") || phrase(&value, "ремастеринг") || phrase(&value, "remastering")))
+}
+
+fn base_title(value: &str) -> String {
+    let mut title = value.trim();
+    loop {
+        let open = match title.chars().last() {
+            Some(')') => Some('('), Some(']') => Some('['), Some('}') => Some('{'), _ => None,
+        };
+        if let Some(open) = open
+            && let Some(i) = title.rfind(open)
+            && presentation_suffix(&title[i + open.len_utf8()..title.len() - 1]) {
+            title = title[..i].trim_end();
+            continue;
+        }
+        let mut removed = false;
+        for separator in [" - ", " – ", " — ", " | "] {
+            if let Some((head, tail)) = title.rsplit_once(separator)
+                && presentation_suffix(tail) {
+                title = head.trim_end();
+                removed = true;
+                break;
+            }
+        }
+        if !removed { break; }
+    }
+    normalize(title)
+}
+
+fn romanized(value: &str) -> String {
+    let mut out = String::new();
+    for c in normalize(value).chars() {
+        let latin = match c {
+            'а'=>"a",'б'=>"b",'в'=>"v",'г'=>"g",'д'=>"d",'е'=>"e",'ж'=>"zh",'з'=>"z",
+            'и'=>"i",'й'=>"y",'к'=>"k",'л'=>"l",'м'=>"m",'н'=>"n",'о'=>"o",'п'=>"p",
+            'р'=>"r",'с'=>"s",'т'=>"t",'у'=>"u",'ф'=>"f",'х'=>"h",'ц'=>"ts",'ч'=>"ch",
+            'ш'=>"sh",'щ'=>"shch",'ъ'|'ь'=>"",'ы'=>"y",'э'=>"e",'ю'=>"yu",'я'=>"ya",
+            'є'=>"ye",'і'=>"i",'ї'=>"yi",'ґ'=>"g",
+            _ => { out.push(c); continue; }
+        };
+        out.push_str(latin);
+    }
+    out
+}
+
+fn artist_name_matches(left: &str, right: &str) -> bool {
+    let a = normalize(left);
+    let b = normalize(right);
+    if a.is_empty() || b.is_empty() { return false; }
+    if a == b || a.replace(' ', "") == b.replace(' ', "") { return true; }
+    // Same aliases used by the Electron matcher, without partial substring
+    // matching which can turn a tribute performer into the original artist.
+    const ALIASES: &[&[&str]] = &[
+        &["в цой","виктор цой","цой","кино"], &["лсп","lsp"],
+        &["пошлая молли","poshlaya molly"], &["xxxmanera","хххманера"],
+        &["og buda","ог буда"], &["scally milano","скалли милано"],
+        &["uglystephan","аглистефан"], &["три дня дождя","three days of rain"],
+        &["скриптонит","scriptonite","gruppa skryptonite"], &["pharaoh","фараон"],
+        &["boulevard depo","бульвар депо"], &["saluki","салуки"], &["markul","маркул"],
+        &["oxxxymiron","оксимирон"], &["noize mc","нойз мс"], &["serebro","серебро"],
+        &["tatu","t a t u","тату"], &["macan","макан"], &["kizaru","кизару"],
+        &["big baby tape","биг бейби тейп","bbtape"], &["егор крид","egor kreed"],
+        &["morgenshtern","моргенштерн"], &["mc doni","doni","дони"],
+    ];
+    if ALIASES.iter().any(|names| names.contains(&a.as_str()) && names.contains(&b.as_str())) { return true; }
+    let a = romanized(left);
+    let b = romanized(right);
+    // Transliteration is used for exact words only, not substring guesses.
+    !a.is_empty() && a == b
+}
+
+fn split_artists(value: &str) -> Vec<String> {
+    let value = value.to_lowercase().replace(" featuring ", ",").replace(" feat. ", ",")
+        .replace(" feat ", ",").replace(" ft. ", ",").replace(" & ", ",").replace(" x ", ",");
+    value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+fn artist_quality(source: &str, candidate: &Track) -> u32 {
+    if normalize(source) == normalize(&candidate.artists) { return 4; }
+    if artist_name_matches(source, &candidate.artists) { return 3; }
+    let mut credits = split_artists(&candidate.artists);
+    if let Some(list) = &candidate.artist_list {
+        credits.extend(list.iter().map(|credit| credit.name.clone()));
+    }
+    let source_names = split_artists(source);
+    if !source_names.is_empty() && source_names.iter().all(|name| credits.iter().any(|credit| artist_name_matches(name, credit))) {
+        return 2;
+    }
+    0
+}
+
+fn score(title: &str, artist: &str, track: &Track) -> Option<u32> {
+    if !is_playable(track) || versions(title) != versions(&track.title) { return None; }
+    let quality = artist_quality(artist, track);
+    let title_clean = base_title(title);
+    if title_clean.is_empty() || normalize(artist).is_empty() { return None; }
+    if quality > 0 && title_clean == base_title(&track.title) {
+        return Some(100 + quality * 5 + u32::from(normalize(title) == normalize(&track.title)));
+    }
+    // SoundCloud often embeds the real credit in "Artist - Track".
+    // Only accept an exact title and an explicitly matching prefix.
+    for delimiter in [" - ", " – ", " — "] {
+        if let Some((prefix, suffix)) = track.title.split_once(delimiter)
+            && artist_name_matches(artist, prefix) && title_clean == base_title(suffix) {
+            return Some(90 + quality);
+        }
+    }
+    None
+}
+
+pub(crate) fn select(title: &str, artist: &str, candidates: impl IntoIterator<Item = Track>) -> Option<Track> {
+    let mut best: Option<(u32, Track)> = None;
+    for track in candidates {
+        let Some(score) = score(title, artist, &track) else { continue };
+        if best.as_ref().is_none_or(|(current, _)| score > *current) {
+            best = Some((score, track));
+        }
+    }
+    best.map(|(_, track)| track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn track(id: &str, title: &str, artists: &str) -> Track {
+        Track { id: id.into(), title: title.into(), artists: artists.into(), duration_ms: 180_000.0, ..Default::default() }
+    }
+
+    #[test]
+    fn presentation_suffixes_and_collaborators_match() {
+        let candidate = track("good", "Песня! (Official Audio)", "Артист 1, Артист 2");
+        assert_eq!(select("Песня", "Артист 1 & Артист 2", [candidate]).unwrap().id, "good");
+        let candidate = track("remaster", "Song (2011 Remastered)", "Band");
+        assert_eq!(select("Song", "Band", [candidate]).unwrap().id, "remaster");
+    }
+
+    #[test]
+    fn rejects_different_recordings_and_unrelated_artist() {
+        assert!(select("Song", "Band", [
+            track("live", "Song (Live)", "Band"),
+            track("remix", "Song (Remix)", "Band"),
+            track("cover", "Song", "Band Tribute"),
+        ]).is_none());
+        assert_eq!(select("Song (Sped Up)", "Band", [
+            track("plain", "Song", "Band"),
+            track("sped", "Song (Sped Up)", "Band"),
+        ]).unwrap().id, "sped");
+    }
+
+    #[test]
+    fn exact_recording_beats_presentation_variant() {
+        let mut video = track("video", "Song", "Band");
+        video.music_video_type = Some("MUSIC_VIDEO_TYPE_OMV".into());
+        assert_eq!(select("Song", "Band", [video, track("variant", "Song (Official Audio)", "Band"), track("exact", "Song", "Band")]).unwrap().id, "exact");
+    }
+
+    #[test]
+    fn cyrillic_aliases_and_explicit_prefix_match() {
+        assert_eq!(select("Песня", "Егор Крид", [track("alias", "Песня", "Egor Kreed")]).unwrap().id, "alias");
+        assert_eq!(select("Song", "Band", [track("prefix", "Band - Song", "Band account")]).unwrap().id, "prefix");
+        assert!(select("Song", "Band", [track("wrong", "Other - Song", "Other")]).is_none());
+    }
+}

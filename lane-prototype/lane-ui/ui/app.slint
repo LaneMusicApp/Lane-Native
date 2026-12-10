@@ -1699,7 +1699,8 @@ component DailyMixCard inherits Rectangle {
         clicked => { pending-open.stop(); pending-open.start(); }
         double-clicked => {
             pending-open.stop();
-            App.play-mix(root.mix.index, 0);
+            if App.double-click-queues { App.enqueue-mix(root.mix.index); }
+            else { App.play-mix(root.mix.index, 0); }
         }
         pointer-event(event) => {
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
