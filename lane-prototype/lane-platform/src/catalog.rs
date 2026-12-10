@@ -1,0 +1,885 @@
+//! Public catalog and media transports already used by the original Lane client.
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lane_core::{catalog, client_track::Track};
+use reqwest::{
+    Url,
+    blocking::{Client, RequestBuilder, Response},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+
+const LANE_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
+const AUDIUS_API: &str = "https://api.audius.co/v1";
+const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
+const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
+
+pub fn encode_id(id: &str) -> String {
+    let mut url = Url::parse("https://example.invalid").expect("valid base URL");
+    url.query_pairs_mut().append_pair("id", id);
+    url.query().unwrap_or_default().trim_start_matches("id=").replace('+', "%20")
+}
+
+pub fn public_playlist_target(input: &str) -> Option<String> {
+    let input = input.trim();
+    if let Ok(url) = Url::parse(input) {
+        if !matches!(url.scheme(), "http" | "https") || url.host_str() != Some("lane-app.site") {
+            return None;
+        }
+        if let Some(token) = url.path().strip_prefix("/s/").filter(|token| valid_id(token)) {
+            return Some(format!("share:{token}"));
+        }
+        return url.query_pairs().find(|(key, value)| key == "id" && valid_id(value))
+            .map(|(_, value)| value.into_owned());
+    }
+    valid_id(input).then(|| input.to_owned())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicProfile {
+    pub id: String,
+    pub username: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    pub followers_count: Option<f64>,
+    pub following_count: Option<f64>,
+    pub listened_duration_ms: Option<f64>,
+    pub liked_tracks_count: Option<f64>,
+    pub artist: Option<PublicProfileArtist>,
+    #[serde(default)]
+    tracks: Vec<serde_json::Value>,
+    #[serde(skip)]
+    pub backend: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicProfileArtist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cover_url: String,
+}
+
+impl PublicProfile {
+    pub fn tracks(&self) -> Vec<Track> {
+        self.tracks.iter().filter_map(|item| {
+            serde_json::from_value::<Track>(item.clone()).ok().or_else(||
+                serde_json::from_value::<catalog::Track>(item.clone()).ok().map(Track::from))
+        }).filter(|item| !item.id.is_empty() && item.catalog_unavailable != Some(true)
+            && item.duration_ms.is_finite() && item.duration_ms > 0.0).collect()
+    }
+}
+
+fn valid_profile_query(username: &str, exact: bool) -> bool {
+    (1..=64).contains(&username.chars().count()) && username.chars().all(|c|
+        c.is_alphanumeric() || matches!(c, '_' | '.' | '-') || (!exact && c == ' '))
+}
+
+#[derive(Clone)]
+pub struct Catalog {
+    client: Client,
+    lane: Url,
+    soundcloud: crate::soundcloud::SoundCloud,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct AppleSong {
+    pub id: String,
+    #[serde(rename = "name")]
+    pub title: String,
+    #[serde(rename = "artistName", default)]
+    pub artist: String,
+    #[serde(rename = "artworkUrl100", default)]
+    pub cover: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartWindow { Week, AllTime }
+
+impl ChartWindow {
+    fn parameter(self) -> &'static str {
+        match self { Self::Week => "7d", Self::AllTime => "all" }
+    }
+}
+
+pub struct ChartEntry {
+    pub track: Track,
+    pub played_duration_ms: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ChartResponse { items: Vec<RawChartEntry> }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChartEntry {
+    track: catalog::Track,
+    play_count: f64,
+    played_duration_ms: Option<f64>,
+}
+
+pub struct AudioFile(tempfile::NamedTempFile);
+
+impl AudioFile {
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Catalog {
+    pub fn new() -> Result<Self, String> {
+        let origin = std::env::var("LANE_CATALOG_API_URL").unwrap_or_else(|_| LANE_API.into());
+        let lane = Url::parse(origin.trim()).map_err(|_| "Invalid Lane catalog API URL")?;
+        if lane.host().is_none()
+            || !(lane.scheme() == "https"
+                || (lane.scheme() == "http"
+                    && matches!(lane.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+        {
+            return Err("The Lane catalog API requires HTTPS or a loopback URL".into());
+        }
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
+            .user_agent("Lane/1.8 (native)")
+            .build()
+            .map_err(|_| "Could not initialize the catalog HTTP client")?;
+        Ok(Self { client, lane, soundcloud: crate::soundcloud::SoundCloud::new()? })
+    }
+
+    /// Public Apple Music chart, identical to the web client's source.
+    pub fn apple_chart(&self, country: &str, size: usize) -> Result<Vec<AppleSong>, String> {
+        if !matches!(country, "ru" | "us" | "gb" | "de" | "fr" | "br" | "mx" | "jp" | "kr" | "es" | "it")
+            || !matches!(size, 50 | 100) { return Err("Invalid chart market".into()); }
+        #[derive(Deserialize)]
+        struct Response { feed: Feed }
+        #[derive(Deserialize)]
+        struct Feed { results: Vec<AppleSong> }
+        let request = if self.lane.as_str().trim_end_matches('/') == LANE_API {
+            self.client.get(format!("https://rss.marketingtools.apple.com/api/v2/{country}/music/most-played/{size}/songs.json"))
+        } else {
+            self.client.get(self.lane.join("/v1/public/charts/apple").expect("valid endpoint"))
+                .query(&[("country", country), ("size", &size.to_string())])
+        };
+        let response: Response = json(request, "Apple Music charts")?;
+        let mut seen = HashSet::new();
+        let songs: Vec<_> = response.feed.results.into_iter().map(|mut song| {
+            if let Some((base, file)) = song.cover.rsplit_once('/') {
+                if let Some((size, extension)) = file.rsplit_once('.') {
+                    if size.ends_with("bb") && matches!(extension, "jpg" | "png" | "webp") {
+                        song.cover = format!("{base}/300x300bb.{extension}");
+                    }
+                }
+            }
+            song
+        }).filter(|song|
+            !song.id.is_empty() && !song.title.is_empty() && seen.insert(song.id.clone())).take(size).collect();
+        if songs.is_empty() { Err("Apple Music chart is empty".into()) } else { Ok(songs) }
+    }
+
+    pub fn popular(&self) -> Result<Vec<Track>, String> {
+        self.chart(ChartWindow::Week).map(|items| items.into_iter().map(|item| item.track).collect())
+    }
+
+    /// Keep weekly and lifetime charts separate, including server listen time.
+    pub fn chart(&self, window: ChartWindow) -> Result<Vec<ChartEntry>, String> {
+        let url = self.lane.join("/v1/explore/popular").expect("valid endpoint");
+        let request = self.client.get(url).query(&[("window", window.parameter()), ("limit", "20")]);
+        let mut response: ChartResponse = json(request, "Lane charts")?;
+        response.items.retain(|entry| entry.play_count.is_finite() && entry.play_count >= 0.0);
+        response.items.sort_by(|a, b| b.play_count.total_cmp(&a.play_count));
+        Ok(response.items.into_iter().take(20).map(|item| {
+            let mut track = self.lane_track(item.track);
+            track.play_count = item.play_count;
+            ChartEntry { track, played_duration_ms: item.played_duration_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) }
+        }).collect())
+    }
+
+    /// Original Lane server's radio endpoint. No account credentials are sent
+    /// through the public catalog client.
+    pub fn radio(&self, seed_id: &str, history: &[String]) -> Result<Vec<Track>, String> {
+        #[derive(Deserialize)]
+        struct Radio { items: Vec<catalog::Track> }
+        if seed_id.is_empty() || seed_id.len() > 200 {
+            return Err("Invalid radio seed".into());
+        }
+        let url = self.lane.join(&format!("/v1/tracks/{}/radio", encode_id(seed_id)))
+            .map_err(|_| "Invalid radio endpoint")?;
+        let request = self.client.post(url).json(&serde_json::json!({
+            "k": 30, "history": history,
+        }));
+        let response: Radio = json(request, "Lane radio")?;
+        Ok(response.items.into_iter()
+            .filter(|item| item.catalog_unavailable != Some(true))
+            .take(30).map(|track| self.lane_track(track)).collect())
+    }
+
+    pub fn trending(&self) -> Result<Vec<Track>, String> {
+        self.audius_tracks("trending", &[("limit", "12")], 12)
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<Track>, String> {
+        let lane = self.search_lane(query, "track").map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    catalog::SearchResult::Track { track, .. }
+                        if track.catalog_unavailable != Some(true) =>
+                    {
+                        Some(self.lane_track(track))
+                    }
+                    _ => None,
+                })
+                .take(20)
+                .collect::<Vec<_>>()
+        });
+        let audius = self.audius_tracks("search", &[("query", query), ("limit", "12")], 12);
+        let mut tracks = match (lane, audius) {
+            (Ok(mut lane), Ok(audius)) => {
+                lane.extend(audius);
+                lane
+            }
+            (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) if !tracks.is_empty() => tracks,
+            (Ok(_), Err(error)) | (Err(error), Ok(_)) => return Err(error),
+            (Err(lane), Err(audius)) => return Err(format!("{lane}; {audius}")),
+        };
+        let mut seen = HashSet::new();
+        tracks.retain(|track| seen.insert(track.id.clone()));
+        Ok(tracks)
+    }
+
+    /// The original My Vibe pool searches Lane's catalog (not arbitrary
+    /// videos) and grows from at most two playlists per query.
+    pub fn vibe_song_search(&self, query: &str) -> Vec<Track> {
+        self.search_lane(query, "track").unwrap_or_default().into_iter().filter_map(|item| match item {
+            catalog::SearchResult::Track { track, .. } => Some(self.lane_track(track)),
+            _ => None,
+        }).take(30).collect()
+    }
+
+    pub fn vibe_playlist_search(&self, query: &str) -> Vec<Track> {
+        let ids = self.search_lane(query, "playlist").unwrap_or_default().into_iter().filter_map(|item| match item {
+            catalog::SearchResult::Playlist(playlist) => Some(playlist.id),
+            _ => None,
+        }).take(2).collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = ids.iter().map(|id| scope.spawn(move || {
+                match self.details(catalog::DetailKind::Playlist, id) {
+                    Ok(catalog::Details::Playlist(details)) => details.tracks.into_iter().take(30)
+                        .map(|track| self.lane_track(track.track)).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                }
+            })).collect();
+            jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
+        })
+    }
+
+    fn search_lane(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+        #[derive(Deserialize)]
+        struct Results {
+            items: Vec<catalog::SearchResult>,
+        }
+        let request = self.client.get(self.lane.join("/v1/search").expect("valid endpoint"))
+            .query(&[("q", query), ("type", kind)]);
+        Ok(json::<Results>(request, "Lane search")?.items)
+    }
+
+    /// Resolve name-only artist credits without selecting an unrelated artist.
+    pub fn artist_id_by_name(&self, name: &str) -> Result<Option<String>, String> {
+        let expected = name.trim().to_lowercase();
+        Ok(self.search_lane(name, "artist")?.into_iter().find_map(|item| match item {
+            catalog::SearchResult::Artist(artist) if artist.name.trim().to_lowercase() == expected => Some(artist.id),
+            _ => None,
+        }))
+    }
+
+    /// Use the same public username lookup as the original Lane SearchPage.
+    /// No account token is attached; the server decides what is public.
+    pub fn public_profile(&self, username: &str, backend: &str, exact: bool) -> Result<Option<PublicProfile>, String> {
+        if !matches!(backend, "liner" | "hyprr") || !valid_profile_query(username, exact) { return Ok(None); }
+        #[derive(Deserialize)]
+        struct Share { #[serde(rename = "type")] kind: String, profile: Option<PublicProfile> }
+        let mut request = self.client.get("https://lane-app.site/v1/public/profile-by-username")
+            .query(&[("username", username), ("backend", backend)])
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::CACHE_CONTROL, "no-store");
+        if exact { request = request.query(&[("exact", "1")]); }
+        let response = request.send().map_err(|_| "Public profile unavailable".to_owned())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        if !response.status().is_success() { return Err(format!("Public profile: HTTP {}", response.status().as_u16())); }
+        let share: Share = serde_json::from_reader(response.take(2 * 1024 * 1024))
+            .map_err(|_| "Invalid public profile response".to_owned())?;
+        if share.kind != "profile" { return Ok(None); }
+        Ok(share.profile.filter(|profile| !profile.id.is_empty() && valid_profile_query(&profile.username, true)).map(|mut profile| {
+            profile.backend = backend.to_owned();
+            profile.avatar_url = self.media_url(&profile.avatar_url);
+            profile
+        }))
+    }
+
+    pub fn search_soundcloud(&self, query: &str) -> Result<Vec<Track>, String> {
+        self.soundcloud.search(query)
+    }
+
+    pub fn search_typed_collections(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+        if !matches!(kind, "artist" | "album" | "playlist") { return Err("Invalid search type".into()); }
+        Ok(self.search_lane(query, kind)?.into_iter().filter(|item| matches!((kind, item),
+            ("artist", catalog::SearchResult::Artist(_)) | ("album", catalog::SearchResult::Album(_)) |
+            ("playlist", catalog::SearchResult::Playlist(_)))).take(30).collect())
+    }
+
+    /// The original browser fallback for regular YouTube video search.
+    fn youtube_videos(&self, query: &str) -> Result<Vec<Track>, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Video {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            video_id: Option<String>,
+            title: Option<String>,
+            author: Option<String>,
+            author_id: Option<String>,
+            length_seconds: Option<f64>,
+            view_count: Option<f64>,
+        }
+        let request = self.client.get(format!("{INVIDIOUS}/api/v1/search")).query(&[("q", query), ("type", "video")]);
+        let videos: Vec<Video> = json(request, "YouTube video search")?;
+        Ok(videos.into_iter().filter_map(|video| {
+            if video.kind.as_deref() != Some("video") { return None; }
+            let id = video.video_id.filter(|id| id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))?;
+            let title = video.title.filter(|title| !title.trim().is_empty())?;
+            let duration = video.length_seconds.filter(|duration| duration.is_finite() && *duration > 0.0)?;
+            let author = video.author.unwrap_or_else(|| "YouTube".into());
+            let name = author.trim().strip_suffix(" - Topic").unwrap_or(author.trim()).to_owned();
+            let cover_url = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+            Some(Track { id, title, artists: name.clone(), duration_ms: duration * 1000.0, cover_url,
+                artist_id: video.author_id.clone(), artist_list: Some(vec![lane_core::client_track::ArtistCredit { id: video.author_id, name }]),
+                plays: video.view_count.filter(|v| v.is_finite() && *v >= 0.0), ..Default::default() })
+        }).take(20).collect())
+    }
+
+    pub fn search_youtube(&self, query: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
+        let (music, videos) = std::thread::scope(|scope| {
+            let music = scope.spawn(|| self.search_lane(query, "all"));
+            let videos = self.youtube_videos(query);
+            (music.join().unwrap_or_else(|_| Err("Music catalog search stopped".into())), videos)
+        });
+        if music.is_err() && videos.is_err() { return Err("YouTube search unavailable".into()); }
+        let mut tracks = Vec::new();
+        let mut collections = Vec::new();
+        for item in music.unwrap_or_default() {
+            match item {
+                catalog::SearchResult::Track { track, .. } if track.catalog_unavailable != Some(true)
+                    && track.id.len() == 11 && track.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') =>
+                    tracks.push(self.lane_track(track)),
+                catalog::SearchResult::Artist(ref artist) if artist.id.starts_with("UC") => collections.push(item),
+                catalog::SearchResult::Album(ref album) if album.id.starts_with("MPRE") || album.id.starts_with("OLAK") => collections.push(item),
+                catalog::SearchResult::Playlist(ref playlist) if ["VL","PL","RD","OLAK"].iter().any(|prefix| playlist.id.starts_with(*prefix)) => collections.push(item),
+                _ => {}
+            }
+        }
+        tracks.extend(videos.unwrap_or_default());
+        let mut ids = HashSet::new();
+        tracks.retain(|track| ids.insert(track.id.clone()));
+        Ok((tracks, collections))
+    }
+
+    pub fn search_people(&self, query: &str, primary: &str) -> Result<Vec<PublicProfile>, String> {
+        let exact = query.starts_with('@');
+        let username = query.strip_prefix('@').unwrap_or(query);
+        if !valid_profile_query(username, exact) { return Ok(Vec::new()); }
+        let primary = if primary == "hyprr" { "hyprr" } else { "liner" };
+        let other = if primary == "liner" { "hyprr" } else { "liner" };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.public_profile(username, primary, exact));
+            let second = self.public_profile(username, other, exact);
+            (first.join().unwrap_or_else(|_| Err("Public profile lookup stopped".into())), second)
+        });
+        if first.is_err() && second.is_err() { return Err("User search unavailable".into()); }
+        Ok([first, second].into_iter().filter_map(Result::ok).flatten().collect())
+    }
+
+    pub fn search_collections(&self, query: &str) -> Vec<catalog::SearchResult> {
+        use catalog::SearchResult;
+        let mut results = self.search_lane(query, "all").unwrap_or_default();
+        results.retain(|item| !matches!(item, SearchResult::Track { .. }));
+        let (artists, playlists) = std::thread::scope(|scope| {
+            let artists = scope.spawn(|| self.audius::<Vec<AudiusUser>>("users/search", &[("query", query)]));
+            let playlists = self.audius::<Vec<AudiusPlaylist>>("playlists/search", &[("query", query)]);
+            (artists.join().unwrap_or_else(|_| Err("Artist search stopped".into())), playlists)
+        });
+        results.extend(artists.unwrap_or_default().into_iter().take(6).filter_map(|artist| {
+            Some(SearchResult::Artist(catalog::Artist {
+                id: format!("au_user_{}", artist.id?),
+                name: artist.name.or(artist.handle)?,
+                cover: artist.profile_picture.and_then(AudiusArtwork::cover),
+            }))
+        }));
+        results.extend(playlists.unwrap_or_default().into_iter().take(12).map(|playlist| {
+            let cover = playlist.artwork.and_then(AudiusArtwork::cover);
+            let artists = playlist.user.and_then(AudiusUser::credit).into_iter().collect::<Vec<_>>();
+            if playlist.is_album {
+                SearchResult::Album(catalog::Album { id: format!("au_playlist_{}", playlist.id),
+                    title: playlist.playlist_name, cover, artists, year: None })
+            } else {
+                SearchResult::Playlist(catalog::Playlist { id: format!("au_playlist_{}", playlist.id),
+                    title: playlist.playlist_name, cover, author: artists.into_iter().next().map(|artist| artist.name) })
+            }
+        }));
+        results
+    }
+
+    pub fn details(&self, kind: catalog::DetailKind, id: &str) -> Result<catalog::Details, String> {
+        let mut url = self.lane.clone();
+        url.path_segments_mut().expect("HTTP base URL").clear().extend(["v1", kind.endpoint(), id]);
+        json(self.client.get(url), "Lane collection")
+    }
+
+    pub fn public_playlist(&self, id: &str) -> Result<lane_core::account::UserPlaylistDetails, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Share {
+            #[serde(rename = "type")]
+            kind: String,
+            entity_id: String,
+        }
+        let id = if let Some(token) = id.strip_prefix("share:") {
+            let url = format!("https://lane-app.site/v1/public/shares/{}", encode_id(token));
+            let share: Share = json(self.client.get(url), "Shared playlist")?;
+            if share.kind != "playlist" { return Err("This link does not point to a playlist.".into()); }
+            share.entity_id
+        } else {
+            id.to_owned()
+        };
+        let url = format!("https://lane-app.site/v1/public/playlists/{}", encode_id(&id));
+        let mut detail: lane_core::account::UserPlaylistDetails = json(self.client.get(url), "Public playlist")?;
+        for item in &mut detail.items {
+            item.track.map_cover_url(|value| {
+                if value.starts_with('/') && !value.starts_with("//") {
+                    format!("https://lane-app.site{value}")
+                } else {
+                    self.media_url(value)
+                }
+            });
+        }
+        Ok(detail)
+    }
+
+    pub fn country_mix(&self, code: &str, name: &str) -> Result<Vec<Track>, String> {
+        #[derive(Deserialize)]
+        struct Chart { feed: Feed }
+        #[derive(Deserialize)]
+        struct Feed { results: Vec<Song> }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Song { name: String, artist_name: String }
+
+        if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            return Err("Invalid country code".into());
+        }
+        let code = code.to_ascii_lowercase();
+        let request = self.client.get(self.lane.join("/v1/public/charts/apple").expect("valid endpoint"))
+            .query(&[("country", code.as_str()), ("size", "50")]);
+        let chart: Result<Chart, _> = json(request, "Lane country chart").or_else(|_| {
+            let url = format!("https://rss.marketingtools.apple.com/api/v2/{code}/music/most-played/50/songs.json");
+            json(self.client.get(url), "Apple Music country chart")
+        });
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        let mut add = |tracks: &mut Vec<Track>, candidates: Vec<Track>| {
+            tracks.extend(candidates.into_iter()
+                .filter(|track| track.duration_ms > 0.0 && track.duration_ms <= 900_000.0 && seen.insert(track.id.clone()))
+                .take(25_usize.saturating_sub(tracks.len())));
+        };
+        if let Ok(chart) = chart {
+            let deadline = std::time::Instant::now() + Duration::from_secs(9);
+            for batch in chart.feed.results.chunks(8) {
+                if tracks.len() == 25 || std::time::Instant::now() >= deadline { break; }
+                let matches = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = batch.iter().map(|song| scope.spawn(move || {
+                        self.search(&format!("{} {}", song.artist_name, song.name)).ok()?
+                            .into_iter().find(|track| track.title.to_lowercase() == song.name.to_lowercase()
+                                && track.artists.to_lowercase().contains(&song.artist_name.to_lowercase()))
+                    })).collect();
+                    jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect()
+                });
+                add(&mut tracks, matches);
+            }
+        }
+        if tracks.len() < 25 {
+            let query = if code == "ru" { "популярные русские песни".into() } else { format!("popular songs {name}") };
+            if let Ok(results) = self.search(&query) { add(&mut tracks, results); }
+            if tracks.len() < 25
+                && let Ok(results) = self.search_lane(&query, "playlist") {
+                for item in results.into_iter().take(2) {
+                    if let catalog::SearchResult::Playlist(playlist) = item
+                        && let Ok(catalog::Details::Playlist(details)) = self.details(catalog::DetailKind::Playlist, &playlist.id) {
+                        add(&mut tracks, details.tracks.into_iter().filter(|item| item.track.catalog_unavailable != Some(true))
+                            .map(|item| self.lane_track(item.track)).collect());
+                    }
+                }
+            }
+        }
+        if tracks.is_empty() { return Err("No playable tracks found for this country".into()); }
+        Ok(tracks)
+    }
+
+    pub fn audius_collection(&self, kind: catalog::DetailKind, id: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
+        use catalog::{DetailKind, SearchResult};
+        if kind == DetailKind::Artist {
+            let id = id.strip_prefix("au_user_").filter(|id| valid_id(id))
+                .ok_or("Invalid Audius artist")?;
+            let tracks: Vec<AudiusTrack> = self.audius(&format!("users/{id}/tracks"), &[])?;
+            let albums: Vec<AudiusPlaylist> = self.audius(&format!("users/{id}/albums"), &[]).unwrap_or_default();
+            let related = albums.into_iter().map(|album| SearchResult::Album(catalog::Album {
+                id: format!("au_playlist_{}", album.id),
+                title: album.playlist_name,
+                artists: album.user.and_then(AudiusUser::credit).into_iter().collect(),
+                year: None,
+                cover: album.artwork.and_then(AudiusArtwork::cover),
+            })).collect();
+            Ok((tracks.into_iter().filter_map(AudiusTrack::into_track).collect(), related))
+        } else {
+            let id = id.strip_prefix("au_playlist_").filter(|id| valid_id(id))
+                .ok_or("Invalid Audius collection")?;
+            let tracks: Vec<AudiusTrack> = self.audius(&format!("playlists/{id}/tracks"), &[])?;
+            Ok((tracks.into_iter().filter_map(AudiusTrack::into_track).collect(), Vec::new()))
+        }
+    }
+
+    fn audius<T: DeserializeOwned>(&self, path: &str, params: &[(&str, &str)]) -> Result<T, String> {
+        #[derive(Deserialize)]
+        struct Response<T> {
+            data: T,
+        }
+        let request = self.client.get(format!("{AUDIUS_API}/{path}"))
+            .query(params).query(&[("app_name", "Lane")]);
+        Ok(json::<Response<T>>(request, "Audius catalog")?.data)
+    }
+
+    pub fn media_url(&self, value: &str) -> String {
+        if value.is_empty() { return String::new(); }
+        self.lane.join(value).ok()
+            .filter(|url| matches!(url.scheme(), "https" | "http"))
+            .map_or_else(String::new, |url| url.to_string())
+    }
+
+    pub fn lane_track(&self, track: catalog::Track) -> Track {
+        let mut track = Track::from(track);
+        track.cover_url = self.media_url(&track.cover_url);
+        track
+    }
+
+    fn audius_tracks(
+        &self,
+        kind: &str,
+        params: &[(&str, &str)],
+        limit: usize,
+    ) -> Result<Vec<Track>, String> {
+        #[derive(Deserialize)]
+        struct Results {
+            data: Vec<AudiusTrack>,
+        }
+        let request = self
+            .client
+            .get(format!("{AUDIUS_API}/tracks/{kind}"))
+            .query(params)
+            .query(&[("app_name", "Lane")]);
+        let response: Results = json(request, "Audius catalog")?;
+        Ok(response
+            .data
+            .into_iter()
+            .filter_map(AudiusTrack::into_track)
+            .take(limit)
+            .collect())
+    }
+
+    pub fn cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        use base64::{Engine, engine::general_purpose};
+        if let Some((kind, data)) = url.split_once(',')
+            && matches!(kind, "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64")
+            && data.len() <= 2_000
+        {
+            return general_purpose::STANDARD.decode(data)
+                .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(data))
+                .map_err(|_| "Invalid playlist cover".into());
+        }
+        let url = Url::parse(url).map_err(|_| "Invalid cover URL")?;
+        if !matches!(url.scheme(), "https" | "http") {
+            return Err("Unsupported cover URL".into());
+        }
+        let response = send(self.client.get(url), "Cover")?;
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_COVER_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Could not read cover")?;
+        if bytes.len() as u64 > MAX_COVER_BYTES {
+            return Err("Cover exceeds the download limit".into());
+        }
+        Ok(bytes)
+    }
+
+    pub fn download_audio(&self, id: &str, cancelled_flag: &AtomicBool) -> Result<AudioFile, String> {
+        let cancelled = || cancelled_flag.load(Ordering::Relaxed);
+        if cancelled() {
+            return Err("Audio load cancelled".into());
+        }
+        if let Some(raw) = id.strip_prefix("au:").filter(|raw| valid_id(raw)) {
+            let url = format!("{AUDIUS_API}/tracks/{raw}/stream");
+            let request = self.client.get(url).query(&[("app_name", "Lane")]);
+            return self.save_audio(request, ".mp3", "Audius audio", cancelled);
+        }
+        if let Some(raw) = crate::soundcloud::track_id(id).filter(|_| id.starts_with("sc:") || id.starts_with("soundcloud:") || id.bytes().all(|b| b.is_ascii_digit())) {
+            return self.soundcloud.download(raw, cancelled_flag, |request, suffix| {
+                self.save_audio(request, suffix, "SoundCloud audio", cancelled)
+            });
+        }
+        if id.len() == 11 && valid_id(id) {
+            // Same public AAC proxy and anonymous Invidious fallback used by Lane.
+            let proxy = self
+                .lane
+                .join(&format!("/v1/public/youtube/stream/{id}"))
+                .expect("valid endpoint");
+            let request = self.client.get(proxy).query(&[("itag", "140")]);
+            let primary = self.save_audio(request, ".m4a", "Lane YouTube audio", cancelled);
+            if primary.is_ok() || cancelled() {
+                return primary;
+            }
+            let request = self
+                .client
+                .get(format!("{INVIDIOUS}/latest_version"))
+                .query(&[("id", id), ("itag", "140"), ("local", "true")]);
+            return self
+                .save_audio(request, ".m4a", "Invidious audio", cancelled)
+                .map_err(|fallback| format!("{}; {fallback}", primary.err().unwrap_or_default()));
+        }
+        Err("No native playback source for this provider".into())
+    }
+
+    fn save_audio(
+        &self,
+        request: RequestBuilder,
+        suffix: &str,
+        service: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<AudioFile, String> {
+        let request = request.timeout(Duration::from_secs(35));
+        let mut response = send(request, service)?;
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            || !(mime.starts_with("audio/") || mime.starts_with("application/octet-stream"))
+        {
+            return Err(format!(
+                "{service}: incomplete or unsupported audio response"
+            ));
+        }
+        let content_length = response.content_length();
+        if content_length.is_some_and(|length| length > MAX_AUDIO_BYTES) {
+            return Err(format!("{service}: audio exceeds the download limit"));
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("lane-audio-")
+            .suffix(suffix)
+            .tempfile()
+            .map_err(|error| format!("Create temporary audio: {error}"))?;
+        let mut buffer = [0; 32 * 1024];
+        let mut total = 0;
+        loop {
+            if cancelled() {
+                return Err("Audio load cancelled".into());
+            }
+            let read = response
+                .read(&mut buffer)
+                .map_err(|_| format!("{service}: audio transfer failed"))?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            if total > MAX_AUDIO_BYTES {
+                return Err(format!("{service}: audio exceeds the download limit"));
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|error| format!("Write temporary audio: {error}"))?;
+        }
+        if total == 0 || content_length.is_some_and(|length| length != total) {
+            return Err(format!("{service}: incomplete audio"));
+        }
+        Ok(AudioFile(file))
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn send(request: RequestBuilder, service: &str) -> Result<Response, String> {
+    let response = request.send().map_err(|error| {
+        let reason = if error.is_timeout() {
+            "request timed out"
+        } else {
+            "network request failed"
+        };
+        format!("{service}: {reason}")
+    })?;
+    if !response.status().is_success() {
+        return Err(format!("{service}: HTTP {}", response.status().as_u16()));
+    }
+    Ok(response)
+}
+
+fn json<T: DeserializeOwned>(request: RequestBuilder, service: &str) -> Result<T, String> {
+    let response = send(
+        request.header(reqwest::header::ACCEPT, "application/json"),
+        service,
+    )?;
+    serde_json::from_reader(response.take(2 * 1024 * 1024)).map_err(|error| {
+        eprintln!("{service} response: {error}");
+        format!("{service}: invalid catalog response")
+    })
+}
+
+#[derive(Deserialize)]
+struct AudiusTrack {
+    id: String,
+    title: String,
+    duration: Option<f64>,
+    is_streamable: Option<bool>,
+    is_delete: Option<bool>,
+    access: Option<AudiusAccess>,
+    stream_conditions: Option<serde_json::Value>,
+    artwork: Option<AudiusArtwork>,
+    user: Option<AudiusUser>,
+}
+
+#[derive(Deserialize)]
+struct AudiusUser {
+    id: Option<String>,
+    name: Option<String>,
+    handle: Option<String>,
+    profile_picture: Option<AudiusArtwork>,
+}
+
+impl AudiusUser {
+    fn credit(self) -> Option<catalog::ArtistCredit> {
+        Some(catalog::ArtistCredit { id: format!("au_user_{}", self.id?), name: self.name.or(self.handle)? })
+    }
+}
+
+#[derive(Deserialize)]
+struct AudiusPlaylist {
+    id: String,
+    playlist_name: String,
+    #[serde(default)]
+    is_album: bool,
+    artwork: Option<AudiusArtwork>,
+    user: Option<AudiusUser>,
+}
+
+#[derive(Deserialize)]
+struct AudiusAccess {
+    stream: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct AudiusArtwork {
+    #[serde(rename = "480x480")]
+    medium: Option<String>,
+    #[serde(rename = "1000x1000")]
+    large: Option<String>,
+    #[serde(rename = "150x150")]
+    small: Option<String>,
+}
+
+impl AudiusArtwork {
+    fn cover(self) -> Option<catalog::Cover> {
+        [(self.medium, 480.0), (self.large, 1000.0), (self.small, 150.0)]
+            .into_iter().find_map(|(url, size)| Some(catalog::Cover {
+                url: url.filter(|url| !url.is_empty())?, width: size, height: size, fallback_url: None,
+            }))
+    }
+}
+
+impl AudiusTrack {
+    fn into_track(self) -> Option<Track> {
+        if !valid_id(&self.id)
+            || self.title.is_empty()
+            || self.is_delete == Some(true)
+            || self.is_streamable == Some(false)
+            || self.stream_conditions.is_some()
+            || self.access.and_then(|access| access.stream) == Some(false)
+        {
+            return None;
+        }
+        let cover_url = self.artwork.and_then(|artwork| {
+            [artwork.medium, artwork.large, artwork.small]
+                .into_iter()
+                .flatten()
+                .find(|url| !url.is_empty())
+        });
+        let (artist_id, artist) = self.user.map_or((None, None), |user| {
+            (
+                user.id.map(|id| format!("au_user_{id}")),
+                user.name.filter(|name| !name.is_empty()).or(user.handle),
+            )
+        });
+        let artists = artist.unwrap_or_else(|| "Audius".into());
+        Some(Track {
+            id: format!("au:{}", self.id),
+            title: self.title,
+            artist_list: Some(vec![lane_core::client_track::ArtistCredit {
+                id: artist_id.clone(),
+                name: artists.clone(),
+            }]),
+            artist_id,
+            artists,
+            cover_url: cover_url.unwrap_or_default(),
+            duration_ms: (self.duration.unwrap_or_default() * 1000.0).round(),
+            ..Track::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+    #[test]
+    fn original_chart_windows_and_statistics() {
+        assert_eq!(ChartWindow::Week.parameter(), "7d");
+        assert_eq!(ChartWindow::AllTime.parameter(), "all");
+        let response: ChartResponse = serde_json::from_str(r#"{"items":[{"track":{"id":"track-id","title":"A","artists":[],"durationMs":180000},"playCount":42,"playedDurationMs":120000},{"track":{"id":"other","title":"B","artists":[],"durationMs":1000},"playCount":1}]}"#).unwrap();
+        assert_eq!(response.items[0].play_count, 42.0);
+        assert_eq!(response.items[0].played_duration_ms, Some(120000.0));
+        assert_eq!(response.items[1].played_duration_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod public_profile_tests {
+    use super::*;
+    #[test]
+    fn original_username_search_validates_exact_and_partial_queries() {
+        assert!(valid_profile_query("Рикки_1", true));
+        assert!(valid_profile_query("public name", false));
+        assert!(!valid_profile_query("public name", true));
+        assert!(!valid_profile_query("a?backend=x", false));
+        assert!(!valid_profile_query(&"a".repeat(65), false));
+    }
+}

@@ -1,0 +1,102 @@
+{
+  "https://example.invalid/fixture-cover-0.png": {
+    "300": "cover-0.png",
+    "500": "cover-0.png"
+  },
+  "https://example.invalid/fixture-cover-1.png": {
+    "300": "cover-1.png",
+    "500": "cover-1.png"
+  },
+  "https://example.invalid/fixture-cover-2.png": {
+    "300": "cover-2.png",
+    "500": "cover-2.png"
+  },
+  "https://example.invalid/fixture-cover-3.png": {
+    "300": "cover-3.png",
+    "500": "cover-3.png"
+  },
+  "https://example.invalid/fixture-cover-4.png": {
+    "300": "cover-4.png",
+    "500": "cover-4.png"
+  },
+  "https://example.invalid/fixture-cover-5.png": {
+    "300": "cover-5.png",
+    "500": "cover-5.png"
+  },
+  "https://example.invalid/fixture-cover-6.png": {
+    "300": "cover-6.png",
+    "500": "cover-6.png"
+  },
+  "https://example.invalid/fixture-cover-7.png": {
+    "300": "cover-7.png",
+    "500": "cover-7.png"
+  },
+  "https://example.invalid/fixture-cover-8.png": {
+    "300": "cover-8.png",
+    "500": "cover-8.png"
+  },
+  "https://example.invalid/fixture-cover-9.png": {
+    "300": "cover-9.png",
+    "500": "cover-9.png"
+  },
+  "https://example.invalid/fixture-cover-10.png": {
+    "300": "cover-10.png",
+    "500": "cover-10.png"
+  },
+  "https://example.invalid/fixture-cover-11.png": {
+    "300": "cover-11.png",
+    "500": "cover-11.png"
+  },
+  "https://example.invalid/fixture-cover-12.png": {
+    "300": "cover-12.png",
+    "500": "cover-12.png"
+  },
+  "https://example.invalid/fixture-cover-13.png": {
+    "300": "cover-13.png",
+    "500": "cover-13.png"
+  },
+  "https://example.invalid/fixture-cover-14.png": {
+    "300": "cover-14.png",
+    "500": "cover-14.png"
+  },
+  "https://example.invalid/fixture-cover-15.png": {
+    "300": "cover-15.png",
+    "500": "cover-15.png"
+  },
+  "https://example.invalid/fixture-cover-16.png": {
+    "300": "cover-16.png",
+    "500": "cover-16.png"
+  },
+  "https://example.invalid/fixture-cover-17.png": {
+    "300": "cover-17.png",
+    "500": "cover-17.png"
+  },
+  "https://example.invalid/fixture-cover-18.png": {
+    "300": "cover-18.png",
+    "500": "cover-18.png"
+  },
+  "https://example.invalid/fixture-cover-19.png": {
+    "300": "cover-19.png",
+    "500": "cover-19.png"
+  },
+  "https://example.invalid/fixture-cover-20.png": {
+    "300": "cover-20.png",
+    "500": "cover-20.png"
+  },
+  "https://example.invalid/fixture-cover-21.png": {
+    "300": "cover-21.png",
+    "500": "cover-21.png"
+  },
+  "https://example.invalid/fixture-cover-22.png": {
+    "300": "cover-22.png",
+    "500": "cover-22.png"
+  },
+  "https://example.invalid/fixture-cover-23.png": {
+    "300": "cover-23.png",
+    "500": "cover-23.png"
+  },
+  "https://example.invalid/fixture-cover-24.png": {
+    "300": "cover-24.png",
+    "500": "cover-24.png"
+  }
+}

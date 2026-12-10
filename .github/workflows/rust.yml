@@ -1,0 +1,128 @@
+name: Native Rust
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lane-prototype/**'
+      - 'native/lane-queue/**'
+      - 'native/lane-desktop/**'
+      - 'native/snap-preview/**'
+      - '.github/workflows/rust.yml'
+  pull_request:
+    paths:
+      - 'lane-prototype/**'
+      - 'native/**'
+      - '.github/workflows/rust.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: runner.os == 'Linux'
+        name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev xvfb xauth
+      - if: runner.os == 'Windows'
+        name: Install static SQLite for native Rust storage
+        shell: pwsh
+        run: |
+          vcpkg install sqlite3:x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { throw "SQLite installation failed" }
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root) { $root = Split-Path (Get-Command vcpkg).Source }
+          $sqlite = Join-Path $root "installed/x64-windows-static-md"
+          if (!(Test-Path (Join-Path $sqlite "lib/sqlite3.lib"))) { throw "SQLite static library missing at $sqlite" }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
+          "SQLITE3_LIB_DIR=$(Join-Path $sqlite 'lib')" >> $env:GITHUB_ENV
+          "SQLITE3_INCLUDE_DIR=$(Join-Path $sqlite 'include')" >> $env:GITHUB_ENV
+          "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
+      - name: Test native queue
+        run: cargo test --locked --manifest-path native/lane-queue/Cargo.toml
+      - name: Build queue WASM
+        run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path native/lane-queue/Cargo.toml
+      - name: Test desktop cache utility
+        run: cargo test --locked --manifest-path native/lane-desktop/Cargo.toml
+      - name: Test Rust workspace
+        working-directory: lane-prototype
+        run: cargo test --locked --workspace -j 2
+      - name: Compile native client
+        working-directory: lane-prototype
+        run: cargo build --locked --release -p lane-ui -j 2
+      - name: Launch native library window (offline smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_PROFILE: '1'
+          LANE_UI_SCENARIO: library
+          LANE_UI_DURATION_MS: '3500'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee smoke.log
+          elif [[ "$RUNNER_OS" == 'Windows' ]]; then
+            ./target/release/lane-ui.exe | tee smoke.log
+          else
+            ./target/release/lane-ui | tee smoke.log
+          fi
+          grep -F 'SCENARIO_DEADLINE scenario=library' smoke.log
+      - if: runner.os == 'macOS'
+        name: Maximize and restore native macOS window (regression smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: window-state-smoke
+        run: |
+          set -euo pipefail
+          ./target/release/lane-ui | tee window-state-smoke.log
+          grep -F 'WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true' window-state-smoke.log
+      - name: Import WAV and reopen My tracks (offline smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: local-smoke
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          export LANE_SLINT_DATA_DIR="$RUNNER_TEMP/lane-local-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee local-smoke.log
+          elif [[ "$RUNNER_OS" == 'Windows' ]]; then
+            ./target/release/lane-ui.exe | tee local-smoke.log
+          else
+            ./target/release/lane-ui | tee local-smoke.log
+          fi
+          grep -F 'LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true' local-smoke.log
+  windows-snap:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build Windows N-API add-on
+        run: npx --yes node-gyp@11 rebuild --directory native/snap-preview

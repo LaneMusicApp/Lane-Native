@@ -1,0 +1,249 @@
+export struct PrivacyOption {
+    key: int,
+    title: string,
+    checked: bool,
+}
+
+export global Auth {
+    in-out property <bool> enabled;
+    in-out property <bool> locked;
+    in-out property <bool> busy;
+    in-out property <bool> recoverable;
+    in-out property <string> message;
+    in-out property <string> name;
+    in-out property <string> email;
+    in-out property <string> bio;
+    in-out property <[PrivacyOption]> privacy;
+    in-out property <string> stats;
+    callback login(string, string);
+    callback retry();
+    callback logout();
+    callback set-privacy(int, bool);
+}
+
+export component AccountButton inherits Rectangle {
+    in property <string> label;
+    in property <string> description: root.label;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 40px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: keys.has-focus ? #ffffff60 : transparent;
+    opacity: root.enabled ? 1 : 0.6;
+    background: primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : (hit.has-hover ? #333335 : #29292b);
+    animate background, border-color { duration: 150ms; }
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+
+    Text {
+        text: root.label;
+        color: root.primary ? #111111 : #ffffffd9;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+}
+
+component LoginField inherits Rectangle {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> secret;
+    in property <bool> enabled;
+    in-out property <string> text <=> editor.text;
+    callback accepted;
+    public function activate() { editor.focus(); }
+    height: 42px;
+    background: #121212;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: editor.has-focus ? #ffffff70 : #ffffff29;
+    animate border-color { duration: 150ms; }
+    Text {
+        x: 12px;
+        text: root.placeholder;
+        visible: root.text == "";
+        color: #ffffff60;
+        font-size: 14px;
+        vertical-alignment: center;
+    }
+    editor := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        single-line: true;
+        input-type: root.secret ? InputType.password : InputType.text;
+        enabled: root.enabled;
+        accessible-label: root.label;
+        color: white;
+        font-size: 14px;
+        vertical-alignment: center;
+        accepted => { root.accepted(); }
+    }
+}
+
+export component LoginScreen inherits Rectangle {
+    in property <bool> edge-to-edge;
+    in property <bool> maximized;
+    callback drag(bool);
+    private property <bool> entering;
+    private property <bool> locked: Auth.locked;
+    function submit() {
+        if !Auth.busy && !Auth.recoverable {
+            Auth.login(address.text, secret.text);
+            secret.text = "";
+        }
+    }
+    changed locked => {
+        if self.locked {
+            self.entering = true;
+            entrance.start();
+        } else {
+            address.text = "";
+            secret.text = "";
+        }
+    }
+    property <bool> ready: Auth.locked && !Auth.busy && !Auth.recoverable;
+    changed ready => {
+        if self.ready {
+            if address.text == "" { address.activate(); }
+            else { secret.activate(); }
+        }
+    }
+    entrance := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => { root.entering = false; self.stop(); }
+    }
+    background: #18181a;
+    border-radius: root.edge-to-edge ? 0px : 24px;
+    clip: true;
+    TouchArea {
+        WindowMoveArea { enabled: !root.maximized; }
+        double-clicked => { root.drag(true); }
+    }
+    Rectangle {
+        x: -parent.width * 0.12; y: -parent.height * 0.32;
+        width: parent.width * 0.38; height: parent.height * 1.4;
+        transform-rotation: 28deg;
+        background: #ffffff06;
+    }
+    Rectangle {
+        x: parent.width * 0.62; y: -parent.height * 0.42;
+        width: parent.width * 0.20; height: parent.height * 1.5;
+        transform-rotation: 28deg;
+        background: #0000001f;
+    }
+    Rectangle {
+        x: parent.width * 0.80; y: parent.height * 0.35;
+        width: parent.width * 0.28; height: parent.height * 1.1;
+        transform-rotation: 28deg;
+        background: #ffffff05;
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (root.entering ? 8px : 0px);
+        width: min(780px, parent.width - 32px);
+        height: 398px;
+        opacity: root.entering ? 0 : 1;
+        animate y, opacity { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        border-radius: 22px;
+        border-width: 1px;
+        border-color: #ffffff0a;
+        background: #1f1f20ed;
+        drop-shadow-color: #00000047;
+        drop-shadow-offset-y: 28px;
+        drop-shadow-blur: 44px;
+        TouchArea {}
+        brand := Rectangle {
+            x: 10px; y: 10px;
+            width: (parent.width - 30px) * 0.41;
+            height: parent.height - 20px;
+            clip: true;
+            border-radius: 14px;
+            background: #303033;
+            Rectangle {
+                x: parent.width * 0.70; y: -parent.height * 0.2;
+                width: parent.width * 0.42; height: parent.height * 1.15;
+                transform-rotation: -28deg;
+                background: #0000001f;
+            }
+            Rectangle {
+                x: parent.width * 0.42; y: parent.height * 0.44;
+                width: parent.width * 0.20; height: parent.height * 0.9;
+                transform-rotation: -28deg;
+                background: #ffffff06;
+            }
+            Image { x: 28px; y: 24px; width: 30px; height: 30px; source: @image-url("icons/logo.svg"); }
+            Text { x: 68px; y: 24px; height: 30px; text: "Lane"; color: white; font-size: 17px; font-weight: 600; vertical-alignment: center; }
+            Text {
+                x: 28px; y: parent.height - 139px; width: parent.width - 56px;
+                text: "Your music, your\nway"; color: white; font-size: 29px; font-weight: 700;
+                letter-spacing: -0.8px;
+                wrap: word-wrap;
+            }
+            Text {
+                x: 28px; y: parent.height - 62px; width: parent.width - 56px;
+                text: "Sign in and pick up right where you left off."; color: #ffffffa6; font-size: 14px;
+                wrap: word-wrap;
+            }
+        }
+        form := VerticalLayout {
+            x: brand.x + brand.width + 36px;
+            width: parent.width - self.x - 36px;
+            height: parent.height;
+            alignment: center;
+            spacing: 6px;
+            Text { text: "Sign in to your account"; color: white; font-size: 22px; font-weight: 650; }
+            Rectangle { height: 14px; }
+            Text { text: "Email"; color: #ffffffbf; font-size: 12px; }
+            address := LoginField {
+                label: "Email"; placeholder: "you@example.com";
+                enabled: Auth.locked && !Auth.busy && !Auth.recoverable;
+                accepted => { secret.activate(); }
+            }
+            Rectangle { height: 4px; }
+            Text { text: "Password"; color: #ffffffbf; font-size: 12px; }
+            secret := LoginField {
+                label: "Password"; placeholder: "Your password"; secret: true;
+                enabled: Auth.locked && !Auth.busy && !Auth.recoverable;
+                accepted => { root.submit(); }
+            }
+            Text {
+                text: Auth.message; min-height: 34px;
+                color: Auth.busy ? #ffffffa6 : #ff8989;
+                font-size: 12px; wrap: word-wrap;
+            }
+            if !Auth.recoverable: AccountButton {
+                label: Auth.busy ? "Please wait…" : "Sign in"; primary: true; height: 44px;
+                enabled: !Auth.busy;
+                clicked => { root.submit(); }
+            }
+            if Auth.recoverable: HorizontalLayout {
+                spacing: 8px;
+                AccountButton { label: "Retry session"; primary: true; enabled: !Auth.busy; clicked => { Auth.retry(); } }
+                AccountButton { label: "Forget session"; enabled: !Auth.busy; clicked => { Auth.logout(); } }
+            }
+        }
+    }
+}

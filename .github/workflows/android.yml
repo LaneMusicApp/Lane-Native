@@ -1,0 +1,44 @@
+name: Android debug APK
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'gradle.properties'
+      - 'settings.gradle.kts'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Configure preinstalled Android SDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$MANAGER"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          set +o pipefail
+          yes | "$MANAGER" --licenses
+          set -o pipefail
+          "$MANAGER" "platforms;android-36" "build-tools;36.0.0"
+      - name: Compile and test
+        run: gradle :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lane-Native-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

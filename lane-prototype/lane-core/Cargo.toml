@@ -1,0 +1,13 @@
+[package]
+name = "lane-core"
+description = "Lane shared Rust core: models, queue, history, radio, service contracts"
+publish = false
+edition = "2024"
+
+[dependencies]
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+
+# Переиспользование существующего lane-queue (в репозитории под native/lane-queue)
+# Пока подключаем по пути; позже — publishment или git-dependency.
+lane-queue = { path = "../../native/lane-queue" }

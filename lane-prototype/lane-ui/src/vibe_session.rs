@@ -1,0 +1,223 @@
+//! Account-owned My Vibe batch generation. Never block the UI thread.
+use std::{collections::{HashSet, HashMap}, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
+use lane_core::client_track::Track;
+use lane_platform::catalog::Catalog;
+use crate::{vibe_taste::{self, Character, Mood, Taste}, vibe_language::Language, vibe_language_filter::Cache};
+
+fn pool_queries(character: Character, mood: Mood, language: Language) -> Vec<String> {
+    let popular = mood == Mood::Any && (character == Character::Popular || !language.any());
+    let en: &[&str] = match mood {
+        Mood::Energetic => &["workout hits", "upbeat songs"],
+        Mood::Happy => &["feel good hits", "happy songs"],
+        Mood::Calm => &["chill vibes", "relaxing songs"],
+        Mood::Sad => &["sad songs", "melancholic"],
+        Mood::Any => &["English language hits", "popular songs in English"],
+    };
+    if language.instrumental() {
+        let mut queries = vec!["музыка без слов".into(), "instrumental music".into()];
+        if mood != Mood::Any { queries.extend(en.iter().map(|q| format!("{q} instrumental"))); }
+        return queries;
+    }
+    if language.any() {
+        if mood != Mood::Any { return mood.queries().iter().map(|q| (*q).into()).collect(); }
+        if popular { return vec!["хиты".into(), "top hits".into()]; }
+        return Vec::new();
+    }
+    let terms: &[&str] = match (language.key(), mood) {
+        ("russian", Mood::Energetic) => &["энергичная русская музыка", "русский рэп качает"],
+        ("russian", Mood::Happy) => &["весёлые русские песни", "русские хиты для настроения"],
+        ("russian", Mood::Calm) => &["спокойная русская музыка", "русский чилл"],
+        ("russian", Mood::Sad) => &["грустные русские песни", "русский грустный рэп"],
+        ("russian", Mood::Any) => &["русские хиты", "топ русских песен"],
+        ("ukrainian", Mood::Energetic) => &["енергійна українська музика", "український реп"],
+        ("ukrainian", Mood::Happy) => &["веселі українські пісні", "українські хіти для настрою"],
+        ("ukrainian", Mood::Calm) => &["спокійна українська музика", "український чіл"],
+        ("ukrainian", Mood::Sad) => &["сумні українські пісні", "український сумний реп"],
+        ("ukrainian", Mood::Any) => &["українські хіти", "топ українських пісень"],
+        ("english", _) => en,
+        _ => &[],
+    };
+    if !terms.is_empty() { return terms.iter().map(|q| (*q).into()).collect(); }
+    let mut regional = vec![language.query()];
+    match language.key() {
+        "hi" => regional.extend(["ગુજરાતી ગીતો", "मराठी गाणी", "ಕನ್ನಡ ಹಾಡುಗಳು", "മലയാളം പാട്ടുകൾ", "తెలుగు పాటలు", "ਪੰਜਾਬੀ ਗੀਤ"]),
+        "id" => regional.extend(["tembang basa Jawa", "lagu basa Sunda"]),
+        _ => {}
+    }
+    if regional.len() > 1 {
+        return regional.into_iter().map(|q| if popular { q.to_owned() } else { format!("{q} {}", en[0]) }).collect();
+    }
+    if popular { vec![language.query().into(), format!("{} top hits", language.query())] }
+    else { en.iter().map(|q| format!("{} {q}", language.query())).collect() }
+}
+
+#[derive(Clone, Default)]
+struct Feedback {
+    played: HashMap<String, Track>,
+    skipped: HashSet<String>,
+    liked: HashSet<String>,
+    liked_tracks: Vec<Track>,
+}
+
+impl Feedback {
+    fn record(&mut self, track: &Track, position_ms: f64, duration_ms: f64, backwards: bool) {
+        if !vibe_taste::is_vibe_track(track) { return; }
+        self.played.insert(track.id.clone(), track.clone());
+        // Original Lane: leaving within 25 seconds, but not within the
+        // last 5 seconds, is a negative vote; going backwards isn't.
+        if !backwards && position_ms < 25_000.0
+            && (duration_ms <= 0.0 || position_ms < duration_ms - 5_000.0) {
+            self.skipped.insert(track.id.clone());
+        }
+    }
+
+    fn signals(&self) -> (Vec<Track>, Vec<Track>) {
+        let liked = self.played.values().filter(|track| self.liked.contains(&track.id)).cloned().collect();
+        let skipped = self.skipped.iter().filter(|id| !self.liked.contains(*id))
+            .filter_map(|id| self.played.get(id).cloned()).collect();
+        (liked, skipped)
+    }
+}
+
+#[derive(Clone)]
+pub struct Profile {
+    feedback: Arc<Mutex<Feedback>>,
+    history: Vec<Track>,
+    popular: Vec<Track>,
+    pub character: Character,
+    pub mood: Mood,
+    pub language: Language,
+    language_cache: Arc<Cache>,
+    mood_pool: Arc<Mutex<Option<Vec<Track>>>>,
+}
+
+impl Profile {
+    pub fn new(liked: Vec<Track>, history: Vec<Track>, popular: Vec<Track>, character: Character, mood: Mood, language: Language) -> Self {
+        let eligible = |tracks: Vec<Track>, cap| tracks.into_iter().filter(vibe_taste::is_vibe_track).take(cap).collect::<Vec<_>>();
+        let liked = eligible(liked, 300);
+        let history = eligible(history, 200);
+        let popular = eligible(popular, 40);
+        let feedback = Feedback { liked: liked.iter().map(|track| track.id.clone()).collect(), liked_tracks: liked, ..Default::default() };
+        Self { feedback: Arc::new(Mutex::new(feedback)), history, popular, character, mood, language, language_cache: Arc::new(Cache::default()), mood_pool: Arc::new(Mutex::new(None)) }
+    }
+
+    pub fn record_departure(&self, track: &Track, position_ms: f64, duration_ms: f64, backwards: bool) {
+        if let Ok(mut feedback) = self.feedback.lock() {
+            feedback.record(track, position_ms, duration_ms, backwards);
+        }
+    }
+
+    pub fn update_likes(&self, ids: &HashSet<String>, tracks: Vec<Track>) {
+        if let Ok(mut feedback) = self.feedback.lock() {
+            feedback.liked.clone_from(ids);
+            feedback.liked_tracks = tracks.into_iter().filter(vibe_taste::is_vibe_track).take(300).collect();
+        }
+    }
+
+    fn mood_pool(&self, catalog: &Catalog) -> Vec<Track> {
+        let queries = pool_queries(self.character, self.mood, self.language);
+        if queries.is_empty() { return Vec::new(); }
+        if let Ok(cache) = self.mood_pool.lock() && let Some(pool) = cache.as_ref() { return pool.clone(); }
+        let (sender, receiver) = mpsc::channel();
+        let jobs = std::collections::VecDeque::from(queries.into_iter().flat_map(|query| [(query.clone(), false), (query, true)]).collect::<Vec<_>>());
+        let jobs = Arc::new(Mutex::new(jobs));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for _ in 0..4 {
+            let catalog = catalog.clone();
+            let sender = sender.clone();
+            let jobs = jobs.clone();
+            let cancelled = cancelled.clone();
+            std::thread::spawn(move || {
+                while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Some((query, playlist)) = jobs.lock().ok().and_then(|mut jobs| jobs.pop_front()) else { break; };
+                    let tracks = if playlist { catalog.vibe_playlist_search(&query) } else { catalog.vibe_song_search(&query) };
+                    if sender.send(tracks).is_err() { break; }
+                }
+            });
+        }
+        drop(sender);
+        let deadline = Instant::now() + Duration::from_millis(4500);
+        let mut pool = Vec::new();
+        let mut seen = HashSet::new();
+        while pool.len() < 60 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+            let Ok(tracks) = receiver.recv_timeout(remaining) else { break };
+            pool.extend(tracks.into_iter().filter(|track| vibe_taste::is_vibe_track(track) && seen.insert(track.id.clone())));
+            if pool.len() >= 20 { break; }
+        }
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        pool.truncate(60);
+        if !pool.is_empty() && let Ok(mut cache) = self.mood_pool.lock() { *cache = Some(pool.clone()); }
+        pool
+    }
+
+    /// The caller executes this on a worker; no credentials travel through Catalog.
+    /// Four parallel radio requests at most, using the existing request timeout.
+    pub fn batch(&self, catalog: &Catalog, exclude: &HashSet<String>, first: bool) -> Vec<Track> {
+        let feedback = self.feedback.lock().map(|feedback| feedback.clone()).unwrap_or_default();
+        let (session_liked, session_skipped) = feedback.signals();
+        let taste = Taste::build(&feedback.liked_tracks, &self.history, &session_liked, &session_skipped);
+        let mut excluded = exclude.clone();
+        excluded.extend(feedback.played.keys().cloned());
+        let exclude = &excluded;
+        let mood_pool = self.mood_pool(catalog);
+        if self.mood != Mood::Any && mood_pool.is_empty() { return Vec::new(); }
+        if self.mood == Mood::Any && self.character == Character::Popular && self.popular.is_empty() && mood_pool.is_empty() { return Vec::new(); }
+        let mut rng = fastrand::Rng::new();
+        let pool = if mood_pool.is_empty() { &self.popular } else { &mood_pool };
+        let mood_ids: HashSet<_> = mood_pool.iter().map(|track| track.id.clone()).collect();
+        let seeds = taste.seeds(pool, self.character, !mood_pool.is_empty(), exclude, &mut rng);
+        let mut history: Vec<_> = exclude.iter().take(100).cloned().collect();
+        history.sort();
+        let mut candidates = if first && (!mood_pool.is_empty() || (self.character == Character::Popular && self.popular.len() >= 20)) {
+            pool.clone()
+        } else {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = seeds.iter().map(|seed| {
+                    let history = &history;
+                    scope.spawn(move || catalog.radio(&seed.id, history).unwrap_or_default())
+                }).collect();
+                jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect::<Vec<_>>()
+            })
+        };
+        if self.character == Character::Popular && mood_pool.is_empty() { candidates.extend(self.popular.iter().cloned()); }
+        candidates.extend(mood_pool.iter().cloned());
+        if self.character == Character::Favorite {
+            candidates.extend(feedback.liked_tracks.iter().filter(|track| mood_ids.is_empty() || mood_ids.contains(&track.id)).cloned());
+        }
+        if candidates.is_empty() && first && self.character != Character::Unfamiliar && self.language.any() {
+            candidates.extend(feedback.liked_tracks.iter().chain(&self.history).chain(&self.popular).cloned());
+        }
+        let language_pool = if self.language.instrumental() { HashSet::new() } else { mood_ids.clone() };
+        let candidates = candidates.into_iter().filter(|track| !feedback.skipped.contains(&track.id)).collect();
+        let candidates = self.language_cache.filter(candidates, self.language, &feedback.liked_tracks, &language_pool, exclude, first);
+        taste.select(candidates, self.character, 20, exclude, &mood_ids, !self.language.any(), &mut rng)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_early_skip_and_confirmed_like_feedback() {
+        let song = |id: &str| Track { id: id.into(), title: id.into(), artists: "Artist".into(),
+            duration_ms: 180_000.0, music_video_type: Some("MUSIC_VIDEO_TYPE_ATV".into()), ..Default::default() };
+        let mut feedback = Feedback::default();
+        feedback.record(&song("early"), 12_000.0, 180_000.0, false);
+        feedback.record(&song("back"), 1_000.0, 180_000.0, true);
+        feedback.record(&song("done"), 19_000.0, 20_000.0, false);
+        feedback.record(&song("liked"), 10_000.0, 180_000.0, false);
+        feedback.liked.insert("liked".into());
+        let (liked, skipped) = feedback.signals();
+        assert_eq!(feedback.played.len(), 4);
+        assert_eq!(liked.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(), ["liked"]);
+        assert_eq!(skipped.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(), ["early"]);
+    }
+    #[test]
+    fn language_and_mood_queries_preserve_original_pools() {
+        assert_eq!(pool_queries(Character::Default, Mood::Calm, Language::from_key("russian"))[0], "спокойная русская музыка");
+        assert_eq!(pool_queries(Character::Default, Mood::Any, Language::from_key("hi")).len(), 7);
+        assert!(pool_queries(Character::Default, Mood::Any, Language::from_key("instrumental")).contains(&"instrumental music".into()));
+        assert!(pool_queries(Character::Default, Mood::Any, Language::default()).is_empty());
+    }
+}

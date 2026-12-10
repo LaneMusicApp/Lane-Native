@@ -1,0 +1,355 @@
+import { ScrollView } from "std-widgets.slint";
+
+export global Shell {
+    in-out property <bool> expanded: false;
+    in-out property <bool> search-open: false;
+    in-out property <bool> settings-open: false;
+    in-out property <bool> queue-open: false;
+    in-out property <bool> maximized: false;
+    in-out property <bool> edge-to-edge: false;
+    in-out property <bool> minimize-disabled: false;
+    callback window-action(int);
+    callback window-resize(int);
+    callback open-search();
+    callback search(string);
+}
+
+// AMOLED dark theme of the web client (`data-color-theme="amoled"`):
+// canvas/surface are pure black, cards sit on #09090b.
+export global Theme {
+    out property <color> canvas: #000;
+    out property <color> surface: #000;
+    out property <color> elevated: #09090b;
+    out property <color> panel: #0b0b0d;
+    out property <color> border: #161619;
+    out property <color> foreground: #fff;
+    out property <color> secondary: #ffffffb3;
+    out property <color> tertiary: #ffffff73;
+    out property <color> hover: #ffffff14;
+    out property <color> active: #ffffff33;
+}
+
+// A pinned playlist / artist in the side menu (SidebarPins.tsx).
+export struct SidebarPin {
+    title: string,
+    cover: image,
+    cover-slot: int,
+    round: bool,
+    active: bool,
+}
+
+export component ChromeButton inherits Rectangle {
+    in property <image> icon;
+    in property <image> alternate-icon;
+    in property <bool> show-alternate: false;
+    in property <string> label;
+    in property <string> caption;
+    in property <bool> show-caption: Shell.expanded;
+    in property <length> caption-size: 13px;
+    in property <int> caption-weight: 500;
+    in property <length> icon-size: 18px;
+    in property <length> icon-left: (self.width - icon-size) / 2;
+    in property <length> radius: 8px;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> expand-on-hover: false;
+    in property <bool> nav: false;
+    in property <bool> preserve-icon-color: false;
+    in property <float> disabled-opacity: 0.35;
+    in property <color> tint: Theme.foreground;
+    in property <brush> rest: transparent;
+    in property <brush> hover-background: Theme.hover;
+    in property <length> caption-left: icon-left + icon-size + 12px;
+    out property <bool> hovered: pointer.has-hover;
+    out property <bool> focused: keys.has-focus;
+    callback clicked;
+    width: 30px;
+    height: 30px;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { root.clicked(); } }
+
+    plate := Rectangle {
+        width: parent.width * (pointer.pressed ? 0.96 : root.expand-on-hover && root.hovered ? 1.05 : 1);
+        height: parent.height * (pointer.pressed ? 0.96 : root.expand-on-hover && root.hovered ? 1.05 : 1);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: root.radius;
+        background: root.primary ? #f4f4f4 : root.enabled && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? #292929 : root.rest;
+        border-width: keys.has-focus && root.enabled ? 1px : 0px;
+        border-color: Theme.secondary;
+        animate width, height { duration: 100ms; easing: ease-out; }
+        animate background { duration: 150ms; }
+
+        property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : 0.7;
+        for alternate in [false, true]: Image {
+            x: root.icon-left; y: (parent.height - self.height) / 2;
+            width: root.icon-size; height: root.icon-size;
+            source: alternate ? root.alternate-icon : root.icon;
+            colorize: root.preserve-icon-color ? transparent : root.primary ? #000 : root.tint;
+            opacity: root.show-alternate == alternate ? plate.icon-opacity : 0;
+            animate opacity { duration: 150ms; }
+        }
+        Text {
+            x: root.caption-left + (root.show-caption ? 0px : -4px);
+            width: max(0px, parent.width - self.x - 8px);
+            text: root.caption;
+            color: Theme.foreground;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: root.caption-size;
+            font-weight: root.caption-weight;
+            opacity: root.show-caption ? 1 : 0;
+            animate x { duration: 180ms; delay: root.show-caption ? 45ms : 0ms; easing: ease-out; }
+            animate opacity { duration: 140ms; delay: root.show-caption ? 45ms : 0ms; easing: ease-out; }
+        }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    pointer := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component LaneSidebar inherits Rectangle {
+    in property <int> page;
+    in property <[SidebarPin]> pins;
+    out property <string> tooltip-text;
+    out property <length> tooltip-y;
+    out property <bool> tooltip-visible;
+    callback navigate(int);
+    callback drag(bool);
+    callback open-pin(int);
+    pure callback pin-art(int, bool) -> image;
+    function track-tooltip(active: bool, label: string, center: length) {
+        if active {
+            root.tooltip-text = label;
+            root.tooltip-y = center;
+            root.tooltip-visible = false;
+            tooltip-delay.stop();
+            tooltip-delay.start();
+        } else if root.tooltip-text == label {
+            tooltip-delay.stop();
+            root.tooltip-visible = false;
+        }
+    }
+    width: Shell.expanded ? 200px : 58px;
+    animate width { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    border-top-left-radius: Shell.edge-to-edge ? 0px : 12px;
+    border-bottom-left-radius: self.border-top-left-radius;
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+    background: Shell.expanded ? @linear-gradient(90deg, #00000080 0%, #00000047 100%) : Theme.surface;
+    backdrop-blur: Shell.expanded && page == 0 ? 18px : 0px;
+    clip: true;
+    tooltip-delay := Timer {
+        interval: 200ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.tooltip-visible = true;
+        }
+    }
+
+    TouchArea {
+        WindowMoveArea { enabled: !Shell.maximized; }
+        double-clicked => { root.drag(true); }
+    }
+    logo := ChromeButton {
+        x: 11px; y: 16px; height: 36px; width: parent.width - 22px;
+        icon: @image-url("icons/logo.svg"); icon-size: 34px; icon-left: 1px;
+        preserve-icon-color: true;
+        selected: true; nav: true;
+        caption: "Lane"; caption-left: 43px;
+        caption-size: 14px; caption-weight: 600;
+        label: Shell.expanded ? "Collapse sidebar" : "Expand sidebar";
+        property <bool> tooltip-active: self.hovered || self.focused;
+        changed tooltip-active => { root.track-tooltip(self.tooltip-active, self.label, self.y + self.height / 2); }
+        changed label => { if self.tooltip-active { root.track-tooltip(true, self.label, self.y + self.height / 2); } }
+        clicked => { Shell.expanded = !Shell.expanded; }
+        Image {
+            x: parent.width - 21px; y: 12px; width: 13px; height: 13px;
+            source: @image-url("icons/chevron-left.svg");
+            opacity: Shell.expanded ? 0.6 : 0;
+            animate opacity { duration: 140ms; }
+        }
+        Image {
+            x: parent.width - 3px; y: 12.5px; width: 11px; height: 11px;
+            source: @image-url("icons/chevron-right.svg");
+            opacity: !Shell.expanded && logo.tooltip-active ? 0.6 : 0;
+            animate opacity { duration: 150ms; }
+        }
+    }
+    for entry[i] in [
+        { label: "Home", icon: @image-url("icons/home.svg"), page: 0 },
+        { label: "Search", icon: @image-url("icons/search.svg"), page: 2 },
+        { label: "Library", icon: @image-url("icons/library.svg"), page: 3 },
+        { label: "Liked Songs", icon: @image-url("icons/liked.svg"), page: 1 },
+    ]: ChromeButton {
+        x: 11px; y: 80px + i * 48px; width: parent.width - 22px; height: 36px;
+        label: entry.label; caption: entry.label; icon: entry.icon; icon-size: 26px; icon-left: 5px;
+        nav: true;
+        property <bool> tooltip-active: self.hovered || self.focused;
+        changed tooltip-active => { root.track-tooltip(self.tooltip-active, self.label, self.y + self.height / 2); }
+        selected: entry.page == 2 ? Shell.search-open : root.page == entry.page;
+        clicked => { root.navigate(entry.page); }
+    }
+    if root.pins.length > 0: Rectangle {
+        x: 11px;
+        y: 272px;
+        width: parent.width - 22px;
+        height: 1px;
+        background: Theme.border;
+    }
+    pin-list := ScrollView {
+    x: 11px; y: 285px; width: parent.width - 22px; height: max(0px, parent.height - 345px);
+    content-height: root.pins.length * 46px;
+    content-width: self.width;
+    for pin[i] in root.pins: Rectangle {
+        x: 0;
+        y: i * 46px;
+        width: pin-list.width;
+        height: 36px;
+        border-radius: 8px;
+        background: pin-hit.has-hover ? Theme.hover : transparent;
+        animate background { duration: 150ms; }
+        Rectangle {
+            width: 36px;
+            height: 36px;
+            border-radius: pin.round ? 18px : 8px;
+            clip: true;
+            background: #ffffff14;
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round) : pin.cover;
+                image-fit: cover;
+            }
+            if pin.active: Rectangle {
+                border-width: 2px;
+                border-color: #ff4d4d;
+                border-radius: parent.border-radius;
+            }
+        }
+        Text {
+            x: 44px;
+            width: max(0px, parent.width - 52px);
+            text: pin.title;
+            font-size: 13px;
+            font-weight: 500;
+            color: Theme.foreground;
+            vertical-alignment: center;
+            overflow: elide;
+            opacity: Shell.expanded ? 1 : 0;
+            animate opacity { duration: 140ms; easing: ease-out; }
+        }
+        property <bool> tooltip-active: pin-hit.has-hover;
+        changed tooltip-active => {
+            root.track-tooltip(self.tooltip-active, pin.title, pin-list.y + pin-list.content-y + self.y + self.height / 2);
+        }
+        pin-hit := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.open-pin(i); }
+        }
+    }
+    }
+    ChromeButton {
+        x: 11px; y: parent.height - 52px; width: parent.width - 22px; height: 36px;
+        label: "Settings"; caption: "Settings"; icon: @image-url("icons/settings.svg");
+        icon-size: 26px; icon-left: 5px; nav: true; selected: Shell.settings-open;
+        property <bool> tooltip-active: self.hovered || self.focused;
+        changed tooltip-active => { root.track-tooltip(self.tooltip-active, self.label, self.y + self.height / 2); }
+        clicked => { root.navigate(4); }
+    }
+}
+
+export component SidebarTooltip inherits Rectangle {
+    in property <string> label;
+    in property <bool> shown;
+    width: (caption.preferred-width + 20px) * (shown ? 1 : 0.96);
+    height: 22px;
+    opacity: shown ? 1 : 0;
+    visible: self.opacity > 0;
+    animate opacity, width { duration: 120ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    border-radius: 4px;
+    background: #1c1c1f;
+    drop-shadow-color: #00000080;
+    drop-shadow-blur: 10px;
+    drop-shadow-offset-y: 3px;
+    Rectangle {
+        x: -3.5px; width: 7px; height: 7px;
+        background: #1c1c1f; border-radius: 1px;
+        transform-rotation: 45deg;
+    }
+    caption := Text {
+        text: root.label;
+        font-size: 12px; font-weight: 500; color: Theme.foreground;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+export component WindowControls inherits Rectangle {
+    in property <bool> fullscreen: false;
+    width: fullscreen ? 90px : 86px;
+    height: fullscreen ? 32px : 30px;
+    border-radius: 8px;
+    background: fullscreen ? transparent : #111113;
+    HorizontalLayout {
+        padding: 2px;
+        padding-left: root.fullscreen ? 6px : 2px;
+        padding-top: root.fullscreen ? 6px : 2px;
+        padding-bottom: root.fullscreen ? 0px : 2px;
+        spacing: 2px;
+        ChromeButton {
+            label: "Minimize"; width: 26px; height: 26px; radius: 6px; icon-size: 14px;
+            icon: @image-url("icons/minimize.svg"); selected: !root.fullscreen; nav: !root.fullscreen;
+            enabled: !Shell.minimize-disabled;
+            clicked => { Shell.window-action(0); }
+        }
+        ChromeButton {
+            label: Shell.maximized ? "Restore" : "Maximize";
+            width: 26px; height: 26px; radius: 6px; icon-size: 14px;
+            icon: Shell.maximized ? @image-url("icons/restore.svg") : @image-url("icons/maximize.svg");
+            selected: !root.fullscreen; nav: !root.fullscreen;
+            clicked => { Shell.window-action(1); }
+        }
+        ChromeButton {
+            label: "Close"; width: 26px; height: 26px; radius: 6px; icon-size: 14px;
+            icon: @image-url("icons/close.svg"); selected: !root.fullscreen; nav: !root.fullscreen;
+            hover-background: #e81123;
+            clicked => { Shell.window-action(2); }
+        }
+    }
+}
+
+component ResizeHandle inherits TouchArea {
+    in property <int> direction;
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            Shell.window-resize(root.direction);
+        }
+    }
+}
+
+export component ResizeEdges inherits Rectangle {
+    ResizeHandle { width: 5px; x: 0; y: 8px; height: parent.height - 16px; direction: 0; mouse-cursor: w-resize; }
+    ResizeHandle { width: 5px; x: parent.width - self.width; y: 8px; height: parent.height - 16px; direction: 1; mouse-cursor: e-resize; }
+    ResizeHandle { height: 5px; x: 8px; y: 0; width: parent.width - 16px; direction: 2; mouse-cursor: n-resize; }
+    ResizeHandle { height: 5px; x: 8px; y: parent.height - self.height; width: parent.width - 16px; direction: 3; mouse-cursor: s-resize; }
+    ResizeHandle { width: 8px; height: 8px; x: 0; y: 0; direction: 4; mouse-cursor: nw-resize; }
+    ResizeHandle { width: 8px; height: 8px; x: parent.width - self.width; y: 0; direction: 5; mouse-cursor: ne-resize; }
+    ResizeHandle { width: 8px; height: 8px; x: 0; y: parent.height - self.height; direction: 6; mouse-cursor: sw-resize; }
+    ResizeHandle { width: 8px; height: 8px; x: parent.width - self.width; y: parent.height - self.height; direction: 7; mouse-cursor: se-resize; }
+}

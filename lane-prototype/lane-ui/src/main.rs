@@ -1,0 +1,2496 @@
+//! Lane native prototype: Slint shell + Rust state, library, covers, My Vibe
+//! renderer and streaming audio.
+//!
+//! Profiling hooks (all optional, via environment):
+//!   LANE_UI_SCENARIO=idle|home-offscreen|library|scroll|cycles|fullscreen|playback|resize|hide
+//!   LANE_UI_DURATION_MS=...     stop and print final metrics after this time
+//!   LANE_UI_ASSETS=...         asset directory (defaults to ./assets next to the binary)
+//!   LANE_UI_EMPTY=1            show only an empty window
+//!   LANE_UI_PROFILE=1          print frame statistics and cache metrics
+//!   LANE_UI_SCROLL_SECONDS=10  seconds for one full grid pass in cycles/scroll
+
+slint::include_modules!();
+
+mod account;
+mod collections;
+mod covers;
+mod desktop;
+mod effects;
+mod lyrics;
+mod home;
+mod home_snapshot;
+mod trends;
+mod track_tags;
+mod local_media;
+mod new_releases;
+mod library;
+mod playback_history;
+mod remote;
+mod vibe;
+mod vibe_language;
+mod vibe_language_filter;
+mod vibe_session;
+mod vibe_taste;
+mod vibe_blur;
+mod visible_smoke;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use covers::{CoverCache, CoverKey, CoverSource};
+use desktop::Desktop;
+use lane_core::client_track::Track;
+use lane_core::{playback_queue::PlaybackAction, player_state::{Status, SearchHistoryItem}};
+use lane_platform::catalog::Catalog;
+use library::Library;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use vibe::VibeRenderer;
+
+const CARD_MIN: f32 = 160.0;
+const CARD_GAP: f32 = 16.0;
+const GRID_ROW: f32 = 238.0;
+fn cover_budget() -> usize {
+    std::env::var("LANE_UI_COVER_BUDGET_MB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(16)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Synthetic pinned playlists for fixture-only UI testing.
+fn sidebar_pins(assets: &std::path::Path) -> Vec<SidebarPin> {
+    let directory = assets.join("sidebar-pins");
+    [
+        ("Fixture playlist 1", "pin1.png"),
+        ("Fixture playlist 2", "pin2.png"),
+        ("Fixture playlist 3", "pin3.png"),
+    ]
+    .iter()
+    .filter_map(|(title, file)| {
+        let cover = match slint::Image::load_from_path(&directory.join(file)) {
+            Ok(cover) => cover,
+            Err(error) => {
+                eprintln!("sidebar pin {file}: {error}");
+                return None;
+            }
+        };
+        Some(SidebarPin {
+            title: (*title).into(),
+            cover,
+            cover_slot: 0,
+            round: false,
+            active: false,
+        })
+    })
+    .collect()
+}
+
+/// Liked Songs thumbs: the first three liked tracks that have artwork.
+fn liked_thumbs(state: &State) -> Vec<TrackRow> {
+    state.liked_rows()
+        .filter(|&index| state.track_cover_slots.row_data(index).is_some_and(|slot| slot > 0))
+        .take(3)
+        .map(|index| state.track_row(index))
+        .collect()
+}
+
+fn sync_history_shortcut(ui: &MainWindow, state: &mut State) {
+    let first = state.history_model.row_data(0).map_or(-1, |row| row.index);
+    if first == state.shown_history_first {
+        return;
+    }
+    state.shown_history_first = first;
+    let recent: Vec<TrackRow> = state.history_model.iter().take(3).collect();
+    let mut artists: Vec<String> = Vec::new();
+    for row in &recent {
+        let first = row.artists.split(',').next().unwrap_or_default().trim();
+        if !first.is_empty() && !artists.iter().any(|name| name.eq_ignore_ascii_case(first)) {
+            artists.push(first.to_string());
+        }
+        if artists.len() == 3 {
+            break;
+        }
+    }
+    ui.set_history_thumbs(ModelRc::new(VecModel::from(recent)));
+    ui.set_history_artists(artists.join(", ").into());
+}
+
+struct Options {
+    scenario: String,
+    duration: Option<Duration>,
+    profile: bool,
+    empty: bool,
+    assets: PathBuf,
+    scroll_seconds: f32,
+}
+
+impl Options {
+    fn from_env() -> Self {
+        let duration = std::env::var("LANE_UI_DURATION_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_millis);
+        Self {
+            scenario: std::env::var("LANE_UI_SCENARIO").unwrap_or_else(|_| "idle".into()),
+            duration,
+            profile: std::env::var("LANE_UI_PROFILE").is_ok_and(|value| value != "0"),
+            empty: std::env::var("LANE_UI_EMPTY").is_ok_and(|value| value != "0"),
+            assets: assets_dir(),
+            scroll_seconds: std::env::var("LANE_UI_SCROLL_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(8.0)
+                .max(1.0),
+        }
+    }
+}
+
+fn assets_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("LANE_UI_ASSETS") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let candidate = parent.join("assets");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets")
+}
+
+struct VibeLaunch {
+    session: u64,
+    character: vibe_taste::Character,
+    mood: vibe_taste::Mood,
+    language: vibe_language::Language,
+    cancelled: bool,
+    result: std::sync::mpsc::Receiver<(vibe_session::Profile, Vec<Track>)>,
+}
+
+struct State {
+    desktop: Desktop,
+    library: Library,
+    covers: CoverCache,
+    vibe: VibeRenderer,
+    vibe_launch: Option<VibeLaunch>,
+    charts: trends::Controller,
+    releases: new_releases::Controller,
+    columns: usize,
+    max_scroll: f32,
+    window_width: f32,
+    window_height: f32,
+    content_width: f32,
+    grid_model: Rc<VecModel<GridRow>>,
+    list_model: Rc<VecModel<TrackRow>>,
+    queue_model: Rc<VecModel<QueueRow>>,
+    history_model: Rc<VecModel<TrackRow>>,
+    mixes: Vec<home::MixCard>,
+    has_server_mixes: bool,
+    shown_index: Option<usize>,
+    effects_view: effects::ViewCache,
+    lyrics_view: lyrics::View,
+    shown_queue_session: Option<u64>,
+    fetches: Option<remote::Fetches>,
+    remote_tracks: Vec<Track>,
+    remote_indices: HashMap<String, usize>,
+    remote_covers: Vec<String>,
+    remote_cover_ids: HashMap<String, usize>,
+    track_cover_slots: Rc<VecModel<i32>>,
+    cover_epochs: Rc<VecModel<i32>>,
+    popular: Vec<usize>,
+    trending: Vec<usize>,
+    search_results: Vec<usize>,
+    shown_history_first: i32,
+    home_pending: usize,
+    home_errors: Vec<String>,
+    catalog: Option<Catalog>,
+    liked_indices: Option<Vec<usize>>,
+    offline_likes: Option<Vec<usize>>,
+    liked_ids: HashSet<String>,
+    catalog_likes: Vec<std::sync::Arc<Track>>,
+    local_likes: Vec<Track>,
+    playlists: Vec<lane_core::catalog::UserPlaylist>,
+    saved_playlists: Vec<CollectionRow>,
+    saved_albums: Vec<CollectionRow>,
+    saved_artists: Vec<CollectionRow>,
+    saved_collection_dates: HashMap<(i32, String), i64>,
+    pins: Vec<lane_core::account::Pin>,
+    account_commands: Option<std::sync::mpsc::Sender<account::Command>>,
+    playlist_tracks: Vec<usize>,
+    playlist_item_ids: Vec<String>,
+    playlist_id: String,
+    playlist_revision: f64,
+    playlist_context: String,
+    collections: collections::Collections,
+    visible_likes: Vec<usize>,
+    tags: track_tags::Controller,
+    local_media: local_media::View,
+}
+
+impl State {
+    fn liked_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        let likes = self.liked_indices.as_ref().or(self.offline_likes.as_ref());
+        likes.into_iter().flatten().copied()
+            .chain(0..if likes.is_none() { self.library.len() } else { 0 })
+    }
+
+    fn track(&self, index: usize) -> Option<&Track> {
+        if let Some(remote) = index.checked_sub(self.library.len()) {
+            self.remote_tracks.get(remote)
+        } else {
+            self.desktop.library.visible().get(index).map(AsRef::as_ref)
+        }
+    }
+
+    fn clear_account(&mut self, ui: &MainWindow) {
+        self.lyrics_view.reset(ui);
+        self.tags.cancel();
+        self.local_media.invalidate();
+        ui.global::<App>().set_local_tracks(ModelRc::default());
+        ui.global::<App>().set_local_busy(false);
+        ui.global::<App>().set_local_status("".into());
+        ui.global::<App>().set_tags_enabled(false);
+        ui.global::<App>().set_liked_tag(0);
+        ui.global::<App>().set_tag_counts(ModelRc::default());
+        ui.global::<App>().set_tag_status("".into());
+        self.vibe_launch = None;
+        self.charts = trends::Controller::default();
+        self.releases = new_releases::Controller::default();
+        ui.global::<App>().set_vibe_loading(false);
+        ui.global::<App>().set_vibe_message("".into());
+        ui.global::<App>().set_vibe_character(0);
+        ui.global::<App>().set_vibe_mood(0);
+        ui.global::<App>().set_vibe_language(0);
+        ui.global::<App>().set_search_text("".into());
+        ui.global::<App>().set_search_filter(0);
+        ui.global::<App>().set_search_active_filter(0);
+        ui.global::<App>().set_effects_open(false);
+        if let Err(error) = self.desktop.detach_account_player(ui.global::<Shell>().get_expanded()) {
+            eprintln!("Save account playback state: {error}");
+        }
+        self.liked_indices = Some(Vec::new());
+        self.liked_ids.clear();
+        self.catalog_likes.clear();
+        self.local_likes.clear();
+        self.visible_likes.clear();
+        self.collections = collections::Collections::default();
+        self.playlists.clear();
+        self.saved_playlists.clear();
+        self.saved_albums.clear();
+        self.saved_artists.clear();
+        self.saved_collection_dates.clear();
+        self.pins.clear();
+        self.playlist_tracks.clear();
+        self.playlist_item_ids.clear();
+        self.playlist_id.clear();
+        self.playlist_revision = 0.0;
+        self.playlist_context.clear();
+        self.mixes.clear();
+        self.has_server_mixes = false;
+        self.remote_tracks.clear();
+        self.remote_indices.clear();
+        self.remote_covers.clear();
+        self.remote_cover_ids.clear();
+        self.popular.clear();
+        self.trending.clear();
+        self.search_results.clear();
+        self.history_model.set_vec(Vec::new());
+        self.list_model.set_vec(Vec::new());
+        self.grid_model.set_vec(Vec::new());
+        self.track_cover_slots.set_vec(Vec::new());
+        self.cover_epochs.set_vec(vec![0]);
+        let weak = ui.as_weak();
+        self.covers = CoverCache::new(cover_budget(), false, self.catalog.clone(), move || {
+            let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_covers_ready());
+        });
+        self.shown_index = None;
+        self.shown_queue_session = None;
+        self.shown_history_first = -2;
+        self.home_errors.clear();
+        self.fetches = None;
+        self.home_pending = 0;
+        let app = ui.global::<App>();
+        app.set_page(0);
+        app.set_track_count(0);
+        app.set_visible_liked_count(0);
+        app.set_liked_query("".into());
+        app.set_liked_sort(0);
+        app.set_library_tab(0);
+        app.set_library_query("".into());
+        app.set_library_rows(ModelRc::default());
+        app.set_search_collections(ModelRc::default());
+        app.set_release_status("".into());
+        app.set_release_targets(ModelRc::default());
+        app.set_release_model(ModelRc::default());
+        app.set_weekly_chart(ModelRc::default());
+        app.set_all_time_chart(ModelRc::default());
+        app.set_trends_status("".into());
+        app.set_trends_russia(ModelRc::default());
+        app.set_trends_world(ModelRc::default());
+        app.set_scroll_offset(0.0);
+        app.set_now_index(-1);
+        app.set_now_title("".into());
+        app.set_now_artists("".into());
+        app.set_now_liked(false);
+        app.set_now_local(false);
+        app.set_likes_ready(false);
+        app.set_likes_error("".into());
+        app.set_playlist_picker_track(-1);
+        app.set_active_mix(-1);
+        app.set_pin_busy(false);
+        app.set_pin_status("".into());
+        app.set_detail_pinned(false);
+        app.set_mix_model(ModelRc::default());
+        app.set_mix_tracks(ModelRc::default());
+        app.set_popular_model(ModelRc::default());
+        app.set_trending_model(ModelRc::default());
+        app.set_home_status("Loading catalog…".into());
+        ui.set_search_model(ModelRc::default());
+        ui.set_sidebar_pins(ModelRc::default());
+        ui.set_liked_thumbs(ModelRc::default());
+        ui.set_playlists(ModelRc::default());
+        ui.set_playlist_tracks(ModelRc::default());
+        ui.set_playlist_title("".into());
+        ui.set_playlist_identity("".into());
+        ui.set_playlist_description("".into());
+        ui.set_playlist_cover_slot(0);
+        ui.set_playlist_share_link("".into());
+        ui.set_playlist_editable(false);
+        ui.invoke_reset_account_view();
+        let shell = ui.global::<Shell>();
+        shell.set_queue_open(false);
+        shell.set_expanded(false);
+        shell.set_search_open(false);
+        shell.set_settings_open(false);
+    }
+
+    fn track_row(&self, index: usize) -> TrackRow {
+        match self.library.tracks.get(index) {
+            Some(track) => TrackRow {
+                index: index as i32,
+                title: track.title.clone(),
+                artists: track.artists.clone(),
+                duration: track.duration.clone(),
+                only_on_device: SharedString::default(),
+            },
+            None if index >= self.library.len() && index - self.library.len() < self.remote_tracks.len() => {
+                let track = &self.remote_tracks[index - self.library.len()];
+                TrackRow {
+                    index: index as i32,
+                    title: track.title.as_str().into(),
+                    artists: track.artists.as_str().into(),
+                    duration: time_text(track.duration_ms).into(),
+                    only_on_device: track.only_on_device.as_deref().unwrap_or_default().into(),
+                }
+            }
+            None => TrackRow {
+                index: -1,
+                title: SharedString::default(),
+                artists: SharedString::default(),
+                duration: SharedString::default(),
+                only_on_device: SharedString::default(),
+            },
+        }
+    }
+
+    fn register_tracks(&mut self, tracks: Vec<Track>) -> Vec<usize> {
+        tracks.into_iter().map(|mut track| {
+            if let Some(&index) = self.remote_indices.get(&track.id) {
+                let old = &self.remote_tracks[index - self.library.len()];
+                if track.id.starts_with("local:") {
+                    if track.liked_at.is_none() { track.liked_at = old.liked_at.clone(); }
+                    if old.cover_url != track.cover_url {
+                        let slot = self.register_cover(&track.cover_url);
+                        self.track_cover_slots.set_row_data(index, slot);
+                    }
+                    self.remote_tracks[index - self.library.len()] = track;
+                } else if track.liked_at.is_some() {
+                    if track.cover_url.is_empty() { track.cover_url.clone_from(&old.cover_url); }
+                    if track.title == track.id { track.title.clone_from(&old.title); }
+                    if track.artists.is_empty() { track.artists.clone_from(&old.artists); }
+                    if track.duration_ms <= 0.0 { track.duration_ms = old.duration_ms; }
+                    if old.cover_url != track.cover_url {
+                        let slot = self.register_cover(&track.cover_url);
+                        self.track_cover_slots.set_row_data(index, slot);
+                    }
+                    self.remote_tracks[index - self.library.len()] = track;
+                } else if old.cover_url.is_empty() && !track.cover_url.is_empty() {
+                    let slot = self.register_cover(&track.cover_url);
+                    self.track_cover_slots.set_row_data(index, slot);
+                    self.remote_tracks[index - self.library.len()].cover_url = track.cover_url;
+                }
+                return index;
+            }
+            let index = self.library.len() + self.remote_tracks.len();
+            let slot = self.register_cover(&track.cover_url);
+            self.remote_indices.insert(track.id.clone(), index);
+            self.remote_tracks.push(track);
+            self.track_cover_slots.push(slot);
+            index
+        }).collect()
+    }
+
+    fn register_cover(&mut self, url: &str) -> i32 {
+        if url.is_empty() { return 0; }
+        if let Some(id) = self.cover_id(url) { return (id + 1) as i32; }
+        let id = self.library.covers.len() + self.remote_covers.len();
+        self.remote_cover_ids.insert(url.to_owned(), id);
+        self.remote_covers.push(url.to_owned());
+        self.cover_epochs.push(0);
+        (id + 1) as i32
+    }
+
+    fn cover_id(&self, url: &str) -> Option<usize> {
+        self.library.cover_ids_by_url.get(url).or_else(|| self.remote_cover_ids.get(url)).copied()
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.remote_indices.get(id).copied().or_else(|| self.desktop.index_of(id))
+    }
+
+    fn play_catalog(&mut self, indices: &[usize], start: usize, context: &str) {
+        let tracks = indices.iter().filter_map(|&index| self.track(index).cloned()).collect();
+        self.desktop.play_tracks(tracks, start, context);
+    }
+
+    fn enqueue(&mut self, indices: &[usize], play_next: bool) {
+        let tracks = indices.iter().filter_map(|&index| self.track(index).cloned()).collect();
+        self.desktop.enqueue_tracks(tracks, play_next);
+        self.shown_queue_session = None;
+    }
+
+    fn sync_vibe_likes(&self) {
+        if !self.desktop.has_vibe_profile() { return; }
+        let tracks = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:")).take(300).cloned().collect();
+        if self.liked_indices.is_some() {
+            self.desktop.sync_vibe_likes(&self.liked_ids, tracks);
+        } else {
+            let ids = self.liked_rows().filter_map(|index| self.track(index).map(|track| track.id.clone())).collect();
+            self.desktop.sync_vibe_likes(&ids, tracks);
+        }
+    }
+
+    fn vibe_profile(&self, character: vibe_taste::Character, mood: vibe_taste::Mood, language: vibe_language::Language) -> vibe_session::Profile {
+        let liked = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:")).take(300).cloned().collect();
+        let history = self.history_model.iter().take(200).filter_map(|row| self.track(row.index as usize).cloned()).collect();
+        let popular = self.popular.iter().chain(&self.trending).take(40).filter_map(|&index| self.track(index).cloned()).collect();
+        vibe_session::Profile::new(liked, history, popular, character, mood, language)
+    }
+
+    fn start_account_vibe(&mut self, ui: &MainWindow) {
+        let app = ui.global::<App>();
+        if let Some(pending) = &mut self.vibe_launch {
+            pending.cancelled = true;
+            app.set_vibe_loading(false);
+            app.set_vibe_message("Previous request cancelled. Try again when it finishes.".into());
+            return;
+        }
+        let Some(catalog) = self.catalog.clone() else {
+            app.set_vibe_message("My Vibe needs a catalog connection.".into());
+            return;
+        };
+        let character = vibe_taste::Character::from_index(self.desktop.player.preferences.vibe_character);
+        let mood = vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood);
+        let language = vibe_language::Language::from_key(&self.desktop.player.preferences.vibe_language);
+        let profile = self.vibe_profile(character, mood, language);
+        let exclude = self.desktop.player.queue().current().map(|track| HashSet::from([track.id.clone()])).unwrap_or_default();
+        let session = self.desktop.player.queue().session();
+        let (sender, result) = std::sync::mpsc::sync_channel(1);
+        match std::thread::Builder::new().name("lane-vibe-start".into()).spawn(move || {
+            let batch = profile.batch(&catalog, &exclude, true);
+            let _ = sender.send((profile, batch));
+        }) {
+            Ok(_) => {
+                self.vibe_launch = Some(VibeLaunch { session, character, mood, language, cancelled: false, result });
+                app.set_vibe_loading(true);
+                app.set_vibe_message("Preparing My Vibe…".into());
+            }
+            Err(_) => app.set_vibe_message("Could not start My Vibe. Try again.".into()),
+        }
+    }
+
+    fn poll_vibe(&mut self, ui: &MainWindow) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(pending) = self.vibe_launch.as_ref() else { return };
+        let result = match pending.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => return,
+        };
+        let Some(pending) = self.vibe_launch.take() else { return };
+        let app = ui.global::<App>();
+        app.set_vibe_loading(false);
+        if pending.cancelled || pending.session != self.desktop.player.queue().session()
+            || pending.character != vibe_taste::Character::from_index(self.desktop.player.preferences.vibe_character)
+            || pending.mood != vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood)
+            || pending.language != vibe_language::Language::from_key(&self.desktop.player.preferences.vibe_language) {
+            app.set_vibe_message("".into());
+            return;
+        }
+        let Some((profile, tracks)) = result.filter(|(_, tracks)| !tracks.is_empty()) else {
+            app.set_vibe_message("No matching recommendations yet. Choose another setting or try again.".into());
+            return;
+        };
+        self.register_tracks(tracks.clone());
+        self.desktop.play_vibe(profile, tracks);
+        self.sync_vibe_likes();
+        app.set_vibe_message("".into());
+        publish_player(ui, self);
+    }
+
+}
+
+fn build_grid_rows(state: &State, columns: usize) -> Vec<GridRow> {
+    state.visible_likes.chunks(columns)
+        .map(|chunk| GridRow {
+            tracks: ModelRc::new(VecModel::from(
+                chunk.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>(),
+            )),
+        })
+        .collect()
+}
+
+fn rebuild_grid(ui: &MainWindow, state: &mut State) {
+    let scale = ui.window().scale_factor();
+    let width = ui.window().size().width as f32 / scale;
+    let height = ui.window().size().height as f32 / scale;
+    let content = ui.get_liked_grid_width();
+    let columns = (((content + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
+    let card_width = (content + CARD_GAP) / columns as f32 - CARD_GAP;
+    state.window_width = width;
+    state.window_height = height;
+    state.content_width = ui.get_content_width();
+    let row_count = state.visible_likes.len().div_ceil(columns);
+    state.max_scroll = (row_count as f32 * GRID_ROW - ui.get_liked_grid_height()).max(0.0);
+    if columns != state.columns {
+        let app = ui.global::<App>();
+        let previous_columns = state.columns;
+        let previous_offset = -app.get_scroll_offset();
+        state.grid_model.set_vec(build_grid_rows(state, columns));
+        state.columns = columns;
+        if previous_columns > 0 && app.get_view_mode() == 0 {
+            let first = (previous_offset / GRID_ROW).floor() as usize * previous_columns;
+            let offset = (first / columns) as f32 * GRID_ROW + previous_offset.rem_euclid(GRID_ROW);
+            app.set_scroll_offset(-offset.min(state.max_scroll));
+        }
+    }
+    ui.set_card_width(card_width);
+}
+
+fn refresh_likes(ui: &MainWindow, state: &mut State) {
+    let app = ui.global::<App>();
+    let query = app.get_liked_query().trim().to_lowercase();
+    let mut indices: Vec<_> = state.liked_rows().filter(|&index| {
+        state.track(index).is_some_and(|track| query.is_empty()
+            || track.title.to_lowercase().contains(&query)
+            || track.artists.to_lowercase().contains(&query)
+            || track.album.as_ref().is_some_and(|album| album.title.to_lowercase().contains(&query)))
+    }).collect();
+    track_tags::counts_and_filter(ui, state, &mut indices);
+    match app.get_liked_sort() {
+        1 => indices.reverse(),
+        2 => indices.sort_by_cached_key(|&index| state.track_row(index).title.to_lowercase()),
+        3 => indices.sort_by_cached_key(|&index| state.track_row(index).artists.to_lowercase()),
+        4 => indices.sort_by(|&a, &b| {
+            let duration = |index| state.track(index).map_or(f64::INFINITY, |track| {
+                if track.duration_ms > 0.0 { track.duration_ms } else { f64::INFINITY }
+            });
+            duration(a).total_cmp(&duration(b))
+        }),
+        5 => indices.sort_by(|&a, &b| {
+            let plays = |index| state.track(index).map_or(0.0, |track| track.plays.unwrap_or(track.play_count));
+            plays(b).total_cmp(&plays(a))
+        }),
+        _ => {}
+    }
+    state.list_model.set_vec(indices.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>());
+    app.set_visible_liked_count(indices.len() as i32);
+    let duration = state.liked_rows().filter_map(|index| state.track(index))
+        .map(|track| track.duration_ms).sum::<f64>() as u64 / 1000;
+    app.set_likes_duration(if duration >= 3600 {
+        format!("{} hr {} min", duration / 3600, duration / 60 % 60)
+    } else {
+        format!("{} min {} sec", duration / 60, duration % 60)
+    }.into());
+    state.visible_likes = indices;
+    state.columns = 0;
+    rebuild_grid(ui, state);
+}
+
+// ---------------------------------------------------------------------------
+// Frame statistics (from the rendering notifier)
+// ---------------------------------------------------------------------------
+
+struct FrameStats {
+    started: Instant,
+    last_frame: Option<Instant>,
+    intervals_ms: Vec<f64>,
+    window_start: usize,
+    first_frame_printed: bool,
+}
+
+impl FrameStats {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            last_frame: None,
+            intervals_ms: Vec::new(),
+            window_start: 0,
+            first_frame_printed: false,
+        }
+    }
+
+    fn record(&mut self) {
+        let now = Instant::now();
+        if !self.first_frame_printed {
+            self.first_frame_printed = true;
+            println!("FIRST_FRAME_MS={:.3}", now.duration_since(self.started).as_secs_f64() * 1000.0);
+        }
+        if let Some(last) = self.last_frame {
+            let interval = now.duration_since(last).as_secs_f64() * 1000.0;
+            if interval > 200.0 {
+                println!("SLOW_FRAME ms={interval:.1} at={:.2}", now.duration_since(self.started).as_secs_f64());
+            }
+            if self.intervals_ms.len() < 120_000 {
+                self.intervals_ms.push(interval);
+            }
+        }
+        self.last_frame = Some(now);
+    }
+
+    fn print_window(&mut self, label: &str) {
+        let window = &self.intervals_ms[self.window_start..];
+        self.window_start = self.intervals_ms.len();
+        if window.is_empty() {
+            return;
+        }
+        let mut sorted = window.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+        let percentile = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
+        println!(
+            "FRAME_STATS label={label} n={} mean={mean:.2} p50={:.2} p95={:.2} p99={:.2} max={:.2}",
+            sorted.len(),
+            percentile(0.50),
+            percentile(0.95),
+            percentile(0.99),
+            sorted.last().copied().unwrap_or(0.0)
+        );
+    }
+}
+
+fn attach_frame_stats<C: ComponentHandle>(ui: &C, stats: Rc<RefCell<FrameStats>>) {
+    let result = ui.window().set_rendering_notifier(move |state, _api| {
+        if matches!(state, slint::RenderingState::AfterRendering) {
+            stats.borrow_mut().record();
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("rendering notifier unavailable: {error:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-process memory metrics
+// ---------------------------------------------------------------------------
+
+fn smaps_rollup() -> (u64, u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") else { return (0, 0, 0) };
+    let mut pss = 0;
+    let mut rss = 0;
+    let mut swap = 0;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("Pss:") => pss = parts.next().and_then(|value| value.parse().ok()).unwrap_or(0),
+            Some("Rss:") => rss = parts.next().and_then(|value| value.parse().ok()).unwrap_or(0),
+            Some("SwapPss:") => swap = parts.next().and_then(|value| value.parse().ok()).unwrap_or(0),
+            _ => {}
+        }
+    }
+    (pss, rss, swap)
+}
+
+fn threads() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("Threads:"))
+                .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn print_metrics(label: &str, state: &State) {
+    let (pss, rss, swap) = smaps_rollup();
+    let (position_ms, playing) = match state.desktop.audio.as_ref() {
+        Some(audio) => (audio.position().as_millis() as u64, audio.is_playing()),
+        None => (0, false),
+    };
+    println!(
+        "METRICS label={label} pss_kb={pss} rss_kb={rss} swap_kb={swap} cover_bytes={} cover_entries={} cover_peak_bytes={} unique_decoded_covers={} threads={} position_ms={position_ms} playing={playing}",
+        state.covers.used_bytes(),
+        state.covers.len(),
+        state.covers.peak_used_bytes(),
+        state.covers.decoded_cover_count(),
+        threads()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+/// A real-device smoke check for developers, using the same output path as the
+/// UI. Requires an audio file of at least five seconds and an output device.
+fn audio_smoke(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use lane_platform::streaming::StreamingPlayer;
+    let mut audio = StreamingPlayer::new()?;
+    audio.set_volume(0.25);
+    audio.play_file(path)?;
+    if audio.duration() < Duration::from_secs(5) {
+        return Err("Audio smoke needs a file of at least five seconds with known duration".into());
+    }
+    let wait = |audio: &StreamingPlayer, from: u64| -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if audio.failed() || audio.finished() { return Err("Audio output stopped unexpectedly".into()); }
+            if audio.submitted_ms().saturating_sub(from) >= 500 { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("Audio output made no progress".into())
+    };
+    wait(&audio, 0)?;
+    audio.pause();
+    std::thread::sleep(Duration::from_millis(250));
+    let paused = audio.submitted_ms();
+    std::thread::sleep(Duration::from_millis(250));
+    if audio.failed() || audio.submitted_ms().saturating_sub(paused) > 250 {
+        return Err("Audio did not pause".into());
+    }
+    audio.seek(0.5)?;
+    let before = audio.submitted_ms();
+    audio.play();
+    wait(&audio, before)?;
+    println!("AUDIO_SMOKE_OK submitted_ms={} position_ms={}", audio.submitted_ms(), audio.position().as_millis());
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, path] = args.as_slice() {
+        if flag == "--audio-smoke" { return audio_smoke(std::path::Path::new(path)); }
+    }
+    if let [flag, path, time, bass, pulse] = args.as_slice() {
+        if flag == "--vibe-frame" {
+            let parse = |arg: &std::ffi::OsStr| -> Result<f32, Box<dyn std::error::Error>> {
+                let value: f32 = arg.to_str().ok_or("invalid frame parameter")?.parse()?;
+                if !value.is_finite() {
+                    return Err("frame parameters must be finite".into());
+                }
+                Ok(value)
+            };
+            return VibeRenderer::new().save_comparison_frame(
+                std::path::Path::new(path), parse(time)?, parse(bass)?, parse(pulse)?,
+            );
+        }
+    }
+    let options = Options::from_env();
+    let started = Instant::now();
+    let stats = Rc::new(RefCell::new(FrameStats::new(started)));
+
+    if options.empty {
+        let ui = EmptyWindow::new()?;
+        if options.profile {
+            attach_frame_stats(&ui, stats.clone());
+        }
+        if options.profile {
+            let stats = stats.clone();
+            let timer = Timer::default();
+            timer.start(TimerMode::Repeated, Duration::from_secs(5), move || {
+                stats.borrow_mut().print_window("empty-5s");
+            });
+            if let Some(duration) = options.duration {
+                let timer = Timer::default();
+                timer.start(TimerMode::SingleShot, duration, || {
+                    let (pss, rss, swap) = smaps_rollup();
+                    println!("FINAL_METRICS pss_kb={pss} rss_kb={rss} swap_kb={swap} threads={}", threads());
+                    slint::quit_event_loop().ok();
+                });
+                // Keep the single-shot timer alive alongside the first one.
+                std::mem::forget(timer);
+            }
+            std::mem::forget(timer);
+        }
+        ui.run()?;
+        print_window_final(&stats, "empty-final");
+        return Ok(());
+    }
+
+    let ui = MainWindow::new()?;
+    if let Some((width, height)) = std::env::var("LANE_UI_WINDOW_SIZE").ok()
+        .and_then(|value| {
+            let (width, height) = value.split_once('x')?;
+            Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?))
+        })
+    {
+        ui.window().set_size(slint::PhysicalSize::new(width, height));
+    }
+    if options.profile {
+        attach_frame_stats(&ui, stats.clone());
+    }
+
+    let audio_fixture = std::env::var_os("LANE_UI_AUDIO_FILE").map(PathBuf::from)
+        .or_else(|| matches!(options.scenario.as_str(), "playback" | "visible-smoke" | "likes-smoke")
+            .then(|| options.assets.join("data/lane-fixture.wav")));
+    let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
+    let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
+    let remote_enabled = !parity && (!options.profile || matches!(options.scenario.as_str(), "login" | "account-smoke" | "account-profile"))
+        && matches!(options.scenario.as_str(), "idle" | "catalog-smoke" | "login" | "account-smoke" | "account-profile")
+        && explicit_home_snapshot.is_none()
+        && std::env::var("LANE_UI_OFFLINE").as_deref() != Ok("1");
+    let account_enabled = cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos"))
+        && remote_enabled && options.scenario != "catalog-smoke";
+    let remember_session = !parity && !options.profile && options.scenario == "idle"
+        && options.duration.is_none() && std::env::var_os("LANE_UI_SCREENSHOT").is_none();
+    let catalog = if remote_enabled { Some(Catalog::new()?) } else { None };
+    let desktop = Desktop::open(&options.assets, audio_fixture, remember_session, catalog.clone(), !account_enabled)?;
+    let mut library = match desktop.library.snapshot() {
+        Some(snapshot) => Library::load(&options.assets, snapshot)?,
+        None => Library::empty(),
+    };
+    let snapshot_dir = explicit_home_snapshot
+        .or_else(|| (!parity && !remote_enabled && options.scenario == "idle" && !options.profile)
+            .then(|| options.assets.join("home-snapshot")));
+    if let Some(directory) = snapshot_dir.filter(|path| path.join("catalog.json").is_file()) {
+        let snapshot = home_snapshot::HomeSnapshot::load(&directory, &mut library)?;
+        let app = ui.global::<App>();
+        app.set_trends_russia(snapshot.russia);
+        app.set_trends_world(snapshot.world);
+        app.set_release_model(snapshot.releases);
+        app.set_weekly_chart(snapshot.weekly);
+        app.set_all_time_chart(snapshot.all_time);
+    }
+    let mixes = if remote_enabled { Vec::new() } else { home::build_mix_cards(&library, desktop.library.visible()) };
+    let weak = ui.as_weak();
+    let covers = CoverCache::new(cover_budget(), options.profile, catalog.clone(), move || {
+        let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_covers_ready());
+    });
+    if options.profile {
+        println!(
+            "FIXTURE tracks={} unique_cover_urls={} available_covers={} manifest={} cover_budget_bytes={}",
+            library.len(), library.unique_cover_urls, library.covers.len(), library.has_manifest,
+            cover_budget(),
+        );
+    }
+    let grid_model = Rc::new(VecModel::<GridRow>::default());
+    let list_model = Rc::new(VecModel::<TrackRow>::default());
+    let queue_model = Rc::new(VecModel::<QueueRow>::default());
+    let history_model = Rc::new(VecModel::<TrackRow>::default());
+    // Slot 0 has no artwork. Tracks sharing an original URL share one slot.
+    let cover_epochs = Rc::new(VecModel::from(vec![0; library.covers.len() + 1]));
+    let cover_slots: Vec<i32> = library.tracks.iter()
+        .map(|track| track.cover_id.map_or(0, |id| id as i32 + 1))
+        .collect();
+    let track_cover_slots = Rc::new(VecModel::from(cover_slots));
+    ui.global::<App>().set_track_cover_slots(ModelRc::new(track_cover_slots.clone()));
+    ui.global::<App>().set_cover_epochs(ModelRc::new(cover_epochs.clone()));
+
+    let state = Rc::new(RefCell::new(State {
+        desktop,
+        library,
+        covers,
+        vibe: VibeRenderer::new(),
+        vibe_launch: None,
+        charts: trends::Controller::default(),
+        releases: new_releases::Controller::default(),
+        columns: 0,
+        max_scroll: 0.0,
+        window_width: 1180.0,
+        window_height: 760.0,
+        content_width: 0.0,
+        grid_model: grid_model.clone(),
+        list_model: list_model.clone(),
+        queue_model: queue_model.clone(),
+        history_model: history_model.clone(),
+        mixes,
+        has_server_mixes: false,
+        shown_index: None,
+        effects_view: effects::ViewCache::default(),
+        lyrics_view: lyrics::View::default(),
+        shown_queue_session: None,
+        fetches: if account_enabled { None } else { catalog.clone().map(remote::Fetches::new) },
+        remote_tracks: Vec::new(),
+        remote_indices: HashMap::new(),
+        remote_covers: Vec::new(),
+        remote_cover_ids: HashMap::new(),
+        track_cover_slots,
+        cover_epochs: cover_epochs.clone(),
+        popular: Vec::new(),
+        trending: Vec::new(),
+        search_results: Vec::new(),
+        shown_history_first: -2,
+        home_pending: if remote_enabled && !account_enabled { remote::HOME_FEED_COUNT } else { 0 },
+        home_errors: Vec::new(),
+        catalog,
+        liked_indices: account_enabled.then(Vec::new),
+        offline_likes: None,
+        liked_ids: HashSet::new(),
+        catalog_likes: Vec::new(),
+        local_likes: Vec::new(),
+        playlists: Vec::new(),
+        saved_playlists: Vec::new(),
+        saved_albums: Vec::new(),
+        saved_artists: Vec::new(),
+        saved_collection_dates: HashMap::new(),
+        pins: Vec::new(),
+        account_commands: None,
+        playlist_tracks: Vec::new(),
+        playlist_item_ids: Vec::new(),
+        playlist_id: String::new(),
+        playlist_revision: 0.0,
+        playlist_context: String::new(),
+        collections: collections::Collections::default(),
+        visible_likes: Vec::new(),
+        tags: track_tags::Controller::default(),
+        local_media: local_media::View::default(),
+    }));
+
+    ui.set_grid_model(ModelRc::new(grid_model));
+    ui.set_list_model(ModelRc::new(list_model));
+    ui.set_queue_model(ModelRc::new(queue_model));
+    ui.set_history_model(ModelRc::new(history_model));
+    {
+        let state = state.borrow();
+        home::publish_mixes(&ui.global::<App>(), &state.mixes);
+    }
+    {
+        let mut state = state.borrow_mut();
+        let restored = state.desktop.player.queue().entries().iter()
+            .filter(|track| state.desktop.index_of(&track.id).is_none())
+            .map(|track| track.as_ref().clone()).collect();
+        state.register_tracks(restored);
+        ui.global::<App>().set_tags_enabled(state.catalog.is_some() && state.desktop.player.preferences.tags_enabled);
+        refresh_likes(&ui, &mut state);
+        collections::library_rows(&ui, &state);
+        let app = ui.global::<App>();
+        app.set_catalog_enabled(remote_enabled);
+        if remote_enabled && !account_enabled {
+            app.set_home_status("Loading catalog…".into());
+            app.set_home_loading(true);
+        }
+        app.set_track_count(state.library.len() as i32);
+        app.set_likes_ready(!account_enabled);
+        app.set_view_mode(state.desktop.liked_view);
+        ui.set_liked_thumbs(ModelRc::new(VecModel::from(liked_thumbs(&state))));
+        if !account_enabled {
+            ui.set_sidebar_pins(ModelRc::new(VecModel::from(sidebar_pins(&options.assets))));
+        }
+        if !account_enabled {
+            app.set_vibe_image(state.vibe.render());
+        }
+        ui.global::<Shell>().set_expanded(state.desktop.sidebar_expanded);
+        publish_player(&ui, &mut state);
+    }
+
+    if options.profile {
+        ui.window().on_close_requested(|| {
+            println!("WINDOW_CLOSE_REQUESTED");
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    install_callbacks(&ui, state.clone(), cover_epochs);
+    collections::install(&ui, state.clone());
+    local_media::install(&ui, state.clone());
+    effects::install(&ui, state.clone());
+    lyrics::install(&ui, state.clone());
+    install_window_callbacks(&ui);
+    if parity {
+        prepare_parity(&ui, &state);
+    }
+    let mut timers = install_timers(&ui, state.clone(), &options, stats.clone());
+    if account_enabled {
+        timers.push(account::install(
+            &ui, state.clone(), (options.scenario == "account-profile").then_some(started),
+        ));
+    } else {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.global::<App>().on_toggle_like(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let mut state = state.borrow_mut();
+            if state.track(index).is_none() { return; }
+            let mut likes = state.offline_likes.take().unwrap_or_else(|| (0..state.library.len()).collect());
+            if let Some(position) = likes.iter().position(|&liked| liked == index) {
+                likes.remove(position);
+            } else {
+                likes.insert(0, index);
+                if ui.global::<App>().get_now_index() == index as i32 { state.vibe.trigger_like(); }
+            }
+            let app = ui.global::<App>();
+            app.set_track_count(likes.len() as i32);
+            app.set_now_liked(likes.iter().any(|&liked| liked as i32 == app.get_now_index()));
+            state.offline_likes = Some(likes);
+            state.sync_vibe_likes();
+            refresh_likes(&ui, &mut state);
+            collections::library_rows(&ui, &state);
+            ui.set_liked_thumbs(ModelRc::new(VecModel::from(liked_thumbs(&state))));
+        });
+    }
+    // Start the dedicated library smoke directly on its target page instead
+    // of racing the first Home frame with the profiling timer.
+    if options.scenario == "library" {
+        ui.global::<App>().invoke_nav(1);
+    }
+    if options.scenario == "window-state-smoke" {
+        ui.global::<App>().invoke_nav(1);
+        timers.push(visible_smoke::start_window_state(&ui));
+    }
+    if options.scenario == "local-smoke" {
+        timers.push(visible_smoke::start_local(&ui, state.clone())?);
+    }
+    if options.scenario == "visible-smoke" {
+        timers.push(visible_smoke::start(&ui));
+    }
+    if options.scenario == "likes-smoke" {
+        timers.push(visible_smoke::start_likes(&ui, state.clone()));
+    }
+    if options.scenario == "catalog-smoke" {
+        timers.push(visible_smoke::start_catalog(&ui));
+    }
+    if options.scenario == "account-smoke" && account_enabled {
+        timers.push(visible_smoke::start_account(&ui));
+    }
+
+    if options.scenario == "hide" || (options.scenario == "playback" && options.duration.is_some()) {
+        // Timed profiles own their lifetime even if their last window hides.
+        ui.show()?;
+        slint::run_event_loop_until_quit()?;
+    } else {
+        ui.run()?;
+    }
+    drop(timers);
+    {
+        let mut state = state.borrow_mut();
+        state.desktop.checkpoint_history(true, true, false);
+        if let Err(error) = state.desktop.save_session(ui.global::<Shell>().get_expanded()) {
+            eprintln!("save native session: {error}");
+        }
+        print_metrics("exit", &state);
+    }
+    print_window_final(&stats, "final");
+    Ok(())
+}
+
+fn print_window_final(stats: &Rc<RefCell<FrameStats>>, label: &str) {
+    stats.borrow_mut().print_window(label);
+}
+
+fn publish_player(ui: &MainWindow, state: &mut State) {
+    // Refill tracks are new catalog entries, not necessarily in the library.
+    if state.shown_queue_session != Some(state.desktop.player.queue().session()) {
+        let missing: Vec<_> = state.desktop.player.queue().entries().iter()
+            .filter(|track| state.index_of(&track.id).is_none()).map(|track| (**track).clone()).collect();
+        if !missing.is_empty() { state.register_tracks(missing); }
+    }
+    let app = ui.global::<App>();
+    let player = &state.desktop.player;
+    let queue = player.queue();
+    let current = queue.current();
+    let index = current.and_then(|track| state.index_of(&track.id));
+    let artwork_changed = index != state.shown_index;
+    if artwork_changed {
+        state.shown_index = index;
+        app.set_now_index(index.map_or(-1, |index| index as i32));
+        app.set_now_title(current.map_or("", |track| track.title.as_str()).into());
+        app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
+        app.set_now_local(current.is_some_and(|track| track.id.starts_with("local:")));
+        app.set_now_liked(current.is_some_and(|track| if state.liked_indices.is_some() {
+            state.liked_ids.contains(&track.id)
+        } else {
+            index.is_some_and(|index| state.liked_rows().any(|liked| liked == index))
+        }));
+        if index.is_none() {
+            ui.global::<Shell>().set_queue_open(false);
+        }
+        app.set_progress_tint(slint::Color::from_argb_u8(31, 255, 255, 255));
+    }
+    if player.status == Status::Playing && state.liked_indices.is_none() {
+        if let Some(index) = index {
+            if state.history_model.row_data(0).is_none_or(|first| first.index != index as i32) {
+                let mut history: Vec<_> = state.history_model.iter()
+                    .filter(|row| row.index != index as i32).take(99).collect();
+                history.insert(0, state.track_row(index));
+                state.history_model.set_vec(history);
+            }
+        }
+    }
+    if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled() {
+        state.shown_queue_session = Some(queue.session());
+        let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
+            index: state.index_of(&track.id).map_or(-1, |index| index as i32),
+            title: track.title.as_str().into(),
+            artists: track.artists.as_str().into(),
+            current: position as i32 == queue.cursor(),
+        }).collect();
+        state.queue_model.set_vec(rows);
+    }
+    app.set_queue_position(queue.cursor());
+    app.set_playing(player.status == Status::Playing);
+    let character = vibe_taste::Character::from_index(player.preferences.vibe_character);
+    let mood = vibe_taste::Mood::from_index(player.preferences.vibe_mood);
+    app.set_vibe_character(character.index());
+    let language = vibe_language::Language::from_key(&player.preferences.vibe_language);
+    app.set_vibe_mood(mood.index());
+    app.set_vibe_language(language.index());
+    app.set_vibe_language_label(language.label().into());
+    app.set_vibe_playing(player.status == Status::Playing
+        && vibe_taste::Character::from_context(queue.context()) == Some(character)
+        && vibe_taste::Mood::from_context(queue.context()) == mood
+        && vibe_language::Language::from_context(queue.context()) == language);
+    app.set_progress(if player.duration_ms > 0.0 {
+        (player.position_ms / player.duration_ms).clamp(0.0, 1.0) as f32
+    } else { 0.0 });
+    app.set_elapsed(time_text(player.position_ms).into());
+    app.set_duration_text(time_text(player.duration_ms).into());
+    app.set_duration_seconds((player.duration_ms / 1000.0) as f32);
+    app.set_volume(player.preferences.volume as f32);
+    app.set_shuffle(queue.is_shuffled());
+    app.set_repeat(state.desktop.repeat_index());
+    app.set_player_loading(player.status == Status::Loading);
+    app.set_player_error(if player.status == Status::Loading {
+        "Loading audio…"
+    } else {
+        player.error.as_deref().unwrap_or("")
+    }.into());
+    app.set_fullscreen_player(player.fullscreen);
+    if artwork_changed {
+        update_player_colors(ui, state, None);
+    }
+    sync_history_shortcut(ui, state);
+    effects::publish(ui, &state.desktop.player.preferences, &mut state.effects_view);
+    publish_search_history(ui, state);
+}
+
+fn publish_search_history(ui: &MainWindow, state: &mut State) {
+    let app = ui.global::<App>();
+    state.desktop.player.preferences.migrate_search_history();
+    let history = &state.desktop.player.preferences.search_items;
+    let shown = app.get_search_history();
+    if shown.row_count() == history.len() && shown.iter().zip(history).all(|(row,item)| row.key.as_str() == item.key().as_str() && match item { SearchHistoryItem::Query { title } => row.title.as_str() == title.as_str(), SearchHistoryItem::Track { track } => row.title.as_str() == track.title.as_str(), SearchHistoryItem::Collection { title, .. } => row.title.as_str() == title.as_str() }) {
+        return;
+    }
+    let history = history.clone();
+    let rows = history.into_iter().map(|item| {
+        let key = item.key();
+        let (kind, title, subtitle, cover) = match item {
+            SearchHistoryItem::Query { title } => (0, title, String::new(), String::new()),
+            SearchHistoryItem::Track { track } => (1, track.title, track.artists, track.cover_url),
+            SearchHistoryItem::Collection { title, subtitle, cover_url, .. } => (2, title, subtitle, cover_url),
+        };
+        SearchHistoryRow { key: key.into(), kind, title: title.into(), subtitle: subtitle.into(),
+            cover_slot: state.register_cover(&cover) }
+    }).collect::<Vec<_>>();
+    app.set_search_history(ModelRc::new(VecModel::from(rows)));
+}
+
+fn cover_key(cover: usize, scale: f32, logical_size: f32, logical_radius: f32) -> CoverKey {
+    let target = (logical_size * scale).ceil().clamp(32.0, 1024.0) as u32;
+    let size = (target.div_ceil(64) * 64) as u16;
+    let corner_radius = (logical_radius / logical_size * f32::from(size))
+        .round().clamp(0.0, f32::from(size) / 2.0) as u16;
+    CoverKey { cover, size, corner_radius, blurred: false }
+}
+
+fn update_player_colors(ui: &MainWindow, state: &mut State, ready: Option<CoverKey>) {
+    let app = ui.global::<App>();
+    let pixels = state.shown_index
+        .and_then(|index| state.track_cover_slots.row_data(index))
+        .filter(|slot| *slot > 0)
+        .map(|slot| slot as usize - 1)
+        .map(|id| cover_key(id, ui.window().scale_factor(), 38.0, 8.0))
+        .filter(|key| ready.is_none_or(|ready| ready == *key))
+        .and_then(|key| state.covers.pixels(key));
+    if let Some(pixels) = pixels {
+        state.vibe.palette_from_cover(pixels.as_bytes(), pixels.width(), pixels.height());
+        app.set_progress_tint(progress_tint(pixels.as_slice().iter()
+            .filter(|pixel| pixel.a >= 128)
+            .map(|pixel| [pixel.r, pixel.g, pixel.b])));
+    }
+}
+
+fn time_text(ms: f64) -> String {
+    let seconds = (ms / 1000.0) as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+// Dark theme branch of MiniPlayer.tsx: weighted hue from sufficiently
+// saturated pixels, with an achromatic fallback.
+fn progress_tint(pixels: impl Iterator<Item = [u8; 3]>) -> slint::Color {
+    let mut total = [0.0; 3];
+    let mut weighted = [0.0; 3];
+    let mut count = 0.0_f32;
+    let mut weights = 0.0;
+    for pixel in pixels {
+        let rgb = pixel.map(|channel| f32::from(channel) / 255.0);
+        let (_, saturation, lightness) = hsl(rgb);
+        let weight = if (0.08..0.95).contains(&lightness) && saturation > 0.1 {
+            (saturation * (1.0 - (lightness - 0.5).abs() * 1.5)).powi(2).max(0.01)
+        } else { 0.0 };
+        for channel in 0..3 {
+            total[channel] += rgb[channel];
+            weighted[channel] += rgb[channel] * weight;
+        }
+        count += 1.0;
+        weights += weight;
+    }
+    let (hue, saturation, lightness) = hsl(if weights > 0.5 {
+        weighted.map(|channel| channel / weights)
+    } else { total.map(|channel| channel / count.max(1.0_f32)) });
+    if saturation < 0.12 {
+        return slint::Color::from_argb_u8(if lightness < 0.5 { 36 } else { 23 }, 255, 255, 255);
+    }
+    let alpha = if lightness < 0.25 { 56 } else if lightness < 0.5 { 46 } else { 31 };
+    let lightness = if lightness < 0.45 { 0.70 } else { lightness.clamp(0.65, 0.82) };
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation.max(0.70);
+    let x = chroma * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
+    let rgb = match hue as u8 {
+        0 => [chroma, x, 0.0], 1 => [x, chroma, 0.0], 2 => [0.0, chroma, x],
+        3 => [0.0, x, chroma], 4 => [x, 0.0, chroma], _ => [chroma, 0.0, x],
+    };
+    let [r, g, b] = rgb.map(|channel| ((channel + lightness - chroma / 2.0) * 255.0).round() as u8);
+    slint::Color::from_argb_u8(alpha, r, g, b)
+}
+
+fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let lightness = (max + min) / 2.0;
+    if delta == 0.0 { return (0.0, 0.0, lightness); }
+    let hue = if max == r { ((g - b) / delta).rem_euclid(6.0) }
+        else if max == g { (b - r) / delta + 2.0 } else { (r - g) / delta + 4.0 };
+    (hue, delta / (1.0 - (2.0 * lightness - 1.0).abs()), lightness)
+}
+
+fn hsl_color(hue: f32, saturation: f32, lightness: f32) -> slint::Color {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let x = chroma * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let [r, g, b] = match h as u8 {
+        0 => [chroma, x, 0.0], 1 => [x, chroma, 0.0], 2 => [0.0, chroma, x],
+        3 => [0.0, x, chroma], 4 => [x, 0.0, chroma], _ => [chroma, 0.0, x],
+    };
+    let m = lightness - chroma / 2.0;
+    let [r, g, b] = [r, g, b].map(|channel| (((channel + m) * 255.0).round().clamp(0.0, 255.0)) as u8);
+    slint::Color::from_rgb_u8(r, g, b)
+}
+
+/// One tile of a Daily Mix cover mosaic (`MixCover.tsx`).
+fn mix_tile_color(mix_index: i32, tile: i32) -> slint::Color {
+    const HUES: [f32; 10] = [0.0, 20.0, 40.0, 65.0, 115.0, 160.0, 195.0, 220.0, 250.0, 280.0];
+    let index = mix_index.max(1);
+    let hue = HUES[(index as usize - 1) % HUES.len()];
+    let x = (tile % 5) as f32;
+    let y = (tile / 5) as f32;
+    let lightness = 28.0 + x * 12.0 + ((y + index as f32) * 1.8 + x * 0.6).sin() * 12.0;
+    hsl_color(hue + y * 8.0, 0.84, lightness.clamp(16.0, 94.0) / 100.0)
+}
+
+fn prepare_parity(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    let shell = ui.global::<Shell>();
+    shell.set_expanded(std::env::var("LANE_PARITY_EXPANDED").as_deref() == Ok("1"));
+    let app = ui.global::<App>();
+    app.set_page(match std::env::var("LANE_PARITY_PAGE").as_deref() {
+        Ok("library") => 3,
+        Ok("liked") => 1,
+        _ => 0,
+    });
+    if std::env::var("LANE_PARITY_PLAYER").as_deref() == Ok("1") {
+        let mut state = state.borrow_mut();
+        state.desktop.select(0, false, false);
+        state.desktop.seek(0.25);
+        publish_player(ui, &mut state);
+    }
+    if std::env::var("LANE_PARITY_SEARCH").as_deref() == Ok("1") {
+        shell.invoke_open_search();
+    }
+    if let Some(position) = std::env::var("LANE_PARITY_HOME_SCROLL")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|position| *position > 0.0)
+    {
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(300), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<App>().set_scroll_offset(-position);
+            }
+        });
+    }
+    if let Some(clicks) = std::env::var("LANE_PARITY_HOME_CLICKS").ok()
+        .and_then(|value| serde_json::from_str::<Vec<ParityClick>>(&value).ok())
+    {
+        for (index, click) in clicks.into_iter().enumerate() {
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(650 + index as u64 * 500), move || {
+                if let Some(ui) = weak.upgrade() {
+                    use slint::platform::{PointerEventButton, WindowEvent};
+                    let position = slint::LogicalPosition::new(click.x, click.y);
+                    let button = PointerEventButton::Left;
+                    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                    ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                    ui.window().dispatch_event(WindowEvent::PointerExited);
+                }
+            });
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ParityClick {
+    x: f32,
+    y: f32,
+}
+
+fn install_window_callbacks(ui: &MainWindow) {
+    let shell = ui.global::<Shell>();
+    shell.set_minimize_disabled(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some());
+    let weak = ui.as_weak();
+    shell.on_window_action(move |action| {
+        let Some(ui) = weak.upgrade() else { return };
+        match action {
+            0 => ui.window().set_minimized(true),
+            1 => {
+                // On macOS, both Slint and Winit's is_maximized() may
+                // temporarily change NSWindow's style mask. For our frameless
+                // window, use the state owned by Lane's maximize control.
+                #[cfg(target_os = "macos")]
+                let maximized = !ui.global::<Shell>().get_maximized();
+                #[cfg(not(target_os = "macos"))]
+                let maximized = !ui.window().is_maximized();
+                ui.window().set_maximized(maximized);
+                #[cfg(target_os = "macos")]
+                {
+                    let shell = ui.global::<Shell>();
+                    shell.set_maximized(maximized);
+                    shell.set_edge_to_edge(maximized);
+                }
+            },
+            2 => { let _ = ui.hide(); }
+            _ => {}
+        }
+    });
+
+    #[cfg(not(target_os = "android"))]
+    {
+        use slint::winit_030::{WinitWindowAccessor, winit::window::ResizeDirection};
+        // Do not query zoom state inside macOS window events. Sampling the
+        // stalled library smoke showed WindowDelegate::is_zoomed repeatedly
+        // calling NSWindow::setStyleMask, which generates more window events
+        // and starves both rendering and the event-loop timers. Keep macOS
+        // maximize state in Shell (updated by the custom button/double-click).
+        #[cfg(not(target_os = "macos"))]
+        {
+            use slint::winit_030::EventResult;
+            let weak = ui.as_weak();
+            ui.window().on_winit_window_event(move |window, _| {
+                if let Some(ui) = weak.upgrade() {
+                    let maximized = window.with_winit_window(|native| native.is_maximized()).unwrap_or_default();
+                    let shell = ui.global::<Shell>();
+                    if shell.get_maximized() != maximized {
+                        shell.set_maximized(maximized);
+                    }
+                    if shell.get_edge_to_edge() != maximized {
+                        shell.set_edge_to_edge(maximized);
+                    }
+                }
+                EventResult::Propagate
+            });
+        }
+        let weak = ui.as_weak();
+        ui.on_drag_window(move |double| {
+            if let Some(ui) = weak.upgrade() {
+                if double {
+                    ui.global::<Shell>().invoke_window_action(1);
+                } else {
+                    ui.window().with_winit_window(|window| { let _ = window.drag_window(); });
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        shell.on_window_resize(move |direction| {
+            let directions = [ResizeDirection::West, ResizeDirection::East, ResizeDirection::North,
+                ResizeDirection::South, ResizeDirection::NorthWest, ResizeDirection::NorthEast,
+                ResizeDirection::SouthWest, ResizeDirection::SouthEast];
+            if let (Some(ui), Some(&direction)) = (weak.upgrade(), directions.get(direction as usize)) {
+                ui.window().with_winit_window(|window| { let _ = window.drag_resize_window(direction); });
+            }
+        });
+    }
+}
+
+fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
+    let weak = ui.as_weak();
+    ui.global::<App>().on_mix_tile_color(mix_tile_color);
+    ui.global::<App>().on_country_group(home::country_group);
+    ui.global::<App>().on_country_tile(home::country_tile);
+    ui.global::<App>().on_play_trend({
+        let weak = weak.clone();
+        let state = state.clone();
+        move |world, position| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            if trends::play(&ui, &mut state, world, position) { return; }
+            let app = ui.global::<App>();
+            let model = if world { app.get_trends_world() } else { app.get_trends_russia() };
+            if !model.row_data(position as usize).is_some_and(|row| row.index >= 0) {
+                return;
+            }
+            let queue: Vec<_> = model.iter().skip(position as usize)
+                .filter_map(|row| usize::try_from(row.index).ok()).collect();
+            state.play_catalog(&queue, 0, if world { "trends:world" } else { "trends:russia" });
+            publish_player(&ui, &mut state);
+        }
+    });
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_open_mix(move |number| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (rows, title) = {
+                let state = state.borrow();
+                let Some(mix) = state.mixes.iter().find(|mix| mix.index == number) else { return };
+                (mix.track_indices.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>(),
+                    mix.title.clone())
+            };
+            let app = ui.global::<App>();
+            app.set_mix_tracks(ModelRc::new(VecModel::from(rows)));
+            app.set_mix_title(title);
+            app.set_active_mix(number);
+            app.set_return_home_offset(app.get_scroll_offset());
+            app.invoke_nav(6);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_play_mix(move |number, position| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let Some(mix) = state.mixes.iter().find(|mix| mix.index == number) else { return };
+            let indices = mix.track_indices.clone();
+            let context = format!("playlist:{}", mix.id);
+            state.play_catalog(&indices, position as usize, &context);
+            publish_player(&ui, &mut state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_enqueue_mix(move |number| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let Some(mix) = state.mixes.iter().find(|mix| mix.index == number) else { return };
+            let tracks: Vec<_> = mix.track_indices.iter().rev()
+                .filter_map(|&index| state.track(index).cloned()).collect();
+            let _ = state.desktop.player.edit_queue(0.0, |queue| {
+                for track in tracks {
+                    queue.add_to_queue(track);
+                }
+                PlaybackAction::Unchanged
+            });
+            state.shown_queue_session = None;
+            publish_player(&ui, &mut state);
+        });
+    }
+    ui.global::<App>().on_filter_likes({
+        let weak = weak.clone();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() {
+            ui.global::<App>().set_scroll_offset(0.0);
+            let mut state = state.borrow_mut();
+            let app = ui.global::<App>();
+            let enabled = app.get_tags_enabled() && state.catalog.is_some();
+            if enabled != state.desktop.player.preferences.tags_enabled {
+                state.desktop.player.preferences.tags_enabled = enabled;
+                if enabled { state.tags.invalidate(); } else {
+                    state.tags.cancel();
+                    app.set_liked_tag(0);
+                    app.set_tag_status("".into());
+                }
+            }
+            refresh_likes(&ui, &mut state);
+        }
+    });
+    ui.global::<Shell>().on_open_search({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let shell = ui.global::<Shell>();
+                shell.set_settings_open(false);
+                shell.set_search_open(true);
+            }
+        }
+    });
+    ui.global::<App>().on_record_search_query({
+        let weak = weak.clone(); let state = state.clone();
+        move |query| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.record_search_query(query.as_str());
+            publish_search_history(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_remove_search_query({
+        let weak = weak.clone(); let state = state.clone();
+        move |query| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.remove_search_query(query.as_str());
+            publish_search_history(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_clear_search_history({
+        let weak = weak.clone(); let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.clear_search_history();
+            publish_search_history(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_remove_search_item({
+        let weak = weak.clone(); let state = state.clone();
+        move |key| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.remove_search_item(key.as_str());
+            publish_search_history(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_open_search_item({
+        let weak = weak.clone(); let state = state.clone();
+        move |key| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let shell = ui.global::<Shell>();
+            let mut state = state.borrow_mut();
+            let Some(item) = state.desktop.player.preferences.search_items.iter().find(|item| item.key().as_str() == key.as_str()).cloned() else { return };
+            state.desktop.player.preferences.record_search_item(item.clone());
+            publish_search_history(&ui, &mut state);
+            match item {
+                SearchHistoryItem::Query { title } => {
+                    drop(state);
+                    app.set_search_text(title.as_str().into());
+                    shell.invoke_search(title.into());
+                }
+                SearchHistoryItem::Track { track } => {
+                    let context = format!("radio:{}", track.id);
+                    let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track])[0]);
+                    state.play_catalog(&[index], 0, &context);
+                    shell.set_search_open(false);
+                    publish_player(&ui, &mut state);
+                }
+                SearchHistoryItem::Collection { kind, id, title, subtitle, cover_url } => {
+                    let position = state.playlists.iter().position(|item| item.id == id).map_or(-1, |i| i as i32);
+                    let kind = if kind == collections::OWNED && position < 0 { collections::PLAYLIST } else { kind };
+                    let target = CollectionRow { kind, id: id.into(), title: title.into(), subtitle: subtitle.into(),
+                        cover_slot: state.register_cover(&cover_url), cover_url: cover_url.into(), position };
+                    drop(state);
+                    shell.set_search_open(false);
+                    app.invoke_open_collection(target);
+                }
+            }
+        }
+    });
+    ui.global::<Shell>().on_search({
+        let weak = weak.clone();
+        let state = state.clone();
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            let query = query.trim();
+            let mut state = state.borrow_mut();
+            let app = ui.global::<App>();
+            let filter = remote::SearchFilter::from_index(app.get_search_filter(), query);
+            app.set_search_active_filter(filter.index());
+            let exact = filter == remote::SearchFilter::Users;
+            let normalized = query.to_lowercase();
+            let local: Vec<_> = if filter.local() && normalized.chars().count() >= 2 {
+                state.liked_rows().filter(|&index| state.track(index).is_some_and(|track|
+                    track.title.to_lowercase().contains(&normalized) || track.artists.to_lowercase().contains(&normalized)))
+                    .take(100).collect()
+            } else { Vec::new() };
+            let local_collections = if filter.local() && normalized.chars().count() >= 2 {
+                collections::search_library_rows(&state, &normalized)
+            } else { Vec::new() };
+            let rows = local.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
+            state.search_results = local;
+            ui.set_search_model(ModelRc::new(VecModel::from(rows)));
+            app.set_search_collections(ModelRc::new(VecModel::from(local_collections)));
+            let backend = if state.desktop.account_owner().is_some_and(|owner| owner.starts_with("hyprr:")) { "hyprr" } else { "liner" };
+            if let Some(fetches) = state.fetches.as_mut() {
+                fetches.query(query, backend, filter);
+                ui.set_search_status(if query.is_empty() { "" } else if filter == remote::SearchFilter::Library { "No library results" } else if exact { "Searching users…" } else { "Searching catalog…" }.into());
+            } else if !query.is_empty() {
+                ui.set_search_status(if exact { "User search needs an Internet connection" } else { "No results" }.into());
+            }
+            if filter == remote::SearchFilter::Library && normalized.chars().count() >= 2 {
+                state.desktop.player.preferences.record_search_query(query);
+                publish_search_history(&ui, &mut state);
+            }
+        }
+    });
+
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_nav(move |page| {
+            if let Some(ui) = weak.upgrade() {
+                let app = ui.global::<App>();
+                let shell = ui.global::<Shell>();
+                match page {
+                    2 if shell.get_search_open() => shell.set_search_open(false),
+                    2 => shell.invoke_open_search(),
+                    4 => {
+                        shell.set_search_open(false);
+                        shell.set_settings_open(!shell.get_settings_open());
+                    }
+                    _ => {
+                        shell.set_search_open(false);
+                        shell.set_settings_open(false);
+                        if let Ok(mut state) = state.try_borrow_mut() {
+                            state.desktop.player.fullscreen = false;
+                            if page == 10 && app.get_page() != 10 {
+                                state.local_media.invalidate();
+                                app.set_local_tracks(ModelRc::default());
+                                app.set_local_busy(true);
+                            }
+                        }
+                        app.set_fullscreen_player(false);
+                        let previous = app.get_page();
+                        if previous != page {
+                            let offset = if matches!(previous, 6 | 9) && page == 0 {
+                                app.get_return_home_offset()
+                            } else {
+                                0.0
+                            };
+                            app.set_scroll_offset(offset);
+                            app.set_page(page);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_set_view(move |mode| {
+            if let Some(ui) = weak.upgrade() {
+                state.borrow_mut().desktop.liked_view = mode;
+                let app = ui.global::<App>();
+                app.set_view_mode(mode);
+                app.set_scroll_offset(0.0);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_play_chart(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let mut state = state.borrow_mut();
+            let Some(track) = state.track(index) else { return };
+            let context = format!("radio:{}", track.id);
+            state.play_catalog(&[index], 0, &context);
+            publish_player(&ui, &mut state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_play_index(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let mut state = state.borrow_mut();
+            let shell = ui.global::<Shell>();
+            if state.track(index).is_some_and(|track| track.only_on_device.is_some()) { return; }
+            if shell.get_search_open() {
+                let Some(track) = state.track(index).cloned() else { return };
+                let context = format!("radio:{}", track.id);
+                state.desktop.player.preferences.record_search_query(ui.global::<App>().get_search_text().as_str());
+                state.desktop.player.preferences.record_search_item(SearchHistoryItem::Track { track });
+                state.play_catalog(&[index], 0, &context);
+                shell.set_search_open(false);
+                publish_player(&ui, &mut state);
+                return;
+            }
+            if ui.global::<App>().get_page() == 1 && !shell.get_search_open()
+                && let Some(start) = state.visible_likes.iter().position(|row| *row == index)
+            {
+                let indices = state.visible_likes.clone();
+                state.play_catalog(&indices, start, "likes");
+            } else if ui.global::<App>().get_page() == 10 && let Some(start) = state.local_media.indices.iter().position(|row| *row == index) {
+                let indices = state.local_media.indices.clone();
+                state.play_catalog(&indices, start, "local");
+            } else if index < state.library.len() {
+                state.desktop.select(index, false, true);
+            } else {
+                let (indices, context): (&[usize], &str) = if shell.get_search_open() && state.search_results.contains(&index) {
+                    (&state.search_results, "catalog-search")
+                } else if state.popular.contains(&index) {
+                    (&state.popular, "lane-popular")
+                } else if state.trending.contains(&index) {
+                    (&state.trending, "audius-trending")
+                } else {
+                    (std::slice::from_ref(&index), "catalog-history")
+                };
+                let start = indices.iter().position(|row| *row == index).unwrap_or_default();
+                let indices = indices.to_vec();
+                state.play_catalog(&indices, start, context);
+            }
+            shell.set_search_open(false);
+            publish_player(&ui, &mut state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_play_pause(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.desktop.toggle();
+                publish_player(&ui, &mut state);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_next_track(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.desktop.skip(true, false);
+                publish_player(&ui, &mut state);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_prev_track(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.desktop.skip(false, false);
+                publish_player(&ui, &mut state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.global::<App>().on_cycle_vibe_render({
+            let state = state.clone();
+            move || {
+                let mut state = state.borrow_mut();
+                let next = state.vibe.cycle();
+                println!("VIBE_RENDER_MODE {} -> {}", state.vibe.mode().label(), next.label());
+                state.vibe.set_mode(next);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_open_fullscreen(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                if state.desktop.player.queue().current().is_some() {
+                    state.desktop.player.fullscreen = true;
+                    publish_player(&ui, &mut state);
+                }
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_close_fullscreen(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.desktop.player.fullscreen = false;
+                publish_player(&ui, &mut state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = weak.clone();
+        ui.global::<App>().on_seek(move |fraction| {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.desktop.seek(fraction);
+                publish_player(&ui, &mut state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = weak.clone();
+        ui.global::<App>().on_set_volume(move |volume| {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.desktop.set_volume(volume);
+                publish_player(&ui, &mut state);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_toggle_vibe(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let character = vibe_taste::Character::from_index(state.desktop.player.preferences.vibe_character);
+            let mood = vibe_taste::Mood::from_index(state.desktop.player.preferences.vibe_mood);
+            let language = vibe_language::Language::from_key(&state.desktop.player.preferences.vibe_language);
+            if state.vibe_launch.is_some() {
+                state.start_account_vibe(&ui);
+            } else if vibe_taste::Character::from_context(state.desktop.player.queue().context()) == Some(character)
+                && vibe_taste::Mood::from_context(state.desktop.player.queue().context()) == mood
+                && vibe_language::Language::from_context(state.desktop.player.queue().context()) == language
+                && matches!(state.desktop.player.status, Status::Playing | Status::Paused)
+            {
+                state.desktop.toggle();
+            } else if state.liked_indices.is_some() {
+                state.start_account_vibe(&ui);
+            } else {
+                let mut indices: Vec<_> = state.liked_rows().collect();
+                fastrand::shuffle(&mut indices);
+                indices.truncate(50);
+                state.play_catalog(&indices, 0, "my-vibe");
+            }
+            publish_player(&ui, &mut state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_start_vibe(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                if state.liked_indices.is_some() {
+                    state.start_account_vibe(&ui);
+                    publish_player(&ui, &mut state);
+                } else if state.fetches.is_some() {
+                    let mut indices = state.trending.clone();
+                    fastrand::shuffle(&mut indices);
+                    state.play_catalog(&indices, 0, "my-vibe");
+                    publish_player(&ui, &mut state);
+                } else if !state.library.tracks.is_empty() {
+                    let len = state.library.len();
+                    state.desktop.select(fastrand::usize(..len), true, true);
+                    publish_player(&ui, &mut state);
+                }
+            }
+        });
+    }
+    ui.global::<App>().on_set_vibe_character({
+        let weak = weak.clone();
+        let state = state.clone();
+        move |index| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            if state.liked_indices.is_none() { return; }
+            let character = vibe_taste::Character::from_index(index);
+            if state.desktop.player.preferences.vibe_character != character.index() {
+                state.desktop.player.preferences.vibe_character = character.index();
+                if let Some(pending) = &mut state.vibe_launch { pending.cancelled = true; }
+                ui.global::<App>().set_vibe_loading(false);
+                ui.global::<App>().set_vibe_message("".into());
+                publish_player(&ui, &mut state);
+            }
+        }
+    });
+    ui.global::<App>().on_set_vibe_mood({
+        let weak = weak.clone();
+        let state = state.clone();
+        move |index| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            if state.liked_indices.is_none() { return; }
+            let mood = vibe_taste::Mood::from_index(index);
+            if state.desktop.player.preferences.vibe_mood != mood.index() {
+                state.desktop.player.preferences.vibe_mood = mood.index();
+                if let Some(pending) = &mut state.vibe_launch { pending.cancelled = true; }
+                ui.global::<App>().set_vibe_loading(false);
+                ui.global::<App>().set_vibe_message("".into());
+                publish_player(&ui, &mut state);
+            }
+        }
+    });
+    ui.global::<App>().on_set_vibe_language({
+        let weak = weak.clone();
+        let state = state.clone();
+        move |index| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            if state.liked_indices.is_none() { return; }
+            let language = vibe_language::Language::from_index(index);
+            if state.desktop.player.preferences.vibe_language != language.key() {
+                state.desktop.player.preferences.vibe_language = language.key().into();
+                if let Some(pending) = &mut state.vibe_launch { pending.cancelled = true; }
+                ui.global::<App>().set_vibe_loading(false);
+                ui.global::<App>().set_vibe_message("".into());
+                publish_player(&ui, &mut state);
+            }
+        }
+    });
+    ui.global::<App>().on_toggle_shuffle({
+        let weak = weak.clone();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.toggle_shuffle();
+            publish_player(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_cycle_repeat({
+        let weak = weak.clone();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.cycle_repeat();
+            publish_player(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_play_queue_row({
+        let state = state.clone();
+        let weak = weak.clone();
+        move |position| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.play_queue_position(position);
+            publish_player(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_remove_queue_row({
+        let state = state.clone();
+        let weak = weak.clone();
+        move |position| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            state.desktop.remove_queue_position(position);
+            state.shown_queue_session = None;
+            publish_player(&ui, &mut state);
+        }
+    });
+    ui.global::<App>().on_reorder_queue({
+        let state = state.clone();
+        let weak = weak.clone();
+        move |from, to| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            let mut reordered = false;
+            let _ = state.desktop.player.edit_queue(0.0, |queue| {
+                reordered = queue.reorder(from, to);
+                PlaybackAction::Unchanged
+            });
+            if reordered {
+                state.shown_queue_session = None;
+                publish_player(&ui, &mut state);
+            }
+        }
+    });
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_cover_for(move |slot, logical_size, logical_radius, blurred, _epoch, _retry_epoch| {
+            if slot <= 0 || logical_size <= 0.0 {
+                return slint::Image::default();
+            }
+            let mut state = state.borrow_mut();
+            let state = &mut *state;
+            let cover_id = slot as usize - 1;
+            let scale = weak.upgrade().map(|ui| ui.window().scale_factor()).unwrap_or(1.0);
+            let key = if blurred {
+                CoverKey { cover: cover_id, size: 128, corner_radius: 0, blurred: true }
+            } else {
+                cover_key(cover_id, scale, logical_size, logical_radius)
+            };
+            if let Some(files) = state.library.covers.get(cover_id) {
+                state.covers.get_or_request(key, || CoverSource::File(files.path(key.size).to_path_buf()))
+            } else if let Some(url) = state.remote_covers.get(cover_id - state.library.covers.len()) {
+                if let Some(id) = url.strip_prefix("local-cover:") {
+                    let Some(root) = local_media::root() else { return slint::Image::default() };
+                    state.covers.get_or_request(key, || CoverSource::Local(root, id.to_owned()))
+                } else {
+                    state.covers.get_or_request(key, || CoverSource::Remote(url.clone()))
+                }
+            } else {
+                slint::Image::default()
+            }
+        });
+    }
+    ui.global::<App>().on_covers_ready(move || {
+        let response = state.borrow_mut().covers.poll();
+        if let Some((key, retry)) = response {
+            let slot = key.cover + 1;
+            if let Some(epoch) = cover_epochs.row_data(slot) {
+                cover_epochs.set_row_data(slot, epoch.wrapping_add(1));
+            }
+            if let Some(ui) = weak.upgrade() {
+                update_player_colors(&ui, &mut state.borrow_mut(), Some(key));
+                let app = ui.global::<App>();
+                if retry {
+                    app.set_cover_retry_epoch(app.get_cover_retry_epoch().wrapping_add(1));
+                }
+            }
+        }
+    });
+}
+
+fn poll_catalog(ui: &MainWindow, state: &mut State) {
+    collections::poll(ui, state);
+    state.poll_vibe(ui);
+    trends::poll(ui, state);
+    new_releases::poll(ui, state);
+    let app = ui.global::<App>();
+    if app.get_likes_ready() && let Some((character, mood, language)) = state.desktop.needs_vibe_profile() {
+        let profile = state.vibe_profile(character, mood, language);
+        state.desktop.restore_vibe_profile(profile);
+        state.sync_vibe_likes();
+    }
+    if state.fetches.is_none() {
+        app.set_home_loading(false);
+    }
+    while let Some((feed, result)) = state.fetches.as_ref().and_then(remote::Fetches::next_feed) {
+        state.home_pending = state.home_pending.saturating_sub(1);
+        match result {
+            Ok(entries) => {
+                let mut indices = Vec::with_capacity(entries.len());
+                let mut shelf = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let stats = home_snapshot::format_play_stats(entry.track.play_count as u64, entry.played_duration_ms);
+                    let row = ShelfRow {
+                        title: entry.track.title.as_str().into(),
+                        subtitle: entry.track.artists.as_str().into(),
+                        metadata: stats.into(),
+                        cover_slot: state.register_cover(&entry.track.cover_url),
+                        explicit: entry.track.explicit.unwrap_or(false),
+                        index: -1,
+                    };
+                    let index = state.register_tracks(vec![entry.track])[0];
+                    indices.push(index);
+                    shelf.push(ShelfRow { index: index as i32, ..row });
+                }
+                let rows = indices.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
+                let model = ModelRc::new(VecModel::from(rows));
+                match feed {
+                    remote::Feed::Popular => {
+                        state.popular = indices;
+                        app.set_popular_model(model);
+                        app.set_weekly_chart(ModelRc::new(VecModel::from(shelf)));
+                    }
+                    remote::Feed::AllTime => {
+                        app.set_all_time_chart(ModelRc::new(VecModel::from(shelf)));
+                    }
+                    remote::Feed::Trending => {
+                        state.trending = indices;
+                        app.set_trending_model(model);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("Home catalog: {error}");
+                state.home_errors.push(error);
+            }
+        }
+        if state.home_pending == 0 {
+            app.set_home_loading(false);
+            let status = if !state.home_errors.is_empty() {
+                state.home_errors.join(" · ")
+            } else if state.popular.is_empty() && state.trending.is_empty() && app.get_all_time_chart().row_count() == 0 {
+                "No tracks available".into()
+            } else {
+                String::new()
+            };
+            app.set_home_status(status.into());
+        }
+        publish_player(ui, state);
+    }
+
+    if let Some((tracks, remote_collections, people)) = state.fetches.as_mut().and_then(remote::Fetches::poll_search) {
+        let exact = app.get_search_active_filter() == remote::SearchFilter::Users.index();
+        let people_error = people.as_ref().err().cloned();
+        let mut rows = match people {
+            Ok(profiles) => collections::profile_rows(state, profiles),
+            Err(_) => Vec::new(),
+        };
+        rows.extend(app.get_search_collections().iter().filter(|row| row.kind != collections::USER));
+        rows.extend(collections::search_rows(state, remote_collections));
+        let mut ids = HashSet::new();
+        rows.retain(|row| ids.insert((if row.kind == collections::OWNED { collections::PLAYLIST } else { row.kind }, row.id.to_string())));
+        let has_collections = !rows.is_empty();
+        app.set_search_collections(ModelRc::new(VecModel::from(rows)));
+        let track_error = tracks.as_ref().err().cloned();
+        if let Ok(tracks) = tracks {
+            let mut ids: HashSet<_> = state.search_results.iter().filter_map(|&index| state.track(index).map(|track| track.id.clone())).collect();
+            for track in tracks {
+                if ids.insert(track.id.clone()) {
+                    let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track])[0]);
+                    state.search_results.push(index);
+                }
+            }
+        }
+        let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
+        let has_results = !rows.is_empty() || has_collections;
+        let error = if exact { people_error } else { track_error };
+        if (error.is_none() || has_results) && ui.global::<Shell>().get_search_open() {
+            state.desktop.player.preferences.record_search_query(app.get_search_text().as_str());
+        }
+        ui.set_search_status(if has_results { "".into() } else if let Some(error) = error { error.into() } else { "No results".into() });
+        ui.set_search_model(ModelRc::new(VecModel::from(rows)));
+        publish_player(ui, state);
+    }
+}
+
+fn install_timers(
+    ui: &MainWindow,
+    state: Rc<RefCell<State>>,
+    options: &Options,
+    stats: Rc<RefCell<FrameStats>>,
+) -> Vec<Timer> {
+    let mut timers = Vec::new();
+    let weak = ui.as_weak();
+
+    // My Vibe: frame cadence follows the experimental render mode, paused when
+    // off screen.
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        let timer = Timer::default();
+        let mut last_vibe_tick: Option<Instant> = None;
+        timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let visible = !ui.global::<Auth>().get_locked()
+                && app.get_page() == 0 && !app.get_fullscreen_player() && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
+                && !ui.window().is_minimized();
+            if !visible {
+                last_vibe_tick = None;
+                return;
+            }
+            let mut state = state.borrow_mut();
+            let started = Instant::now();
+            let resized = state.vibe.resize(ui.get_content_width(), ui.get_vibe_height() + 70.0);
+            let resumed = last_vibe_tick.is_none();
+            let now = Instant::now();
+            let dt = last_vibe_tick.map(|last| now.duration_since(last).as_secs_f32()).unwrap_or(0.016);
+            last_vibe_tick = Some(now);
+            let bass = state.desktop.audio.as_ref().map(|audio| audio.bass_level());
+            let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
+            let playing = app.get_playing() && vibe_active;
+            state.vibe.set_mood(vibe_taste::Mood::from_index(app.get_vibe_mood()));
+            let updated = state.vibe.tick(dt, playing, bass);
+            if !updated && !resized && !resumed { return; }
+            let image = state.vibe.render();
+            let rendered = started.elapsed();
+            app.set_vibe_image(image);
+            app.set_vibe_phase(state.vibe.phase());
+            if std::env::var("LANE_UI_VIBE_TIMING").is_ok() {
+                println!("VIBE_FRAME render_us={}", rendered.as_micros());
+            }
+        });
+        timers.push(timer);
+    }
+
+    // UI state: playback position, window resize, periodic metrics.
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        let profile = options.profile;
+        let advance = options.scenario != "playback";
+        let timer = Timer::default();
+        let mut last_metrics = Instant::now();
+        let mut last_save = Instant::now();
+        let mut last_saved_state = None;
+        let mut last_history_flush = Instant::now();
+        timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let scale = ui.window().scale_factor();
+            let width = ui.window().size().width as f32 / scale;
+            let height = ui.window().size().height as f32 / scale;
+            let mut state = state.borrow_mut();
+            poll_catalog(&ui, &mut state);
+            if state.covers.expire_failures(Instant::now()) {
+                let app = ui.global::<App>();
+                app.set_cover_retry_epoch(app.get_cover_retry_epoch().wrapping_add(1));
+            }
+            // A cancelled load can still be releasing the network worker.
+            if state.desktop.needs_tick() {
+                state.desktop.tick(advance);
+                publish_player(&ui, &mut state);
+            }
+            lyrics::publish(&ui, &mut state);
+            track_tags::tick(&ui, &mut state);
+            local_media::tick(&ui, &mut state);
+            if last_history_flush.elapsed() >= Duration::from_secs(60) {
+                last_history_flush = Instant::now();
+                if let Some(commands) = &state.account_commands {
+                    let _ = commands.send(account::Command::FlushPlayback);
+                }
+            }
+            if last_save.elapsed() >= Duration::from_secs(10) {
+                last_save = Instant::now();
+                let expanded = ui.global::<Shell>().get_expanded();
+                // Save only when the serialized content actually changed.
+                if let Err(error) = state.desktop.save_session_if_changed(expanded, &mut last_saved_state) {
+                    eprintln!("Save playback checkpoint: {error}");
+                }
+            }
+            if (width - state.window_width).abs() > 1.0 || (height - state.window_height).abs() > 1.0
+                || (ui.get_content_width() - state.content_width).abs() > 1.0 {
+                rebuild_grid(&ui, &mut state);
+            }
+            if profile && last_metrics.elapsed() >= Duration::from_secs(5) {
+                last_metrics = Instant::now();
+                print_metrics("tick", &state);
+            }
+        });
+        timers.push(timer);
+    }
+
+    // Screenshot hook: capture the rendered window to a PNG and exit.
+    if let Ok(path) = std::env::var("LANE_UI_SCREENSHOT") {
+        let weak = weak.clone();
+        let delay = std::env::var("LANE_UI_SCREENSHOT_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(2000);
+        let timer = Timer::default();
+        timer.start(TimerMode::SingleShot, Duration::from_millis(delay), move || {
+            if let Some(ui) = weak.upgrade() {
+                match ui.window().take_snapshot() {
+                    Ok(buffer) => {
+                        let image = image::RgbaImage::from_raw(
+                            buffer.width(),
+                            buffer.height(),
+                            buffer.as_slice().iter().flat_map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a]).collect(),
+                        );
+                        if let Some(image) = image {
+                            if let Err(error) = image.save(&path) {
+                                eprintln!("screenshot failed: {error}");
+                            } else {
+                                println!("SCREENSHOT {path} {}x{}", buffer.width(), buffer.height());
+                                let app = ui.global::<App>();
+                                let shell = ui.global::<Shell>();
+                                let scale = ui.window().scale_factor();
+                                let inset = if shell.get_edge_to_edge() { 0.0 } else { 6.0 };
+                                let sidebar = ui.get_sidebar_width();
+                                let width = buffer.width() as f32 / scale;
+                                let height = buffer.height() as f32 / scale;
+                                let world = app.get_trends_worldwide();
+                                let trends = if world { app.get_trends_world() } else { app.get_trends_russia() };
+                                let country = ["Europe", "Asia", "Americas", "Africa", "Oceania"]
+                                    .get(app.get_country_group_selection() as usize);
+                                println!("GEOMETRY {}", serde_json::json!({
+                                    "viewport": [width, height], "scale": scale,
+                                    "sidebar": [inset, inset, sidebar, height - 2.0 * inset],
+                                    "main": [inset + sidebar + 6.0, inset, ui.get_content_width(), ui.get_content_height()],
+                                     "windowControls": ui.get_window_controls_bounds().iter().collect::<Vec<_>>(),
+                                    "player": (app.get_now_index() >= 0).then(|| [inset + sidebar + 6.0, ui.get_player_top(), ui.get_content_width(), 64.0]),
+                                    "trackCount": app.get_track_count(),
+                                    "mixCount": app.get_mix_model().row_count(),
+                                    "homeScroll": (app.get_page() == 0).then(|| -app.get_scroll_offset()),
+                                    "worldSelected": world,
+                                    "trendRows": if app.get_trends_expanded() { trends.row_count() } else { trends.row_count().min(10) },
+                                    "releases": app.get_release_model().iter().map(|row| row.title.to_string()).collect::<Vec<_>>(),
+                                    "countryGroup": country,
+                                    "countryScroll": -app.get_country_row_offset(),
+                                    "dailyScroll": -app.get_daily_row_offset(),
+                                    "activeMix": (app.get_page() == 6).then(|| app.get_active_mix()),
+                                     "fullscreen": app.get_fullscreen_player(),
+                                     "fullscreenCover": app.get_fullscreen_player().then(|| ui.get_fullscreen_cover_bounds().iter().collect::<Vec<_>>()),
+                                     "queueOpen": shell.get_queue_open() && !app.get_fullscreen_player(),
+                                     "queuePosition": app.get_queue_position(),
+                                    "vibeExpanded": ui.get_vibe_height() > 400.0,
+                                    "vibeHeight": ui.get_vibe_height(),
+                                }));
+                            }
+                        }
+                    }
+                    Err(error) => eprintln!("snapshot unavailable: {error}"),
+                }
+                slint::quit_event_loop().ok();
+            }
+        });
+        timers.push(timer);
+    }
+
+    // Scenario automation.
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        let stats = stats.clone();
+        let scenario = options.scenario.clone();
+        let duration = options.duration;
+        let scroll_seconds = options.scroll_seconds;
+        let profile = options.profile;
+        let timer = Timer::default();
+        let start = Instant::now();
+        let mut phase = 0u8;
+        let mut phase_time = 0.0f32;
+        let mut cycle = 0u32;
+        let mut offset = 0.0f32;
+        let mut last_tick = Instant::now();
+        let mut hidden = false;
+        let mut toggle = false;
+        let mut playback_started = None;
+        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "hide") { 16 } else { 250 };
+        timer.start(TimerMode::Repeated, Duration::from_millis(interval), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_secs_f32().min(0.2);
+            last_tick = now;
+            phase_time += dt;
+            let max_scroll = state.borrow().max_scroll.max(1.0);
+            match scenario.as_str() {
+                "home-offscreen" => {
+                    if phase == 0 {
+                        app.set_page(0);
+                        app.set_scroll_offset(-520.0);
+                        phase = 1;
+                    }
+                }
+                "library" => {
+                    if phase == 0 {
+                        app.set_page(1);
+                        phase = 1;
+                    }
+                }
+                "fullscreen" => {
+                    if phase == 0 {
+                        app.set_page(1);
+                        let mut state = state.borrow_mut();
+                        state.desktop.select(0, false, false);
+                        state.desktop.player.fullscreen = true;
+                        publish_player(&ui, &mut state);
+                        phase = 1;
+                    }
+                }
+                "playback" => {
+                    if phase == 0 {
+                        if duration.is_some() {
+                            app.set_scroll_offset(-520.0);
+                        }
+                        app.invoke_play_index(0);
+                        playback_started = Some(Instant::now());
+                        println!("PLAYBACK_STARTED");
+                        phase = 1;
+                    }
+                    // Restart only when the track really reached its end; a
+                    // paused or hidden-window player must not be restarted.
+                    let finished = {
+                        let state = state.borrow();
+                        state.desktop.audio.is_none() && state.desktop.player.status == Status::Paused
+                    };
+                    if finished && duration.is_none() {
+                        println!("PLAYBACK_RESTART position_ms={}", state.borrow().desktop.player.position_ms);
+                        app.invoke_play_index(0);
+                    }
+                }
+                "scroll" => {
+                    if phase == 0 {
+                        app.set_page(1);
+                        phase = 1;
+                    }
+                    let speed = max_scroll / scroll_seconds;
+                    offset = (offset + speed * dt).min(max_scroll);
+                    app.set_scroll_offset(-offset);
+                }
+                "cycles" => {
+                    // 0 dwell top, 1 down, 2 dwell bottom, 3 up, 4 dwell top after
+                    if phase == 0 && phase_time > 1.0 {
+                        phase = 1;
+                        phase_time = 0.0;
+                        if cycle == 0 {
+                            app.set_page(1);
+                            print_metrics("cycle-before", &state.borrow());
+                        }
+                    } else if phase == 1 {
+                        let speed = max_scroll / scroll_seconds;
+                        offset += speed * dt;
+                        if offset >= max_scroll {
+                            offset = max_scroll;
+                            phase = 2;
+                            phase_time = 0.0;
+                        }
+                        app.set_scroll_offset(-offset);
+                    } else if phase == 2 && phase_time > 0.5 {
+                        phase = 3;
+                        phase_time = 0.0;
+                    } else if phase == 3 {
+                        let speed = max_scroll / scroll_seconds;
+                        offset -= speed * dt;
+                        if offset <= 0.0 {
+                            offset = 0.0;
+                            phase = 4;
+                            phase_time = 0.0;
+                        }
+                        app.set_scroll_offset(-offset);
+                    } else if phase == 4 {
+                        if phase_time > 1.5 {
+                            cycle += 1;
+                            print_metrics(&format!("cycle-{cycle}-end"), &state.borrow());
+                            if cycle >= 10 {
+                                phase = 5;
+                            } else {
+                                phase = 0;
+                                phase_time = 0.0;
+                            }
+                        }
+                    }
+                }
+                "resize" => {
+                    if phase_time > 2.0 {
+                        phase_time = 0.0;
+                        toggle = !toggle;
+                        let (width, height) = if toggle { (900u32, 600u32) } else { (1180, 760) };
+                        ui.window().set_size(slint::PhysicalSize::new(width, height));
+                        if toggle {
+                            app.set_page(1);
+                        } else {
+                            app.set_page(0);
+                        }
+                    }
+                }
+                "hide" => {
+                    if phase_time > 3.0 {
+                        phase_time = 0.0;
+                        hidden = !hidden;
+                        if hidden {
+                            ui.window().hide().ok();
+                        } else {
+                            ui.window().show().ok();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(duration) = duration {
+                let scenario_started = playback_started.unwrap_or(start);
+                if scenario_started.elapsed() >= duration {
+                    println!("SCENARIO_DEADLINE scenario={scenario} elapsed_ms={}", scenario_started.elapsed().as_millis());
+                    print_metrics("final", &state.borrow());
+                    if profile {
+                        stats.borrow_mut().print_window("scenario-final");
+                    }
+                    slint::quit_event_loop().ok();
+                }
+            }
+        });
+        timers.push(timer);
+    }
+
+    timers
+}

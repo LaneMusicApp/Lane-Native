@@ -1,0 +1,220 @@
+//! Equalizer and reverb controls matching Electron playerStore/EqualizerPicker.
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use lane_audio::{clamp_eq_gain, normalize_eq_gains, EQ_MAX_CUSTOM_PRESETS, EQ_PRESET_NAME_MAX};
+use lane_core::player_state::Preferences;
+use serde_json::{Value, json};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use crate::{App, EqPresetRow, MainWindow, State};
+
+struct Preset {
+    id: &'static str,
+    name: &'static str,
+    category: i32,
+    gains: [f32; 10],
+}
+const PRESETS: &[Preset] = &[
+    Preset { id: "hifi", name: "Hi-Fi", category: 0, gains: [2.0, 1.0, 0.0, -1.0, -0.5, 0.0, 1.0, 2.0, 2.0, 1.0] },
+    Preset { id: "clarity", name: "Clarity", category: 0, gains: [0.0, -1.0, -1.0, -2.0, -1.0, 1.0, 2.0, 2.0, 1.0, 0.0] },
+    Preset { id: "warmth", name: "Warmth", category: 0, gains: [1.0, 2.0, 2.0, 1.0, 0.0, 0.0, -1.0, -1.0, -2.0, -2.0] },
+    Preset { id: "spacious", name: "Spacious", category: 0, gains: [1.0, 0.0, -1.0, -1.0, -2.0, -1.0, 1.0, 2.0, 1.0, 2.0] },
+    Preset { id: "headphones", name: "Headphones", category: 0, gains: [2.0, 2.0, 0.0, -1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0] },
+    Preset { id: "laptop", name: "Laptop", category: 0, gains: [-5.0, -3.0, 1.0, 3.0, 2.0, 0.0, 1.0, 2.0, 0.0, -1.0] },
+    Preset { id: "night", name: "Night", category: 0, gains: [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 1.0, 0.0, -2.0, -3.0] },
+    Preset { id: "punch", name: "Punch", category: 0, gains: [0.0, 3.0, 2.0, -1.0, -2.0, 0.0, 2.0, 1.0, 0.0, 0.0] },
+    Preset { id: "smooth", name: "Smooth", category: 0, gains: [1.0, 1.0, 0.0, 0.0, 0.0, -1.0, -2.0, -3.0, -1.0, 0.0] },
+    Preset { id: "pop", name: "Pop", category: 1, gains: [1.0, 2.0, 1.0, 0.0, -1.0, 1.0, 2.0, 2.0, 1.0, 0.0] },
+    Preset { id: "rock", name: "Rock", category: 1, gains: [2.0, 3.0, 1.0, -1.0, -2.0, 0.0, 2.0, 3.0, 2.0, 1.0] },
+    Preset { id: "hiphop", name: "Hip-hop", category: 1, gains: [5.0, 4.0, 2.0, 0.0, -1.0, 0.0, 1.0, 0.0, 2.0, 1.0] },
+    Preset { id: "electronic", name: "Electronic", category: 1, gains: [4.0, 3.0, 0.0, -1.0, -2.0, 1.0, 2.0, 1.0, 3.0, 2.0] },
+    Preset { id: "jazz", name: "Jazz", category: 1, gains: [1.0, 2.0, 0.0, 1.0, 0.0, -1.0, 1.0, 2.0, 1.0, 1.0] },
+    Preset { id: "classical", name: "Classical", category: 1, gains: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 2.0] },
+    Preset { id: "bass", name: "Bass", category: 2, gains: [5.0, 6.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+    Preset { id: "vocal", name: "Vocal", category: 2, gains: [-3.0, -2.0, 0.0, 1.0, 3.0, 4.0, 3.0, 1.0, -1.0, -2.0] },
+    Preset { id: "treble", name: "Treble", category: 2, gains: [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 4.0, 4.0, 3.0] },
+];
+
+#[derive(Clone, Debug, PartialEq)]
+struct Custom {
+    id: String,
+    name: String,
+    gains: [f32; 10],
+}
+
+fn custom_presets(raw: &[Value]) -> Vec<Custom> {
+    let mut seen = HashSet::new();
+    raw.iter().filter_map(|value| {
+        let id = value.get("id")?.as_str()?;
+        let name: String = value.get("name")?.as_str()?.trim().chars().take(EQ_PRESET_NAME_MAX).collect();
+        if id.is_empty() || name.is_empty() || !seen.insert(id.to_owned()) { return None; }
+        let gains = value.get("gains").and_then(Value::as_array).map(|values| {
+            values.iter().take(10).map(|v| v.as_f64().unwrap_or(0.0) as f32).collect::<Vec<_>>()
+        }).unwrap_or_default();
+        Some(Custom { id: id.into(), name, gains: normalize_eq_gains(&gains) })
+    }).take(EQ_MAX_CUSTOM_PRESETS).collect()
+}
+
+fn persist_custom(prefs: &mut Preferences, custom: &[Custom]) {
+    prefs.eq_custom_presets = custom.iter().map(|p| json!({"id": p.id, "name": p.name, "gains": p.gains})).collect();
+}
+
+fn apply_preset(prefs: &mut Preferences, id: &str, custom: bool) -> bool {
+    let gains = if custom {
+        custom_presets(&prefs.eq_custom_presets).into_iter().find(|preset| preset.id == id).map(|preset| preset.gains)
+    } else {
+        PRESETS.iter().find(|preset| preset.id == id).map(|preset| preset.gains)
+    };
+    let Some(gains) = gains else { return false };
+    prefs.eq_gains = gains.to_vec();
+    prefs.is_eq_enabled = true;
+    true
+}
+
+fn save_custom(prefs: &mut Preferences, name: &str) -> bool {
+    let name: String = name.trim().chars().take(EQ_PRESET_NAME_MAX).collect();
+    let mut custom = custom_presets(&prefs.eq_custom_presets);
+    if name.is_empty() || custom.len() >= EQ_MAX_CUSTOM_PRESETS { return false; }
+    let id = loop {
+        let id = format!("eq-{:016x}", fastrand::u64(..));
+        if !custom.iter().any(|preset| preset.id == id) { break id; }
+    };
+    custom.push(Custom { id, name, gains: normalize_eq_gains(&prefs.eq_gains) });
+    persist_custom(prefs, &custom);
+    true
+}
+
+fn remove_custom(prefs: &mut Preferences, id: &str) -> bool {
+    let mut custom = custom_presets(&prefs.eq_custom_presets);
+    let len = custom.len();
+    custom.retain(|p| p.id != id);
+    if custom.len() == len { return false; }
+    persist_custom(prefs, &custom);
+    true
+}
+
+#[derive(Default)]
+pub(crate) struct ViewCache {
+    enabled: bool,
+    gains: Option<[f32; 10]>,
+    gain_model: Option<Rc<VecModel<f32>>>,
+    reverb: Option<(bool, f32)>,
+    category: Option<i32>,
+    custom: Vec<Value>,
+}
+
+pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCache) {
+    let app = ui.global::<App>();
+    let category = app.get_eq_category().clamp(0, 3);
+    let gains = normalize_eq_gains(&prefs.eq_gains);
+    let changed = cache.gains != Some(gains) || cache.enabled != prefs.is_eq_enabled;
+    if changed {
+        app.set_eq_enabled(prefs.is_eq_enabled);
+        app.set_eq_active(prefs.is_eq_enabled && gains.iter().any(|g| g.abs() > 0.01));
+        if let Some(model) = &cache.gain_model {
+            for (index, gain) in gains.iter().copied().enumerate() {
+                if model.row_data(index) != Some(gain) { model.set_row_data(index, gain); }
+            }
+        } else {
+            let model = Rc::new(VecModel::from(gains.to_vec()));
+            app.set_eq_gains(ModelRc::new(model.clone()));
+            cache.gain_model = Some(model);
+        }
+    }
+    let wet = if prefs.reverb_level.is_finite() { prefs.reverb_level.clamp(0.0, 1.0) as f32 } else { 0.35 };
+    let reverb = (prefs.is_reverb_enabled, wet);
+    if cache.reverb != Some(reverb) {
+        app.set_reverb_enabled(reverb.0);
+        app.set_reverb_level(reverb.1);
+        cache.reverb = Some(reverb);
+    }
+    if changed || cache.category != Some(category) || cache.custom != prefs.eq_custom_presets {
+        let custom = custom_presets(&prefs.eq_custom_presets);
+        let rows: Vec<EqPresetRow> = if category == 3 {
+            custom.iter().map(|p| EqPresetRow {
+                id: p.id.as_str().into(), name: p.name.as_str().into(), active: gains == p.gains, custom: true,
+            }).collect()
+        } else {
+            PRESETS.iter().filter(|p| p.category == category).map(|p| EqPresetRow {
+                id: p.id.into(), name: p.name.into(), active: gains == p.gains, custom: false,
+            }).collect()
+        };
+        app.set_eq_custom_count(custom.len() as i32);
+        app.set_eq_presets(ModelRc::new(VecModel::from(rows)));
+        cache.custom.clone_from(&prefs.eq_custom_presets);
+        cache.category = Some(category);
+    }
+    cache.gains = Some(gains);
+    cache.enabled = prefs.is_eq_enabled;
+}
+
+pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    let app = ui.global::<App>();
+    macro_rules! callback {
+        ($name:ident, |$($arg:ident),*| $body:expr) => {{
+            let weak = ui.as_weak();
+            let state = state.clone();
+            app.$name(move |$($arg),*| {
+                let Some(ui) = weak.upgrade() else { return };
+                let mut state = state.borrow_mut();
+                let state = &mut *state;
+                let prefs = &mut state.desktop.player.preferences;
+                ($body)(prefs);
+                state.desktop.sync_effects();
+                publish(&ui, &state.desktop.player.preferences, &mut state.effects_view);
+            });
+        }};
+    }
+    callback!(on_set_eq_enabled, |enabled| |prefs: &mut Preferences| prefs.is_eq_enabled = enabled);
+    callback!(on_set_eq_band, |index,value| |prefs: &mut Preferences| {
+        if let Ok(index) = usize::try_from(index) {
+            let mut gains = normalize_eq_gains(&prefs.eq_gains);
+            if let Some(gain) = gains.get_mut(index) { *gain = clamp_eq_gain(value); prefs.eq_gains = gains.to_vec(); }
+        }
+    });
+    callback!(on_apply_eq_preset, |id,custom| |prefs: &mut Preferences| { apply_preset(prefs, id.as_str(), custom); });
+    callback!(on_save_eq_preset, |name| |prefs: &mut Preferences| { save_custom(prefs, name.as_str()); });
+    callback!(on_delete_eq_preset, |id| |prefs: &mut Preferences| { remove_custom(prefs, id.as_str()); });
+    callback!(on_reset_eq, | | |prefs: &mut Preferences| { prefs.eq_gains = vec![0.0; 10]; });
+    callback!(on_set_reverb_enabled, |enabled| |prefs: &mut Preferences| prefs.is_reverb_enabled = enabled);
+    callback!(on_set_reverb_level, |level| |prefs: &mut Preferences| {
+        if level.is_finite() { prefs.reverb_level = f64::from(level.clamp(0.0, 1.0)); }
+    });
+    let weak = ui.as_weak();
+    app.on_set_eq_category(move |category| {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.global::<App>().set_eq_category(category.clamp(0, 3));
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        publish(&ui, &state.desktop.player.preferences, &mut state.effects_view);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_presets_and_apply_enable_eq() {
+        assert_eq!(PRESETS.len(), 18);
+        let mut prefs = Preferences::default();
+        assert!(apply_preset(&mut prefs, "rock", false));
+        assert!(prefs.is_eq_enabled);
+        assert_eq!(prefs.eq_gains, [2.0,3.0,1.0,-1.0,-2.0,0.0,2.0,3.0,2.0,1.0]);
+        assert!(!apply_preset(&mut prefs, "missing", false));
+    }
+    #[test]
+    fn custom_preset_cap_dedup_validation_and_delete() {
+        let mut prefs = Preferences::default();
+        prefs.eq_gains = vec![99.0, -99.0, 0.25];
+        prefs.eq_custom_presets = vec![json!({"id":"a", "name":" Old ", "gains":[1]}),
+            json!({"id":"a","name":"duplicate","gains":[4]}), json!({"id":"b","name":" "})];
+        assert!(!save_custom(&mut prefs, "  "));
+        assert!(save_custom(&mut prefs, "123456789012345678901234567890"));
+        let custom = custom_presets(&prefs.eq_custom_presets);
+        assert_eq!(custom.len(), 2);
+        assert_eq!(custom[1].name.chars().count(), 24);
+        assert_eq!(custom[1].gains[..3], [12.0, -12.0, 0.5]);
+        assert!(apply_preset(&mut prefs, &custom[1].id, true));
+        assert!(remove_custom(&mut prefs, &custom[1].id));
+        for index in 1..EQ_MAX_CUSTOM_PRESETS { assert!(save_custom(&mut prefs, &format!("preset {index}"))); }
+        assert!(!save_custom(&mut prefs, "extra"));
+    }
+}

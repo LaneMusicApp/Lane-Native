@@ -1,0 +1,38 @@
+[package]
+name = "lane-ui"
+description = "Lane UI prototype: Slint-based native shell"
+publish = false
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+tiny-skia = "0.11"
+fastrand = "2"
+zeroize = "1"
+
+[dependencies.lane-core]
+path = "../lane-core"
+
+[dependencies.lane-storage]
+path = "../lane-storage"
+
+[dependencies.lane-audio]
+path = "../lane-audio"
+
+[dependencies.lane-platform]
+path = "../lane-platform"
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06", "renderer-femtovg", "compat-1-18"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["backend-winit", "unstable-winit-030", "renderer-winit-femtovg", "renderer-software", "compat-1-18"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+
+[build-dependencies]
+slint-build = "1.19"

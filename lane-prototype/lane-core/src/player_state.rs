@@ -1,0 +1,404 @@
+//! Transport and timeline state. Audio effects are returned to the caller.
+
+use serde::{Deserialize, Serialize};
+
+use crate::playback_queue::{PlaybackAction, PlaybackQueue, RefillRequest, SavedQueue};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[default]
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaybackMode {
+    Hls,
+    Mp3,
+}
+
+#[derive(Debug)]
+#[must_use]
+pub enum PlayerEffect {
+    None,
+    Load { session: u64, position_ms: f64 },
+    Seek(f64),
+    Refill(RefillRequest),
+    Pause,
+    CancelLoad,
+    Resume,
+    Stop,
+}
+
+/// Search history stores durable entity identity and display metadata, not
+/// transient UI row indices. Legacy query-only snapshots are still accepted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SearchHistoryItem {
+    Query { title: String },
+    Track { track: crate::client_track::Track },
+    Collection { kind: i32, id: String, title: String, subtitle: String, cover_url: String },
+}
+
+impl SearchHistoryItem {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Query { title } => format!("query:{}", title.trim().to_lowercase()),
+            Self::Track { track } => format!("track:{}", track.id),
+            Self::Collection { kind, id, .. } => format!("collection:{kind}:{id}"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default = "legacy_preferences", rename_all = "camelCase")]
+pub struct Preferences {
+    pub volume: f64,
+    pub pause_on_device_change: bool,
+    pub audio_output_id: String,
+    pub autoplay_similar: bool,
+    pub playback_rate: f64,
+    pub pitch_semitones: f64,
+    pub is_pitch_linked: bool,
+    pub keep_speed_across_tracks: bool,
+    pub is_reverb_enabled: bool,
+    pub reverb_level: f64,
+    pub is_eq_enabled: bool,
+    pub eq_gains: Vec<f32>,
+    // Preserve user presets from the Electron snapshot, including IDs/names.
+    pub eq_custom_presets: Vec<serde_json::Value>,
+    pub search_history: Vec<String>,
+    pub search_items: Vec<SearchHistoryItem>,
+    pub tags_enabled: bool,
+    pub track_tags: std::collections::HashMap<String, Vec<crate::track_tags::TrackTag>>,
+    pub vibe_character: i32,
+    pub vibe_mood: i32,
+    pub vibe_language: String,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            pause_on_device_change: false,
+            audio_output_id: String::new(),
+            autoplay_similar: true,
+            playback_rate: 1.0,
+            pitch_semitones: 0.0,
+            is_pitch_linked: false,
+            keep_speed_across_tracks: true,
+            is_reverb_enabled: false,
+            reverb_level: 0.35,
+            is_eq_enabled: false,
+            eq_gains: vec![0.0; 10],
+            eq_custom_presets: Vec::new(),
+            search_history: Vec::new(),
+            search_items: Vec::new(),
+            tags_enabled: false,
+            track_tags: std::collections::HashMap::new(),
+            vibe_character: 0,
+            vibe_mood: 0,
+            vibe_language: "-".into(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn migrate_search_history(&mut self) {
+        if self.search_items.is_empty() && !self.search_history.is_empty() {
+            self.search_items = self.search_history.iter().take(30).map(|title|
+                SearchHistoryItem::Query { title: title.clone() }).collect();
+        }
+    }
+
+    fn project_queries(&mut self) {
+        self.search_history = self.search_items.iter().filter_map(|item| match item {
+            SearchHistoryItem::Query { title } => Some(title.clone()), _ => None,
+        }).collect();
+    }
+
+    pub fn record_search_item(&mut self, item: SearchHistoryItem) {
+        self.migrate_search_history();
+        let key = item.key();
+        self.search_items.retain(|entry| entry.key() != key);
+        self.search_items.insert(0, item);
+        self.search_items.truncate(30);
+        self.project_queries();
+    }
+
+    pub fn record_search_query(&mut self, query: &str) {
+        let title: String = query.trim().chars().take(200).collect();
+        if title.chars().count() < 2 { return; }
+        self.record_search_item(SearchHistoryItem::Query { title });
+    }
+
+    pub fn remove_search_item(&mut self, key: &str) {
+        self.migrate_search_history();
+        self.search_items.retain(|entry| entry.key() != key);
+        self.project_queries();
+    }
+
+    pub fn remove_search_query(&mut self, query: &str) {
+        self.remove_search_item(&format!("query:{}", query.trim().to_lowercase()));
+    }
+
+    pub fn clear_search_history(&mut self) {
+        self.search_items.clear();
+        self.search_history.clear();
+    }
+}
+
+/// When the old Zustand snapshot omits pitch linking, hydration uses `true`.
+fn legacy_preferences() -> Preferences {
+    Preferences {
+        is_pitch_linked: true,
+        ..Preferences::default()
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedPlayer {
+    #[serde(flatten)]
+    pub queue: SavedQueue,
+    #[serde(flatten)]
+    pub preferences: Preferences,
+    pub position_ms: f64,
+    pub duration_ms: f64,
+    pub playback_mode: Option<PlaybackMode>,
+}
+
+#[derive(Debug, Default)]
+pub struct PlayerState {
+    queue: PlaybackQueue,
+    pub preferences: Preferences,
+    pub status: Status,
+    pub playback_mode: Option<PlaybackMode>,
+    pub error: Option<String>,
+    pub position_ms: f64,
+    pub duration_ms: f64,
+    pub fullscreen: bool,
+}
+
+impl PlayerState {
+    pub fn restore(saved: SavedPlayer) -> Self {
+        let queue = PlaybackQueue::restore(saved.queue);
+        let status = if queue.current().is_some() {
+            Status::Paused
+        } else {
+            Status::Idle
+        };
+        Self {
+            queue,
+            status,
+            preferences: saved.preferences,
+            playback_mode: saved.playback_mode,
+            position_ms: saved.position_ms,
+            duration_ms: saved.duration_ms,
+            ..Self::default()
+        }
+    }
+
+    pub fn queue(&self) -> &PlaybackQueue {
+        &self.queue
+    }
+
+    /// Apply a queue operation and its transport action together. For a `Play`
+    /// action, `position_ms` is the requested starting position.
+    pub fn edit_queue(
+        &mut self,
+        position_ms: f64,
+        operation: impl FnOnce(&mut PlaybackQueue) -> PlaybackAction,
+    ) -> PlayerEffect {
+        match operation(&mut self.queue) {
+            PlaybackAction::Unchanged => PlayerEffect::None,
+            PlaybackAction::Restart => self.seek(0.0),
+            PlaybackAction::RefillRadio => {
+                if let Some(request) = self.queue.refill_request(self.preferences.autoplay_similar)
+                {
+                    self.set_status(Status::Loading, None);
+                    PlayerEffect::Refill(request)
+                } else {
+                    PlayerEffect::None
+                }
+            }
+            PlaybackAction::Play => {
+                let Some(track) = self.queue.current() else {
+                    return PlayerEffect::None;
+                };
+                self.position_ms = position_ms;
+                self.duration_ms = track.duration_ms;
+                self.set_status(Status::Loading, None);
+                PlayerEffect::Load {
+                    session: self.queue.session(),
+                    position_ms,
+                }
+            }
+            PlaybackAction::Stop => {
+                self.reset_timeline();
+                PlayerEffect::Pause
+            }
+        }
+    }
+
+    pub fn seek(&mut self, requested_ms: f64) -> PlayerEffect {
+        let duration = if self.duration_ms != 0.0 {
+            self.duration_ms
+        } else {
+            self.queue.current().map_or(0.0, |track| track.duration_ms)
+        };
+        let upper = if duration == 0.0 {
+            requested_ms
+        } else {
+            duration
+        };
+        self.position_ms = requested_ms.min(upper).max(0.0).round();
+        PlayerEffect::Seek(self.position_ms)
+    }
+
+    pub fn pause(&mut self, observed_position_ms: Option<f64>) -> PlayerEffect {
+        let loading = self.status == Status::Loading;
+        if let Some(position) = observed_position_ms.filter(|number| number.is_finite()) {
+            self.position_ms = position.round();
+        }
+        self.set_status(Status::Paused, None);
+        if loading {
+            PlayerEffect::CancelLoad
+        } else {
+            PlayerEffect::Pause
+        }
+    }
+
+    pub fn resume(&mut self, has_loaded_source: bool) -> PlayerEffect {
+        if self.queue.current().is_none() {
+            self.set_status(Status::Idle, None);
+            return PlayerEffect::None;
+        }
+        if !has_loaded_source {
+            self.set_status(Status::Loading, None);
+            PlayerEffect::Load {
+                session: self.queue.session(),
+                position_ms: self.position_ms,
+            }
+        } else {
+            self.set_status(Status::Playing, None);
+            PlayerEffect::Resume
+        }
+    }
+
+    pub fn set_status(&mut self, status: Status, error: Option<String>) {
+        self.status = status;
+        self.error = error;
+    }
+
+    pub fn update_from_audio(
+        &mut self,
+        session: u64,
+        status: Status,
+        error: Option<String>,
+    ) -> bool {
+        if session != self.queue.session() || self.queue.current().is_none() {
+            return false;
+        }
+        self.set_status(status, error);
+        true
+    }
+
+    pub fn stop_and_clear(&mut self) -> PlayerEffect {
+        self.queue.reset();
+        self.playback_mode = None;
+        self.reset_timeline();
+        PlayerEffect::Stop
+    }
+
+    fn reset_timeline(&mut self) {
+        self.set_status(Status::Idle, None);
+        self.position_ms = 0.0;
+        self.duration_ms = 0.0;
+        self.fullscreen = false;
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use crate::client_track::Track;
+
+    #[test]
+    fn resume_without_source_enters_loading_before_async_result() {
+        let track = Track { id: "track".into(), duration_ms: 120000.0, ..Track::default() };
+        let mut player = PlayerState {
+            queue: PlaybackQueue::from_selection(vec![track], 0).unwrap(),
+            status: Status::Paused,
+            position_ms: 35000.0,
+            duration_ms: 120000.0,
+            ..PlayerState::default()
+        };
+        assert!(matches!(player.resume(false), PlayerEffect::Load { position_ms, .. } if position_ms == 35000.0));
+        assert_eq!(player.status, Status::Loading);
+        let session = player.queue().session();
+        assert!(player.update_from_audio(session, Status::Playing, None));
+        assert_eq!(player.status, Status::Playing);
+        assert!(matches!(player.resume(true), PlayerEffect::Resume));
+    }
+
+    #[test]
+    fn electron_dsp_preferences_survive_serialization() {
+        let saved: SavedPlayer = serde_json::from_value(serde_json::json!({
+            "volume": 0.4, "playbackRate": 1.25, "pitchSemitones": -3.0,
+            "isEqEnabled": true, "eqGains": [1.0, -2.0],
+            "eqCustomPresets": [{"id":"custom", "name":"Test","gains":[1.0]}],
+            "isReverbEnabled": true, "reverbLevel": 0.2
+        })).unwrap();
+        let value = serde_json::to_value(&saved.preferences).unwrap();
+        assert_eq!(value["isEqEnabled"], true);
+        assert_eq!(value["eqCustomPresets"][0]["id"], "custom");
+        assert_eq!(value["playbackRate"], 1.25);
+        assert_eq!(value["reverbLevel"], 0.2);
+    }
+
+    #[test]
+    fn search_history_migrates_query_only_and_stores_selected_entities() {
+        let mut prefs = Preferences { search_history: vec!["old".into()], ..Default::default() };
+        let track = crate::client_track::Track { id: "track-1".into(), title: "Song".into(), ..Default::default() };
+        prefs.record_search_item(SearchHistoryItem::Track { track: track.clone() });
+        prefs.record_search_query("Old");
+        prefs.record_search_item(SearchHistoryItem::Track { track });
+        assert_eq!(prefs.search_items.len(), 2);
+        assert!(matches!(prefs.search_items[0], SearchHistoryItem::Track { .. }));
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let mut restored: Preferences = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.search_items, prefs.search_items);
+        restored.remove_search_item("track:track-1");
+        assert_eq!(restored.search_items.len(), 1);
+        restored.clear_search_history();
+        assert!(restored.search_items.is_empty() && restored.search_history.is_empty());
+    }
+    #[test]
+    fn search_history_dedups_caps_and_roundtrips() {
+        let mut prefs = Preferences::default();
+        prefs.record_search_query(" First ");
+        prefs.record_search_query("SECOND");
+        prefs.record_search_query("first");
+        assert_eq!(prefs.search_history, ["first", "SECOND"]);
+        prefs.remove_search_query("SECOND");
+        for i in 0..40 { prefs.record_search_query(&format!("query {i}")); }
+        assert_eq!(prefs.search_history.len(), 30);
+        assert_eq!(prefs.search_history[0], "query 39");
+        let value = serde_json::to_value(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.search_history, prefs.search_history);
+    }
+
+    #[test]
+    fn empty_queue_cannot_resume_playing() {
+        let mut player = PlayerState::default();
+        assert!(matches!(player.resume(false), PlayerEffect::None));
+        assert_eq!(player.status, Status::Idle);
+    }
+}

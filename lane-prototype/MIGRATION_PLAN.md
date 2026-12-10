@@ -1,0 +1,255 @@
+# Lane — план миграции на Rust / Slint
+
+Ревизия: 9 декабря 2026. Цель: функционально и визуально заменить Electron/React
+Lane, уменьшив потребление ресурсов, не изменив существующий аккаунт, данные,
+дизайн, привычные сценарии и каналы обновлений. Код старого Lane остаётся
+эталоном поведения и запасным рабочим клиентом до приёмки.
+
+## Контрольные точки и правила
+
+- Original: Lane Electron/React 1.8.19 (reference behavior). Новые функции оригинала после этой
+  ревизии сверять отдельно; не считать прежнее поведение неизменным.
+- Native: clean Rust/Slint development snapshot. The previous working client is unchanged.
+- PR #1: базовое закрытие регрессий, PR #2: зависимая ветка playback parity.
+  Изменения в PR не равны релизу и не означают, что тесты прошли.
+- Номера ниже соответствуют 98 строкам полного аудита от 09.12.2026.
+  Статус: **код есть** ≠ **проверено**, **частично** ≠ **готово**.
+- Не переписывать рабочий backend, протоколы и сайт ради Rust.
+  Контракты сервера, безопасность, account-scoped data и подписанные обновления
+  должны оставаться совместимыми; миграция обратима и не удаляет исходные данные.
+- До переключения stable: функциональный, визуальный и ресурсный A/B на
+  одинаковом устройстве, одинаковой библиотеке и сценариях. Не подменять
+  runtime-паритет результатом компиляции или тестом отдельного алгоритма.
+
+## Этапы, порядок и критерии принятия
+
+| Этап | Состояние | Результат / ворота |
+|---|---|---|
+| 0 — доказательство архитектуры | код и исторические замеры есть | Slint shell, 1850 tracks, 76 covers, cache budget, 3×30 мин PCM; воспроизвести на актуальном commit |
+| 1 — Core и данные | значительный перенос | 1840/1840 differential queue cases ранее; восстановление, shuffle, repeat, duplicate occurrences, revisioned snapshots; повторить golden tests на новых изменениях |
+| 2 — standalone build и безопасность | в PR | clean checkout, никаких зависимостей от соседнего Electron checkout; CI Linux/Windows/macOS + WASM + C++; secure account contracts и rollback |
+| 3 — настоящий desktop audio | частично, P0 | cross-platform sink, full provider resolver, PCM DSP, device hotplug, media controls, seek/pause/resume/end/gapless |
+| 4 — основной продукт | частично | Home, My Vibe, поиск, library, catalog, profiles, playlists; A/B original versus native |
+| 5 — оставшиеся возможности | впереди | imports, lyrics, i18n, themes, social, Connect, tray, shortcuts, OS integration; закрыть каждую строку матрицы |
+| 6 — мобильные платформы и релиз | впереди | Android/iOS lifecycle, backgrounds, install/update, signing, migration, deep links; beta с opt-in, затем stable с rollback |
+| 7 — эксплуатация | впереди | performance regression budgets per OS, crashes, privacy, reproducible artifacts, update channels, accessibility |
+| После паритета | не блокирует migration | Wrapped, Blend, Discovery, совместное прослушивание |
+
+## P0: первыми, до расширения продукта
+
+- [ ] **N01/N12 (96):** чистая сборка и CI на всех трёх desktop ОС.
+  Palette/assets и matrix уже в PR #1; Linux проходил ранее, Windows N-API
+  Snap проходил, SQLite linking Windows потребовал дополнительной настройки.
+  Принятие: текущий head прошёл locked tests и release build на всех ОС,
+  отдельный clean install smoke. macOS отменён/в очереди не является успехом.
+- [ ] **N02 (38,39,45–49,65):** общий bounded PCM transport и устройства.
+  Linux pw-cat остаётся резервом, не production backend. Проверить CPAL или
+  native WASAPI/CoreAudio/PipeWire/ALSA с отдельной очередью PCM, resampler,
+  callback без heap/блокировки, backpressure, underrun counters, drain,
+  pause/seek flush, hotplug и восстановление после suspend. Мобильные
+  Media3/AAudio и AVAudioEngine — отдельные lifecycle интеграции.
+  PR #2: begin-at-position и wait for sink drain. Следующая ветка добавляет
+  CPAL/WASAPI/CoreAudio default device, bounded PCM, linear resampling,
+  native pause/seek queue reset; нужны lockfile, CI и реальные device tests.
+- [ ] **N03 (50–58):** оригинальный resolver: Audius, YouTube direct/proxy,
+  authenticated backend/race, cancel, retry/cooldown, stream/cache, codec/quality,
+  stand-ins, SoundCloud progressive и HLS/Opus, local paths, offline cache.
+  PR #2 добавляет progressive SoundCloud MP3/AAC; не считать HLS или
+  полноценное провайдерное покрытие готовым. Проверка: fixtures + реальные
+  источники в разных регионах/при сети с ограничениями, без логирования токенов.
+- [ ] **N04/N05 (59–64):** EQ, limiter, reverb, независимые tempo/pitch и
+  linked mode, normalize/crossfade/gapless, prefetch. PR #2 подключает
+  EQ/limiter/прототип reverb к mono/stereo PCM, исправляет независимые фильтры
+  и кривую лимитера по оригиналу, сохраняет настройки. Не квалифицированы:
+  новая ветка добавляет интерфейс EQ/Reverb и 18 штатных пресетов,
+  custom CRUD; остаются плавная смена эффекта, настоящий pitch/time stretch,
+  original impulse response, multichannel, реальный звук на устройствах.
+  Принятие: frequency/impulse golden tests, channel isolation, no clipping,
+  dry bypass, real-time CPU/latency/underrun, listening A/B.
+- [ ] **N06 (12,13,66):** аккаунт-специфичный durable outbox истории,
+  completion/skip/seek/loop semantics, ACK идемпотентность, retry,
+  server contract, crash recovery и no duplicate listens. В PR #1/#2 есть
+  recorder, snapshots, retries, coalescing, repeat-one и account scope;
+  нужен end-to-end staging тест, проверка фактически проигранного PCM
+  (submitted PCM не равен audibly played) и power-loss test.
+- [ ] **N11 (97):** безопасный импорт данных, old Zustand/SQLite contracts,
+  account switches and late responses, backup, rollback, migration dry-run.
+  PR #2 сохраняет полный набор известных Rust preferences вместо volume-only;
+  импорт всех Electron settings, offline library и real install migration
+  пока не доказаны.
+
+## Матрица полного паритета (все 98 пунктов)
+
+### A. Аккаунт, приватность и социальное (1–13)
+- [ ] A1 (1–6,13): login/register/email/challenge/Turnstile/signing/security,
+  vault/refresh/logout, account isolation. Login + privacy уже существуют,
+  registration/verification/signing end-to-end требуют переноса/тестов.
+- [ ] A2 (7–11): own/public profile, корректные statistics/links preview,
+  followers/following, editor/avatar/bio, privacy. Сверить original UI и API.
+- [ ] A3 (12): история, статистика, rating/leaderboard, pagination, real events;
+  связана с P0 telemetry.
+
+### B. Home, catalog, library (14–37)
+- [ ] B1 (14–20): Sidebar/Home, recent, Trends, releases, Daily/Country Mixes,
+  My Vibe. Основные UI есть; Vibe taste/language/mood/refill, PCM beat,
+  cover/palette/bloom/geometry, offscreen and reduced motion A/B.
+  Home parity follow-up: connect live 7d/all charts, server play counts and
+  listened durations, account reset and track-radio entry. Original 1.8.19
+  `usePopular` generates artist items only; album/playlist UI shelves are
+  dormant. Do not invent a ranking or show empty widgets. Live regional
+  charts now have a native Apple Music Russia/world feed (ten markets), bounded
+  background matching, daily rank movement, capped public cache, and real like
+  state. Catalog matching deliberately requires the same title and artist;
+  broaden against original golden cases later. Weekly releases now use real
+  liked artist credits, catalog release shelves, exact UTC dates and bounded
+  album-date lookups; account-scoped 30-minute cache and clickable albums.
+  Direct Innertube date fallback/single-track playback still require parity.
+  CI and device verification pending; fixture is not production.
+  Renderer dependency lockfile was regenerated by Cargo in isolated CI; exact
+  lock blob a7cfd8f, strict --locked tests and builds retained.
+  My Vibe follow-up: weighted liked/history artist taste, four distinct seed
+  picks, fresh/familiar quota, strict official-song eligibility, duplicate and
+  artist spacing, asynchronous start/refill, account-scoped character choice
+  (default/favorite/unfamiliar/popular). Popular uses the original search pool
+  with live chart fallback. Four mood choices now load
+  original search phrases from song/playlist results (bounded 4.5s, cached per
+  vibe), rank mood candidates and use original theme palettes. Language
+  filtering now includes all 86 original choices and region aliases, the
+  MIT franc 6.2.0 models and exact script tables, bounded lyrics lookups, no
+  raw lyrics persistence, and known/unknown artist and pool fallback. Session
+  feedback now records departures, ignores backwards navigation and normal ends,
+  recognizes early (<25s) skips away from the last 5s, uses confirmed current
+  likes, and excludes played tracks on refill. Remaining:
+  account-persistent verdict/seed caches, original settings
+  layout, fuller refill budgets/retry, and physical A/B.
+- [ ] B2 (21–25): search tracks/artists/albums/playlists/users, search history,
+  collection details, artist bio/discography, exact provider contracts. Нативная
+  история запросов: 30 записей, dedupe, reuse/remove/clear, account snapshot;
+  теперь также выбранные треки, артисты, альбомы и плейлисты с обложками,
+  единый лимит 30, миграция старых query-only snapshot, повторное открытие по ID,
+  удаление и автоматическая запись завершённого поиска; локальные совпадения
+  из библиотеки с дедупликацией каталога. Публичный поиск обоих account backend
+  (точный @username, частичное имя в all) и открытие публичного профиля:
+  аватар, имя, bio, доступные статистика/треки/связанный артист. Приватные
+  поля не подменять нулями, профиль повторно запрашивать при открытии.
+  Девять фильтров original: all/users/library/songs/YouTube/SoundCloud/
+  artists/albums/playlists. Library не вызывает сеть; отдельные entity-запросы
+  в Lane; YouTube music через Lane и видео через оригинальный Invidious fallback;
+  SoundCloud public search full progressive only, без Go+ preview/blocked.
+  Остаются прямой Innertube desktop transport, полный визуальный профиль и bio links.
+- [ ] B3 (26–33): likes list/grid, paging/mutations, saved albums/artists,
+  own/public/saved playlists, cover/description, item IDs, revision/order,
+  share and pins; verify real account and offline reconnect.
+  Saved albums/artists now read original account endpoints independently;
+  legacy wrapped and current flat snapshots, confirmed PUT/DELETE from details,
+  separate kind+ID membership, account reset. Liked tracks and sidebar pins
+  no longer manufacture saved library entities. Sort saved collections and owned
+  playlists by real server timestamps, preserve Liked Songs first. Imported
+  playlist priority and external provider collections still pending. Pending CI and account A/B.
+- [ ] B4 (34–37): tags/BPM/genre, sorting, local file import and metadata,
+  local likes and playlist refs, cover retry, decode/texture cache byte budget.
+  B4 tags: ported the nine original mobile tags and exact BPM boundaries (>=122,
+  <=92), Deezer search/track/album lookup and genre matching; optional desktop
+  toggle, counts, visible-list playback, capped account-local metadata cache,
+  one cancellable worker, bounded response/deadlines/backoff. Tests cover tempo,
+  multi-genre and title normalization. Pending CI/real provider verification;
+  local files: native My tracks view, device-owned copied audio (2 GiB cap),
+  atomic publish, metadata, embedded cover/lyrics, UUID paths, local-only
+  decode/playback. Local IDs never hit remote catalog/lyrics/history routes.
+  Decoder-supported formats only; PCM/Ogg/ALAC enabled, Cargo regenerated
+  exact lock blob 658729841ff716a1046d4f1c37fa121997ef25df. Compatible local playlist/hidden likes marker
+  reader/writer, original UTF-16 description limit, preserve user text and other
+  metadata, use stable device identity, refresh server-confirmed mutations;
+  unavailable other-device rows marked and excluded from playback/queue. Audio
+  and local cover/lyrics remain private. Pending CI and real-account A/B;
+  file edit/remove, local-row reorder, offline cache/import migration and provider import remain open.
+  Existing core library/cover logic is not full original workflow.
+
+### C. Player/audio (38–66)
+- [ ] C1 (38–44): play/pause/stop, next/previous, seek/volume, queue/duplicates,
+  shuffle/repeat/restore, add-next/reorder, radio/autoplay, mini/fullscreen;
+  original regression fixtures for races and end-of-queue.
+- [ ] C2 (45–49,65): Linux, Windows, macOS, Android, iOS output/session/device
+  adapters; P0 transport gate before desktop beta.
+- [ ] C3 (50–58): all source/provider/offline/local flows; P0 resolver gate.
+- [ ] C4 (59–64): real EQ/rate/pitch/reverb/limiter/gapless/crossfade/visualizer;
+  P0 DSP gate, UI and settings format parity.
+- [ ] C5 (66): durable listening history gate.
+
+### D. Import, text and UX (67–83)
+- [ ] D1 (67–74): Spotify, YouTube, SoundCloud, Apple Music, Deezer, Yandex
+  import/linked flows as in original, review/matching/progress/cancel; preserve
+  source attribution and provider login boundaries.
+- [ ] D2 (75–78): lyrics provider cascade, parsers/cache, synchronized lines,
+  words/letters karaoke, custom lyrics/offset, track comments. Ветка client-effects
+  добавляет LRCLIB fallback, LRC line timing/plain text, bounded cache,
+  active line and seek, in-session offset. Server cascade, word/letter sync,
+  durable custom lyrics, provider selector and comments остаются открытыми.
+- [ ] D3 (79–83): themes/custom backgrounds/blur, animations/reduced motion,
+  accessibility, all 17 original locales (recount on baseline), menus/modals/
+  toasts, responsive mobile gestures/safe areas.
+
+### E. Platform, distribution and backend (84–98)
+- [ ] E1 (84–90): Lane Connect, Discord RPC, overlay, hotkeys, Windows
+  thumbar/DWM/Snap, macOS Now Playing, Linux MPRIS/media keys/tray.
+- [ ] E2 (91–94): Android intents/share/back/insets/shortcuts, keep-awake,
+  deep links/share, connectivity diagnostics and safe log export.
+- [ ] E3 (95–97): updater and signed packages, cross-platform CI, migration.
+  Android keep package identity/signing lineage (Android 13+ rotation vs
+  7–12 compatibility), iOS signing/entitlements. Existing Kotlin demo is not
+  native product; never ship over stable until verified install/upgrade.
+- [ ] E4 (98): keep shared backend/site and validate API/schema compatibility,
+  release manifest/rollback and public download links; avoid speculative rewrite.
+
+## Measurement protocol (not invented results)
+
+Baseline: prior Linux Tauri login PSS 251.7 → 206.7 MiB, Rust prototype user
+run PSS 64.27/79.27 MiB, RSS 101.19/115.48 MiB. Different workloads and
+builds: no cross-platform percentage extrapolation. Phase 0.1 texture
+6.52/8 MiB and scroll CPU ~130% core were historical measurements, not
+guarantees for today.
+
+For Electron 1.8.19 and native at the tested SHA, same OS/hardware/resolution,
+DPR, dataset and songs: cold/warm login, 5 min idle Home, 1850-track list
+and grid, ten scroll loops, Vibe on/off, fullscreen, 30 min continuous audio,
+seek/next/repeat, 10 navigation cycles. Record median/p95 frame time,
+whole process-tree RAM (Linux PSS/RSS; Windows working set/private bytes;
+macOS physical footprint), CPU normalized per logical core, GPU memory
+with method, network bytes, boot-to-interactive, build size, underruns,
+leaks. Save raw logs, sample count, hardware/driver/build metadata. Compare
+per OS rather than mixing RSS and PSS. Regression gates agreed against
+measured baseline; no unmeasured savings claims.
+
+## Release checklist
+
+- [ ] Clean CI latest head all platforms; smoke app launch and playback
+- [ ] Tests on physical/virtual devices with real audio output; A/B original
+- [ ] Durable history, account isolation, API auth, offline/reconnect
+- [ ] Data migration dry-run, rollback, privacy and no credentials in logs
+- [ ] Signed per-platform artifact and updater validation
+- [ ] Dogfood native alongside original, opt-in beta with original fallback
+- [ ] Stable cutover only when blockers closed and tested on supported OSes
+
+## After stable
+
+Wrapped: Jan 1–Dec 10, derive recap from existing listening history and
+track metadata, validate complete/skip/loop and time boundary, private by
+default, share only intended recap. Lane Blend and Lane Discovery: define
+taste/recommendation contract and tests before release. Collaborative
+listening: invite/session authorization, synchronized playback, queue rights,
+latency/reconnect, moderation and privacy. Do not mix these feature projects
+with fixing the migration blockers.
+
+## How to update this plan
+
+Each item is checked only after a linked commit, test command/output, real
+device verification where relevant, and explicit notes about remaining scope.
+Separate algorithm tests, CI compilation, device behavior, and visual parity.
+
+- Local-media desktop CI imports a real generated PCM WAV through the background import worker in a fresh isolated profile, verifies the Library tile, row metadata and managed audio, and reopens My tracks. The test does not claim physical audio output or production account interoperability.
+
+- macOS window regression: process samples on the standard hosted runner showed the frameless Winit maximized-state probe calling `NSWindow.setStyleMask` from Lane's event callback and producing repeated redraws. Use Slint's cached window state on macOS, with a maximize/restore event-loop regression smoke. Native GPU and physical hardware checks remain separate.
+
+## Public development snapshot
+
+The public repository contains a clean source snapshot of the latest stacked desktop work, including the macOS window-event fix. No prior commits, user snapshots, downloaded audio, real artwork, or signing secrets were copied. The 1850-track benchmark uses synthetic data. All inherited implementations remain subject to fresh CI and manual parity verification. Do not treat a public development snapshot as a stable release.

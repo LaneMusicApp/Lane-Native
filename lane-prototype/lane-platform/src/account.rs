@@ -1,0 +1,1375 @@
+//! Blocking account transport. Own it on one worker: refresh-token rotation,
+//! keyring updates and logout are serialized with authenticated requests.
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::{Engine, engine::general_purpose};
+use lane_core::{
+    account::{
+        AccountTrack, DailyMix, HistoryItem, LikedSong, Page, Pin, PlaylistItem, Privacy, Profile,
+        User, UserPlaylistDetails,
+    },
+    catalog::{Album, Artist, ArtistCredit, Cover, DetailKind, Playlist, SearchResult, UserPlaylist},
+    client_track::{Track, TrackDate},
+    library::{LikedLibrary, PageResult},
+};
+use reqwest::{Method, Url, blocking::Client, redirect::Policy};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::{KeyringAdapter, KeyringImpl};
+
+const ACCOUNT_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
+const LEGACY_API: &str = "https://lane-app.site";
+const VAULT_SERVICE: &str = "site.lane-app.native";
+const VAULT_ENTRY: &str = "account-session-v1";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Backend {
+    Hyprr,
+    Liner,
+}
+
+impl Backend {
+    fn origin(self) -> &'static str {
+        match self {
+            Self::Hyprr => ACCOUNT_API,
+            Self::Liner => LEGACY_API,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hyprr => "hyprr",
+            Self::Liner => "liner",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+struct Tokens {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[zeroize(skip)]
+    access_token_expires_at: Option<Value>,
+    #[zeroize(skip)]
+    expires_at: Option<Value>,
+}
+
+impl Tokens {
+    fn expiry(&self) -> Option<i64> {
+        self.access_token_expires_at
+            .as_ref()
+            .and_then(expiry_ms)
+            .or_else(|| self.expires_at.as_ref().and_then(expiry_ms))
+    }
+}
+
+pub fn collection_date_ms(value: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(value).map(|date| date.timestamp_millis()).unwrap_or_default()
+}
+
+fn expiry_ms(value: &Value) -> Option<i64> {
+    if let Some(number) = value.as_i64().filter(|n| *n > 0) {
+        return Some(if number < 10_000_000_000 {
+            number * 1000
+        } else {
+            number
+        });
+    }
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|time| time.timestamp_millis())
+}
+
+#[derive(Deserialize, Serialize)]
+struct Session {
+    backend: Backend,
+    tokens: Tokens,
+}
+
+#[derive(Deserialize)]
+struct LoginResponse {
+    #[serde(flatten)]
+    tokens: Tokens,
+    user: User,
+}
+
+#[derive(Clone, Debug)]
+pub enum Error {
+    Network,
+    Timeout,
+    InvalidResponse,
+    PlaylistDescriptionTooLong,
+    Http {
+        status: u16,
+        code: Option<ErrorCode>,
+        retry_after: Option<Duration>,
+    },
+    HumanCheck,
+    Proof,
+    Expired,
+    Vault,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidCredentials,
+    AccountNotFound,
+    InvalidRefreshToken,
+    RefreshSessionExpired,
+    PowExpired,
+    PowReused,
+    #[serde(other)]
+    Other,
+}
+
+impl Error {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Network => {
+                "Unable to reach the Lane server. Check your connection and try again."
+            }
+            Self::Timeout => "The Lane server took too long to respond. Try again.",
+            Self::InvalidResponse => "The Lane server returned an unexpected response.",
+            Self::PlaylistDescriptionTooLong => "The description and its playlist metadata exceed 2,000 characters.",
+            Self::HumanCheck => {
+                "This server requires a browser verification. Use Lane Electron to sign in."
+            }
+            Self::Proof => "The sign-in check could not be completed. Try again.",
+            Self::Expired => "Your session has expired. Sign in again.",
+            Self::Vault => "The system credential store is unavailable. Unlock it and try again.",
+            Self::Http {
+                status: 401,
+                code: Some(ErrorCode::InvalidCredentials | ErrorCode::AccountNotFound),
+                ..
+            } => "Email or password is incorrect.",
+            Self::Http { status: 429, .. } => "Too many requests. Wait a moment and try again.",
+            Self::Http {
+                status: 500..=599, ..
+            } => "The Lane server is temporarily unavailable.",
+            Self::Http { status: 403, .. } => "The Lane server refused the request.",
+            Self::Http { status: 404, .. } => {
+                "The requested data is unavailable on this Lane server."
+            }
+            Self::Http { status: 409, .. } => {
+                "The data changed on the server. Reload it before trying again."
+            }
+            Self::Http { .. } => "The Lane server could not complete the request.",
+        }
+    }
+}
+
+pub struct AccountClient {
+    http: Client,
+    legacy_login: Client,
+    vault: Box<dyn KeyringAdapter>,
+    session: Option<Session>,
+    refresh_cooldown: Option<(Instant, Error)>,
+    forget_pending: bool,
+    session_dirty: bool,
+    refresh_uncertain: bool,
+}
+
+impl AccountClient {
+    pub fn new() -> Result<Self, Error> {
+        Self::with_vault(Box::new(KeyringImpl))
+    }
+
+    fn with_vault(vault: Box<dyn KeyringAdapter>) -> Result<Self, Error> {
+        let client = || {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(15))
+                .redirect(Policy::none())
+                .https_only(true)
+        };
+        Ok(Self {
+            http: client().build().map_err(|_| Error::Network)?,
+            legacy_login: client()
+                .cookie_store(true)
+                .build()
+                .map_err(|_| Error::Network)?,
+            vault,
+            session: None,
+            refresh_cooldown: None,
+            forget_pending: false,
+            session_dirty: false,
+            refresh_uncertain: false,
+        })
+    }
+
+    pub fn restore(&mut self) -> Result<Option<User>, Error> {
+        if self.session.is_none() {
+            if self.forget_pending {
+                self.delete_saved()?;
+            }
+            let Some(saved) = self
+                .vault
+                .get_password(VAULT_SERVICE, VAULT_ENTRY)
+                .map_err(|_| Error::Vault)?
+            else {
+                return Ok(None);
+            };
+            let saved = Zeroizing::new(saved);
+            self.session = Some(serde_json::from_str(&saved).map_err(|_| Error::InvalidResponse)?);
+        }
+        self.me().map(Some)
+    }
+
+    pub fn login(&mut self, email: &str, password: &str) -> Result<User, Error> {
+        let (backend, response) = match self.login_at(Backend::Hyprr, email, password) {
+            Ok(response) => (Backend::Hyprr, response),
+            Err(
+                Error::Network
+                | Error::Http {
+                    status: 500..=599, ..
+                }
+                | Error::Http {
+                    status: 401,
+                    code: Some(ErrorCode::InvalidCredentials | ErrorCode::AccountNotFound),
+                    ..
+                },
+            ) => (
+                Backend::Liner,
+                self.login_at(Backend::Liner, email, password)?,
+            ),
+            Err(error) => return Err(error),
+        };
+        if response.user.id.is_empty()
+            || response.tokens.access_token.is_empty()
+            || response.tokens.refresh_token.is_empty()
+        {
+            return Err(Error::InvalidResponse);
+        }
+        self.session = Some(Session {
+            backend,
+            tokens: response.tokens,
+        });
+        self.session_dirty = true;
+        self.refresh_cooldown = None;
+        self.refresh_uncertain = false;
+        // Login works for this run even if an otherwise working desktop has a
+        // locked keyring. The caller reports the failure and offers a retry.
+        Ok(response.user)
+    }
+
+    pub fn save_session(&mut self) -> Result<(), Error> {
+        if !self.session_dirty {
+            return Ok(());
+        }
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        let saved = Zeroizing::new(serde_json::to_string(session).map_err(|_| Error::Vault)?);
+        self.vault
+            .set_password(VAULT_SERVICE, VAULT_ENTRY, &saved)
+            .map_err(|_| Error::Vault)?;
+        self.forget_pending = false;
+        self.session_dirty = false;
+        Ok(())
+    }
+
+    fn delete_saved(&mut self) -> Result<(), Error> {
+        self.forget_pending = true;
+        self.vault
+            .delete_password(VAULT_SERVICE, VAULT_ENTRY)
+            .map_err(|_| Error::Vault)?;
+        self.forget_pending = false;
+        Ok(())
+    }
+
+    pub fn logout(&mut self) -> Result<(), Error> {
+        self.delete_saved()?;
+        self.refresh_cooldown = None;
+        self.refresh_uncertain = false;
+        let Some(session) = self.session.take() else {
+            return Ok(());
+        };
+        let result = send::<Value>(
+            &self.http,
+            Method::POST,
+            endpoint(session.backend.origin(), &["v1", "auth", "logout"]),
+            Some(&session.tokens.access_token),
+            Some(json!({ "refreshToken": session.tokens.refresh_token })),
+        );
+        // An expired access token must not stop local sign-out.
+        match result {
+            Ok(_) | Err(Error::Http { status: 401, .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn account_key(&self, user: &User) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(|session| format!("{}:{}", session.backend.name(), user.id))
+    }
+
+    fn login_at(
+        &self,
+        backend: Backend,
+        email: &str,
+        password: &str,
+    ) -> Result<LoginResponse, Error> {
+        let client = match backend {
+            Backend::Hyprr => &self.http,
+            Backend::Liner => &self.legacy_login,
+        };
+        for attempt in 0..2 {
+            let proof = challenge(client, backend, email);
+            let result = proof.and_then(|proof| {
+                let mut body = json!({ "email": email, "password": password });
+                if let Some(proof) = proof {
+                    body["pow"] = proof;
+                }
+                send(
+                    client,
+                    Method::POST,
+                    endpoint(backend.origin(), &["v1", "auth", "login"]),
+                    None,
+                    Some(body),
+                )
+            });
+            if attempt == 0
+                && matches!(
+                    result,
+                    Err(Error::Proof
+                        | Error::Http {
+                            code: Some(ErrorCode::PowExpired | ErrorCode::PowReused),
+                            ..
+                        })
+                )
+            {
+                continue;
+            }
+            return result;
+        }
+        unreachable!()
+    }
+
+    fn expire<T>(&mut self) -> Result<T, Error> {
+        self.session = None;
+        self.refresh_cooldown = None;
+        self.delete_saved()?;
+        Err(Error::Expired)
+    }
+
+    fn refresh(&mut self) -> Result<(), Error> {
+        if let Some((until, error)) = &self.refresh_cooldown {
+            if *until > Instant::now() {
+                return Err(error.clone());
+            }
+        }
+        let session = self.session.as_ref().ok_or(Error::Expired)?;
+        let mut tokens: Tokens = match send(
+            &self.http,
+            Method::POST,
+            endpoint(session.backend.origin(), &["v1", "auth", "refresh"]),
+            None,
+            Some(json!({ "refreshToken": session.tokens.refresh_token })),
+        ) {
+            Ok(tokens) => tokens,
+            Err(Error::Http {
+                code: Some(ErrorCode::InvalidRefreshToken),
+                ..
+            }) if std::mem::take(&mut self.refresh_uncertain) => {
+                self.refresh_cooldown =
+                    Some((Instant::now() + Duration::from_secs(30), Error::Network));
+                return Err(Error::Network);
+            }
+            Err(Error::Http {
+                code: Some(ErrorCode::InvalidRefreshToken | ErrorCode::RefreshSessionExpired),
+                ..
+            }) => {
+                return self.expire();
+            }
+            Err(error) => {
+                self.refresh_uncertain |= matches!(error, Error::Network | Error::Timeout);
+                let delay = match &error {
+                    Error::Http {
+                        status: 429 | 500..=599,
+                        retry_after,
+                        ..
+                    } => retry_after.unwrap_or(Duration::from_secs(30)),
+                    _ => Duration::from_secs(5),
+                };
+                self.refresh_cooldown = Some((Instant::now() + delay, error.clone()));
+                return Err(error);
+            }
+        };
+        if tokens.access_token.is_empty() {
+            return Err(Error::InvalidResponse);
+        }
+        if tokens.refresh_token.is_empty() {
+            tokens
+                .refresh_token
+                .clone_from(&session.tokens.refresh_token);
+        }
+        self.session = Some(Session {
+            backend: session.backend,
+            tokens,
+        });
+        self.session_dirty = true;
+        self.refresh_cooldown = None;
+        self.refresh_uncertain = false;
+        // Keep the rotated tokens in memory even if the keyring is temporarily
+        // locked. The next synchronization retries storing them.
+        let _ = self.save_session();
+        Ok(())
+    }
+
+    fn get<T: DeserializeOwned>(&mut self, url: Url) -> Result<T, Error> {
+        self.request(Method::GET, url, None)
+    }
+
+    fn request<T: DeserializeOwned>(
+        &mut self,
+        method: Method,
+        url: Url,
+        body: Option<Value>,
+    ) -> Result<T, Error> {
+        let expiry = self.session.as_ref().ok_or(Error::Expired)?.tokens.expiry();
+        let now = now_ms();
+        let mut refreshed = false;
+        if let Some(expiry) = expiry.filter(|expiry| *expiry <= now + 120_000) {
+            match self.refresh() {
+                Ok(()) => refreshed = true,
+                Err(error) if expiry <= now || self.session.is_none() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        let request = |client: &Self| {
+            let session = client.session.as_ref().ok_or(Error::Expired)?;
+            send(
+                &client.http,
+                method.clone(),
+                url.clone(),
+                Some(&session.tokens.access_token),
+                body.clone(),
+            )
+        };
+        let mut result = request(self);
+        if !refreshed && matches!(result, Err(Error::Http { status: 401, .. })) {
+            self.refresh()?;
+            result = request(self);
+        }
+        result
+    }
+
+    fn api_url(&self, path: &[&str]) -> Result<Url, Error> {
+        Ok(endpoint(
+            self.session
+                .as_ref()
+                .ok_or(Error::Expired)?
+                .backend
+                .origin(),
+            path,
+        ))
+    }
+
+    pub fn me(&mut self) -> Result<User, Error> {
+        let user: User = self.get(self.api_url(&["v1", "me"])?)?;
+        if user.id.is_empty() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(user)
+    }
+
+    pub fn update_privacy(&mut self, patch: Privacy) -> Result<User, Error> {
+        let body = serde_json::to_value(patch).map_err(|_| Error::InvalidResponse)?;
+        self.request(Method::PATCH, self.api_url(&["v1", "me"])?, Some(body))
+    }
+
+    pub fn profile(&mut self, id: &str) -> Result<Profile, Error> {
+        self.get(self.api_url(&["v1", "users", id])?)
+    }
+
+    pub fn playlists(&mut self) -> Result<Vec<UserPlaylist>, Error> {
+        self.get::<Page<UserPlaylist>>(self.api_url(&["v1", "me", "playlists"])?)
+            .map(|page| page.items)
+    }
+
+    pub fn saved_playlists(&mut self) -> Result<Vec<Playlist>, Error> {
+        let url = self.api_url(&["v1", "me", "library", "playlists"])?;
+        let page: Page<Value> = self.get(url.clone())?;
+        Ok(page.items.iter().filter_map(|entry| saved_playlist(entry, &url)).collect())
+    }
+
+    pub fn saved_collections(&mut self, kind: DetailKind) -> Result<Vec<(SearchResult, i64)>, Error> {
+        let url = self.api_url(&["v1", "me", "library", kind.endpoint()])?;
+        let page: Page<Value> = self.get(url.clone())?;
+        Ok(page.items.iter().filter_map(|entry| {
+            let item = saved_collection(kind, entry, &url)?;
+            Some((item, entry.get("savedAt").and_then(expiry_ms).unwrap_or_default()))
+        }).collect())
+    }
+
+    pub fn set_saved_collection(&mut self, snapshot: &SearchResult, saved: bool) -> Result<(), Error> {
+        let (kind, id, body) = match snapshot {
+            SearchResult::Album(album) => (DetailKind::Album, &album.id, json!(album)),
+            SearchResult::Artist(artist) => (DetailKind::Artist, &artist.id, json!(artist)),
+            _ => return Err(Error::InvalidResponse),
+        };
+        let url = self.api_url(&["v1", "me", "library", kind.endpoint(), id])?;
+        let (method, body) = if saved { (Method::PUT, Some(json!({"snapshot": body}))) }
+            else { (Method::DELETE, None) };
+        self.request::<Value>(method, url, body).map(drop)
+    }
+
+    pub fn set_saved_playlist(&mut self, snapshot: &Playlist, saved: bool) -> Result<(), Error> {
+        let url = self.api_url(&["v1", "me", "library", "playlists", &snapshot.id])?;
+        let (method, body) = if saved {
+            (Method::PUT, Some(json!({ "snapshot": snapshot })))
+        } else {
+            (Method::DELETE, None)
+        };
+        self.request::<Value>(method, url, body).map(drop)
+    }
+
+    pub fn playlist(&mut self, id: &str) -> Result<UserPlaylistDetails, Error> {
+        let url = self.api_url(&["v1", "me", "playlists", id])?;
+        let mut page: UserPlaylistDetails = self.get(url.clone())?;
+        for item in &mut page.items {
+            resolve_cover(&url, &mut item.track);
+        }
+        Ok(page)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_playback(&mut self, playback_id: &str, listening_id: &str, listened_at_ms: u64,
+        track: &Track, context: Option<&str>, played_ms: u64, duration_ms: u64,
+        completed: bool, skipped: bool, seek_backward: bool, loop_count: u32) -> Result<(), Error> {
+        let url = self.api_url(&["v1", "me", "playback", "events"])?;
+        let context = context.map(|value| {
+            let (kind, id) = match value.split_once(':') {
+                Some((kind, id)) => (kind, Some(id)),
+                None if value == "my-vibe" => ("radio", Some("my-vibe")),
+                None if value == "likes" => ("library", Some("likes")),
+                None if value.contains("search") => ("search", None),
+                None => ("explore", Some(value)),
+            };
+            if let Some(id) = id { json!({"type": kind, "id": id}) } else { json!({"type": kind}) }
+        });
+        let mut body = json!({
+            "playbackSessionId": playback_id, "listeningSessionId": listening_id,
+            "trackId": track.id, "trackSnapshot": track_body(track)["trackSnapshot"],
+            "playedDurationMs": played_ms, "trackDurationMs": duration_ms,
+            "completionRate": if duration_ms > 0 { (played_ms as f64 / duration_ms as f64).min(1.0) } else { 0.0 },
+            "completed": completed, "skipped": skipped, "loopCount": loop_count,
+            "hasSeekBackward": seek_backward,
+        });
+        if let Some(context) = context { body["context"] = context; }
+        if duration_ms == 0 { body.as_object_mut().expect("playback object").remove("trackDurationMs"); }
+        if self.session.as_ref().is_some_and(|session| session.backend.name() == "hyprr") {
+            if let Some(time) = chrono::DateTime::from_timestamp_millis(listened_at_ms as i64) {
+                body["listenedAt"] = json!(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            }
+        }
+        self.request::<Value>(Method::POST, url, Some(body)).map(drop)
+    }
+
+    pub fn set_liked(&mut self, track: &Track, liked: bool) -> Result<(), Error> {
+        let url = self.api_url(&["v1", "me", "library", "tracks", &track.id])?;
+        let (method, body) = if liked {
+            (Method::PUT, Some(track_body(track)))
+        } else {
+            (Method::DELETE, None)
+        };
+        self.request::<Value>(method, url, body).map(drop)
+    }
+
+    pub fn create_playlist(&mut self, title: &str) -> Result<UserPlaylist, Error> {
+        let url = self.api_url(&["v1", "me", "playlists"])?;
+        self.request(
+            Method::POST,
+            url,
+            Some(json!({ "title": title, "isPublic": false })),
+        )
+    }
+
+    pub fn update_playlist(&mut self, id: &str, patch: Value) -> Result<UserPlaylist, Error> {
+        let url = self.api_url(&["v1", "me", "playlists", id])?;
+        self.request(Method::PATCH, url, Some(patch))
+    }
+
+    pub fn set_local_like(&mut self, track_id: &str, entry: Option<LocalEntry>) -> Result<Vec<LocalEntry>, Error> {
+        let mut carriers = self.playlists()?.into_iter().filter(|playlist| playlist.title == LOCAL_LIKES_TITLE);
+        let existing = carriers.next();
+        if carriers.next().is_some() { return Err(Error::InvalidResponse); }
+        let playlist = match (existing, entry.is_some()) {
+            (Some(playlist), _) => playlist,
+            (None, false) => return Ok(Vec::new()),
+            (None, true) => self.create_playlist(LOCAL_LIKES_TITLE)?,
+        };
+        let current = self.playlist(&playlist.id)?.playlist;
+        if current.title != LOCAL_LIKES_TITLE || current.is_public { return Err(Error::InvalidResponse); }
+        let previous = current.description.as_deref().unwrap_or_default();
+        let mut entries = read_local_entries(previous)?;
+        entries.retain(|entry| entry.id != track_id);
+        if let Some(entry) = entry { entries.insert(0, entry); }
+        let description = with_local_entries(previous, &entries)?;
+        self.update_playlist(&playlist.id, json!({"description":description}))?;
+        let saved = self.playlist(&playlist.id)?.playlist;
+        read_local_entries(saved.description.as_deref().unwrap_or_default())
+    }
+
+    pub fn set_local_playlist_track(&mut self, id: &str, track_id: &str, entry: Option<LocalEntry>) -> Result<(), Error> {
+        let current = self.playlist(id)?.playlist;
+        if current.title == LOCAL_LIKES_TITLE { return Err(Error::InvalidResponse); }
+        let previous = current.description.as_deref().unwrap_or_default();
+        let mut entries = read_local_entries(previous)?;
+        entries.retain(|entry| entry.id != track_id);
+        if let Some(entry) = entry { entries.push(entry); }
+        let description = with_local_entries(previous, &entries)?;
+        self.update_playlist(id, json!({"description":description})).map(drop)
+    }
+
+    pub fn edit_playlist(&mut self, id: &str, title: &str, description: &str, public: bool) -> Result<UserPlaylist, Error> {
+        let current = self.playlist(id)?.playlist;
+        let previous = current.description.as_deref().unwrap_or_default();
+        let description = edit_playlist_description(previous, description, playlist_cover(previous))?;
+        self.update_playlist(id, json!({ "title": title, "description": description, "isPublic": public }))
+    }
+
+    pub fn delete_playlist(&mut self, id: &str) -> Result<(), Error> {
+        let url = self.api_url(&["v1", "me", "playlists", id])?;
+        self.request::<Value>(Method::DELETE, url, None).map(drop)
+    }
+
+    pub fn share_playlist(&mut self, id: &str, title: &str) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Share { url: String }
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let share: Share = self.request(Method::POST, endpoint(LEGACY_API, &["v1", "shares"]),
+            Some(json!({
+                "type": "playlist",
+                "entityId": id,
+                "snapshot": { "title": title },
+                "authBackend": backend,
+            })))?;
+        Ok(share.url)
+    }
+
+    pub fn change_playlist_cover(&mut self, id: &str, jpeg: Option<&[u8]>) -> Result<UserPlaylist, Error> {
+        #[derive(Deserialize)]
+        struct Artwork { url: String }
+
+        let current = self.playlist(id)?.playlist;
+        let previous = current.description.as_deref().unwrap_or_default();
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let url = endpoint(LEGACY_API, &["v1", "me", "playlist-artwork", backend, id]);
+        let (latest, cover) = if let Some(jpeg) = jpeg {
+            let placeholder = format!("{LEGACY_API}/v1/playlist-artwork/{}?v={}", "0".repeat(36), "0".repeat(36));
+            edit_playlist_description(previous, &playlist_description(previous), Some(&placeholder))?;
+            let image = format!("data:image/jpeg;base64,{}", general_purpose::STANDARD.encode(jpeg));
+            let artwork: Artwork = self.request(Method::PUT, url.clone(), Some(json!({ "image": image })))?;
+            (self.playlist(id)?.playlist, Some(artwork.url))
+        } else {
+            (current.clone(), None)
+        };
+        let description = latest.description.as_deref().unwrap_or_default();
+        let next = edit_playlist_description(description, &playlist_description(description), cover.as_deref())?;
+        let playlist = if next == description { latest } else { self.update_playlist(id, json!({ "description": next }))? };
+        if jpeg.is_none() && playlist_cover(previous).is_some_and(|cover| cover.starts_with("https://lane-app.site/v1/playlist-artwork/")) {
+            match self.request::<Value>(Method::DELETE, url, None) {
+                Ok(_) | Err(Error::Http { status: 404, .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(playlist)
+    }
+
+    pub fn add_playlist_track(&mut self, id: &str, track: &Track) -> Result<PlaylistItem, Error> {
+        let url = self.api_url(&["v1", "me", "playlists", id, "tracks", &track.id])?;
+        let mut item: PlaylistItem =
+            self.request(Method::POST, url.clone(), Some(track_body(track)))?;
+        resolve_cover(&url, &mut item.track);
+        Ok(item)
+    }
+
+    pub fn remove_playlist_item(&mut self, id: &str, item: &str) -> Result<(), Error> {
+        let url = self.api_url(&["v1", "me", "playlists", id, "items", item])?;
+        self.request::<Value>(Method::DELETE, url, None).map(drop)
+    }
+
+    pub fn move_playlist_item(
+        &mut self,
+        id: &str,
+        item: &str,
+        before: Option<&str>,
+        revision: f64,
+    ) -> Result<UserPlaylistDetails, Error> {
+        let url = self.api_url(&["v1", "me", "playlists", id, "items", item, "move"])?;
+        let mut details: UserPlaylistDetails = self.request(
+            Method::POST,
+            url.clone(),
+            Some(json!({ "beforeItemId": before, "revision": revision })),
+        )?;
+        for item in &mut details.items {
+            resolve_cover(&url, &mut item.track);
+        }
+        Ok(details)
+    }
+
+    pub fn history(&mut self) -> Result<Vec<HistoryItem>, Error> {
+        let mut url = self.api_url(&["v1", "me", "history"])?;
+        let mut items = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        // Same initial limit as RecentPage. Keep a bounded window for the UI.
+        while items.len() < 200 {
+            url.query_pairs_mut().clear().append_pair("limit", "50");
+            if let Some(cursor) = &cursor {
+                url.query_pairs_mut().append_pair("cursor", cursor);
+            }
+            let page: Page<HistoryItem> = self.get(url.clone())?;
+            items.extend(page.items);
+            let Some(next) = page.next_cursor else { break };
+            if !seen.insert(next.clone()) {
+                return Err(Error::InvalidResponse);
+            }
+            cursor = Some(next);
+        }
+        for item in &mut items {
+            resolve_cover(&url, &mut item.track);
+        }
+        Ok(items)
+    }
+
+    pub fn mixes(&mut self) -> Result<Vec<DailyMix>, Error> {
+        let url = self.api_url(&["v1", "me", "recommendations", "daily-mixes"])?;
+        let mut page: Page<DailyMix> = self.get(url.clone())?;
+        page.items.truncate(10);
+        for mix in &mut page.items {
+            mix.tracks.truncate(50);
+            for track in &mut mix.tracks {
+                resolve_cover(&url, track);
+            }
+        }
+        Ok(page.items)
+    }
+
+    pub fn pins(&mut self, id: &str) -> Result<Vec<Pin>, Error> {
+        self.request_pins(id, None)
+    }
+
+    pub fn save_pins(&mut self, id: &str, pins: &[Pin]) -> Result<Vec<Pin>, Error> {
+        self.request_pins(id, Some(pins))
+    }
+
+    fn request_pins(&mut self, id: &str, pins: Option<&[Pin]>) -> Result<Vec<Pin>, Error> {
+        #[derive(Deserialize)]
+        struct Pins {
+            pins: Option<Vec<Pin>>,
+        }
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let url = endpoint(LEGACY_API, &["v1", "me", "sidebar-pins", backend, id]);
+        let result: Pins = if let Some(pins) = pins {
+            self.request(Method::PUT, url.clone(), Some(serde_json::json!({ "pins": pins })))?
+        } else {
+            self.get(url.clone())?
+        };
+        let mut pins = result.pins.unwrap_or_default();
+        for pin in &mut pins {
+            if let Some(image) = &mut pin.image_url {
+                *image = media_url(&url, image);
+            }
+        }
+        Ok(pins)
+    }
+
+    pub fn catalog_details(&mut self, kind: lane_core::catalog::DetailKind, id: &str)
+        -> Result<lane_core::catalog::Details, Error> {
+        let path = ["v1", kind.endpoint(), id];
+        let mut url = self.api_url(&path)?;
+        let mut details: lane_core::catalog::Details = match self.get(url.clone()) {
+            Ok(details) => details,
+            Err(Error::Http { status: 404, .. }) if url.host_str() != Some("lane-app.site") => {
+                url = endpoint(LEGACY_API, &path);
+                self.get(url.clone())?
+            }
+            Err(error) => return Err(error),
+        };
+        use lane_core::catalog::{Cover, Details};
+        let cover = |cover: &mut Option<Cover>| {
+            if let Some(cover) = cover { cover.url = media_url(&url, &cover.url); }
+        };
+        let tracks = match &mut details {
+            Details::Album(details) => { cover(&mut details.album.cover); &mut details.tracks }
+            Details::Artist(details) => {
+                cover(&mut details.artist.cover);
+                for release in details.albums.iter_mut().chain(&mut details.singles) { cover(&mut release.cover); }
+                &mut details.tracks
+            }
+            Details::Playlist(details) => { cover(&mut details.playlist.cover); &mut details.tracks }
+        };
+        for track in tracks { cover(&mut track.track.cover); }
+        Ok(details)
+    }
+
+    pub fn update_likes(&mut self, id: &str, library: &mut LikedLibrary) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Revision {
+            revision: String,
+        }
+        let owner = format!(
+            "{}:{id}",
+            self.session.as_ref().ok_or(Error::Expired)?.backend.name()
+        );
+        library.set_owner(owner);
+        let revision =
+            match self.get::<Revision>(self.api_url(&["v1", "me", "library", "likes-revision"])?) {
+                Ok(revision) => Some(revision.revision),
+                Err(Error::Http { status: 404, .. }) => None,
+                Err(error) => return Err(error),
+            };
+        if revision.is_some()
+            && library.snapshot().and_then(|snapshot| snapshot.revision()) == revision.as_deref()
+        {
+            return Ok(false);
+        }
+        let mut url = self.api_url(&["v1", "me", "library", "tracks"])?;
+        let token = library.begin_refresh(revision);
+        let mut cursor = None::<String>;
+        loop {
+            url.query_pairs_mut()
+                .clear()
+                .append_pair("limit", "100")
+                .append_pair("fresh", "1");
+            if let Some(cursor) = &cursor {
+                url.query_pairs_mut().append_pair("cursor", cursor);
+            }
+            let page: Page<LikedSong> = match self.get(url.clone()) {
+                Ok(page) => page,
+                Err(error) => {
+                    library.cancel_refresh(token);
+                    return Err(error);
+                }
+            };
+            let result = library.push_page(
+                token,
+                cursor.as_deref(),
+                page.next_cursor.clone(),
+                page.items.into_iter().map(|mut item| {
+                    resolve_cover(&url, &mut item.track);
+                    (item.track.into(), TrackDate::Text(item.liked_at))
+                }),
+            );
+            match result {
+                PageResult::Complete => return Ok(true),
+                PageResult::Progress => cursor = page.next_cursor,
+                _ => return Err(Error::InvalidResponse),
+            }
+        }
+    }
+}
+
+fn saved_collection(kind: DetailKind, entry: &Value, url: &Url) -> Option<SearchResult> {
+    let key = match kind {
+        DetailKind::Album => "album", DetailKind::Artist => "artist",
+        DetailKind::Playlist => return saved_playlist(entry, url).map(SearchResult::Playlist),
+    };
+    let snapshot = entry.get(key).filter(|value| value.is_object()).unwrap_or(entry);
+    let id = snapshot.get("id")?.as_str().filter(|id| !id.is_empty())?.to_owned();
+    let title = snapshot.get("title").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or(&id);
+    let cover = snapshot.get("cover").and_then(|cover| Some(Cover {
+        url: media_url(url, cover.get("url")?.as_str()?),
+        width: cover.get("width").and_then(Value::as_f64).unwrap_or_default(),
+        height: cover.get("height").and_then(Value::as_f64).unwrap_or_default(),
+        fallback_url: cover.get("fallbackUrl").and_then(Value::as_str).map(|path| media_url(url, path)),
+    }));
+    Some(match kind {
+        DetailKind::Album => SearchResult::Album(Album {
+            id: id.clone(), title: title.into(), cover,
+            year: snapshot.get("year").and_then(Value::as_f64),
+            artists: snapshot.get("artists").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|artist| serde_json::from_value::<ArtistCredit>(artist.clone()).ok()).collect(),
+        }),
+        DetailKind::Artist => SearchResult::Artist(Artist {
+            id: id.clone(), name: snapshot.get("name").and_then(Value::as_str)
+                .filter(|value| !value.is_empty()).unwrap_or(title).into(), cover,
+        }),
+        DetailKind::Playlist => unreachable!(),
+    })
+}
+
+fn saved_playlist(entry: &Value, url: &Url) -> Option<Playlist> {
+    let snapshot = entry.get("playlist").filter(|value| value.is_object()).unwrap_or(entry);
+    let id = snapshot.get("id")?.as_str().filter(|id| !id.is_empty())?;
+    let title = snapshot.get("title").and_then(Value::as_str).filter(|title| !title.is_empty()).unwrap_or(id);
+    let author = snapshot.get("author").and_then(Value::as_str).map(str::to_owned);
+    let cover = snapshot.get("cover").and_then(|cover| Some(lane_core::catalog::Cover {
+        url: media_url(url, cover.get("url")?.as_str()?),
+        width: cover.get("width").and_then(Value::as_f64).unwrap_or_default(),
+        height: cover.get("height").and_then(Value::as_f64).unwrap_or_default(),
+        fallback_url: None,
+    }));
+    Some(Playlist { id: id.into(), title: title.into(), author, cover })
+}
+
+pub const LOCAL_LIKES_TITLE: &str = "\u{2063}lane:liked-files";
+pub const LOCAL_ITEM_PREFIX: &str = "lane-local:";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalEntry {
+    pub id: String,
+    pub title: String,
+    pub artists: String,
+    pub duration_ms: f64,
+    pub device_id: String,
+    pub device_name: String,
+    pub added_at: f64,
+}
+
+type PackedLocalEntry = (String, String, String, f64, String, String, f64);
+
+pub fn read_local_entries(description: &str) -> Result<Vec<LocalEntry>, Error> {
+    let mut markers = playlist_markers().captures_iter(description).filter(|marker| &marker[1] == "local");
+    let Some(marker) = markers.next() else { return Ok(Vec::new()); };
+    // Never overwrite unreadable or ambiguous metadata with an empty list.
+    if markers.next().is_some() { return Err(Error::InvalidResponse); }
+    let bytes = general_purpose::URL_SAFE_NO_PAD.decode(&marker[2]).map_err(|_| Error::InvalidResponse)?;
+    let packed: Vec<PackedLocalEntry> = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+    packed.into_iter().map(|(id, title, artists, duration_ms, device_id, device_name, added_at)| {
+        if !id.starts_with("local:") || id.len() > 200 || !duration_ms.is_finite() || !added_at.is_finite() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(LocalEntry { id, title, artists, duration_ms, device_id, device_name, added_at })
+    }).collect()
+}
+
+fn with_local_entries(previous: &str, entries: &[LocalEntry]) -> Result<String, Error> {
+    let mut markers = String::new();
+    if !entries.is_empty() {
+        let packed: Vec<PackedLocalEntry> = entries.iter().map(|entry| (
+            entry.id.clone(), entry.title.chars().take(80).collect(), entry.artists.chars().take(60).collect(),
+            entry.duration_ms.round(), entry.device_id.clone(), entry.device_name.chars().take(40).collect(), entry.added_at,
+        )).collect();
+        let bytes = serde_json::to_vec(&packed).map_err(|_| Error::InvalidResponse)?;
+        markers.push_str("\u{2063}lane-local:");
+        markers.push_str(&general_purpose::URL_SAFE_NO_PAD.encode(bytes));
+    }
+    for mark in playlist_markers().captures_iter(previous) {
+        if &mark[1] != "local" { markers.push_str(mark.get(0).unwrap().as_str().trim_start()); }
+    }
+    let mut description = playlist_description(previous);
+    if !description.is_empty() && !markers.is_empty() { description.push_str("\n\n"); }
+    description.push_str(&markers);
+    if description.encode_utf16().count() > 2_000 { return Err(Error::PlaylistDescriptionTooLong); }
+    Ok(description)
+}
+
+fn playlist_markers() -> &'static regex::Regex {
+    static MARKERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\s*\u{2063}lane-(cover|local|source):([^\s\u{2063}]+)").unwrap()
+    });
+    &MARKERS
+}
+
+pub fn playlist_description(description: &str) -> String {
+    playlist_markers().replace_all(description, "").trim().to_owned()
+}
+
+pub fn playlist_cover(description: &str) -> Option<&str> {
+    let url = playlist_markers().captures_iter(description)
+        .find_map(|marker| (marker.get(1)?.as_str() == "cover").then(|| marker.get(2).unwrap().as_str()))?;
+    ["https://", "http://", "data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"]
+        .iter().any(|prefix| url.starts_with(prefix)).then_some(url)
+}
+
+fn edit_playlist_description(previous: &str, text: &str, cover: Option<&str>) -> Result<String, Error> {
+    let mut markers = String::new();
+    for marker in playlist_markers().captures_iter(previous) {
+        if &marker[1] != "cover" {
+            markers.push_str(marker.get(0).unwrap().as_str().trim_start());
+        }
+    }
+    if let Some(cover) = cover {
+        markers.push_str("\u{2063}lane-cover:");
+        markers.push_str(cover);
+    }
+    let mut next = playlist_description(text);
+    if !next.is_empty() && !markers.is_empty() { next.push_str("\n\n"); }
+    next.push_str(&markers);
+    if next.encode_utf16().count() > 2_000 { return Err(Error::PlaylistDescriptionTooLong); }
+    Ok(next)
+}
+
+fn track_body(track: &Track) -> Value {
+    let artists = track.artist_list.as_ref().map_or_else(
+        || {
+            vec![lane_core::catalog::ArtistCredit {
+                id: track.artist_id.clone().unwrap_or_default(),
+                name: track.artists.clone(),
+            }]
+        },
+        |credits| {
+            credits
+                .iter()
+                .map(|credit| lane_core::catalog::ArtistCredit {
+                    id: credit.id.clone().unwrap_or_default(),
+                    name: credit.name.clone(),
+                })
+                .collect()
+        },
+    );
+    let snapshot = lane_core::catalog::Track {
+        id: track.id.clone(),
+        title: track.title.clone(),
+        artists,
+        duration_ms: track.duration_ms,
+        album: track.album.clone(),
+        plays: track.plays,
+        cover: (!track.cover_url.is_empty()).then(|| lane_core::catalog::Cover {
+            url: track.cover_url.clone(),
+            width: 480.0,
+            height: 480.0,
+            fallback_url: None,
+        }),
+        explicit: track.explicit,
+        music_video_type: track.music_video_type.clone(),
+        catalog_unavailable: track.catalog_unavailable,
+    };
+    json!({ "track": snapshot, "trackSnapshot": snapshot })
+}
+
+fn resolve_cover(base: &Url, track: &mut AccountTrack) {
+    track.map_cover_url(|url| media_url(base, url));
+}
+
+fn media_url(base: &Url, path: &str) -> String {
+    if path.is_empty() || path.starts_with("https://") || path.starts_with("http://") {
+        return path.to_owned();
+    }
+    format!(
+        "{}/{}",
+        base.origin().ascii_serialization(),
+        path.trim_start_matches('/')
+    )
+}
+
+fn endpoint(origin: &str, path: &[&str]) -> Url {
+    let mut url = Url::parse(origin).expect("Lane HTTPS origin");
+    url.path_segments_mut()
+        .expect("hierarchical URL")
+        .extend(path.iter().copied());
+    url
+}
+
+fn send<T: DeserializeOwned>(
+    client: &Client,
+    method: Method,
+    url: Url,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> Result<T, Error> {
+    let mut request = client
+        .request(method, url)
+        .header("Accept", "application/json")
+        .header("x-platform", std::env::consts::OS);
+    if let Some(bearer) = bearer {
+        request = request.bearer_auth(bearer);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().map_err(|error| {
+        if error.is_timeout() {
+            Error::Timeout
+        } else {
+            Error::Network
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        #[derive(Deserialize)]
+        struct Rejection {
+            code: Option<ErrorCode>,
+        }
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|seconds| Duration::from_secs(seconds.min(3600)));
+        let code = response
+            .json::<Rejection>()
+            .ok()
+            .and_then(|error| error.code);
+        return Err(Error::Http {
+            status: status.as_u16(),
+            code,
+            retry_after,
+        });
+    }
+    if status.as_u16() == 204 {
+        return serde_json::from_value(Value::Null).map_err(|_| Error::InvalidResponse);
+    }
+    response.json().map_err(|error| {
+        if error.is_timeout() {
+            Error::Timeout
+        } else {
+            Error::InvalidResponse
+        }
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Challenge {
+    mode: String,
+    algorithm: String,
+    turnstile: Option<HumanCheck>,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    salt: String,
+    #[serde(default)]
+    difficulty: u32,
+    #[serde(default, rename = "memoryKiB")]
+    memory_ki_b: u32,
+    #[serde(default)]
+    iterations: u32,
+    #[serde(default)]
+    parallelism: u32,
+    #[serde(default)]
+    hash_length: usize,
+    expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HumanCheck {
+    mode: String,
+    #[serde(default)]
+    edge: bool,
+}
+
+fn challenge(client: &Client, backend: Backend, email: &str) -> Result<Option<Value>, Error> {
+    let challenge: Challenge = match send(
+        client,
+        Method::POST,
+        endpoint(backend.origin(), &["v1", "auth", "challenge"]),
+        None,
+        Some(json!({ "purpose": "login", "email": email })),
+    ) {
+        Ok(challenge) => challenge,
+        Err(Error::Http { status: 404, .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if challenge
+        .turnstile
+        .as_ref()
+        .is_some_and(|check| check.mode == "required" || check.edge)
+    {
+        return Err(Error::HumanCheck);
+    }
+    if challenge.mode == "off" {
+        return Ok(None);
+    }
+    if challenge.algorithm != "argon2id-v1" {
+        return if challenge.mode == "required" {
+            Err(Error::Proof)
+        } else {
+            Ok(None)
+        };
+    }
+    solve(challenge).map(Some)
+}
+
+fn solve(challenge: Challenge) -> Result<Value, Error> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    if challenge.difficulty > 24
+        || challenge.memory_ki_b > 128 * 1024
+        || challenge.iterations > 8
+        || challenge.parallelism > 8
+        || !(4..=64).contains(&challenge.hash_length)
+    {
+        return Err(Error::Proof);
+    }
+    let params = Params::new(
+        challenge.memory_ki_b,
+        challenge.iterations,
+        challenge.parallelism,
+        Some(challenge.hash_length),
+    )
+    .map_err(|_| Error::Proof)?;
+    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let salt = general_purpose::URL_SAFE_NO_PAD
+        .decode(challenge.salt.as_bytes())
+        .or_else(|_| general_purpose::URL_SAFE.decode(challenge.salt.as_bytes()))
+        .map_err(|_| Error::Proof)?;
+    let remaining = challenge
+        .expires_at
+        .as_ref()
+        .and_then(|date| expiry_ms(&Value::String(date.clone())))
+        .map(|expiry| expiry - now_ms())
+        .unwrap_or(55_000);
+    let deadline =
+        Instant::now() + Duration::from_millis((remaining - 3_000).clamp(0, 52_000) as u64);
+    let mut hash = vec![0; challenge.hash_length];
+    for nonce in 0..(1u32 << (challenge.difficulty + 6)) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let input = format!("{}:{nonce}", challenge.token);
+        hasher
+            .hash_password_into(input.as_bytes(), &salt, &mut hash)
+            .map_err(|_| Error::Proof)?;
+        let leading: u32 = hash.iter().take_while(|byte| **byte == 0).count() as u32 * 8
+            + hash
+                .iter()
+                .find(|byte| **byte != 0)
+                .map_or(0, |byte| byte.leading_zeros());
+        if leading >= challenge.difficulty {
+            return Ok(json!({ "token": challenge.token, "nonce": nonce.to_string() }));
+        }
+    }
+    Err(Error::Proof)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_collections_accept_current_and_legacy_snapshots() {
+        let url = Url::parse("https://example.invalid/v1/me/library/albums").unwrap();
+        let album = saved_collection(DetailKind::Album, &json!({"id":"a","title":"Album","artists":[{"id":"b","name":"Band"}],"cover":{"url":"/cover.png"}}), &url).unwrap();
+        assert!(matches!(album, SearchResult::Album(album) if album.id == "a" && album.artists[0].name == "Band" && album.cover.as_ref().is_some_and(|cover| cover.url == "https://example.invalid/cover.png")));
+        let artist = saved_collection(DetailKind::Artist, &json!({"artist":{"id":"b","title":"Band"}}), &url).unwrap();
+        assert!(matches!(artist, SearchResult::Artist(artist) if artist.name == "Band"));
+        assert!(saved_collection(DetailKind::Album, &json!({"title":"missing ID"}), &url).is_none());
+    }
+
+    #[test]
+    fn local_marker_matches_original_and_preserves_other_markers() {
+        let entry = LocalEntry { id: "local:550e8400-e29b-41d4-a716-446655440000".into(),
+            title: "Трек".into(), artists: "Артист".into(), duration_ms: 123000.0,
+            device_id: "device".into(), device_name: "PC (Linux)".into(), added_at: 1700000000000.0 };
+        let original = "Description\n\n\u{2063}lane-cover:https://example.invalid/a.png\u{2063}lane-source:spotify";
+        let written = with_local_entries(original, &[entry.clone()]).unwrap();
+        assert_eq!(read_local_entries(&written).unwrap(), vec![entry]);
+        assert_eq!(playlist_description(&written), "Description");
+        assert_eq!(playlist_cover(&written), Some("https://example.invalid/a.png"));
+        assert!(written.ends_with("\u{2063}lane-source:spotify"));
+        assert_eq!(with_local_entries(&written, &[]).unwrap(), original);
+        assert!(read_local_entries("\u{2063}lane-local:not-json").is_err());
+    }
+
+    #[test]
+    fn expiry_accepts_seconds_milliseconds_and_iso() {
+        assert_eq!(expiry_ms(&json!(1_800_000_000)), Some(1_800_000_000_000));
+        assert_eq!(
+            expiry_ms(&json!(1_800_000_000_000_i64)),
+            Some(1_800_000_000_000)
+        );
+        assert_eq!(
+            expiry_ms(&json!("2027-01-15T08:00:00Z")),
+            Some(1_800_000_000_000)
+        );
+        assert_eq!(expiry_ms(&json!("unavailable")), None);
+    }
+
+    #[test]
+    fn proof_uses_the_server_memory_kib_field() {
+        let challenge: Challenge = serde_json::from_value(json!({
+            "mode": "required", "algorithm": "argon2id-v1", "token": "test-proof",
+            "salt": "bmF0aXZlLXRlc3Q", "memoryKiB": 32, "iterations": 1,
+            "parallelism": 1, "difficulty": 0, "hashLength": 32
+        }))
+        .unwrap();
+        assert_eq!(
+            solve(challenge).unwrap(),
+            json!({ "token": "test-proof", "nonce": "0" })
+        );
+    }
+
+    #[test]
+    fn account_ids_are_single_path_segments() {
+        assert_eq!(
+            endpoint(LEGACY_API, &["v1", "users", "a/b?#@"]).path(),
+            "/v1/users/a%2Fb%3F%23@"
+        );
+    }
+
+    #[test]
+    fn saved_playlists_accept_both_server_shapes() {
+        let url = endpoint(LEGACY_API, &["v1", "me", "library", "playlists"]);
+        let snapshot = json!({"id": "pl-test", "title": "Lane", "cover": {"url": "/covers/example.jpg"}});
+        let direct = saved_playlist(&snapshot, &url).unwrap();
+        let wrapped = saved_playlist(&json!({"playlist": snapshot}), &url).unwrap();
+        assert_eq!(direct, wrapped);
+        assert_eq!(direct.cover.unwrap().url, "https://lane-app.site/covers/example.jpg");
+        assert_eq!(saved_playlist(&json!({"id": "pl-older"}), &url).unwrap().title, "pl-older");
+    }
+
+    #[test]
+    fn playlist_edits_preserve_local_tracks_and_import_metadata() {
+        let original = "Before\n\n\u{2063}lane-local:abc\u{2063}lane-source:spotify\u{2063}lane-cover:https://lane-app.site/old";
+        assert_eq!(playlist_description(original), "Before");
+        let edited = edit_playlist_description(original, "After", playlist_cover(original)).unwrap();
+        assert_eq!(playlist_description(&edited), "After");
+        assert_eq!(playlist_cover(&edited), Some("https://lane-app.site/old"));
+        let reset = edit_playlist_description(&edited, "After", None).unwrap();
+        assert_eq!(reset, "After\n\n\u{2063}lane-local:abc\u{2063}lane-source:spotify");
+        assert!(matches!(edit_playlist_description(&reset, &"😀".repeat(1000), None),
+            Err(Error::PlaylistDescriptionTooLong)));
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked OS credential store"]
+    fn live_keyring_roundtrip() {
+        let name = format!("roundtrip-{:x}", rand::random::<u64>());
+        let sample = format!("test-{:x}", rand::random::<u64>());
+        let vault = KeyringImpl;
+        vault.set_password(VAULT_SERVICE, &name, &sample).unwrap();
+        let found = vault.get_password(VAULT_SERVICE, &name).unwrap();
+        vault.delete_password(VAULT_SERVICE, &name).unwrap();
+        assert!(found.as_deref() == Some(sample.as_str()));
+        assert!(vault.get_password(VAULT_SERVICE, &name).unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "makes live requests to production with no real account"]
+    fn live_account_contract() {
+        let client = AccountClient::new().unwrap();
+        let email = "lane-smoke@example.invalid";
+        for backend in [Backend::Hyprr, Backend::Liner] {
+            assert!(challenge(&client.http, backend, email).is_ok());
+            assert!(matches!(
+                send::<User>(
+                    &client.http,
+                    Method::GET,
+                    endpoint(backend.origin(), &["v1", "me"]),
+                    None,
+                    None
+                ),
+                Err(Error::Http { status: 401, .. })
+            ));
+        }
+        assert!(matches!(
+            client.login_at(Backend::Hyprr, email, "native-contract-check-invalid"),
+            Err(Error::Http {
+                status: 401,
+                code: Some(ErrorCode::InvalidCredentials),
+                ..
+            })
+        ));
+    }
+}

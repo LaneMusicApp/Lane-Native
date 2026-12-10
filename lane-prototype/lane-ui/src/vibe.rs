@@ -1,0 +1,703 @@
+//! My Vibe strand field, rendered natively.
+//!
+//! Faithful port of the drawing model in
+//! `src/features/home/ui/MyVibeHero.tsx` for the desktop (non-lite) tier:
+//! three composited layers (glow, bloom, silk) of wobbling closed rings built
+//! from harmonics, coloured by a rotating conic light function.
+//!
+//! The web client paints conic gradients; tiny-skia has no conic shader, so
+//! each ring is stroked in the same number of colour segments as the original
+//! gradient has stops (36) and every segment takes the light colour at its
+//! geometric midpoint angle. That keeps the rotating lobes and the colour
+//! blend without inventing a different effect.
+
+use std::f32::consts::TAU;
+
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use tiny_skia::{
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Paint, PathBuilder,
+    Pixmap, PixmapPaint, RadialGradient, SpreadMode, Stroke, Transform,
+};
+
+use crate::vibe_blur::{blur, saturate};
+
+const CURVE_POINTS: usize = 72; // desktop tier
+const COLOR_SEGMENTS: usize = 36; // desktop gradient stops
+const STRANDS: usize = 9; // desktop tier
+const BLEED: f32 = 70.0;
+const HERO_HEIGHT: f32 = 400.0;
+const WHITE: Rgb = Rgb([1.0, 1.0, 1.0]);
+const NEUTRAL_PALETTE: [Rgb; 3] = [
+    Rgb([1.0, 170.0 / 255.0, 245.0 / 255.0]),
+    Rgb([210.0 / 255.0, 40.0 / 255.0, 210.0 / 255.0]),
+    Rgb([100.0 / 255.0, 10.0 / 255.0, 150.0 / 255.0]),
+];
+
+/// Experimental render strategies for the My Vibe strand field.
+///
+/// - [`VibeRenderMode::Native`] is the shipped port of the web/native Canvas
+///   tier: glow + bloom are rasterized on the CPU at a third of the stage size
+///   with a blur, then composited through upscaled copies; the strand field runs
+///   at 20 FPS.
+/// - [`VibeRenderMode::Retimed`] keeps the `Native` pipeline but runs the strand
+///   field at a full 60 FPS cadence.
+/// - [`VibeRenderMode::Procedural`] bypasses the dedicated bloom pixmap and adds
+///   the soft glow strands straight into the composite image; strands run at 60
+///   FPS.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VibeRenderMode {
+    Native,
+    Retimed,
+    Procedural,
+}
+
+impl VibeRenderMode {
+    /// Strategy selected with `LANE_UI_VIBE_RENDER` for offline A/B runs.
+    pub fn from_env() -> Self {
+        match std::env::var("LANE_UI_VIBE_RENDER").as_deref().unwrap_or("native") {
+            "native" | "baseline" | "canvas" => Self::Native,
+            "retimed" | "native60" | "fast" => Self::Retimed,
+            "procedural" | "optimized" | "direct" => Self::Procedural,
+            _ => Self::Native,
+        }
+    }
+
+    /// Seconds of animation between two rendered frames.
+    pub fn interval(self) -> f32 {
+        match self {
+            Self::Native => 0.05,
+            Self::Retimed | Self::Procedural => 1.0 / 60.0,
+        }
+    }
+
+    /// Whether the soft glow strands are added straight into the composite
+    /// image instead of through a dedicated blurred intermediate pixmap.
+    pub fn bloom_direct(self) -> bool {
+        matches!(self, Self::Procedural)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Retimed => "retimed",
+            Self::Procedural => "procedural",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rgb([f32; 3]);
+
+fn hsl(h: f32, s: f32, l: f32) -> Rgb {
+    let h = h.rem_euclid(360.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let [r, g, b] = if h < 60.0 {
+        [c, x, 0.0]
+    } else if h < 120.0 {
+        [x, c, 0.0]
+    } else if h < 180.0 {
+        [0.0, c, x]
+    } else if h < 240.0 {
+        [0.0, x, c]
+    } else if h < 300.0 {
+        [x, 0.0, c]
+    } else {
+        [c, 0.0, x]
+    };
+    Rgb([r + m, g + m, b + m])
+}
+
+fn lerp(from: Rgb, to: Rgb, amount: f32) -> Rgb {
+    let amount = amount.clamp(0.0, 1.0);
+    Rgb([
+        from.0[0] + (to.0[0] - from.0[0]) * amount,
+        from.0[1] + (to.0[1] - from.0[1]) * amount,
+        from.0[2] + (to.0[2] - from.0[2]) * amount,
+    ])
+}
+
+fn color(rgb: Rgb, alpha: f32) -> Color {
+    Color::from_rgba(
+        rgb.0[0].clamp(0.0, 1.0),
+        rgb.0[1].clamp(0.0, 1.0),
+        rgb.0[2].clamp(0.0, 1.0),
+        alpha.clamp(0.0, 1.0),
+    )
+    .unwrap_or(Color::TRANSPARENT)
+}
+
+/// `ambientVibePalette` from vibePalette.ts: a slow full-spectrum cycle while
+/// no track supplies a cover.
+fn ambient_palette(seconds: f32) -> [Rgb; 3] {
+    let hue = 285.0 + seconds * 4.0;
+    [
+        hsl(hue + 12.0, 0.9, 0.82),
+        hsl(hue, 0.92, 0.56),
+        hsl(hue + 42.0, 0.88, 0.38),
+    ]
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let mut h = 0.0;
+    if d > 0.0 {
+        if max == r {
+            h = ((g - b) / d) % 6.0;
+        } else if max == g {
+            h = (b - r) / d + 2.0;
+        } else {
+            h = (r - g) / d + 4.0;
+        }
+        h *= 60.0;
+        if h < 0.0 {
+            h += 360.0;
+        }
+    }
+    (h, if max > 0.0 { d / max } else { 0.0 }, max)
+}
+
+/// `paletteFromPixels` from vibePalette.ts: the two most present vivid hues.
+fn palette_from_pixels(rgba: &[u8], width: u32, height: u32) -> [Rgb; 3] {
+    let mut bins = [0.0f32; 72];
+    let mut hue_sum = [0.0f32; 72];
+    let mut saturation_sum = [0.0f32; 72];
+    let mut opaque = 0usize;
+    let step_x = (width / 32).max(1);
+    let step_y = (height / 32).max(1);
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let index = ((y * width + x) * 4) as usize;
+            if index + 3 < rgba.len() && rgba[index + 3] >= 128 {
+                opaque += 1;
+                let (h, s, v) = rgb_to_hsv(
+                    rgba[index] as f32 / 255.0,
+                    rgba[index + 1] as f32 / 255.0,
+                    rgba[index + 2] as f32 / 255.0,
+                );
+                if s >= 0.08 && v >= 0.06 {
+                    let weight = s.powf(1.3) * v.powf(0.8);
+                    let bin = ((h / 5.0) as usize).min(71);
+                    bins[bin] += weight;
+                    hue_sum[bin] += h * weight;
+                    saturation_sum[bin] += s * weight;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let mut ranked: Vec<(usize, f32)> = bins.iter().copied().enumerate()
+        .filter(|(_, weight)| *weight > 0.0)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if ranked.is_empty() {
+        return if opaque > 0 {
+            [Rgb([245.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0]),
+             Rgb([155.0 / 255.0, 155.0 / 255.0, 168.0 / 255.0]),
+             Rgb([55.0 / 255.0, 55.0 / 255.0, 68.0 / 255.0])]
+        } else {
+            NEUTRAL_PALETTE
+        };
+    }
+    let main = hue_sum[ranked[0].0] / ranked[0].1;
+    let hue_distance = |a: f32, b: f32| (a - b).abs().min(360.0 - (a - b).abs());
+    let second = ranked.iter().skip(1)
+        .map(|(bin, weight)| (hue_sum[*bin] / *weight, hue_distance(hue_sum[*bin] / *weight, main)))
+        .find(|(_, distance)| *distance >= 25.0)
+        .map_or((main + 28.0) % 360.0, |(hue, _)| hue);
+    let saturation = {
+        let mean = saturation_sum[ranked[0].0] / ranked[0].1;
+        (mean * 1.1).clamp(0.3, 0.96)
+    };
+    [
+        hsl(main + 12.0, saturation, 0.82),
+        hsl(main, saturation, 0.56),
+        hsl(second, saturation * 0.95, 0.48),
+    ]
+}
+
+/// The conic light function: two slowly rotating lobes, exactly the stop
+/// weights from the original `lit()`.
+fn light_stop(angle: f32, time: f32) -> f32 {
+    let first_center = -1.9 + (time * 0.23).sin() * 0.7;
+    let second_center = 1.3 + (time * 0.19).cos() * 0.8;
+    let first = (angle - first_center).cos().max(0.0);
+    let second = (angle - second_center).cos().max(0.0);
+    0.12 + 0.88 * (first * first).max(0.85 * second * second * second)
+}
+
+fn lit(angle: f32, time: f32, from: Rgb, to: Rgb, amount: f32, alpha: f32) -> Color {
+    let k = light_stop(angle, time);
+    let mixed = lerp(from, to, k * amount);
+    color(mixed, (alpha * k).min(1.0))
+}
+
+pub struct VibeRenderer {
+    pixmap: Pixmap,
+    glow: Pixmap,
+    bloom: Pixmap,
+    scratch: Pixmap,
+    glow_age: u32,
+    mode: VibeRenderMode,
+    frame_interval: f32,
+    accumulator: f32,
+    phase: f32,
+    width: u32,
+    height: u32,
+    logical_width: f32,
+    logical_height: f32,
+    time: f32,
+    seconds: f32,
+    bass: f32,
+    pulse: f32,
+    synth_phase: f32,
+    playing: bool,
+    palette: [Rgb; 3],
+    target_palette: [Rgb; 3],
+    mood_palette: Option<[Rgb; 3]>,
+    has_track: bool,
+}
+
+impl VibeRenderer {
+    pub fn new() -> Self {
+        let mut renderer = Self {
+            pixmap: Pixmap::new(4, 4).unwrap(),
+            glow: Pixmap::new(4, 4).unwrap(),
+            bloom: Pixmap::new(4, 4).unwrap(),
+            scratch: Pixmap::new(4, 4).unwrap(),
+            glow_age: 0,
+            mode: VibeRenderMode::from_env(),
+            frame_interval: 0.05,
+            accumulator: 0.0,
+            phase: 0.0,
+            width: 4,
+            height: 4,
+            logical_width: 916.0,
+            logical_height: 470.0,
+            time: 0.0,
+            seconds: 0.0,
+            bass: 0.0,
+            pulse: 0.0,
+            synth_phase: 0.0,
+            playing: false,
+            palette: ambient_palette(0.0),
+            target_palette: ambient_palette(0.0),
+            mood_palette: None,
+            has_track: false,
+        };
+        renderer.frame_interval = renderer.mode.interval();
+        renderer.resize(916.0, 470.0);
+        renderer
+    }
+
+    pub fn set_mode(&mut self, mode: VibeRenderMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.frame_interval = mode.interval();
+            self.accumulator = 0.0;
+        }
+    }
+
+    pub fn mode(&self) -> VibeRenderMode {
+        self.mode
+    }
+
+    pub fn phase(&self) -> f32 {
+        self.phase
+    }
+
+    /// Experimental A/B cycle: Native -> Retimed -> Procedural -> Native.
+    pub fn cycle(&mut self) -> VibeRenderMode {
+        let next = match self.mode {
+            VibeRenderMode::Native => VibeRenderMode::Retimed,
+            VibeRenderMode::Retimed => VibeRenderMode::Procedural,
+            VibeRenderMode::Procedural => VibeRenderMode::Native,
+        };
+        self.set_mode(next);
+        next
+    }
+
+    /// Size of the stage in logical pixels.
+    pub fn resize(&mut self, logical_width: f32, logical_height: f32) -> bool {
+        let logical_width = logical_width.round().max(1.0);
+        let logical_height = logical_height.round().max(1.0);
+        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height {
+            return false;
+        }
+        self.logical_width = logical_width;
+        self.logical_height = logical_height;
+        // The silk layer carries the fine neon tubes, so it keeps most of the
+        // resolution; the blurred layers are cheap at a third of it.
+        let scale = (900.0 / logical_width).min(1.0);
+        self.width = (self.logical_width * scale).round().max(1.0) as u32;
+        self.height = (self.logical_height * scale).round().max(1.0) as u32;
+        let soft_scale = 0.4_f32.min(scale);
+        let soft_width = (self.logical_width * soft_scale).round().max(1.0) as u32;
+        let soft_height = (self.logical_height * soft_scale).round().max(1.0) as u32;
+        self.pixmap = Pixmap::new(self.width, self.height).unwrap();
+        self.glow = Pixmap::new(soft_width, soft_height).unwrap();
+        self.bloom = Pixmap::new(soft_width, soft_height).unwrap();
+        self.scratch = Pixmap::new(soft_width, soft_height).unwrap();
+        self.glow_age = 0;
+        true
+    }
+
+    pub fn trigger_like(&mut self) {
+        self.pulse = 1.0;
+    }
+
+    pub fn palette_from_cover(&mut self, rgba: &[u8], width: u32, height: u32) {
+        self.target_palette = palette_from_pixels(rgba, width, height);
+        self.has_track = true;
+    }
+
+    pub fn set_mood(&mut self, mood: crate::vibe_taste::Mood) {
+        use crate::vibe_taste::Mood;
+        let rgb = |r: u8, g: u8, b: u8| Rgb([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
+        self.mood_palette = match mood {
+            Mood::Any => None,
+            Mood::Energetic => Some([rgb(255, 150, 120), rgb(255, 40, 60), rgb(150, 0, 50)]),
+            Mood::Happy => Some([rgb(255, 240, 120), rgb(255, 176, 0), rgb(200, 80, 0)]),
+            Mood::Calm => Some([rgb(210, 240, 232), rgb(120, 170, 160), rgb(50, 80, 84)]),
+            Mood::Sad => Some([rgb(170, 175, 255), rgb(90, 70, 255), rgb(50, 20, 160)]),
+        };
+    }
+
+    pub fn tick(&mut self, dt: f32, playing: bool, input_bass: Option<f32>) -> bool {
+        self.playing = playing;
+        let dt = dt.clamp(0.0, 0.1);
+        self.seconds += dt;
+        self.accumulator += dt;
+        if self.accumulator < self.frame_interval {
+            return false;
+        }
+        let interval = self.frame_interval;
+        let elapsed = self.accumulator.min(0.1);
+        self.accumulator %= interval;
+        self.step(elapsed, input_bass)
+    }
+
+    fn step(&mut self, dt: f32, input_bass: Option<f32>) -> bool {
+        self.phase += dt;
+        let motion = 1.0;
+        let level = if self.playing { (self.bass + 0.2).min(1.0) } else { 0.15 };
+        self.time += dt * (0.8 + level * 1.4) * motion;
+        if self.playing {
+            self.synth_phase += dt * (118.0 / 60.0);
+            let phase = self.synth_phase % 1.0;
+            let target = input_bass.unwrap_or_else(|| ((1.0 - phase).powi(3) * 0.55 + 0.1).clamp(0.0, 1.0));
+            self.bass += (target.clamp(0.0, 1.0) - self.bass) * (dt * 12.0).min(1.0);
+        } else {
+            self.bass = (0.08 + 0.05 * (self.time * 0.7).sin()).max(0.0);
+        }
+        let ambient = !self.has_track || !self.playing;
+        let target = self.mood_palette.unwrap_or_else(|| if ambient { ambient_palette(self.seconds) } else { self.target_palette });
+        self.pulse *= (-dt * 2.6).exp();
+        let blend = (dt * 2.5).min(1.0);
+        for i in 0..3 {
+            self.palette[i] = lerp(self.palette[i], target[i], blend);
+        }
+        true
+    }
+
+    pub fn render(&mut self) -> Image {
+        self.draw();
+        Image::from_rgba8_premultiplied(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+            self.pixmap.data(),
+            self.width,
+            self.height,
+        ))
+    }
+
+    fn draw(&mut self) {
+        self.pixmap.fill(Color::TRANSPARENT);
+        let scale = self.width as f32 / self.logical_width;
+        let transform = Transform::from_scale(scale, scale);
+        let soft_scale = self.glow.width() as f32 / self.logical_width;
+        let soft_transform = Transform::from_scale(soft_scale, soft_scale);
+        let w = self.logical_width;
+        let h = self.logical_height;
+        let cx = w / 2.0;
+        let hero_height = (h - BLEED).max(1.0);
+        let cy = BLEED + hero_height / 2.0;
+        let cap = if hero_height > HERO_HEIGHT + 50.0 { 440.0 } else { 280.0 };
+        let radius = (w * 0.4).min(hero_height * 0.42).min(cap);
+        let b = self.bass + self.pulse * 0.9;
+        let r = radius * (1.0 + self.pulse * 0.07);
+        let [hi, main, deep] = self.palette;
+
+        let sections = std::env::var("LANE_UI_VIBE_SECTIONS").is_ok();
+        let mut lap = std::time::Instant::now();
+        let report = |name: &str, lap: &mut std::time::Instant| {
+            if sections {
+                println!("VIBE_SECTION {name} us={}", lap.elapsed().as_micros());
+                *lap = std::time::Instant::now();
+            }
+        };
+
+        // ---- glow layer: coloured light around a dark centre -------------
+        // The soft layers refresh at half the strand cadence; the crisp
+        // animated tubes keep the full cadence.
+        let refresh_soft_layers = self.glow_age % 2 == 0;
+        if refresh_soft_layers {
+            self.glow.fill(Color::TRANSPARENT);
+            self.bloom.fill(Color::TRANSPARENT);
+            let stage = tiny_skia::Rect::from_xywh(0.0, 0.0, w, h).unwrap();
+            Self::radial(&mut self.glow, cx, cy, r * 3.2, stage, soft_transform, BlendMode::SourceOver, vec![
+                GradientStop::new(0.1875, color(main, 1.0)),
+                GradientStop::new(0.390625, color(main, 0.8 + self.pulse * 0.2)),
+                GradientStop::new(0.634375, color(deep, 0.55)),
+                GradientStop::new(1.0, color(deep, 0.0)),
+            ]);
+            for i in 0..3 {
+                let a = self.time * (0.18 + i as f32 * 0.07) + i as f32 * 2.1;
+                let px = cx + a.cos() * r * (1.25 + 0.25 * (self.time * 0.3 + i as f32).sin());
+                let py = cy + a.sin() * r * (1.05 + 0.2 * (self.time * 0.27 + i as f32).cos());
+                let patch = tiny_skia::Rect::from_xywh(px - r, py - r, 2.0 * r, 2.0 * r).unwrap();
+                Self::radial(&mut self.glow, px, py, r * 0.9, patch, soft_transform, BlendMode::Plus, vec![
+                    GradientStop::new(0.0, color(hi, 0.5 + b * 0.25)),
+                    GradientStop::new(1.0, color(hi, 0.0)),
+                ]);
+            }
+            let points = Self::strand(cx, cy, r * 1.02, self.time + 0.6, b);
+            Self::stroke_lit(&mut self.glow, &points, r * 0.34, cx, cy, self.time, main, hi, 1.0, 1.0, BlendMode::Plus, soft_transform);
+            if self.pulse > 0.02 {
+                let wave = Self::strand_path(cx, cy, r * (1.1 + (1.0 - self.pulse) * 0.6), self.time, 0.0);
+                let mut paint = Paint::default();
+                paint.set_color(color(hi, self.pulse));
+                paint.blend_mode = BlendMode::Plus;
+                paint.anti_alias = true;
+                self.glow.stroke_path(&wave, &paint, &Stroke {
+                    width: r * 0.18, line_join: LineJoin::Round, ..Stroke::default()
+                }, soft_transform, None);
+            }
+            let center = Self::strand_path(cx, cy, r * 0.92, self.time, b);
+            let mut paint = Paint::default();
+            paint.set_color(color(Rgb([0.0; 3]), 0.97));
+            paint.blend_mode = BlendMode::DestinationOut;
+            paint.anti_alias = true;
+            self.glow.fill_path(&center, &paint, FillRule::Winding, soft_transform, None);
+            blur(&mut self.glow, &mut self.scratch, (20.0 * soft_scale).round() as usize);
+            saturate(&mut self.glow, 1.4);
+        }
+        self.glow_age = self.glow_age.wrapping_add(1);
+        report("glow", &mut lap);
+
+        // ---- bloom + silk -------------------------------------------------
+        for i in 0..STRANDS {
+            let t = self.time + i as f32 * 0.31;
+            let spread = (i as f32 / (STRANDS - 1) as f32).powf(1.35);
+            let strand_r = r * (0.93 + spread * 0.42);
+            let ox = cx + (self.time * 0.45 + i as f32 * 1.7).sin() * r * 0.035;
+            let oy = cy + (self.time * 0.38 + i as f32 * 1.3).cos() * r * 0.025;
+            let fade = 1.0 - spread * 0.72;
+            let thick = if i % 3 == 0 { 1.6 } else { 1.0 };
+            let points = Self::strand(ox, oy, strand_r, t, b);
+            if self.mode.bloom_direct() {
+                // Optimized composite: add the soft glow strand straight into
+                // the frame image instead of routing it through a blurred
+                // intermediate pixmap.
+                Self::stroke_lit(&mut self.pixmap, &points, 14.0 * thick, cx, cy, t, main, hi, 0.6, 0.95 * fade, BlendMode::Plus, transform);
+            } else if refresh_soft_layers {
+                Self::stroke_lit(&mut self.bloom, &points, 14.0 * thick, cx, cy, t, main, hi, 0.6, 0.95 * fade, BlendMode::Plus, soft_transform);
+            }
+            Self::stroke_lit(&mut self.pixmap, &points, 3.2 * thick, cx, cy, t, main, hi, 1.0, 0.9 * fade, BlendMode::Plus, transform);
+            Self::stroke_lit(&mut self.pixmap, &points, 1.4 * thick, cx, cy, t, hi, WHITE, 1.0, 0.95 * fade, BlendMode::Plus, transform);
+        }
+        report("strands", &mut lap);
+        if !self.mode.bloom_direct() && refresh_soft_layers {
+            blur(&mut self.bloom, &mut self.scratch, (9.0 * soft_scale).round() as usize);
+            saturate(&mut self.bloom, 1.3);
+        }
+        let behind = PixmapPaint {
+            blend_mode: BlendMode::DestinationOver,
+            quality: FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        let upscale = Transform::from_scale(
+            self.width as f32 / self.glow.width() as f32,
+            self.height as f32 / self.glow.height() as f32,
+        );
+        if self.mode.bloom_direct() {
+            // The soft strands were already added into the composite this frame.
+            self.pixmap.draw_pixmap(0, 0, self.glow.as_ref(), &behind, upscale, None);
+        } else {
+            for layer in [&self.bloom, &self.glow] {
+                self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &behind, upscale, None);
+            }
+        }
+        // STAGE_MASK: black to 72%, then a soft fade to transparent.
+        let stride = self.width as usize * 4;
+        for (y, row) in self.pixmap.data_mut().chunks_exact_mut(stride).enumerate() {
+            let fade = ((1.0 - (y as f32 + 0.5) / self.height as f32) / 0.28).min(1.0);
+            if fade < 1.0 {
+                for channel in row {
+                    *channel = (*channel as f32 * fade).round() as u8;
+                }
+            }
+        }
+        report("composite", &mut lap);
+    }
+
+    pub fn save_comparison_frame(
+        &mut self,
+        path: &std::path::Path,
+        time: f32,
+        bass: f32,
+        pulse: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.time = time;
+        self.bass = bass;
+        self.pulse = pulse;
+        self.glow_age = 0;
+        // The web comparison harness draws with DEFAULT_VIBE_PALETTE.
+        self.palette = [
+            Rgb([1.0, 227.0 / 255.0, 154.0 / 255.0]),
+            Rgb([1.0, 138.0 / 255.0, 31.0 / 255.0]),
+            Rgb([234.0 / 255.0, 61.0 / 255.0, 47.0 / 255.0]),
+        ];
+        self.draw();
+        self.pixmap.save_png(path)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn radial(
+        target: &mut Pixmap,
+        cx: f32,
+        cy: f32,
+        end: f32,
+        rect: tiny_skia::Rect,
+        transform: Transform,
+        blend: BlendMode,
+        stops: Vec<GradientStop>,
+    ) {
+        let mut paint = Paint::default();
+        let shader = RadialGradient::new(
+            (cx, cy).into(),
+            (cx, cy).into(),
+            end,
+            stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+        if let Some(shader) = shader {
+            paint.shader = shader;
+            paint.blend_mode = blend;
+            target.fill_rect(rect, &paint, transform, None);
+        }
+    }
+
+    fn strand(cx: f32, cy: f32, radius: f32, t: f32, bass: f32) -> [(f32, f32); CURVE_POINTS] {
+        let phase3 = t * 0.9;
+        let phase5 = 1.1 - t * 1.3;
+        let phase2 = t * 0.5 + 2.4;
+        std::array::from_fn(|i| {
+            let angle = i as f32 / CURVE_POINTS as f32 * TAU;
+            let distance = radius
+                * (1.0
+                    + bass * 0.07
+                    + 0.06 * (3.0 * angle + phase3).sin()
+                    + 0.045 * (5.0 * angle + phase5).sin()
+                    + 0.03 * (2.0 * angle + phase2).sin());
+            (cx + angle.cos() * distance, cy + angle.sin() * 0.9 * distance)
+        })
+    }
+
+    fn strand_path(cx: f32, cy: f32, radius: f32, t: f32, bass: f32) -> tiny_skia::Path {
+        let points = Self::strand(cx, cy, radius, t, bass);
+        let n = points.len();
+        let mut builder = PathBuilder::new();
+        let start = midpoint(points[n - 1], points[0]);
+        builder.move_to(start.0, start.1);
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let control = points[i];
+            let end = midpoint(points[i], points[next]);
+            builder.quad_to(control.0, control.1, end.0, end.1);
+        }
+        builder.close();
+        builder.finish().unwrap()
+    }
+
+    /// Stroke one closed ring in `COLOR_SEGMENTS` arcs, each coloured by the
+    /// conic light sampled at its own angle around the ring centre.
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_lit(
+        target: &mut Pixmap,
+        points: &[(f32, f32)],
+        width: f32,
+        cx: f32,
+        cy: f32,
+        time: f32,
+        from: Rgb,
+        to: Rgb,
+        amount: f32,
+        alpha: f32,
+        blend: BlendMode,
+        transform: Transform,
+    ) {
+        let n = points.len();
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.blend_mode = blend;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        for segment in 0..COLOR_SEGMENTS {
+            let first = segment * n / COLOR_SEGMENTS;
+            let last = (segment + 1) * n / COLOR_SEGMENTS;
+            let mut builder = PathBuilder::new();
+            let start = midpoint(points[(first + n - 1) % n], points[first]);
+            builder.move_to(start.0, start.1);
+            for i in first..last {
+                let control = points[i % n];
+                let end = midpoint(points[i % n], points[(i + 1) % n]);
+                builder.quad_to(control.0, control.1, end.0, end.1);
+            }
+            let Some(path) = builder.finish() else { continue };
+            let sample = points[(first + last) / 2 % n];
+            let angle = (sample.1 - cy).atan2(sample.0 - cx).rem_euclid(TAU);
+            paint.set_color(lit(angle, time, from, to, amount, alpha));
+            target.stroke_path(&path, &paint, &stroke, transform, None);
+        }
+    }
+}
+
+fn midpoint(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_frames_follow_twenty_fps_cadence() {
+        let mut renderer = VibeRenderer::new();
+        renderer.set_mode(VibeRenderMode::Native);
+        assert!(!renderer.tick(0.016, false, None));
+        assert!(!renderer.tick(0.016, false, None));
+        assert!(!renderer.tick(0.016, false, None));
+        assert!(renderer.tick(0.016, false, None));
+        assert!(!renderer.tick(0.016, false, None));
+    }
+
+    #[test]
+    fn native_bloom_contains_visible_strands() {
+        let mut renderer = VibeRenderer::new();
+        renderer.set_mode(VibeRenderMode::Native);
+        renderer.resize(320.0, 240.0);
+        renderer.draw();
+        assert!(renderer.bloom.data().chunks_exact(4).any(|pixel| pixel[3] > 0));
+    }
+}

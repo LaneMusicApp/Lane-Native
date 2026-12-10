@@ -1,0 +1,40 @@
+[package]
+name = "lane-platform"
+description = "Lane platform adapters: audio, media session, notifications, keyring, files"
+publish = false
+edition = "2024"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+argon2 = "0.5"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+zeroize = { version = "1", features = ["derive"] }
+rand = "0.8"
+regex = "1"
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "default-tls"] }
+tempfile = "3"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "flac", "vorbis", "wav", "pcm", "ogg", "alac"] }
+
+[dependencies.lane-core]
+path = "../lane-core"
+
+[dependencies.lane-audio]
+path = "../lane-audio"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+cpal = "=0.15.3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))'.dependencies]
+keyring = "3.6"

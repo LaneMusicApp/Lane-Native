@@ -1,0 +1,146 @@
+# lane-prototype
+
+Native Rust workspace for Lane with a Slint interface.
+It is a sibling of the existing Electron, Tauri and Capacitor clients and does
+not change or replace them. In Lane-Native, this workspace builds independently
+of the web client; no checkout of the original application is required.
+
+```
+lane-core      account and library contracts, queue logic (reuses native/lane-queue), radio
+lane-audio     EQ, granular pitch shifter, convolver reverb, limiter, engine
+lane-platform  Lane account API, OS keyring, catalog HTTP, streaming audio output
+lane-storage   versioned SQLite snapshots for local player state
+lane-ui        Slint app: shell, library, covers, My Vibe, player, audio wiring
+```
+
+`lane-core/src/mixes.rs` also holds the Daily Mixes clustering ported from the
+web client; the UI renders the fixture-based mixes in offline mode.
+
+## Build and run
+
+```bash
+cargo build --release -p lane-ui -j 1
+./target/release/lane-ui
+```
+
+Or launch the already-built binary without recompiling:
+
+```bash
+bash run.sh
+```
+
+The UI reads synthetic offline test assets from `lane-ui/assets` (generated covers and a generated WAV tone; a 1850-track liked fixture is generated in Rust at startup). Set `LANE_UI_ASSETS=/path/to/assets` to point
+elsewhere.
+
+On a normal desktop launch, sign in with an existing Lane account. On Linux,
+session restoration uses the desktop's Secret Service; Windows and macOS use
+their native credential stores. Liked Songs, playlists, history, statistics,
+pins and Daily Mixes are read from Lane. Settings shows the account, its
+privacy controls and synchronization status, and provides Sync now and Sign
+out. Playback state is local and scoped to the account, and is checkpointed
+every ten seconds when changed. Listening history uses actual submitted PCM
+time and an account-scoped durable outbox. My Vibe queues can request more
+tracks from the public Lane radio API when they run out.
+
+`LANE_UI_OFFLINE=1 bash run.sh` opens the previous fixture-based Home, library
+and local search. No account is needed for fixture-based UI and playback
+checks. In online mode, the public charts and search retain the existing Lane
+and Audius catalog adapters. Start an Audius track to check playback on Linux
+(`pw-cat` / PipeWire). Remote audio is staged in a temporary file for seeking;
+Lane's public YouTube AAC route and Invidious fallback may reject playback.
+Set `LANE_CATALOG_API_URL` to override the public catalog origin. This setting
+does not change where account credentials are sent.
+For a short live check of both feeds, search, a cover and playback progress,
+run `LANE_UI_SCENARIO=catalog-smoke bash run.sh`.
+
+The native client is still an experimental migration. Audio output currently uses PipeWire on Linux; the Windows and macOS builds are intended for compilation checks until native audio adapters are implemented.
+
+## Profiling hooks
+
+All optional, via environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `LANE_UI_SCENARIO` | `idle`, `home-offscreen`, `library`, `scroll`, `cycles`, `fullscreen`, `playback`, `resize`, `hide` |
+| `LANE_UI_DURATION_MS` | stop after this time and print final metrics |
+| `LANE_UI_PROFILE` | print frame statistics and cache metrics |
+| `LANE_UI_EMPTY` | run an empty window (shell-only baseline) |
+| `LANE_UI_SCROLL_SECONDS` | seconds for one full grid pass in `scroll` / `cycles` |
+| `LANE_UI_COVER_BUDGET_MB` | decoded cover LRU budget in MiB (default 16) |
+| `LANE_UI_AUDIO_FILE` | audio file for playback scenarios |
+| `LANE_UI_PIPEWIRE_TARGET` | Linux sink node name; profiling uses an isolated virtual sink |
+| `LANE_UI_SCREENSHOT` | save a PNG of the window and exit |
+| `LANE_UI_VIBE_TIMING` | print per-frame My Vibe render time |
+| `LANE_UI_VIBE_SECTIONS` | print per-section My Vibe render time |
+| `SLINT_DEBUG_PERFORMANCE` | Slint's own metrics, e.g. `refresh_lazy,console` |
+
+With profiling enabled, the process prints `FIRST_FRAME_MS`, `FRAME_STATS`
+(mean, p50/p95/p99/max) and `METRICS` lines (PSS, RSS, SwapPss, cover LRU
+bytes and high-water mark, unique decoded covers, threads, playback position).
+## Linux qualification (from the workspace directory)
+
+Run an installed release binary using the included offline fixture:
+
+```bash
+LANE_UI_OFFLINE=1 LANE_UI_SCENARIO=cycles LANE_UI_DURATION_MS=200000 \
+  LANE_UI_PROFILE=1 bash run.sh 2>&1 | tee cycles.log
+
+# Supply a long local audio file and an isolated PipeWire sink for playback.
+LANE_UI_OFFLINE=1 LANE_UI_SCENARIO=playback LANE_UI_DURATION_MS=1800000 \
+  LANE_UI_AUDIO_FILE=/absolute/path/to/long-audio.m4a \
+  LANE_UI_PROFILE=1 bash run.sh 2>&1 | tee playback.log
+```
+
+The previous external profiling helper scripts are not included in Lane-Native.
+Use the printed metrics and Linux procfs (e.g. /proc/PID/smaps_rollup) for
+resource measurements. The runtime checks require a desktop session and audio
+sink; CI compilation does not validate real audio output.
+
+## Resource architecture
+
+- Covers are decoded by two background threads at the needed size
+  (`logical size × scale factor`, rounded to a 64 px bucket up to 1024 px).
+  Decode requests and completed results have separate queue limits (48 and
+  2). The LRU has a byte budget; visible images and in-flight work can hold
+  additional buffers. Async completions invalidate only the matching cover
+  slot, with a retry notification after queue pressure. Rounded corners are
+  decoded into alpha to avoid an offscreen render target per cover.
+- The grid model is row-virtualized: `ListView` instantiates only visible rows,
+  and the row model is rebuilt only when the column count changes.
+- My Vibe is rasterized in Rust (tiny-skia) at most 900 px wide. Silk strands run
+  at 20 FPS (native Canvas tier), with low-resolution glow and bloom refreshed
+  at 10 Hz. Rendering pauses when off screen, covered by the fullscreen player,
+  or hidden.
+- Audio is streamed: Symphonia decodes packet by packet and PCM goes to the
+  sink; a track is never loaded whole into memory.
+- No browser engine, Node.js or JavaScript runtime is linked into the UI.
+
+### Native playback parity checkpoint
+
+- SoundCloud clear progressive MP3/AAC uses the original public track/transcoding contract, bounded discovery and playback resolution, provider rate-limit cooldown, and a validated CDN URL. HLS/Opus and cross-provider stand-ins are not yet supported; no preview or blocked stream is treated as a full track.
+- Repeat-one reuses the already downloaded file and keeps one cumulative playback session with loop count. History delivery coalesces older revisions and retains unacknowledged snapshots across reconnects; local write failures retry while the app remains open.
+- Native device audio on Windows/macOS, real-time streaming/DSP integration, and the complete Electron source resolver remain outstanding. This patch does not change the public Electron release.
+
+
+### Desktop audio and smoke checks (Windows, macOS, Linux)
+
+Windows/macOS use native CPAL output (WASAPI/CoreAudio default device).
+Linux keeps the existing PipeWire `pw-cat` path. Device changes, high-quality
+resampling, mobile output and physical latency qualification remain open.
+Compile from a clean checkout: `cargo build --locked --release -p lane-ui`.
+
+A built executable can test the actual device using a local audio file
+with a known duration of at least five seconds:
+
+```sh
+./target/release/lane-ui --audio-smoke /path/to/track.wav
+```
+
+On Windows use `target/release/lane-ui.exe --audio-smoke C:\path\to\track.wav`.
+The command checks output initialization, PCM progress, pause, seek and resume;
+it reports `AUDIO_SMOKE_OK` or exits nonzero. It cannot certify actual audible
+quality or hardware latency without listening/device measurements.
+
+CI additionally runs the built UI in fixture-only offline mode, expects a
+library window and orderly timer-driven exit. CI build and GUI smoke do not
+replace tests on physical audio devices.

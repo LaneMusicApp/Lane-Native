@@ -1,0 +1,417 @@
+//! Drives the real Slint window through public pointer/key events.
+use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
+
+use slint::{
+    ComponentHandle, LogicalPosition, Model, PhysicalSize, Timer, TimerMode, Window,
+    platform::{Key, PointerEventButton, WindowEvent},
+};
+
+use crate::{App, Auth, MainWindow, Shell, State};
+
+pub fn start(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(380), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if let Err(message) = exercise(&ui, step) {
+            eprintln!("VISIBLE_SMOKE_FAIL step={step}: {message}");
+            std::process::exit(1);
+        }
+        step += 1;
+    });
+    timer
+}
+
+pub fn start_likes(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
+    ui.global::<App>().invoke_nav(1);
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(380), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if let Err(message) = exercise_likes(&ui, &state, step) {
+            eprintln!("LIKED_SONGS_SMOKE_FAIL step={step}: {message}");
+            std::process::exit(1);
+        }
+        step += 1;
+    });
+    timer
+}
+
+pub fn start_catalog(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        if started.elapsed() > Duration::from_secs(12) {
+            eprintln!("CATALOG_SMOKE_FAIL step={step} home={} search={} player={}",
+                app.get_home_status(), ui.get_search_status(), app.get_player_error());
+            std::process::exit(1);
+        }
+        match step {
+            0 => {
+                shell.invoke_open_search();
+                shell.invoke_search("Daft Punk".into());
+                step += 1;
+            }
+            1 if app.get_popular_model().row_count() > 0 && app.get_trending_model().row_count() > 0 => {
+                let Some(row) = ui.get_search_model().iter().find(|row| row.title.contains("Daft Punk")) else { return };
+                let slot = app.get_track_cover_slots().row_data(row.index as usize).unwrap_or_default();
+                let epoch = app.get_cover_epochs().row_data(slot as usize).unwrap_or_default();
+                if app.invoke_cover_for(slot, 48.0, 8.0, false, epoch, 0).size().width == 0 {
+                    return;
+                }
+                app.invoke_play_index(row.index);
+                step += 1;
+            }
+            2 if app.get_playing() && app.get_progress() > 0.0 => {
+                app.invoke_play_pause();
+                assert!(!app.get_playing());
+                println!("CATALOG_SMOKE_OK popular={} trending={} progress={:.4}",
+                    app.get_popular_model().row_count(), app.get_trending_model().row_count(), app.get_progress());
+                let _ = slint::quit_event_loop();
+                step += 1;
+            }
+            _ => {}
+        }
+    });
+    timer
+}
+
+pub fn start_account(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let timer = Timer::default();
+    let mut submitted = false;
+    timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let auth = ui.global::<Auth>();
+        if started.elapsed() > Duration::from_secs(8) {
+            eprintln!("ACCOUNT_SMOKE_FAIL: expected an empty, unlocked credential store and form validation");
+            std::process::exit(1);
+        }
+        if !auth.get_locked() || auth.get_busy() || auth.get_recoverable() { return; }
+        if submitted {
+            assert_eq!(auth.get_message().as_str(), "Enter your email and password.");
+            assert!(!ui.global::<Shell>().get_search_open());
+            assert_eq!(ui.global::<App>().get_track_count(), 0);
+            println!("ACCOUNT_SMOKE_OK");
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        let window = ui.window();
+        let scale = window.scale_factor();
+        let size = window.size();
+        click(window, size.width as f32 / scale / 2.0 + 150.0, size.height as f32 / scale / 2.0 + 121.0);
+        submitted = true;
+    });
+    timer
+}
+
+fn exercise(ui: &MainWindow, step: i32) -> Result<(), &'static str> {
+    let app = ui.global::<App>();
+    let shell = ui.global::<Shell>();
+    let window = ui.window();
+    let width = window.size().width as f32 / window.scale_factor();
+    let main_left = width - ui.get_content_width() - 6.0;
+    let center = main_left + ui.get_content_width() / 2.0;
+    let player_y = ui.get_player_top() + 32.0;
+    match step {
+        0 => {
+            require(window.is_visible() && width == 1200.0, "window did not open at 1200 px")?;
+            require(app.get_now_index() == -1, "idle player must be hidden")?;
+            click(window, 35.0, 40.0);
+        }
+        1 => {
+            require(ui.get_sidebar_width() == 200.0, "sidebar did not expand")?;
+            click(window, 35.0, 40.0);
+        }
+        2 => {
+            require(ui.get_sidebar_width() == 58.0, "sidebar did not collapse")?;
+            click(window, 35.0, 152.0);
+        }
+        3 => {
+            require(shell.get_search_open(), "Search did not open")?;
+            window.dispatch_event(WindowEvent::KeyPressed { text: "Окей".into() });
+            require(ui.get_search_model().row_count() > 0, "Search did not find the fixture track")?;
+            window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        }
+        4 => {
+            require(!shell.get_search_open(), "Escape did not close Search")?;
+            click(window, 35.0, 200.0);
+        }
+        5 => {
+            require(app.get_page() == 3, "Library did not open")?;
+            click(window, main_left + 66.0, 152.0);
+        }
+        6 => {
+            require(app.get_page() == 1, "Liked Songs did not open")?;
+            click(window, main_left + 75.0, 250.0);
+        }
+        7 => {
+            require(app.get_now_index() == 0, "first track was not selected")?;
+            require(app.get_playing(), "audio fixture did not play")?;
+            click(window, center, player_y);
+        }
+        8 => {
+            require(!app.get_playing(), "Pause did not update Core")?;
+            click(window, main_left + ui.get_content_width() * 0.3, player_y);
+            require((app.get_progress() - 0.3).abs() < 0.02, "player did not seek")?;
+            click(window, center + 40.0, player_y);
+        }
+        9 => {
+            require(app.get_now_index() == 1, "Next did not advance Core queue")?;
+            click(window, width - 243.0, player_y);
+            require(app.get_repeat() == 1, "repeat mode did not change")?;
+            click(window, width - 274.0, player_y);
+            require(app.get_shuffle(), "shuffle did not change")?;
+            click(window, width - 42.0, player_y);
+        }
+        10 => {
+            require(shell.get_queue_open(), "queue drawer did not open")?;
+            click(window, width - 83.0, player_y);
+        }
+        11 => {
+            require(app.get_fullscreen_player(), "fullscreen player did not open")?;
+            let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+            require((cover[2] - 218.4).abs() < 1.0, "fullscreen cover does not follow viewport height")?;
+            click(window, 818.0, 369.0);
+            require((app.get_progress() - 0.656).abs() < 0.02, "fullscreen timeline did not seek")?;
+            click(window, 750.0, 489.0);
+            require((app.get_volume() - 0.25).abs() < 0.02, "fullscreen volume did not update Core")?;
+            click(window, 847.0, 429.0);
+            require(app.get_repeat() == 2, "fullscreen repeat did not change")?;
+            click(window, 619.0, 429.0);
+            require(!app.get_shuffle(), "fullscreen shuffle did not change")?;
+            click(window, 793.0, 429.0);
+            require(app.get_now_index() == 2, "fullscreen next did not advance Core queue")?;
+            click(window, 674.0, 429.0);
+            require(app.get_now_index() == 1, "fullscreen previous did not rewind Core queue")?;
+            click(window, 20.0, 18.0);
+            require(!app.get_fullscreen_player(), "fullscreen close button did not close the player")?;
+        }
+        12 => {
+            require(ui.get_queue_model().row_data(1).is_some_and(|row| row.current), "queue omitted the active row")?;
+            drag(window, 1114.0, 211.0, 279.0);
+            require(ui.get_queue_model().row_data(2).is_some_and(|row| row.index == 1 && row.current),
+                "queue reorder did not keep the active occurrence")?;
+            click(window, 820.0, 211.0);
+            require(app.get_now_index() == 2 && app.get_queue_position() == 1, "queue row did not select its track")?;
+            app.invoke_remove_queue_row(1);
+            require(app.get_now_index() == 1 && ui.get_queue_model().row_data(1).is_some_and(|row| row.current),
+                "removing the current queue row did not select its successor")?;
+        }
+        13 => {
+            let scale = window.scale_factor();
+            window.set_size(PhysicalSize::new((1280.0 * scale) as u32, (820.0 * scale) as u32));
+        }
+        14 => {
+            require(width == 1280.0 && ui.get_content_width() == 1204.0, "window did not reflow to 1280 px")?;
+            click(window, width - 33.0, 33.0);
+            require(!window.is_visible(), "window Close button did not hide the window")?;
+            println!("VISIBLE_SMOKE_OK");
+            let _ = slint::quit_event_loop();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn exercise_likes(ui: &MainWindow, state: &RefCell<State>, step: i32) -> Result<(), &'static str> {
+    let app = ui.global::<App>();
+    match step {
+        0 => {
+            require(app.get_visible_liked_count() == 1850, "fixture did not load all 1850 likes")?;
+            require(ui.get_grid_model().iter().map(|row| row.tracks.row_count()).sum::<usize>() == 1850, "grid omitted fixture tracks")?;
+            app.set_liked_query("Окей".into());
+            app.invoke_filter_likes();
+            require((1..1850).contains(&app.get_visible_liked_count()), "liked search did not filter the collection")?;
+            app.set_liked_query("".into());
+            app.set_liked_sort(1);
+            app.invoke_filter_likes();
+            let last = ui.get_list_model().row_data(0).expect("first row in reversed list");
+            require(last.index == 1849, "liked sort did not reverse the collection")?;
+            app.invoke_toggle_like(last.index);
+            require(app.get_track_count() == 1849, "removing a fixture like did not refresh the collection")?;
+            app.invoke_toggle_like(last.index);
+            require(app.get_track_count() == 1850, "adding a fixture like did not refresh the collection")?;
+        }
+        1 => {
+            use lane_core::{client_track::TrackDate, library::{LikedLibrary, PageResult}};
+            let mut state = state.borrow_mut();
+            let tracks: Vec<_> = (0..state.library.len()).filter_map(|index| state.track(index).cloned())
+                .map(|mut track| {
+                    if state.cover_id(&track.cover_url).is_none() { track.cover_url.clear(); }
+                    track
+                }).collect();
+            let mut library = LikedLibrary::default();
+            library.set_owner("test:synthetic".into());
+            let token = library.begin_refresh(Some("smoke".into()));
+            let mut cursor = None::<String>;
+            for (page, chunk) in tracks.chunks(100).enumerate() {
+                let next = (page + 1 < tracks.len().div_ceil(100)).then(|| format!("page-{}", page + 1));
+                let items = chunk.iter().cloned().map(|track| (track, TrackDate::Number(1.0)));
+                let result = library.push_page(token, cursor.as_deref(), next.clone(), items);
+                require(result == if next.is_some() { PageResult::Progress } else { PageResult::Complete },
+                    "account pagination ended on the wrong page")?;
+                cursor = next;
+            }
+            app.set_liked_sort(0);
+            crate::account::publish_likes(ui, &mut state, library.visible());
+            require(app.get_track_count() == 1850 && ui.get_list_model().row_count() == 1850,
+                "account synchronization did not publish all pages")?;
+            let first = ui.get_list_model().row_data(0).expect("first account track");
+            require(first.index >= 1850, "account row resolved to fixture index")?;
+            require(ui.get_grid_model().row_data(0).and_then(|row| row.tracks.row_data(0)).is_some_and(|track| track.index == first.index),
+                "grid did not refresh its account indices")?;
+            let covers = app.get_track_cover_slots();
+            let first_cover = covers.row_data(first.index as usize).unwrap_or_default();
+            require(first_cover > 0 && covers.row_data(0) == Some(first_cover),
+                "account row did not reuse the matching artwork slot")?;
+            let mut track = tracks[0].clone();
+            track.id = "synthetic-remote-only".into();
+            track.title = "Remote-only smoke track".into();
+            library.confirm_like(track, Some(TrackDate::Number(2.0)));
+            library.confirm_like(tracks[1850 - 1].clone(), None);
+            crate::account::publish_likes(ui, &mut state, library.visible());
+        }
+        2 => {
+            app.invoke_nav(1);
+            app.invoke_set_view(1);
+            app.set_liked_query("Remote-only smoke track".into());
+            app.invoke_filter_likes();
+            require(app.get_visible_liked_count() == 1, "search did not find the account-only track")?;
+            let row = ui.get_list_model().row_data(0).expect("remote-only account row");
+            app.invoke_play_index(row.index);
+            require(state.borrow().desktop.player.queue().current().is_some_and(|track| track.id == "synthetic-remote-only"),
+                "Liked Songs played a different track for the account-only row")?;
+            app.set_liked_query("".into());
+            app.invoke_filter_likes();
+            app.invoke_liked_action(1);
+            require(app.get_shuffle() && ui.get_queue_model().row_count() == 1850, "shuffle lost tracks from the account queue")?;
+            println!("LIKED_SONGS_SMOKE_OK tracks=1850 pages=19 remote_indices=true");
+            let _ = slint::quit_event_loop();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn require(condition: bool, message: &'static str) -> Result<(), &'static str> {
+    if condition { Ok(()) } else { Err(message) }
+}
+
+fn click(window: &Window, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
+    let start = LogicalPosition::new(x, start_y);
+    let end = LogicalPosition::new(x, end_y);
+    let button = PointerEventButton::Left;
+    window.dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.dispatch_event(WindowEvent::PointerPressed { position: start, button });
+    window.dispatch_event(WindowEvent::PointerMoved { position: end });
+    window.dispatch_event(WindowEvent::PointerReleased { position: end, button });
+}
+
+pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, Box<dyn std::error::Error>> {
+    // Never write test media into someone's normal library.
+    if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
+        return Err("local-smoke requires an isolated LANE_SLINT_DATA_DIR".into());
+    }
+    let root = crate::local_media::root().ok_or("local media root unavailable")?;
+    if root.exists() { return Err("local-smoke requires a new media directory".into()); }
+    let profile = root.parent().ok_or("invalid profile directory")?;
+    std::fs::create_dir_all(profile)?;
+    let source = profile.join("Smoke Artist - Smoke Track.wav");
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF"); wav.extend(1636u32.to_le_bytes()); wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes()); wav.extend(1u16.to_le_bytes()); wav.extend(1u16.to_le_bytes());
+    wav.extend(8000u32.to_le_bytes()); wav.extend(16000u32.to_le_bytes()); wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes()); wav.extend(b"data"); wav.extend(1600u32.to_le_bytes()); wav.extend([0u8;1600]);
+    std::fs::write(&source, &wav)?;
+    let app = ui.global::<App>();
+    app.invoke_nav(3);
+    let tile = app.get_library_rows().iter().find(|row| row.id.as_str() == "local").ok_or("My tracks tile missing")?;
+    app.invoke_open_collection(tile);
+    state.borrow_mut().local_media.start(root.clone(), vec![source.clone()]);
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let timer = Timer::default();
+    let mut step = 0;
+    timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        if started.elapsed() > Duration::from_secs(20) {
+            eprintln!("LOCAL_MEDIA_SMOKE_FAIL step={step} page={} status={}", app.get_page(), app.get_local_status());
+            std::process::exit(1);
+        }
+        if app.get_page() != 10 || app.get_local_busy() { return; }
+        let rows = app.get_local_tracks();
+        if rows.row_count() != 1 { return; }
+        let row = rows.row_data(0).expect("local row");
+        assert_eq!(row.title.as_str(), "Smoke Track");
+        assert_eq!(row.artists.as_str(), "Smoke Artist");
+        let records = lane_platform::local_media::records(&root);
+        assert_eq!(records.len(), 1);
+        assert!(lane_platform::local_media::audio_path(&root, &records[0].track.id).is_some());
+        assert!(source.is_file());
+        if step == 0 {
+            app.invoke_nav(3);
+            let tile = app.get_library_rows().iter().find(|row| row.id.as_str() == "local").expect("My tracks tile");
+            app.invoke_open_collection(tile);
+            assert!(app.get_local_busy());
+            step = 1;
+        } else {
+            println!("LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true");
+            let _ = slint::quit_event_loop();
+            step = 2;
+        }
+    });
+    Ok(timer)
+}
+
+/// macOS regression: native maximize/restore must not create an endless
+/// NSWindow event loop or prevent the next UI timer from running.
+pub fn start_window_state(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let timer = Timer::default();
+    let mut step = 0;
+    timer.start(TimerMode::Repeated, Duration::from_millis(300), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let shell = ui.global::<Shell>();
+        let window = ui.window();
+        if started.elapsed() > Duration::from_secs(30) {
+            eprintln!("WINDOW_STATE_SMOKE_FAIL step={step} maximized={}", window.is_maximized());
+            std::process::exit(1);
+        }
+        match step {
+            0 if window.is_visible() && window.size().width > 0 => {
+                shell.invoke_window_action(1);
+                step = 1;
+            }
+            1 if window.is_maximized() && shell.get_maximized() && shell.get_edge_to_edge() => {
+                shell.invoke_window_action(1);
+                step = 2;
+            }
+            2 if !window.is_maximized() && !shell.get_maximized() && !shell.get_edge_to_edge() && window.is_visible() => {
+                println!("WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true");
+                let _ = slint::quit_event_loop();
+                step = 3;
+            }
+            _ => {}
+        }
+    });
+    timer
+}

@@ -1,0 +1,752 @@
+//! Desktop boundary: the fixture is loaded into Core, and Slint sends transport intents.
+use std::{collections::HashMap, error::Error, path::{Path, PathBuf}};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}};
+
+use lane_core::{
+    client_track::Track,
+    library::{LikedLibrary, LikedSnapshot},
+    models::RepeatMode,
+    playback_queue::{ContextUpdate, PlayOptions, PlaybackAction, RefillRequest},
+    player_state::{PlayerEffect, PlayerState, SavedPlayer, Status},
+    storage::{SaveResult, SnapshotKey, SnapshotStorage},
+};
+use lane_platform::catalog::{AudioFile, Catalog};
+use lane_platform::streaming::StreamingPlayer;
+use lane_storage::SqliteStorage;
+
+const OWNER: &str = "visible-migration-fixture";
+
+/// Reproducible, entirely synthetic offline library; external developer-only
+/// fixtures can still be supplied through LANE_UI_ASSETS.
+fn synthetic_liked_snapshot() -> Result<Vec<u8>, serde_json::Error> {
+    use lane_core::client_track::{ArtistCredit, TrackDate};
+    let tracks: Vec<_> = (0..1850).map(|i| {
+        let artist = format!("Fixture Artist {}", i % 60 + 1);
+        let artist_id = format!("fixture-artist-{}", i % 60);
+        Arc::new(Track {
+            id: format!("fixture-{:04}", i + 1),
+            title: if i == 0 { "Окей — synthetic test track".into() } else { format!("Fixture Track {:04}", i + 1) },
+            artists: artist.clone(),
+            artist_id: Some(artist_id.clone()),
+            artist_list: Some(vec![ArtistCredit { id: Some(artist_id), name: artist }]),
+            cover_url: format!("https://example.invalid/fixture-cover-{}.png", i % 25),
+            duration_ms: (120_000 + (i % 13) * 10_000) as f64,
+            play_count: ((i * 17) % 173) as f64,
+            liked_at: Some(TrackDate::Number((i + 1) as f64)),
+            ..Track::default()
+        })
+    }).collect();
+    serde_json::to_vec(&LikedSnapshot::Record { tracks, revision: Some("synthetic-v1".into()) })
+}
+
+#[cfg(test)]
+mod synthetic_fixture_tests {
+    use super::*;
+    #[test]
+    fn synthetic_library_is_deterministic_and_has_expected_size() {
+        let first = synthetic_liked_snapshot().unwrap();
+        assert_eq!(first, synthetic_liked_snapshot().unwrap());
+        let snapshot: LikedSnapshot = serde_json::from_slice(&first).unwrap();
+        assert_eq!(snapshot.tracks().len(), 1850);
+        assert!(snapshot.tracks()[0].title.contains("Окей"));
+        assert!(snapshot.tracks().iter().all(|track| track.cover_url.starts_with("https://example.invalid/")));
+    }
+}
+
+
+pub struct Desktop {
+    pub library: LikedLibrary,
+    pub player: PlayerState,
+    pub audio: Option<StreamingPlayer>,
+    pub sidebar_expanded: bool,
+    pub liked_view: i32,
+    indices: HashMap<String, usize>,
+    session_storage: Option<(SqliteStorage, Option<i64>)>,
+    player_owner: Option<String>,
+    audio_fixture: Option<PathBuf>,
+    audio_dir: Option<PathBuf>,
+    catalog: Option<Catalog>,
+    remote_file: Option<AudioFile>,
+    audio_request: Option<(u64, String)>,
+    audio_download: Option<AudioDownload>,
+    radio_refill: Option<RadioRefill>,
+    vibe_profile: Option<crate::vibe_session::Profile>,
+    history: crate::playback_history::Recorder,
+}
+
+struct RadioRefill {
+    request: RefillRequest,
+    session: u64,
+    result: Receiver<Result<Vec<Track>, String>>,
+}
+
+struct AudioDownload {
+    session: u64,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<AudioFile, String>>,
+}
+
+impl Desktop {
+    pub fn open(
+        assets: &Path, audio_fixture: Option<PathBuf>, remember_session: bool, catalog: Option<Catalog>, fixture: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        if !fixture {
+            return Ok(Self {
+                library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
+                sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None,
+                audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
+                catalog, remote_file: None, audio_request: None, audio_download: None, radio_refill: None, vibe_profile: None, history: Default::default(),
+            });
+        }
+        let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => synthetic_liked_snapshot()?,
+            Err(error) => return Err(error.into()),
+        };
+        let database = profile_dir()?.join("snapshots.sqlite3");
+        std::fs::create_dir_all(database.parent().expect("profile directory"))?;
+        let mut storage = SqliteStorage::open(database)?;
+        storage.import_liked_snapshot(OWNER, &raw)?;
+        let saved = storage.load(SnapshotKey::LikedSongs { owner: OWNER })?;
+        // An explicitly supplied fixture is authoritative for this run, even
+        // if the profile already has a different fixture snapshot.
+        let bytes = saved.as_ref().filter(|snapshot| snapshot.bytes == raw)
+            .map_or(raw.as_slice(), |snapshot| snapshot.bytes.as_slice());
+        let snapshot: LikedSnapshot = serde_json::from_slice(bytes)?;
+        let mut library = LikedLibrary::default();
+        library.set_owner(OWNER.into());
+        let token = library.begin_refresh(None);
+        assert!(library.restore(token, snapshot));
+        library.cancel_refresh(token);
+        let indices: HashMap<_, _> = library.visible().iter().enumerate()
+            .map(|(index, track)| (track.id.clone(), index)).collect();
+        let saved = if remember_session { storage.load(SnapshotKey::Player)? } else { None };
+        let mut player = PlayerState::default();
+        let mut sidebar_expanded = false;
+        let mut liked_view = 0;
+        if let Some(snapshot) = &saved {
+            let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
+            sidebar_expanded = stored.sidebar_expanded;
+            liked_view = stored.liked_view.clamp(0, 1);
+            player = PlayerState::restore(stored.player);
+            if catalog.is_none() && player.queue().current().is_some_and(|track| !indices.contains_key(&track.id)) {
+                let _ = player.stop_and_clear();
+            }
+        }
+        Ok(Self {
+            library, indices, audio_fixture, sidebar_expanded, liked_view,
+            session_storage: remember_session.then_some((storage, saved.map(|entry| entry.version))),
+            player_owner: None,
+            audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
+            audio: None,
+            player,
+            catalog,
+            remote_file: None,
+            audio_request: None,
+            audio_download: None,
+            radio_refill: None,
+            vibe_profile: None,
+            history: Default::default(),
+        })
+    }
+
+    pub fn save_session(&mut self, expanded: bool) -> Result<(), Box<dyn Error>> {
+        self.save_session_if_changed(expanded, &mut None)
+    }
+
+    pub fn save_session_if_changed(&mut self, expanded: bool, last: &mut Option<(Option<String>, Vec<u8>)>) -> Result<(), Box<dyn Error>> {
+        let Some((storage, version)) = &mut self.session_storage else { *last = None; return Ok(()) };
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Session<'a> {
+            #[serde(flatten)]
+            queue: lane_core::playback_queue::QueueSnapshot<'a>,
+            sidebar_expanded: bool,
+            liked_view: i32,
+            #[serde(flatten)]
+            preferences: &'a lane_core::player_state::Preferences,
+            playback_mode: Option<lane_core::player_state::PlaybackMode>,
+            position_ms: f64,
+            duration_ms: f64,
+        }
+        let bytes = serde_json::to_vec(&Session {
+            queue: self.player.queue().snapshot(),
+            sidebar_expanded: expanded,
+            liked_view: self.liked_view,
+            preferences: &self.player.preferences,
+            playback_mode: self.player.playback_mode,
+            position_ms: self.player.position_ms,
+            duration_ms: self.player.duration_ms,
+        })?;
+        let owner = self.player_owner.clone();
+        if last.as_ref().is_some_and(|(previous_owner, previous_bytes)| *previous_owner == owner && *previous_bytes == bytes) { return Ok(()); }
+        let key = owner.as_deref().map_or(SnapshotKey::Player, |owner| SnapshotKey::AccountPlayer { owner });
+        match storage.save(key, *version, &bytes)? {
+            SaveResult::Saved(next) => { *version = Some(next); *last = Some((owner, bytes)); },
+            SaveResult::Conflict => return Err("native session was updated by another window; skipped saving this one".into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn account_owner(&self) -> Option<&str> { self.player_owner.as_deref() }
+
+    pub fn restore_account_player(&mut self, owner: String) -> Result<bool, Box<dyn Error>> {
+        if self.player_owner.as_deref() == Some(&owner) { return Ok(false); }
+        self.vibe_profile = None;
+        let directory = profile_dir()?;
+        std::fs::create_dir_all(&directory)?;
+        let storage = SqliteStorage::open(directory.join("snapshots.sqlite3"))?;
+        let saved = storage.load(SnapshotKey::AccountPlayer { owner: &owner })?;
+        if let Some(snapshot) = &saved {
+            let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
+            self.sidebar_expanded = stored.sidebar_expanded;
+            self.liked_view = stored.liked_view.clamp(0, 1);
+            self.player = PlayerState::restore(stored.player);
+        }
+        self.player_owner = Some(owner);
+        self.session_storage = Some((storage, saved.map(|entry| entry.version)));
+        Ok(true)
+    }
+
+    pub fn detach_account_player(&mut self, expanded: bool) -> Result<(), Box<dyn Error>> {
+        let saved = self.save_session(expanded);
+        self.session_storage = None;
+        self.player_owner = None;
+        self.clear_playback();
+        self.player = PlayerState::default();
+        self.sidebar_expanded = false;
+        self.liked_view = 0;
+        saved
+    }
+
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.indices.get(id).copied()
+    }
+
+    pub fn clear_playback(&mut self) {
+        self.vibe_profile = None;
+        let effect = self.player.stop_and_clear();
+        self.apply(effect);
+    }
+
+    pub fn select(&mut self, index: usize, shuffle: bool, play: bool) {
+        let tracks = self.library.visible();
+        let Some(track) = tracks.get(index) else { return };
+        let effect = self.player.edit_queue(0.0, |queue| {
+            let context = ContextUpdate { context: Some(Some("likes".into())), cover: None };
+            if shuffle {
+                if !queue.play_shuffled(tracks.iter().map(|t| (**t).clone()).collect(),
+                    Some(index), context, |n| fastrand::usize(..n)) {
+                    return PlaybackAction::Unchanged;
+                }
+            } else if let Some(position) = queue.entries().iter().position(|t| t.id == track.id) {
+                queue.select(position as i32);
+            } else {
+                queue.play_track((**track).clone(), tracks.iter().map(|t| (**t).clone()).collect(),
+                    PlayOptions { index: Some(index as i32), context, ..Default::default() },
+                    |n| fastrand::usize(..n));
+            }
+            PlaybackAction::Play
+        });
+        if play {
+            self.apply(effect);
+        } else {
+            self.audio = None;
+            self.player.set_status(Status::Paused, None);
+        }
+    }
+
+    fn vibe_departure(&self) -> Option<(Track, f64, f64, i32)> {
+        self.vibe_profile.as_ref()?;
+        crate::vibe_taste::Character::from_context(self.player.queue().context())?;
+        let track = self.player.queue().current()?.clone();
+        let duration = if self.player.duration_ms > 0.0 { self.player.duration_ms } else { track.duration_ms };
+        Some((track, self.player.position_ms, duration, self.player.queue().cursor()))
+    }
+
+    fn finish_vibe_departure(&self, before: Option<(Track, f64, f64, i32)>, completed: bool, refill: bool) {
+        let Some((track, position, duration, cursor)) = before else { return };
+        if !refill && self.player.queue().current().is_some_and(|current| current.id == track.id) { return; }
+        let backwards = !refill && self.player.queue().cursor() >= 0 && self.player.queue().cursor() < cursor;
+        if let Some(profile) = &self.vibe_profile {
+            profile.record_departure(&track, position, duration, backwards || completed);
+        }
+    }
+
+    pub fn sync_vibe_likes(&self, ids: &std::collections::HashSet<String>, tracks: Vec<Track>) {
+        if let Some(profile) = &self.vibe_profile { profile.update_likes(ids, tracks); }
+    }
+
+    pub fn has_vibe_profile(&self) -> bool { self.vibe_profile.is_some() }
+
+    pub fn skip(&mut self, next: bool, auto_end: bool) {
+        if next && self.player.queue().next_index(auto_end).is_none() {
+            if self.radio_refill.is_some() { return; }
+            if self.catalog.is_some()
+                && let Some(request) = self.player.queue().refill_request(self.player.preferences.autoplay_similar)
+            {
+                self.finish_vibe_departure(self.vibe_departure(), auto_end, true);
+                self.begin_refill(request);
+                return;
+            }
+        }
+        self.radio_refill = None;
+        self.skip_without_refill(next, auto_end);
+    }
+
+    fn skip_without_refill(&mut self, next: bool, auto_end: bool) {
+        let before = self.vibe_departure();
+        let position = self.player.position_ms;
+        let effect = self.player.edit_queue(0.0, |queue| {
+            if next { queue.skip_next(auto_end, false) } else { queue.skip_previous(position, false) }
+        });
+        self.finish_vibe_departure(before, auto_end, false);
+        self.apply(effect);
+    }
+
+    pub fn play_queue_position(&mut self, position: i32) {
+        let before = self.vibe_departure();
+        let effect = self.player.edit_queue(0.0, |queue| {
+            if queue.select(position) { PlaybackAction::Play } else { PlaybackAction::Unchanged }
+        });
+        self.finish_vibe_departure(before, false, false);
+        self.apply(effect);
+    }
+
+    pub fn remove_queue_position(&mut self, position: i32) {
+        let before = self.vibe_departure();
+        let effect = self.player.edit_queue(0.0, |queue| {
+            queue.remove(position).unwrap_or(PlaybackAction::Unchanged)
+        });
+        self.finish_vibe_departure(before, false, false);
+        self.apply(effect);
+    }
+
+    /// Play a subset of the visible library as its own queue (Daily Mix).
+    pub fn play_indices(&mut self, indices: &[usize], start: usize, context: &str) {
+        let library = self.library.visible();
+        let tracks: Vec<_> = indices.iter()
+            .filter_map(|index| library.get(*index).map(|track| (**track).clone()))
+            .collect();
+        self.play_tracks(tracks, start, context);
+    }
+
+    pub fn play_vibe(&mut self, profile: crate::vibe_session::Profile, tracks: Vec<Track>) {
+        let context = profile.character.context(profile.mood, profile.language);
+        self.vibe_profile = Some(profile);
+        self.play_tracks(tracks, 0, &context);
+    }
+
+    pub fn needs_vibe_profile(&self) -> Option<(crate::vibe_taste::Character, crate::vibe_taste::Mood, crate::vibe_language::Language)> {
+        if self.vibe_profile.is_some() { return None; }
+        crate::vibe_taste::Character::from_context(self.player.queue().context())
+            .map(|character| (character, crate::vibe_taste::Mood::from_context(self.player.queue().context()), crate::vibe_language::Language::from_context(self.player.queue().context())))
+    }
+
+    pub fn restore_vibe_profile(&mut self, profile: crate::vibe_session::Profile) {
+        if self.needs_vibe_profile() == Some((profile.character, profile.mood, profile.language)) {
+            self.vibe_profile = Some(profile);
+        }
+    }
+
+    pub fn play_tracks(&mut self, tracks: Vec<Track>, start: usize, context: &str) {
+        if start >= tracks.len() { return; }
+        let position = tracks.iter().skip(start).position(|track| track.only_on_device.is_none()).map(|offset| start + offset)
+            .or_else(|| tracks.iter().position(|track| track.only_on_device.is_none()));
+        let Some(position) = position else { return; };
+        let start = tracks[..position].iter().filter(|track| track.only_on_device.is_none()).count();
+        let tracks: Vec<_> = tracks.into_iter().filter(|track| track.only_on_device.is_none()).collect();
+        if crate::vibe_taste::Character::from_context(Some(context)).is_none() {
+            self.vibe_profile = None;
+        }
+        let Some(first) = tracks.get(start).cloned() else { return };
+        let effect = self.player.edit_queue(0.0, |queue| {
+            queue.play_track(first, tracks, PlayOptions {
+                index: Some(start as i32),
+                context: ContextUpdate { context: Some(Some(context.into())), cover: None },
+                ..Default::default()
+            }, |n| fastrand::usize(..n));
+            PlaybackAction::Play
+        });
+        self.apply(effect);
+    }
+
+    pub fn shuffle_tracks(&mut self, tracks: Vec<Track>, context: &str) {
+        let tracks = tracks.into_iter().filter(|track| track.only_on_device.is_none()).collect();
+        let effect = self.player.edit_queue(0.0, |queue| {
+            let context = ContextUpdate { context: Some(Some(context.into())), cover: None };
+            if queue.play_shuffled(tracks, None, context, |n| fastrand::usize(..n)) {
+                PlaybackAction::Play
+            } else {
+                PlaybackAction::Unchanged
+            }
+        });
+        self.apply(effect);
+    }
+
+    pub fn enqueue_tracks(&mut self, tracks: Vec<Track>, play_next: bool) {
+        let tracks: Vec<_> = tracks.into_iter().filter(|track| track.only_on_device.is_none()).collect();
+        let effect = self.player.edit_queue(0.0, |queue| {
+            if play_next {
+                return tracks.into_iter().next().map_or(PlaybackAction::Unchanged, |track| queue.play_next(track));
+            }
+            for track in tracks.into_iter().rev() {
+                queue.add_to_queue(track);
+            }
+            PlaybackAction::Unchanged
+        });
+        self.apply(effect);
+    }
+
+    pub fn toggle(&mut self) {
+        if self.player.queue().current().is_none() {
+            return;
+        }
+        let effect = if matches!(self.player.status, Status::Playing | Status::Loading) {
+            self.player.pause(self.audio.as_ref().map(|audio| audio.position().as_millis() as f64))
+        } else {
+            self.player.resume(self.audio.as_ref().is_some_and(|audio| !audio.finished() && !audio.failed()))
+        };
+        self.apply(effect);
+    }
+
+    pub fn seek(&mut self, fraction: f32) {
+        if self.player.queue().current().is_some() {
+            if f64::from(fraction) * self.player.duration_ms < self.player.position_ms { self.history.seek_backward(); }
+            let effect = self.player.seek(f64::from(fraction) * self.player.duration_ms);
+            self.apply(effect);
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.player.preferences.volume = f64::from(volume.clamp(0.0, 1.0));
+        if let Some(audio) = &self.audio {
+            audio.set_volume(volume);
+        }
+    }
+
+    pub fn sync_effects(&self) {
+        if let Some(audio) = &self.audio {
+            let prefs = &self.player.preferences;
+            audio.set_effects(prefs.is_eq_enabled, &prefs.eq_gains, prefs.is_reverb_enabled, prefs.reverb_level as f32);
+        }
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        let _ = self.player.edit_queue(0.0, |queue| {
+            queue.set_shuffle(!queue.is_shuffled(), |n| fastrand::usize(..n));
+            PlaybackAction::Unchanged
+        });
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        let _ = self.player.edit_queue(0.0, |queue| {
+            queue.cycle_repeat();
+            PlaybackAction::Unchanged
+        });
+    }
+
+    pub fn repeat_index(&self) -> i32 {
+        match self.player.queue().repeat() {
+            RepeatMode::Off => 0,
+            RepeatMode::All => 1,
+            RepeatMode::One => 2,
+        }
+    }
+
+    pub fn tick(&mut self, advance: bool) {
+        self.poll_audio_download();
+        self.poll_radio_refill();
+        self.history.retry_pending();
+        self.checkpoint_history(false, false, false);
+        if let Some(audio) = &self.audio {
+            self.player.position_ms = audio.position().as_millis() as f64;
+            if audio.failed() {
+                self.checkpoint_history(true, true, false);
+                self.audio = None;
+                self.remote_file = None;
+                self.player.set_status(Status::Error, Some("Audio output failed".into()));
+            } else if audio.finished() && self.player.status == Status::Playing {
+                if advance && self.player.queue().repeat() == RepeatMode::One {
+                    let path = audio.path().map(Path::to_path_buf);
+                    let submitted = audio.submitted_ms();
+                    self.history.looped(submitted);
+                    self.audio = None;
+                    if let Some(path) = path {
+                        let result = StreamingPlayer::new().and_then(|mut audio| {
+                            audio.set_volume(self.player.preferences.volume as f32);
+                            audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
+                                self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
+                            audio.play_file(&path)?;
+                            Ok(audio)
+                        });
+                        match result {
+                            Ok(audio) => {
+                                self.player.position_ms = 0.0;
+                                self.audio = Some(audio);
+                                return;
+                            }
+                            Err(error) => {
+                                self.history.update(0, true, true, false);
+                                self.remote_file = None;
+                                self.player.set_status(Status::Error, Some(error));
+                                return;
+                            }
+                        }
+                    }
+                    self.history.update(0, true, true, false);
+                    self.remote_file = None;
+                    self.player.set_status(Status::Error, Some("Audio source unavailable for repeat".into()));
+                    return;
+                }
+                self.checkpoint_history(true, true, true);
+                self.audio = None;
+                self.remote_file = None;
+                if advance {
+                    self.skip(true, true);
+                } else {
+                    self.player.set_status(Status::Paused, None);
+                }
+            }
+        }
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        self.audio.is_some() || self.audio_download.is_some() || self.radio_refill.is_some() || self.history.has_pending()
+    }
+
+    pub fn checkpoint_history(&mut self, force: bool, final_track: bool, completed: bool) {
+        if let Some(audio) = &self.audio {
+            self.history.update(audio.submitted_ms(), force, final_track, completed);
+        }
+    }
+
+    fn apply(&mut self, effect: PlayerEffect) {
+        match effect {
+            PlayerEffect::Load { session, position_ms } => {
+                self.checkpoint_history(true, true, false);
+                self.radio_refill = None;
+                self.cancel_audio_request();
+                self.audio = None;
+                self.remote_file = None;
+                let Some(track) = self.player.queue().current() else { return };
+                if track.id.starts_with("local:") {
+                    let file = crate::local_media::root().and_then(|root| lane_platform::local_media::audio_path(&root, &track.id));
+                    if let Some(file) = file { self.open_audio(session, position_ms, &file); }
+                    else { self.player.update_from_audio(session, Status::Error, Some("This audio file is not on this device".into())); }
+                    return;
+                }
+                let id = Path::new(&track.id);
+                let local = (id.file_name() == Some(id.as_os_str())).then_some(id)
+                    .and_then(|id| self.audio_dir.as_ref().map(|dir| dir.join(id).with_extension("m4a")))
+                    .filter(|file| file.is_file());
+                let fixture = self.indices.contains_key(&track.id).then(|| self.audio_fixture.clone()).flatten();
+                if let Some(file) = local.or(fixture) {
+                    self.open_audio(session, position_ms, &file);
+                } else if self.catalog.is_some() {
+                    self.audio_request = Some((session, track.id.clone()));
+                    self.player.set_status(Status::Loading, None);
+                    self.start_audio_download();
+                } else {
+                    self.player.update_from_audio(session, Status::Paused,
+                        Some("Audio is unavailable offline".into()));
+                }
+            }
+            PlayerEffect::Pause | PlayerEffect::CancelLoad => {
+                self.checkpoint_history(true, self.player.queue().current().is_none(), false);
+                self.radio_refill = None;
+                self.cancel_audio_request();
+                if let Some(audio) = &self.audio { audio.pause(); }
+                if self.player.queue().current().is_none() {
+                    self.audio = None;
+                    self.remote_file = None;
+                }
+            }
+            PlayerEffect::Resume => {
+                if let Some(audio) = &self.audio { audio.play(); }
+            }
+            PlayerEffect::Seek(position) => {
+                if let Some(audio) = &self.audio {
+                    if self.player.duration_ms > 0.0 {
+                        let _ = audio.seek((position / self.player.duration_ms) as f32);
+                    }
+                }
+            }
+            PlayerEffect::Stop => {
+                self.checkpoint_history(true, true, false);
+                self.radio_refill = None;
+                self.cancel_audio_request();
+                self.audio = None;
+                self.remote_file = None;
+            }
+            PlayerEffect::Refill(request) => self.begin_refill(request),
+            PlayerEffect::None => {}
+        }
+    }
+
+    fn begin_refill(&mut self, request: RefillRequest) {
+        if request.seed_id.starts_with("local:") { self.skip_without_refill(true, false); return; }
+        let Some(catalog) = self.catalog.clone() else {
+            self.skip_without_refill(true, false);
+            return;
+        };
+        let session = self.player.queue().session();
+        let seed = request.seed_id.clone();
+        let history: Vec<_> = self.player.queue().entries().iter().rev().take(100)
+            .map(|track| track.id.clone()).collect();
+        let vibe_character = crate::vibe_taste::Character::from_context(self.player.queue().context());
+        let vibe_mood = crate::vibe_taste::Mood::from_context(self.player.queue().context());
+        let vibe_language = crate::vibe_language::Language::from_context(self.player.queue().context());
+        let profile = self.vibe_profile.clone().filter(|profile| Some(profile.character) == vibe_character && profile.mood == vibe_mood && profile.language == vibe_language);
+        let exclude = self.player.queue().entries().iter().map(|track| track.id.clone()).collect::<std::collections::HashSet<_>>();
+        let (sender, result) = mpsc::sync_channel(1);
+        self.checkpoint_history(true, true, false);
+        self.cancel_audio_request();
+        self.audio = None;
+        self.remote_file = None;
+        self.player.set_status(Status::Loading, None);
+        match std::thread::Builder::new().name("lane-radio-fetch".into()).spawn(move || {
+            let batch = if let Some(profile) = profile {
+                let tracks = profile.batch(&catalog, &exclude, false);
+                if tracks.is_empty() { Err("No matching My Vibe recommendations. Try another setting.".into()) }
+                else { Ok(tracks) }
+            } else if !vibe_language.any() || vibe_mood != crate::vibe_taste::Mood::Any || vibe_character.is_some_and(|character| character != crate::vibe_taste::Character::Default) {
+                Err("My Vibe is waiting for your library to sync.".into())
+            } else { catalog.radio(&seed, &history) };
+            let _ = sender.send(batch);
+        }) {
+            Ok(_) => self.radio_refill = Some(RadioRefill { request, session, result }),
+            Err(error) => self.player.set_status(Status::Error, Some(format!("Start radio: {error}"))),
+        }
+    }
+
+    fn poll_radio_refill(&mut self) {
+        let Some(refill) = &self.radio_refill else { return };
+        let result = match refill.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("Radio request stopped".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        let Some(refill) = self.radio_refill.take() else { return };
+        if self.player.status != Status::Loading || self.player.queue().session() != refill.session {
+            return;
+        }
+        match result {
+            Ok(tracks) => {
+                let autoplay = self.player.preferences.autoplay_similar;
+                let _ = self.player.edit_queue(0.0, |queue| {
+                    queue.finish_refill(refill.request, tracks, autoplay, |track| track.catalog_unavailable != Some(true));
+                    PlaybackAction::Unchanged
+                });
+                self.skip_without_refill(true, false);
+            }
+            Err(error) => self.player.set_status(Status::Error, Some(error)),
+        }
+    }
+
+    fn open_audio(&mut self, session: u64, position_ms: f64, file: &Path) {
+        let result = StreamingPlayer::new().and_then(|mut audio| {
+            audio.set_volume(self.player.preferences.volume as f32);
+            audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
+                self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
+            audio.play_file_at(file, position_ms.max(0.0) as u64)?;
+            let duration = audio.duration().as_millis() as f64;
+            if duration > 0.0 {
+                self.player.duration_ms = duration;
+            }
+            if let Some(track) = self.player.queue().current().cloned() {
+                self.history.start(self.player_owner.as_deref(), track, self.player.queue().context().map(str::to_owned), self.player.duration_ms.max(0.0) as u64);
+            }
+            self.audio = Some(audio);
+            Ok(())
+        });
+        match result {
+            Ok(()) => self.player.update_from_audio(session, Status::Playing, None),
+            Err(error) => self.player.update_from_audio(session, Status::Error, Some(error)),
+        };
+    }
+
+    fn start_audio_download(&mut self) {
+        if self.audio_download.is_some() {
+            return;
+        }
+        let Some((session, id)) = self.audio_request.take() else { return };
+        let catalog = self.catalog.clone().expect("remote audio is enabled");
+        let (sender, result) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        match std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
+            let _ = sender.send(catalog.download_audio(&id, &flag));
+        }) {
+            Ok(_) => self.audio_download = Some(AudioDownload { session, cancelled, result }),
+            Err(error) => self.player.set_status(Status::Error, Some(format!("Start audio download: {error}"))),
+        }
+    }
+
+    fn poll_audio_download(&mut self) {
+        let Some(download) = &self.audio_download else { return };
+        let result = match download.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("Audio download stopped".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        let session = download.session;
+        let cancelled = download.cancelled.load(Ordering::Relaxed);
+        self.audio_download = None;
+        if !cancelled && self.player.status == Status::Loading && self.player.queue().session() == session {
+            match result {
+                Ok(file) => {
+                    self.open_audio(session, self.player.position_ms, file.path());
+                    self.remote_file = self.audio.is_some().then_some(file);
+                }
+                Err(error) => {
+                    eprintln!("Remote playback: {error}");
+                    self.player.update_from_audio(session, Status::Error, Some(error));
+                }
+            }
+        }
+        self.start_audio_download();
+    }
+
+    fn cancel_audio_request(&mut self) {
+        self.audio_request = None;
+        if let Some(download) = &self.audio_download {
+            download.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.cancel_audio_request();
+    }
+}
+
+pub(crate) fn profile_dir() -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(path) = std::env::var_os("LANE_SLINT_DATA_DIR") {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err("LANE_SLINT_DATA_DIR must be absolute".into());
+        }
+        return Ok(path.join("lane-slint"));
+    }
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    Ok(base.ok_or("could not locate the native data directory")?.join("lane-slint"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeSession {
+    #[serde(flatten)]
+    player: SavedPlayer,
+    #[serde(default)]
+    sidebar_expanded: bool,
+    #[serde(default)]
+    liked_view: i32,
+}

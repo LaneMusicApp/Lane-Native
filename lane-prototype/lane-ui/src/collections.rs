@@ -1,0 +1,643 @@
+use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::mpsc::{self, Receiver, TryRecvError}};
+
+use lane_core::{
+    account::{Pin, PinKind},
+    catalog::{DetailKind, Details, SearchResult},
+    client_track::Track,
+};
+use lane_platform::{account::{playlist_cover, playlist_description}, catalog::Catalog};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+use crate::{App, Auth, CollectionRow, MainWindow, SidebarPin, State, publish_player};
+
+pub const PLAYLIST: i32 = 1;
+pub const ALBUM: i32 = 2;
+pub const ARTIST: i32 = 3;
+pub const OWNED: i32 = 4;
+pub const COUNTRY: i32 = 5;
+pub const USER: i32 = 6;
+pub const LOCAL: i32 = 7;
+
+#[derive(Default)]
+pub struct Collections {
+    current: Option<CollectionRow>,
+    previous: Vec<CollectionRow>,
+    origin: i32,
+    indices: Vec<usize>,
+    pending: Option<Receiver<Result<Collection, String>>>,
+}
+
+pub struct Collection {
+    playlist_id: Option<String>,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub cover_url: String,
+    pub tracks: Vec<Track>,
+    pub related: Vec<SearchResult>,
+}
+
+fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn kind(value: i32) -> DetailKind {
+    match value {
+        ALBUM => DetailKind::Album,
+        ARTIST => DetailKind::Artist,
+        _ => DetailKind::Playlist,
+    }
+}
+
+fn row(kind: i32, id: &str, title: &str, subtitle: &str, cover_url: &str) -> CollectionRow {
+    CollectionRow {
+        kind, id: id.into(), title: title.into(), subtitle: subtitle.into(),
+        cover_url: cover_url.into(), ..Default::default()
+    }
+}
+
+pub fn from_pin(pin: &Pin) -> CollectionRow {
+    let (kind, label) = match pin.kind {
+        PinKind::Album => (ALBUM, "Album"),
+        PinKind::Artist => (ARTIST, "Artist"),
+        PinKind::Playlist => (PLAYLIST, "Playlist"),
+    };
+    if kind == PLAYLIST && let Some(code) = pin.id.strip_prefix("country-mix-") {
+        return row(COUNTRY, code, &pin.title, "Country Mix", "");
+    }
+    row(kind, &pin.id, &pin.title, label, pin.image_url.as_deref().unwrap_or_default())
+}
+
+pub fn to_pin(row: &CollectionRow) -> Option<Pin> {
+    let (kind, id, href) = match row.kind {
+        ALBUM => (PinKind::Album, row.id.to_string(), "/collection?type=album&id="),
+        ARTIST => (PinKind::Artist, row.id.to_string(), "/artist?id="),
+        PLAYLIST => (PinKind::Playlist, row.id.to_string(), "/collection?type=playlist&id="),
+        OWNED => (PinKind::Playlist, row.id.to_string(), "/library/playlist?id="),
+        COUNTRY => (PinKind::Playlist, format!("country-mix-{}", row.id), "/collection?type=playlist&id="),
+        _ => return None,
+    };
+    let encoded = lane_platform::catalog::encode_id(&id);
+    Some(Pin {
+        kind, title: row.title.to_string(),
+        image_url: (!row.cover_url.is_empty()).then(|| row.cover_url.to_string()),
+        href: format!("{href}{encoded}"), id,
+    })
+}
+
+pub fn is_pinned(state: &State, target: &CollectionRow) -> bool {
+    let Some(pin) = to_pin(target) else { return false };
+    state.pins.iter().any(|entry| entry.kind == pin.kind && entry.id == pin.id)
+}
+
+pub fn publish_pins(ui: &MainWindow, state: &mut State, pins: Vec<Pin>) {
+    let current = state.collections.current.clone();
+    let rows: Vec<SidebarPin> = pins.iter().map(|pin| {
+        let tile = from_pin(pin);
+        SidebarPin {
+            title: pin.title.clone().into(),
+            cover: slint::Image::default(),
+            cover_slot: state.register_cover(&tile.cover_url),
+            round: pin.kind == PinKind::Artist,
+            active: current.as_ref().is_some_and(|entry| entry.kind == tile.kind && entry.id == tile.id),
+        }
+    }).collect();
+    state.pins = pins;
+    ui.set_sidebar_pins(ModelRc::new(VecModel::from(rows)));
+    let app = ui.global::<App>();
+    app.set_detail_pinned(current.as_ref().is_some_and(|entry| is_pinned(state, entry)));
+    ui.set_playlist_pinned(is_pinned(state, &ui.get_playlist_pin()));
+    library_rows(ui, state);
+}
+
+pub fn owned_playlist(state: &State, playlist: &lane_core::catalog::UserPlaylist, index: usize) -> CollectionRow {
+    let cover = playlist_cover(playlist.description.as_deref().unwrap_or_default()).unwrap_or_default();
+    let mut tile = row(OWNED, &playlist.id, &playlist.title, if playlist.is_public { "Public playlist" } else { "Your playlist" }, cover);
+    tile.position = index as i32;
+    tile.cover_slot = state.cover_id(cover).map_or(0, |id| (id + 1) as i32);
+    tile
+}
+
+pub fn update_saved_status(ui: &MainWindow, state: &State) {
+    let app = ui.global::<App>();
+    let current = state.collections.current.as_ref();
+    app.set_detail_saved(current.is_some_and(|target| match target.kind {
+        PLAYLIST => &state.saved_playlists, ALBUM => &state.saved_albums,
+        ARTIST => &state.saved_artists, _ => return false,
+    }.iter().any(|entry| entry.id == target.id)));
+}
+
+fn toggle_pin(ui: &MainWindow, state: &mut State, target: CollectionRow) {
+    let app = ui.global::<App>();
+    if app.get_pin_busy() { return; }
+    let Some(pin) = to_pin(&target) else { return };
+    let mut pins = state.pins.clone();
+    if let Some(index) = pins.iter().position(|entry| entry.kind == pin.kind && entry.id == pin.id) {
+        pins.remove(index);
+    } else {
+        pins.push(pin);
+    }
+    let Some(commands) = state.account_commands.clone() else {
+        publish_pins(ui, state, pins);
+        return;
+    };
+    app.set_pin_busy(true);
+    app.set_pin_status("Saving…".into());
+    if commands.send(crate::account::Command::SavePins(pins)).is_err() {
+        app.set_pin_busy(false);
+        app.set_pin_status("The account service could not start. Reopen Lane and try again.".into());
+    }
+}
+
+pub fn profile_rows(state: &mut State, profiles: Vec<lane_platform::catalog::PublicProfile>) -> Vec<CollectionRow> {
+    profiles.into_iter().map(|profile| {
+        let title = if profile.display_name.trim().is_empty() { &profile.username } else { &profile.display_name };
+        let mut target = row(USER, &format!("{}:{}", profile.backend, profile.username), title,
+            &format!("@{} · Profile", profile.username), &profile.avatar_url);
+        target.cover_slot = state.register_cover(&profile.avatar_url);
+        target
+    }).collect()
+}
+
+fn profile_collection(catalog: &Catalog, profile: lane_platform::catalog::PublicProfile) -> Collection {
+    let mut tracks = profile.tracks();
+    for track in &mut tracks { track.cover_url = catalog.media_url(&track.cover_url); }
+    let mut stats = Vec::new();
+    for (count, label) in [(profile.followers_count, "followers"), (profile.following_count, "following"),
+        (profile.liked_tracks_count, "liked tracks")] {
+        if let Some(count) = count.filter(|value| value.is_finite() && *value >= 0.0) {
+            stats.push(format!("{count:.0} {label}"));
+        }
+    }
+    if let Some(ms) = profile.listened_duration_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+        stats.push(format!("{:.1} h listened", ms / 3_600_000.0));
+    }
+    let subtitle = if stats.is_empty() { format!("@{}", profile.username) }
+        else { format!("@{} · {}", profile.username, stats.join(" · ")) };
+    let title = if profile.display_name.trim().is_empty() { profile.username } else { profile.display_name };
+    let related = profile.artist.filter(|artist| !artist.id.is_empty()).map(|artist| SearchResult::Artist(
+        lane_core::catalog::Artist { id: artist.id, name: artist.name,
+            cover: (!artist.cover_url.is_empty()).then(|| lane_core::catalog::Cover { url: catalog.media_url(&artist.cover_url),
+                width: 0.0, height: 0.0, fallback_url: None }) }
+    )).into_iter().collect();
+    Collection { playlist_id: None, title, subtitle, description: profile.bio, cover_url: profile.avatar_url, tracks, related }
+}
+
+pub fn search_rows(state: &mut State, results: Vec<SearchResult>) -> Vec<CollectionRow> {
+    results.into_iter().filter_map(|item| {
+        let (mut row, cover) = match item {
+            SearchResult::Album(album) => (
+                row(ALBUM, &album.id, &album.title, &credits(&album.artists), ""),
+                album.cover,
+            ),
+            SearchResult::Artist(artist) => (row(ARTIST, &artist.id, &artist.name, "Artist", ""), artist.cover),
+            SearchResult::Playlist(playlist) => (
+                row(PLAYLIST, &playlist.id, &playlist.title, playlist.author.as_deref().unwrap_or("Public playlist"), ""),
+                playlist.cover,
+            ),
+            SearchResult::Track { .. } => return None,
+        };
+        if let Some(cover) = cover {
+            let url = state.catalog.as_ref().map_or_else(|| cover.url.clone(), |catalog| catalog.media_url(&cover.url));
+            row.cover_slot = state.register_cover(&url);
+            row.cover_url = url.into();
+        }
+        Some(row)
+    }).collect()
+}
+
+fn credits(artists: &[lane_core::catalog::ArtistCredit]) -> String {
+    artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+pub fn from_details(catalog: &Catalog, details: Details) -> Collection {
+    let mut local = Vec::new();
+    let (title, subtitle, description, cover, tracks, related) = match details {
+        Details::Album(details) => {
+            let album = details.album;
+            let mut subtitle = credits(&album.artists);
+            if let Some(date) = details.release_date.or_else(|| album.year.map(|year| year.to_string())) {
+                if !subtitle.is_empty() { subtitle.push_str(" · "); }
+                subtitle.push_str(&date);
+            }
+            let related = album.artists.into_iter().map(|artist| SearchResult::Artist(lane_core::catalog::Artist {
+                id: artist.id, name: artist.name, cover: None,
+            })).collect();
+            (album.title, subtitle, String::new(), album.cover, details.tracks, related)
+        }
+        Details::Artist(details) => {
+            let subtitle = details.monthly_listeners.map(|value| format!("{value} monthly listeners"))
+                .unwrap_or_default();
+            let related = details.albums.into_iter().chain(details.singles).map(|release| {
+                SearchResult::Album(lane_core::catalog::Album {
+                    id: release.id, title: release.title, artists: Vec::new(), year: release.year, cover: release.cover,
+                })
+            }).collect();
+            (details.artist.name, subtitle, details.bio.unwrap_or_default(), details.artist.cover, details.tracks, related)
+        }
+        Details::Playlist(details) => {
+            let description = details.description.unwrap_or_default();
+            local = playlist_local_tracks(&description);
+            (details.playlist.title, details.playlist.author.unwrap_or_default(),
+                playlist_description(&description), details.playlist.cover, details.tracks, Vec::new())
+        }
+    };
+    Collection {
+        playlist_id: None, title, subtitle, description, related,
+        cover_url: cover.map_or_else(String::new, |cover| catalog.media_url(&cover.url)),
+        tracks: tracks.into_iter().filter(|item| item.track.catalog_unavailable != Some(true))
+            .map(|item| catalog.lane_track(item.track)).chain(local).collect(),
+    }
+}
+
+fn playlist_local_tracks(description: &str) -> Vec<Track> {
+    let root = crate::local_media::root();
+    lane_platform::account::read_local_entries(description).unwrap_or_default().iter().map(|entry| {
+        let mut track = lane_platform::local_media::resolve_entry(root.as_deref(), entry);
+        track.liked_at = None;
+        track
+    }).collect()
+}
+
+fn all_library_rows(state: &State) -> Vec<CollectionRow> {
+    let mut rows = vec![row(0, "likes", "Liked Songs", "", ""), row(LOCAL, "local", "My tracks", "On this device", "")];
+    let mut seen = HashSet::new();
+    for (index, playlist) in state.playlists.iter().enumerate() {
+        rows.push(owned_playlist(state, playlist, index));
+        seen.insert((PLAYLIST, playlist.id.clone()));
+    }
+    for tile in &state.saved_playlists {
+        if seen.insert((PLAYLIST, tile.id.to_string())) { rows.push(tile.clone()); }
+    }
+    for tile in state.saved_albums.iter().chain(&state.saved_artists) {
+        if seen.insert((tile.kind, tile.id.to_string())) { rows.push(tile.clone()); }
+    }
+    rows.sort_by_cached_key(|row| {
+        let timestamp = if row.kind == OWNED {
+            state.playlists.get(row.position.max(0) as usize).map(|playlist| {
+                let created = lane_platform::account::collection_date_ms(&playlist.created_at);
+                if created == 0 { lane_platform::account::collection_date_ms(&playlist.updated_at) } else { created }
+            }).unwrap_or_default()
+        } else {
+            state.saved_collection_dates.get(&(row.kind, row.id.to_string())).copied().unwrap_or_default()
+        };
+        (if row.kind == 0 { 0 } else if row.kind == LOCAL { 1 } else { 2 }, std::cmp::Reverse(timestamp))
+    });
+    rows
+}
+
+pub fn search_library_rows(state: &State, query: &str) -> Vec<CollectionRow> {
+    all_library_rows(state).into_iter().filter(|row| row.kind > 0
+        && (row.title.to_lowercase().contains(query) || row.subtitle.to_lowercase().contains(query))).take(20).collect()
+}
+
+pub fn library_rows(ui: &MainWindow, state: &State) {
+    let app = ui.global::<App>();
+    let tab = app.get_library_tab();
+    let query = app.get_library_query().trim().to_lowercase();
+    let mut rows = all_library_rows(state);
+    rows.retain(|row| (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL))
+        && (row.title.to_lowercase().contains(&query) || row.subtitle.to_lowercase().contains(&query)));
+    app.set_library_rows(model(rows));
+}
+
+fn fixture_indices(state: &State, target: &CollectionRow) -> Vec<usize> {
+    state.liked_rows().filter(|&index| {
+        state.track(index).is_some_and(|track| match target.kind {
+            ALBUM => track.album.as_ref().is_some_and(|album| album.id == target.id.as_str()),
+            ARTIST => track.artist_id.as_deref() == Some(target.id.as_str())
+                || track.artist_list.iter().flatten().any(|artist| artist.id.as_deref() == Some(target.id.as_str())),
+            _ => false,
+        })
+    }).collect()
+}
+
+fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
+    let app = ui.global::<App>();
+    let collections = &mut state.collections;
+    collections.pending = None;
+    collections.indices.clear();
+    collections.current = Some(target.clone());
+    app.set_detail(target.clone());
+    update_saved_status(ui, state);
+    app.set_detail_pinned(is_pinned(state, &target));
+    app.set_detail_description("".into());
+    app.set_detail_tracks(ModelRc::default());
+    app.set_detail_related(ModelRc::default());
+    app.set_detail_status("Loading…".into());
+    app.set_detail_ready(false);
+    app.invoke_nav(9);
+    let Some(catalog) = state.catalog.clone() else {
+        local_detail(ui, state, &target, "This collection is unavailable offline.");
+        return;
+    };
+    let (sender, receiver) = mpsc::sync_channel(1);
+    state.collections.pending = Some(receiver);
+    let target_kind = target.kind;
+    let target_id = target.id.to_string();
+    let title = target.title.to_string();
+    let subtitle = target.subtitle.to_string();
+    let cover_url = target.cover_url.to_string();
+    let account = state.account_commands.clone();
+    std::thread::spawn(move || {
+        let result = if target_kind == USER {
+            let Some((backend, username)) = target_id.split_once(':') else {
+                let _ = sender.send(Err("Invalid public profile".into())); return;
+            };
+            catalog.public_profile(username, backend, true).and_then(|profile|
+                profile.map(|profile| profile_collection(&catalog, profile)).ok_or_else(|| "Profile unavailable".into()))
+        } else if target_kind == COUNTRY {
+            catalog.country_mix(&target_id, title.split_once(" · ").map_or(title.as_str(), |(_, name)| name))
+                .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
+        } else if target_id.starts_with("au_user_") || target_id.starts_with("au_playlist_") {
+            catalog.audius_collection(kind(target_kind), &target_id)
+                .map(|(tracks, related)| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related })
+        } else if target_kind == PLAYLIST && (target_id.starts_with("pl-") || target_id.starts_with("share:")
+            || target_id.len() == 36 && target_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')) {
+            catalog.public_playlist(&target_id).map(|detail| {
+                let description = detail.playlist.description.as_deref().unwrap_or_default();
+                let mut tracks: Vec<Track> = detail.items.into_iter().map(|item| item.track.into()).collect();
+                tracks.extend(playlist_local_tracks(description));
+                let cover_url = playlist_cover(description).map(str::to_owned)
+                    .or_else(|| tracks.iter().find(|track| !track.cover_url.is_empty()).map(|track| track.cover_url.clone()))
+                    .unwrap_or_default();
+                let subtitle = detail.playlist.owner.and_then(|owner| owner.display_name.flatten().or(owner.username.flatten()))
+                    .unwrap_or_else(|| "Public playlist".into());
+                Collection { playlist_id: Some(detail.playlist.id), title: detail.playlist.title, subtitle,
+                    description: playlist_description(description), cover_url, tracks, related: Vec::new() }
+            })
+        } else {
+            let detail_kind = kind(target_kind);
+            let result = if let Some(account) = account.filter(|_| target_kind == PLAYLIST) {
+                let (reply, result) = mpsc::sync_channel(1);
+                account.send(crate::account::Command::Catalog(detail_kind, target_id.clone(), reply))
+                    .map_err(|_| "Account service stopped".to_owned())
+                    .and_then(|()| result.recv().map_err(|_| "Playlist request stopped".to_owned()))
+                    .and_then(|details| details)
+            } else {
+                catalog.details(detail_kind, &target_id)
+            };
+            result.map(|details| from_details(&catalog, details))
+        };
+        let _ = sender.send(result);
+    });
+}
+
+fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, error: &str) {
+    let app = ui.global::<App>();
+    let mut indices = fixture_indices(state, target);
+    if target.kind == COUNTRY && target.id == "RU" {
+        indices = app.get_trends_russia().iter().filter_map(|track| usize::try_from(track.index).ok()).take(25).collect();
+    }
+    if target.kind == ARTIST {
+        let mut seen = HashSet::new();
+        let related = indices.iter().filter_map(|&index| {
+            let track = state.track(index)?;
+            let album = track.album.as_ref()?;
+            if !seen.insert(album.id.clone()) { return None; }
+            let mut tile = row(ALBUM, &album.id, &album.title, &track.artists, &track.cover_url);
+            tile.cover_slot = state.track_cover_slots.row_data(index).unwrap_or(0);
+            Some(tile)
+        }).collect();
+        app.set_detail_related(model(related));
+    }
+    app.set_detail_status(if indices.is_empty() { error } else if target.kind == COUNTRY {
+        "Available tracks from the saved chart"
+    } else { "Tracks from your library" }.into());
+    set_tracks(ui, state, indices);
+}
+
+pub fn poll(ui: &MainWindow, state: &mut State) {
+    let Some(receiver) = &state.collections.pending else { return };
+    let result = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Disconnected) => Err("Collection request stopped".into()),
+        Err(TryRecvError::Empty) => return,
+    };
+    state.collections.pending = None;
+    finish(ui, state, result);
+}
+
+fn set_tracks(ui: &MainWindow, state: &mut State, indices: Vec<usize>) {
+    ui.global::<App>().set_detail_tracks(model(indices.iter().map(|&index| state.track_row(index)).collect()));
+    state.collections.indices = indices;
+}
+
+fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>) {
+    if ui.global::<App>().get_page() != 9 { return; }
+    let Some(mut target) = state.collections.current.clone() else { return };
+    let app = ui.global::<App>();
+    match result {
+        Ok(collection) => {
+            if let Some(id) = collection.playlist_id { target.id = id.into(); }
+            target.title = collection.title.into();
+            if !collection.subtitle.is_empty() { target.subtitle = collection.subtitle.into(); }
+            if !collection.cover_url.is_empty() {
+                target.cover_slot = state.register_cover(&collection.cover_url);
+                target.cover_url = collection.cover_url.into();
+            }
+            app.set_detail(target.clone());
+            state.collections.current = Some(target.clone());
+            app.set_detail_pinned(is_pinned(state, &target));
+            update_saved_status(ui, state);
+            app.set_detail_description(collection.description.into());
+            app.set_detail_ready(true);
+            app.set_detail_status(if collection.tracks.is_empty() && target.kind == USER { "No public tracks" } else if collection.tracks.is_empty() { "No playable tracks" } else { "" }.into());
+            let indices = state.register_tracks(collection.tracks);
+            set_tracks(ui, state, indices);
+            app.set_detail_related(model(search_rows(state, collection.related)));
+        }
+        Err(error) => local_detail(ui, state, &target, &error),
+    }
+}
+
+pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    let app = ui.global::<App>();
+    app.on_open_public_playlist({
+        let weak = ui.as_weak();
+        move |input| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(id) = lane_platform::catalog::public_playlist_target(&input) else {
+                ui.global::<Auth>().set_message("Enter a playlist ID or a Lane playlist link.".into());
+                return;
+            };
+            ui.global::<App>().invoke_open_collection(row(PLAYLIST, &id, "Public playlist", "", ""));
+        }
+    });
+    ui.on_open_pin({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = {
+                let state = state.borrow();
+                let Some(pin) = state.pins.get(index as usize) else { return };
+                let mut target = from_pin(pin);
+                if target.kind == PLAYLIST {
+                    if let Some((position, playlist)) = state.playlists.iter().enumerate().find(|(_, playlist)| playlist.id == pin.id) {
+                        target = owned_playlist(&state, playlist, position);
+                    }
+                }
+                target
+            };
+            ui.global::<App>().invoke_open_collection(target);
+        }
+    });
+    app.on_open_collection({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |target| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            if ui.global::<crate::Shell>().get_search_open() && matches!(target.kind, PLAYLIST | ALBUM | ARTIST | OWNED) {
+                let mut state = state.borrow_mut();
+                state.desktop.player.preferences.record_search_query(app.get_search_text().as_str());
+                state.desktop.player.preferences.record_search_item(lane_core::player_state::SearchHistoryItem::Collection {
+                    kind: target.kind, id: target.id.to_string(), title: target.title.to_string(),
+                    subtitle: target.subtitle.to_string(), cover_url: target.cover_url.to_string(),
+                });
+                crate::publish_search_history(&ui, &mut state);
+                ui.global::<crate::Shell>().set_search_open(false);
+            }
+            if target.kind == USER {
+                // User lookups remember the query only, as in the original.
+                if ui.global::<crate::Shell>().get_search_open() {
+                    let mut state = state.borrow_mut();
+                    state.desktop.player.preferences.record_search_query(app.get_search_text().as_str());
+                    crate::publish_search_history(&ui, &mut state);
+                }
+                ui.global::<crate::Shell>().set_search_open(false);
+            }
+            match target.kind {
+                0 => app.invoke_nav(1),
+                LOCAL => app.invoke_nav(10),
+                OWNED => ui.invoke_open_playlist(target.position),
+                _ => {
+                    let mut state = state.borrow_mut();
+                    if app.get_page() == 9 {
+                        if let Some(parent) = state.collections.current.clone() {
+                            state.collections.previous.push(parent);
+                        }
+                    } else {
+                        state.collections.origin = app.get_page();
+                        state.collections.previous.clear();
+                        app.set_return_home_offset(app.get_scroll_offset());
+                    }
+                    load(&ui, &mut state, target);
+                }
+            }
+        }
+    });
+    app.on_detail_back({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            if let Some(target) = state.collections.previous.pop() {
+                load(&ui, &mut state, target);
+            } else {
+                state.collections.pending = None;
+                ui.global::<App>().invoke_nav(state.collections.origin);
+            }
+        }
+    });
+    app.on_play_collection({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |position| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let Some(target) = &state.collections.current else { return };
+            let indices = state.collections.indices.clone();
+            if position as usize >= indices.len() { return; }
+            let context = match target.kind {
+                ALBUM => format!("album:{}", target.id),
+                ARTIST => format!("artist:{}", target.id),
+                COUNTRY => format!("playlist:country-mix-{}", target.id),
+                _ => format!("playlist:{}", target.id),
+            };
+            state.play_catalog(&indices, position as usize, &context);
+            publish_player(&ui, &mut state);
+        }
+    });
+    app.on_filter_library({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() { library_rows(&ui, &state.borrow()); }
+    });
+    app.on_pin_collection({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |target| {
+            let Some(ui) = weak.upgrade() else { return };
+            toggle_pin(&ui, &mut state.borrow_mut(), target);
+        }
+    });
+    app.on_save_detail_playlist({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let state = state.borrow();
+            let Some(target) = state.collections.current.as_ref().filter(|target| matches!(target.kind, PLAYLIST | ALBUM | ARTIST)) else { return };
+            let Some(commands) = &state.account_commands else { return };
+            if !app.get_detail_saved() && !app.get_detail_ready() { return; }
+            let saved = !app.get_detail_saved();
+            let cover = (!target.cover_url.is_empty()).then(|| lane_core::catalog::Cover {
+                url: target.cover_url.to_string(), width: 0.0, height: 0.0, fallback_url: None,
+            });
+            let id = target.id.to_string();
+            let title = target.title.to_string();
+            let command = match target.kind {
+                PLAYLIST => crate::account::Command::SavePlaylist(lane_core::catalog::Playlist {
+                    id, title, author: (!target.subtitle.is_empty()).then(|| target.subtitle.to_string()), cover,
+                }, saved),
+                ALBUM => {
+                    let artists = app.get_detail_related().iter().filter(|row| row.kind == ARTIST)
+                        .map(|row| lane_core::catalog::ArtistCredit { id: row.id.to_string(), name: row.title.to_string() }).collect();
+                    crate::account::Command::SaveCollection(SearchResult::Album(lane_core::catalog::Album {
+                        id, title, artists, year: None, cover,
+                    }), saved)
+                }
+                ARTIST => crate::account::Command::SaveCollection(SearchResult::Artist(lane_core::catalog::Artist {
+                    id, name: title, cover,
+                }), saved),
+                _ => return,
+            };
+            crate::account::begin(&ui.global::<Auth>(), commands, command, "Updating Library…");
+        }
+    });
+    app.on_liked_action({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |action| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let indices = state.visible_likes.clone();
+            if indices.is_empty() { return; }
+            match action {
+                1 => {
+                    let tracks = indices.iter().filter_map(|&index| state.track(index).cloned()).collect();
+                    state.desktop.shuffle_tracks(tracks, "likes");
+                }
+                2 => state.enqueue(&indices, false),
+                _ => state.play_catalog(&indices, 0, "likes"),
+            }
+            publish_player(&ui, &mut state);
+        }
+    });
+    app.on_enqueue_track({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index, play_next| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let mut state = state.borrow_mut();
+            state.enqueue(&[index], play_next);
+            publish_player(&ui, &mut state);
+        }
+    });
+}
+

@@ -1,0 +1,13 @@
+/target/
+**/target/
+.gradle/
+**/build/
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+*.pem
+*.sqlite*
+*.db
+*.log

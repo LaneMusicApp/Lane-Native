@@ -1,0 +1,317 @@
+//! Weekly releases for the artists of the signed-in user's liked songs.
+//! The Lane catalog is authoritative for dates; year-only releases never qualify.
+use crate::{App, Auth, CollectionRow, MainWindow, ShelfRow, State};
+use lane_core::{catalog::{ArtistRelease, DetailKind, Details}, client_track::Track};
+use lane_platform::catalog::Catalog;
+use serde::{Deserialize, Serialize};
+use slint::{ComponentHandle, ModelRc, VecModel};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const TTL: u64 = 30 * 60;
+const MAX_ARTISTS: usize = 2000;
+const CONCURRENT: usize = 6;
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+fn leap(year: u64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+fn year_start(year: u64) -> u64 {
+    let count = |y: u64| y / 4 - y / 100 + y / 400;
+    (year - 1970) * 365 + count(year - 1) - count(1969)
+}
+fn exact_day(input: &str) -> Option<u64> {
+    let date = input.get(..10)?;
+    let bytes = date.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || !bytes.iter().enumerate()
+        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit()) { return None; }
+    if input.len() > 10 && !input.get(10..)?.starts_with('T') { return None; }
+    let year: u64 = date.get(..4)?.parse().ok()?;
+    let month: usize = date.get(5..7)?.parse().ok()?;
+    let day: u64 = date.get(8..10)?.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) { return None; }
+    let months = [31, if leap(year) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > months[month - 1] { return None; }
+    Some(year_start(year) + months[..month - 1].iter().sum::<u64>() + day - 1)
+}
+fn in_week(date: &str, today: u64) -> bool {
+    exact_day(date).is_some_and(|day| day >= today.saturating_sub(6) && day <= today)
+}
+fn oldest_year(today: u64) -> u64 {
+    let mut year = 1970 + today / 366;
+    while year < 9999 && year_start(year + 1) <= today.saturating_sub(6) { year += 1; }
+    while year > 1970 && year_start(year) > today.saturating_sub(6) { year -= 1; }
+    year
+}
+
+#[derive(Clone, Debug)]
+struct Artist { id: Option<String>, name: String }
+impl Artist {
+    fn key(&self) -> String {
+        self.id.as_ref().map_or_else(|| format!("name:{}", self.name.trim().to_lowercase()), |id| format!("id:{id}"))
+    }
+}
+fn valid_id(id: &str) -> bool { !id.is_empty() && id != "unknown" }
+fn artists<'a>(tracks: impl Iterator<Item = &'a Track>) -> Vec<Artist> {
+    let mut ids = HashSet::new();
+    let mut names_with_id = HashSet::new();
+    let mut names = HashSet::new();
+    let mut result = Vec::new();
+    let mut by_name = Vec::new();
+    for track in tracks {
+        if track.id.starts_with("local:") || track.only_on_device.is_some() { continue; }
+        let credits: Vec<_> = track.artist_list.as_ref().filter(|v| !v.is_empty()).map_or_else(
+            || track.artists.split(',').enumerate().map(|(i, name)| (name, if i == 0 { track.artist_id.as_deref() } else { None })).collect(),
+            |credits| credits.iter().map(|credit| (credit.name.as_str(), credit.id.as_deref())).collect());
+        let has_id = credits.iter().any(|(_, id)| id.is_some_and(valid_id));
+        for (i, (name, id)) in credits.into_iter().enumerate() {
+            let name = name.trim();
+            let normalized = name.to_lowercase();
+            let id = id.filter(|id| valid_id(id)).or_else(|| if i == 0 && !has_id {
+                track.artist_id.as_deref().filter(|id| valid_id(id)) } else { None });
+            if let Some(id) = id {
+                names_with_id.insert(normalized);
+                if ids.insert(id.to_owned()) { result.push(Artist { id: Some(id.into()), name: name.into() }); }
+            } else if !name.is_empty() && normalized != "unknown" && names.insert(normalized) {
+                by_name.push(Artist { id: None, name: name.into() });
+            }
+        }
+    }
+    result.extend(by_name.into_iter().filter(|artist| !names_with_id.contains(&artist.name.to_lowercase())));
+    result
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Release { item: ArtistRelease, artist: String, date: String, cover: String }
+#[derive(Clone, Serialize, Deserialize)]
+struct Entry { checked: u64, releases: Vec<Release> }
+type Cache = HashMap<String, Entry>;
+type Batch = Vec<(String, Result<Vec<Release>, String>)>;
+
+#[derive(Serialize, Deserialize)]
+struct Stored { owner: String, cache: Cache }
+fn cache_path(owner: &str) -> Option<std::path::PathBuf> {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    owner.hash(&mut hash);
+    Some(crate::desktop::profile_dir().ok()?.join(format!("release-cache-{:016x}.json", hash.finish())))
+}
+fn read_cache(owner: &str) -> Cache {
+    cache_path(owner).and_then(|path| {
+        if std::fs::metadata(&path).ok()?.len() > 8 * 1024 * 1024 { return None; }
+        let stored: Stored = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        (stored.owner == owner).then_some(stored.cache)
+    }).unwrap_or_default()
+}
+fn save_cache(owner: &str, cache: &Cache) {
+    if let Some(path) = cache_path(owner) {
+        let mut keys: Vec<_> = cache.iter().collect();
+        keys.sort_by(|a, b| b.1.checked.cmp(&a.1.checked));
+        let cache = keys.into_iter().take(MAX_ARTISTS).map(|(key, entry)| (key.clone(), entry.clone())).collect();
+        if let Ok(bytes) = serde_json::to_vec(&Stored { owner: owner.to_owned(), cache }) {
+            if bytes.len() <= 8 * 1024 * 1024 { let _ = std::fs::write(path, bytes); }
+        }
+    }
+}
+
+fn load_artist(catalog: &Catalog, artist: &Artist, today: u64, cancelled: &AtomicBool) -> Result<Vec<Release>, String> {
+    let id = match &artist.id {
+        Some(id) => id.clone(),
+        None => match catalog.artist_id_by_name(&artist.name)? { Some(id) => id, None => return Ok(Vec::new()) },
+    };
+    if cancelled.load(Ordering::Relaxed) { return Ok(Vec::new()); }
+    let Details::Artist(artist) = catalog.details(DetailKind::Artist, &id)? else { return Err("Unexpected artist catalog response".into()) };
+    let mut output = Vec::new();
+    let mut seen = HashSet::new();
+    let year = oldest_year(today) as f64;
+    for shelf in [artist.albums, artist.singles] {
+        let mut lookups = 0;
+        for mut item in shelf {
+            if cancelled.load(Ordering::Relaxed) { return Ok(output); }
+            if item.id.is_empty() || !seen.insert(item.id.clone()) { continue; }
+            let mut date = item.release_date.clone().filter(|date| exact_day(date).is_some());
+            if date.is_none() && item.year.is_none_or(|value| value >= year) && lookups < 3 {
+                lookups += 1;
+                if let Ok(Details::Album(detail)) = catalog.details(DetailKind::Album, &item.id) {
+                    date = detail.release_date.filter(|date| exact_day(date).is_some());
+                    if item.cover.is_none() { item.cover = detail.album.cover; }
+                }
+            }
+            if let Some(date) = date.filter(|date| in_week(date, today)) {
+                let cover = item.cover.as_ref().map_or_else(String::new, |cover| catalog.media_url(&cover.url));
+                output.push(Release { item, artist: artist.artist.name.clone(), date: date[..10].into(), cover });
+            }
+        }
+    }
+    Ok(output)
+}
+
+struct Work { receiver: Receiver<Batch>, cancel: Arc<AtomicBool>, total: usize, done: usize, errors: usize }
+impl Drop for Work { fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); } }
+
+#[derive(Default)]
+pub(crate) struct Controller {
+    cache: Cache,
+    keys: HashSet<String>,
+    last_scan: Option<Instant>,
+    work: Option<Work>,
+    had_error: bool,
+    day: u64,
+    owner: Option<String>,
+    next_refresh: Option<Instant>,
+}
+fn start(catalog: Catalog, queue: Vec<Artist>, today: u64) -> Work {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = cancel.clone();
+    let total = queue.len();
+    std::thread::spawn(move || {
+        for batch in queue.chunks(CONCURRENT) {
+            if cancelled.load(Ordering::Relaxed) { break; }
+            let results = std::thread::scope(|scope| {
+                let tasks: Vec<_> = batch.iter().map(|artist| {
+                    let catalog = &catalog;
+                    let cancelled = &cancelled;
+                    (artist.key(), scope.spawn(move || load_artist(catalog, artist, today, cancelled)))
+                }).collect();
+                tasks.into_iter().map(|(key, task)| (key, task.join().unwrap_or_else(|_| Err("Release worker stopped".into())))).collect()
+            });
+            if tx.send(results).is_err() { break; }
+        }
+    });
+    Work { receiver: rx, cancel, total, done: 0, errors: 0 }
+}
+
+fn publish(ui: &MainWindow, state: &mut State, controller: &Controller, today: u64) {
+    let mut releases: Vec<_> = controller.cache.iter().filter(|(key, _)| controller.keys.contains(*key))
+        .flat_map(|(_, entry)| &entry.releases).filter(|release| in_week(&release.date, today)).collect();
+    releases.sort_by(|a,b| b.date.cmp(&a.date).then(a.item.id.cmp(&b.item.id)).then(a.artist.cmp(&b.artist)));
+    let mut seen = HashSet::new();
+    releases.retain(|release| seen.insert(release.item.id.clone()));
+    let mut cards = Vec::new();
+    let mut targets = Vec::new();
+    for release in releases {
+        let index = cards.len() as i32;
+        let cover_slot = state.register_cover(&release.cover);
+        cards.push(ShelfRow { title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
+            metadata: release.item.release_type.as_deref().unwrap_or("Album").into(),
+            cover_slot, explicit: release.item.explicit.unwrap_or(false), index });
+        targets.push(CollectionRow { kind: crate::collections::ALBUM, id: release.item.id.as_str().into(),
+            title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
+            cover_slot, cover_url: release.cover.as_str().into(), position: index });
+    }
+    let app = ui.global::<App>();
+    app.set_release_model(ModelRc::new(VecModel::from(cards)));
+    app.set_release_targets(ModelRc::new(VecModel::from(targets)));
+}
+
+pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
+    if ui.global::<Auth>().get_locked() { return; }
+    let Some(catalog) = state.catalog.clone() else { return };
+    let app = ui.global::<App>();
+    if !app.get_likes_ready() {
+        if app.get_page() == 0 && app.get_release_status().as_str() != "Waiting for liked songs…" {
+            app.set_release_status("Waiting for liked songs…".into());
+        }
+        return;
+    }
+    let mut controller = std::mem::take(&mut state.releases);
+    let owner = state.desktop.account_owner().map(str::to_owned);
+    if controller.owner != owner {
+        controller = Controller::default();
+        if let Some(owner) = owner.as_deref() { controller.cache = read_cache(owner); }
+        controller.owner = owner;
+    }
+    let at = now();
+    let today = at / 86400;
+    let mut dirty = controller.day != today;
+    if dirty { controller.next_refresh = None; }
+    controller.day = today;
+    if app.get_page() == 0 && controller.last_scan.is_none_or(|last| last.elapsed() >= Duration::from_secs(3)) {
+        controller.last_scan = Some(Instant::now());
+        let artists = artists(state.liked_rows().filter_map(|index| state.track(index)));
+        let keys: HashSet<_> = artists.iter().map(Artist::key).collect();
+        if controller.keys != keys {
+            controller.keys = keys;
+            controller.work = None; // Drop signals old workers to stop between requests.
+            controller.had_error = false;
+            controller.next_refresh = None;
+            controller.cache.retain(|key, _| controller.keys.contains(key));
+            dirty = true;
+        }
+        if controller.work.is_none() && controller.next_refresh.is_none_or(|next| Instant::now() >= next) {
+            controller.next_refresh = Some(Instant::now() + Duration::from_secs(TTL));
+            let queue: Vec<_> = artists.into_iter().filter(|artist| controller.cache.get(&artist.key())
+                .is_none_or(|entry| at < entry.checked || at - entry.checked >= TTL || entry.checked / 86400 != today)).collect();
+            if !queue.is_empty() {
+                controller.work = Some(start(catalog, queue, today));
+                controller.had_error = false;
+            }
+        }
+    }
+    if let Some(work) = &mut controller.work {
+        loop {
+            match work.receiver.try_recv() {
+                Ok(batch) => {
+                    work.done += batch.len();
+                    for (key, result) in batch {
+                        match result {
+                            Ok(releases) => {
+                                let mut items: HashMap<_,_> = controller.cache.remove(&key).into_iter()
+                                    .flat_map(|entry| entry.releases).filter(|release| in_week(&release.date, today))
+                                    .map(|release| (release.item.id.clone(), release)).collect();
+                                items.extend(releases.into_iter().map(|release| (release.item.id.clone(), release)));
+                                controller.cache.insert(key, Entry { checked: at, releases: items.into_values().collect() });
+                            }
+                            Err(_) => {
+                                work.errors += 1;
+                                // A temporary outage must not erase known releases; retry after 30 minutes.
+                                controller.cache.entry(key).and_modify(|entry| entry.checked = at)
+                                    .or_insert(Entry { checked: at, releases: Vec::new() });
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    controller.had_error = work.errors == work.total || work.done < work.total;
+                    break;
+                }
+            }
+        }
+    }
+    if controller.work.as_ref().is_some_and(|work| work.done >= work.total || controller.had_error) {
+        controller.had_error |= controller.work.as_ref().is_some_and(|work| work.errors == work.total);
+        controller.work = None;
+        if let Some(owner) = controller.owner.as_deref() { save_cache(owner, &controller.cache); }
+        dirty = true;
+    }
+    if dirty { publish(ui, state, &controller, today); }
+    let status = if controller.work.is_some() { "Finding new releases from liked artists…" }
+        else if controller.had_error { "Release catalog unavailable. Try again later." }
+        else { "" };
+    if app.get_release_status().as_str() != status { app.set_release_status(status.into()); }
+    state.releases = controller;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_dates_accept_leap_day_and_cross_year_week() {
+        assert!(exact_day("2024-02-29").is_some());
+        assert!(exact_day("2025-02-29").is_none());
+        assert!(exact_day("2026").is_none());
+        let today = exact_day("2027-01-03").unwrap();
+        assert!(in_week("2026-12-28", today));
+        assert!(!in_week("2026-12-27", today));
+        assert!(!in_week("2027-01-04", today));
+        assert_eq!(oldest_year(today), 2026);
+    }
+    #[test]
+    fn names_with_ids_are_not_queried_twice() {
+        let a = Track { artists: "Singer, Other".into(), ..Default::default() };
+        let b = Track { artists: "Singer".into(), artist_id: Some("UC123".into()), ..Default::default() };
+        let credits = artists([&a,&b].into_iter());
+        assert_eq!(credits.iter().map(Artist::key).collect::<Vec<_>>(), ["id:UC123","name:other"]);
+    }
+}
