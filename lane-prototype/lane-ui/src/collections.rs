@@ -297,8 +297,16 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
     let tab = app.get_library_tab();
     let query = app.get_library_query().trim().to_lowercase();
     let mut rows = all_library_rows(state);
-    rows.retain(|row| (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL))
-        && (row.title.to_lowercase().contains(&query) || row.subtitle.to_lowercase().contains(&query)));
+    let prefs = &state.desktop.player.preferences;
+    rows.retain(|row| {
+        (row.kind != 0 || prefs.show_liked_collection)
+            && (row.kind != LOCAL || prefs.show_local_collection)
+            && (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL))
+            && (row.title.to_lowercase().contains(&query) || row.subtitle.to_lowercase().contains(&query))
+    });
+    for row in &mut rows {
+        row.pinned = is_pinned(state, row);
+    }
     app.set_library_rows(model(rows));
 }
 
@@ -478,7 +486,9 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(ui) = weak.upgrade() else { return };
             let Ok(index) = usize::try_from(index) else { return };
             let mut state = state.borrow_mut();
-            if ui.global::<App>().get_page() != 0 { return; }
+            let app = ui.global::<App>();
+            let page = app.get_page();
+            if page != 0 && page != 5 { return; }
             let Some(track) = state.track(index) else { return };
             let name = track.artist_list.as_ref().and_then(|credits| credits.first())
                 .map(|credit| credit.name.as_str()).filter(|name| !name.trim().is_empty())
@@ -490,7 +500,14 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 .unwrap_or_default();
             if id.is_empty() && state.catalog.is_none() { return; }
             let target = row(ARTIST, id, name, "", "");
-            open_home_release(&ui, &mut state, target);
+            if page == 5 {
+                state.collections.origin = page;
+                state.collections.previous.clear();
+                load(&ui, &mut state, target);
+                app.set_history_source_page(9);
+            } else {
+                open_home_release(&ui, &mut state, target);
+            }
         }
     });
     app.on_open_public_playlist({
@@ -521,6 +538,18 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 target
             };
             ui.global::<App>().invoke_open_collection(target);
+        }
+    });
+    ui.on_unpin({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<Auth>().get_busy() || ui.global::<Auth>().get_locked() { return; }
+            let mut state = state.borrow_mut();
+            let Some(pin) = state.pins.get(index as usize) else { return };
+            let target = from_pin(pin);
+            toggle_pin(&ui, &mut state, target);
         }
     });
     app.on_open_collection({
@@ -561,7 +590,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     } else {
                         state.collections.origin = app.get_page();
                         state.collections.previous.clear();
-                        app.set_return_home_offset(app.get_scroll_offset());
+                        if app.get_page() == 0 { app.set_return_home_offset(app.get_scroll_offset()); }
                     }
                     load(&ui, &mut state, target);
                 }

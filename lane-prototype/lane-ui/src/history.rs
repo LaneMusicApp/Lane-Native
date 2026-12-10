@@ -1,7 +1,7 @@
 //! History projections. Retain the original playback events for day totals,
 //! deduplicate only the tracks displayed inside a source folder.
 use super::{App, HistoryDayRow, HistoryGroupRow, MainWindow, State};
-use chrono::{DateTime, Days, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
 use lane_core::account::{HistoryContext, HistoryItem, Page};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{collections::{HashMap, HashSet}, time::Instant};
@@ -17,7 +17,7 @@ impl Source {
         let id = c.id.as_deref().unwrap_or_default();
         match c.kind.as_str() {
             "playlist" | "library" if id == "likes" || id == "liked" => Self::Liked,
-            "playlist" if id.starts_with("country-mix") || id.starts_with("lane-country-") => Self::Country(id.into()),
+            "playlist" if country_code(id).is_some() => Self::Country(id.into()),
             "playlist" if id.starts_with("lane-mix-") || id.starts_with("daily-mix") || id.starts_with("mix-") || known_mix(id) => Self::Mix(id.into()),
             "playlist" if !id.is_empty() => Self::Playlist(id.into()),
             "album" if !id.is_empty() => Self::Album(id.into()),
@@ -29,7 +29,7 @@ impl Source {
 
     fn label(&self) -> &'static str {
         match self {
-            Self::Track => "Just tracks", Self::Liked => "Liked Songs", Self::Vibe => "My Vibe",
+            Self::Track => "Individual tracks", Self::Liked => "Liked Songs", Self::Vibe => "My Vibe",
             Self::Playlist(_) => "Playlist", Self::Album(_) => "Album", Self::Mix(_) => "Daily Mix",
             Self::Country(_) => "Country Mix", Self::Radio(_) => "Radio",
         }
@@ -41,21 +41,51 @@ impl Source {
             Self::Vibe => "my-vibe".into(),
             Self::Playlist(id) | Self::Mix(id) | Self::Country(id) => format!("playlist:{id}"),
             Self::Album(id) => format!("album:{id}"),
-            Self::Radio(id) if !id.is_empty() => format!("radio:{id}"),
-            _ => "catalog-history".into(),
+            Self::Radio(id) => format!("radio:{id}"),
+            Self::Track => "recent".into(),
         }
     }
 
     fn title(&self, state: &State, track: usize) -> String {
         match self {
             Self::Playlist(id) => state.playlists.iter().find(|p| &p.id == id).map(|p| p.title.to_string()).or_else(|| state.saved_playlists.iter().find(|p| p.id.as_str() == id.as_str()).map(|p| p.title.to_string())),
-            Self::Mix(id) => state.mixes.iter().find(|m| &m.id == id).map(|m| m.title.to_string()).or_else(|| id.rsplit('-').next().and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0).map(|n| format!("Daily Mix {n}"))),
-            Self::Album(_) => state.track(track).and_then(|t| t.album.as_ref()).map(|a| a.title.to_string()),
-            Self::Radio(_) => state.track(track).map(|t| format!("Radio · {}", t.title)),
-            Self::Country(id) => id.strip_prefix("country-mix-").or_else(|| id.strip_prefix("lane-country-")).map(|code| format!("Top 25 · {}", code.to_uppercase())),
+            Self::Mix(id) => state.history_mix_identities.get(id).map(|(title, _)| title.clone())
+                .or_else(|| self.mix_index(state).filter(|n| *n > 0).map(|n| format!("Daily Mix {n}"))),
+            Self::Album(_) => state.track(track).map(|t| t.album.as_ref().map_or_else(|| t.title.clone(), |a| a.title.clone()).to_string()),
+            Self::Radio(_) => state.track(track).map(|t| format!("Radio: {}", t.title)),
+            Self::Country(id) => country_code(id).and_then(super::home::country_name).map(|name| format!("Top 25 · {name}")),
             _ => None,
         }.filter(|title| !title.is_empty()).unwrap_or_else(|| self.label().into())
     }
+
+    fn mix_index(&self, state: &State) -> Option<i32> {
+        let Self::Mix(id) = self else { return None };
+        let suffix = ["lane-mix", "daily-mix", "mix"].iter().find_map(|prefix| id.strip_prefix(prefix));
+        let number = suffix.and_then(|suffix| {
+            let digits = suffix.strip_prefix(['-', ':']).unwrap_or(suffix);
+            (digits.len() <= 2 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| digits.parse::<i32>().ok()).flatten().filter(|n| *n > 0)
+        });
+        number.or_else(|| state.history_mix_identities.get(id).map(|(_, index)| *index))
+    }
+
+    fn cover_slot(&self, state: &State, first: usize) -> i32 {
+        if let Self::Playlist(id) = self {
+            let owned_cover = state.playlists.iter().find(|playlist| &playlist.id == id)
+                .and_then(|playlist| lane_platform::account::playlist_cover(playlist.description.as_deref().unwrap_or_default()))
+                .and_then(|url| state.cover_id(url));
+            if let Some(cover) = owned_cover { return cover as i32 + 1; }
+            if let Some(saved) = state.saved_playlists.iter().find(|playlist| playlist.id.as_str() == id && playlist.cover_slot > 0) {
+                return saved.cover_slot;
+            }
+        }
+        state.track_cover_slots.row_data(first).unwrap_or_default()
+    }
+}
+
+pub(super) fn country_code(id: &str) -> Option<&str> {
+    id.strip_prefix("country-mix-").or_else(|| id.strip_prefix("lane-country-"))
+        .filter(|code| super::home::country_name(code).is_some())
 }
 
 #[derive(Clone)]
@@ -151,41 +181,63 @@ fn group_history(mut plays: Vec<Play>) -> Vec<Day> {
 }
 
 fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
+    let app = ui.global::<App>();
+    let open: HashSet<_> = app.get_history_days().iter().flat_map(|day|
+        day.groups.iter().filter(|group| group.expanded).map(|group| group.key).collect::<Vec<_>>()
+    ).collect();
     let today = Local::now().date_naive();
     let grouped = group_history(plays);
     let last = grouped.len().saturating_sub(1);
     let days: Vec<_> = grouped.into_iter().enumerate().map(|(index, day)| {
         let date = if day.date == today { "Today".into() }
             else if today.checked_sub_days(Days::new(1)) == Some(day.date) { "Yesterday".into() }
-            else { day.date.format("%B %-d, %Y").to_string() };
-        let minutes = (day.played_ms / 60_000.0).floor() as u64;
+            else if day.date.year() == today.year() { day.date.format("%a, %b %-d").to_string() }
+            else { day.date.format("%a, %b %-d, %Y").to_string() };
+        let minutes = (day.played_ms / 60_000.0).round() as u64;
         let summary = if state.history_cursor.is_some() && index == last {
-            "More plays may be available for this day".into()
-        } else if minutes >= 60 {
-            format!("{} plays · {}h {}m listened", day.plays, minutes / 60, minutes % 60)
+            String::new()
         } else {
-            format!("{} plays · {}m listened", day.plays, minutes)
+            let duration = if minutes >= 60 { format!("{} h {} min", minutes / 60, minutes % 60) }
+                else { format!("{minutes} min") };
+            format!("{duration} · {} {}", day.plays, if day.plays == 1 { "track" } else { "tracks" })
         };
         let groups: Vec<_> = day.groups.into_iter().map(|group| {
             let first = group.tracks[0];
             let single = group.source == Source::Track && group.tracks.len() == 1;
             let title = if single { state.track_row(first).title.to_string() } else { group.source.title(state, first) };
             let source_kind = match &group.source { Source::Liked => 1, Source::Vibe => 2, Source::Track if !single => 3, _ => 0 };
+            let context = group.source.context();
+            let key = format!("{}:{context}", day.date).into();
+            let mix_index = group.source.mix_index(state).unwrap_or_default();
+            let country = match &group.source { Source::Country(id) => country_code(id).unwrap_or_default(), _ => "" };
+            let cover_slot = group.source.cover_slot(state, first);
             let rows: Vec<_> = group.tracks.into_iter().map(|i| state.track_row(i)).collect();
             let count = format!("{} {} played", rows.len(), if rows.len() == 1 { "song" } else { "songs" });
             let subtitle = if single { rows[0].artists.to_string() } else if matches!(&group.source, Source::Playlist(_) | Source::Album(_)) { format!("{} · {}", count, group.source.label()) } else { count };
             HistoryGroupRow {
+                expanded: open.contains(&key),
+                key,
                 source_kind,
+                mix_index,
+                country: country.into(),
+                cover_slot,
                 title: title.into(),
                 subtitle: subtitle.into(),
-                time: group.at.format("%H:%M").to_string().into(),
-                context: group.source.context().into(),
+                context: context.into(),
                 tracks: ModelRc::new(VecModel::from(rows)),
             }
         }).collect();
         HistoryDayRow { date: date.into(), summary: summary.into(), groups: ModelRc::new(VecModel::from(groups)) }
     }).collect();
-    ui.global::<App>().set_history_days(ModelRc::new(VecModel::from(days)));
+    app.set_history_days(ModelRc::new(VecModel::from(days)));
+}
+
+pub(super) fn toggle_group(ui: &MainWindow, day: i32, group: i32) {
+    let (Ok(day), Ok(group)) = (usize::try_from(day), usize::try_from(group)) else { return };
+    let Some(day) = ui.global::<App>().get_history_days().row_data(day) else { return };
+    let Some(mut row) = day.groups.row_data(group).filter(|row| row.tracks.row_count() > 1) else { return };
+    row.expanded = !row.expanded;
+    day.groups.set_row_data(group, row);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,13 +303,14 @@ pub(super) fn recent_from_flat(model: &VecModel<super::TrackRow>) -> Vec<i32> {
     model.iter().filter_map(|row| seen.insert(row.index).then_some(row.index)).take(20).collect()
 }
 
-pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<HistoryItem>, mode: PageMode) {
+pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<HistoryItem>, mode: PageMode, filling: bool) {
     let mut records = Vec::new();
     let mut tracks = Vec::new();
     for item in page.items {
         let Ok(at) = DateTime::parse_from_rfc3339(&item.listened_at) else { continue };
         let track: lane_core::client_track::Track = item.track.into();
-        let source = Source::from_context(item.context.as_ref(), |id| state.mixes.iter().any(|m| m.id == id));
+        if track.id.is_empty() { continue; }
+        let source = Source::from_context(item.context.as_ref(), |id| state.history_mix_identities.contains_key(id) || state.mixes.iter().any(|m| m.id == id));
         let source = if source == Source::Track && item.context.as_ref().is_some_and(|c| c.kind == "album") {
             track.album.as_ref().filter(|album| !album.id.is_empty()).map_or(source, |album| Source::Album(album.id.clone()))
         } else { source };
@@ -273,7 +326,7 @@ pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<His
     if mode != PageMode::Older { state.history_last_fetch = Some(Instant::now()); }
     let app = ui.global::<App>();
     app.set_history_more(state.history_cursor.is_some());
-    app.set_history_loading(false);
+    app.set_history_loading(filling);
     app.set_history_error("".into());
     publish(ui, state, state.history_plays.clone());
 }
@@ -281,7 +334,7 @@ pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<His
 pub(super) fn refresh_titles(ui: &MainWindow, state: &mut State) {
     for play in &mut state.history_plays {
         if let Source::Playlist(id) = &play.source
-            && state.mixes.iter().any(|m| &m.id == id) {
+            && (state.history_mix_identities.contains_key(id) || state.mixes.iter().any(|m| &m.id == id)) {
             play.source = Source::Mix(id.clone());
         }
     }

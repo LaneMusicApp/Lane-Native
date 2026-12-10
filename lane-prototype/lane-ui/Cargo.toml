@@ -33,7 +33,9 @@ slint = { version = "1.19", default-features = false, features = ["backend-andro
 slint = { version = "1.19", default-features = false, features = ["backend-winit", "unstable-winit-030", "renderer-winit-femtovg", "renderer-software", "compat-1-18"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+global-hotkey = "0.8"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+webbrowser = "1.2"
 
 [build-dependencies]
 slint-build = "1.19"

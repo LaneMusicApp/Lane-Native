@@ -71,6 +71,11 @@ impl Recorder {
         if let Some(report) = &self.active { self.offset_ms = report.played_ms; }
     }
 
+    pub fn restarted_output(&mut self, played_ms: u64) {
+        self.update(played_ms, true, false, false);
+        if let Some(report) = &self.active { self.offset_ms = report.played_ms; }
+    }
+
     pub fn update(&mut self, played_ms: u64, force: bool, final_track: bool, completed: bool) {
         self.retry_pending();
         let Some(report) = &mut self.active else { return; };

@@ -6,7 +6,231 @@ use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
 };
 
-use crate::{App, Auth, MainWindow, Shell, State};
+use crate::{App, Auth, MainWindow, Shell, ShortcutAction, ShortcutScope, State};
+
+pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::path::PathBuf) -> Timer {
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let global_smoke = std::env::var_os("LANE_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
+    let mut global_wait = None;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(220), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let settings = ui.global::<crate::Settings>();
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        let window = ui.window();
+        let scale = window.scale_factor();
+        let size = window.size();
+        let width = size.width as f32 / scale;
+        let height = size.height as f32 / scale;
+        let dialog_width = 900.0_f32.min(width - 32.0);
+        let left = (width - dialog_width) / 2.0;
+        let top = (height - 700.0_f32.min(height * 0.92)) / 2.0;
+        let right = left + dialog_width;
+        match step {
+            0 => click(window, 35.0, height - 40.0),
+            1 => {
+                assert!(shell.get_settings_open());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
+                assert!(settings.get_autoplay());
+                click(window, right - 64.0, top + 124.0);
+                assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
+            }
+            2 => {
+                click(window, right - 85.0, top + 191.0);
+                assert!(app.get_double_click_queues(), "track click mode did not change");
+                click(window, right - 85.0, top + 258.0);
+                assert!(!settings.get_resume(), "startup mode did not change");
+            }
+            3 => {
+                click(window, left + 106.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Overall appearance".into() });
+                assert_eq!(settings.get_page(), crate::SettingsPage::Appearance);
+                assert_eq!(settings.get_groups().row_count(), 1);
+                assert_eq!(settings.get_theme_entries().row_count(), 1);
+                assert_eq!(settings.get_library_entries().row_count(), 0);
+            }
+            4 => {
+                click(window, right - 110.0, top + 124.0);
+                click(window, right - 110.0, top + 240.0);
+                assert_eq!(settings.get_theme(), 2, "theme menu did not select Violet");
+            }
+            5 => {
+                click(window, left + 222.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Liked Songs".into() });
+                assert_eq!(settings.get_theme_entries().row_count(), 0);
+                assert_eq!(settings.get_library_entries().row_count(), 1);
+                click(window, right - 64.0, top + 150.0);
+                assert!(!settings.get_show_liked(), "Library visibility switch did not change");
+                assert!(!app.get_library_rows().iter().any(|row| row.kind == 0));
+                click(window, left + 222.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Equalizer".into() });
+                assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
+            }
+            6 => {
+                assert!(settings.get_show_audio_effects() && !settings.get_show_audio_volume());
+                click(window, right - 182.0, top + 119.0);
+                assert!(app.get_eq_enabled(), "equalizer switch did not change");
+                click(window, left + 222.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Volume step".into() });
+                assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
+                assert_eq!(settings.get_shortcut_entries().row_count(), 0);
+                assert!(settings.get_show_volume_keys());
+            }
+            7 => {
+                click(window, right - 85.0, top + 147.0);
+                click(window, right - 66.0, top + 199.0);
+                assert!(!settings.get_volume_repeats(), "repeat mode did not change");
+                assert_eq!(settings.get_volume_step(), 10, "volume step did not change");
+                click(window, left + 222.0, top + 34.0);
+                window.dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(left + 100.0, top + 400.0),
+                    delta_x: 0.0, delta_y: -360.0,
+                });
+            }
+            8 => {
+                click(window, left + 100.0, height - top - 40.0);
+                assert_eq!(settings.get_page(), crate::SettingsPage::About, "settings navigation did not scroll");
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!shell.get_settings_open());
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::DownArrow.into() });
+                assert!((app.get_volume() - 0.81).abs() < 0.0001, "volume key did not use the 10% step");
+                window.dispatch_event(WindowEvent::KeyPressRepeated { text: Key::DownArrow.into() });
+                assert!((app.get_volume() - 0.81).abs() < 0.0001, "holding the volume key repeated when disabled");
+                window.dispatch_event(WindowEvent::KeyReleased { text: Key::DownArrow.into() });
+                window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
+                assert_eq!(app.get_volume(), 0.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
+                assert!((app.get_volume() - 0.81).abs() < 0.0001, "unmute did not restore volume");
+                click(window, 35.0, height - 40.0);
+                click(window, left + 106.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Streaming Quality".into() });
+                assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
+                assert!(settings.get_show_quality() && !settings.get_show_audio_effects());
+            }
+            9 => {
+                click(window, right - 110.0, top + 124.0);
+                click(window, right - 110.0, top + 168.0);
+                assert_eq!(settings.get_quality(), 0, "streaming quality did not select Data Saver");
+                click(window, left + 222.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Pause on device change".into() });
+                assert!(settings.get_pause_on_device_change());
+                click(window, right - 64.0, top + 124.0);
+                assert!(!settings.get_pause_on_device_change());
+            }
+            10 => {
+                click(window, left + 222.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Toggle audio mute".into() });
+                assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
+                assert_eq!(settings.get_shortcut_entries().row_count(), 1);
+                click(window, left + 545.0, top + 170.0);
+                assert_eq!(settings.get_recording(), crate::ShortcutAction::Mute);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "q".into() });
+                assert!(settings.get_shortcut_message().contains("Already assigned"));
+                window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
+                assert_eq!(settings.get_recording(), crate::ShortcutAction::None);
+                assert_eq!(settings.get_shortcut_entries().row_data(0).unwrap().keys, "U");
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!shell.get_settings_open());
+                window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
+                assert!((app.get_volume() - 0.81).abs() < 0.0001, "old binding remained active");
+                window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
+                assert_eq!(app.get_volume(), 0.0, "new shortcut did not mute");
+                window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
+            }
+            11 => {
+                click(window, 35.0, height - 40.0);
+                click(window, left + 106.0, top + 34.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Show main window".into() });
+                assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
+                assert_eq!(settings.get_shortcut_entries().row_count(), 0);
+                assert_eq!(settings.get_overlay_keys().row_count(), 1);
+                click(window, left + 545.0, top + 170.0);
+                assert_eq!(settings.get_recording_scope(), ShortcutScope::Overlay);
+                assert_eq!(settings.get_recording(), ShortcutAction::FocusMain);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "l".into() });
+                assert!(settings.get_shortcut_message().contains("Already assigned"));
+                window.dispatch_event(WindowEvent::KeyPressed { text: "q".into() });
+                assert_eq!(settings.get_recording(), ShortcutAction::None);
+                assert_eq!(settings.get_overlay_keys().row_data(0).unwrap().keys, "Q");
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "q".into(), 0), ShortcutAction::Queue);
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+            }
+            12 => {
+                settings.invoke_set_theme(8);
+                assert!(ui.global::<crate::Theme>().get_light());
+                settings.invoke_set_theme(10);
+                assert!(!settings.invoke_set_custom_color("invalid".into()));
+                assert!(settings.invoke_set_custom_color("#1234ab".into()));
+                assert_eq!(settings.get_custom_color(), "#1234AB");
+                settings.invoke_set_theme(2);
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                {
+                    settings.invoke_show_overlay();
+                    assert!(settings.get_overlay_open(), "overlay window did not open");
+                    settings.invoke_show_overlay();
+                    assert!(!settings.get_overlay_open());
+
+                    let overlay = crate::overlay::create(&ui).expect("create overlay for key events");
+                    settings.invoke_bind_shortcut(ShortcutScope::Overlay, ShortcutAction::VolumeDown, "u".into(), 0);
+                    overlay.show().expect("show overlay for key events");
+                    overlay.invoke_activate();
+                    overlay.window().dispatch_event(WindowEvent::KeyPressed { text: Key::DownArrow.into() });
+                    assert!((app.get_volume() - 0.81).abs() < 0.0001, "old overlay binding remained active");
+                    overlay.window().dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
+                    assert!((app.get_volume() - 0.64).abs() < 0.0001, "new overlay binding did not change volume");
+                    overlay.hide().expect("hide overlay after key events");
+                    settings.invoke_reset_shortcut(ShortcutScope::Overlay, ShortcutAction::VolumeDown);
+                    assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Overlay, Key::DownArrow.into(), 0), ShortcutAction::VolumeDown);
+                }
+                let mut state = state.borrow_mut();
+                state.desktop.save_session(shell.get_expanded()).expect("save fixture settings");
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true)
+                    .expect("reopen fixture settings");
+                let prefs = &restored.player.preferences;
+                assert!(!prefs.autoplay_similar);
+                assert_eq!(prefs.track_double_click_behavior, "queue");
+                assert_eq!(prefs.default_playback_context, lane_core::player_state::DefaultPlaybackContext::Empty);
+                assert_eq!(prefs.theme_preset, "violet");
+                assert_eq!(prefs.custom_color, "#1234ab");
+                assert!(!prefs.pause_on_device_change);
+                assert_eq!(prefs.audio_quality, lane_core::player_state::AudioQuality::Low);
+                assert_eq!(prefs.main_shortcuts["toggleMute"].key, "u");
+                assert_eq!(prefs.overlay_shortcuts["focusMainWindow"].key, "q");
+                assert!(!prefs.show_liked_collection);
+                assert!(prefs.is_eq_enabled);
+                assert_eq!(prefs.volume_shortcut_step, 10);
+                assert!(!prefs.volume_shortcut_repeats);
+                drop(state);
+                settings.invoke_reset_shortcut_section(ShortcutScope::Overlay);
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Overlay, "f".into(), 0), ShortcutAction::FocusMain);
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "u".into(), 0), ShortcutAction::Mute);
+                println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true");
+                if global_smoke {
+                    assert!(settings.get_global_available(), "no global shortcut backend");
+                    settings.invoke_set_toggle(crate::SettingsToggle::GlobalShortcuts, true);
+                } else {
+                    let _ = slint::quit_event_loop();
+                }
+            }
+            13 if global_smoke => {
+                assert_eq!(settings.get_global_status(), "Shortcuts are registered with your operating system.");
+                println!("GLOBAL_SHORTCUT_READY");
+                global_wait = Some(Instant::now());
+            }
+            14 if global_smoke => {
+                assert!(global_wait.unwrap().elapsed() < Duration::from_secs(8), "global overlay hotkey did not reach the application");
+                if !settings.get_overlay_open() { return; }
+                println!("GLOBAL_SHORTCUT_SMOKE_OK");
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
 
 pub fn start(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
@@ -381,6 +605,12 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     let queued_mix = Rc::new(Cell::new(0));
     let played_mix = Rc::new(Cell::new(0));
     let opened_mix = Rc::new(Cell::new(0));
+    let unpinned = Rc::new(Cell::new(-1));
+    let playlist_position = Rc::new(Cell::new(-1));
+    let history_position = Rc::new(Cell::new(-1));
+    let search_track = Rc::new(Cell::new(-1));
+    let opened_collection = Rc::new(Cell::new(false));
+    let pinned_collection = Rc::new(Cell::new(false));
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -399,11 +629,28 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 let days = app.get_history_days();
                 assert!(days.row_count() >= 1);
                 assert_eq!(days.iter().map(|day| day.groups.iter().map(|group| group.tracks.row_count()).sum::<usize>()).sum::<usize>(), 6);
+                // This fixture has no account-backed Vibe profile.
+                app.on_set_vibe_character({
+                    let weak = ui.as_weak();
+                    move |index| if let Some(ui) = weak.upgrade() { ui.global::<App>().set_vibe_character(index); }
+                });
+                app.on_set_vibe_mood({
+                    let weak = ui.as_weak();
+                    move |index| if let Some(ui) = weak.upgrade() { ui.global::<App>().set_vibe_mood(index); }
+                });
+                app.set_vibe_character(0);
+                app.set_vibe_mood(0);
                 app.set_vibe_settings_open(true);
             }
             1 => {
                 assert!(app.get_vibe_settings_open());
-                app.set_vibe_language_picker_open(true);
+                // Click the far-right character and mood cells. The old
+                // layouts packed all the hit areas at the left of the panel.
+                click(ui.window(), 1100.0, 130.0);
+                assert_eq!(app.get_vibe_character(), 3);
+                click(ui.window(), 1115.0, 260.0);
+                assert_eq!(app.get_vibe_mood(), 4);
+                click(ui.window(), 1060.0, 406.0);
             }
             2 => {
                 assert!(app.get_vibe_language_picker_open());
@@ -412,6 +659,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert!(app.get_vibe_settings_open());
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_vibe_settings_open());
+                app.set_vibe_character(0);
+                app.set_vibe_mood(0);
                 app.set_trends_worldwide(true);
                 app.set_trends_expanded(true);
             }
@@ -500,6 +749,100 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     assert_eq!(app.get_daily_context_mix(), -1, "selected menu must close after action");
                     println!("DAILY_MIX_CONTEXT_SMOKE_OK");
                 }
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                ui.on_unpin({ let action = unpinned.clone(); move |index| action.set(index) });
+                right_click(ui.window(), 34.0, 352.0);
+            }
+            15 => {
+                click(ui.window(), 105.0, 372.0);
+                assert_eq!(unpinned.get(), 1, "sidebar context menu must target the clicked pin");
+                ui.on_play_playlist_position({
+                    let action = playlist_position.clone();
+                    move |position| action.set(position)
+                });
+                ui.set_playlist_title("Fixture playlist".into());
+                ui.set_playlist_tracks(slint::ModelRc::new(slint::VecModel::from(
+                    ui.get_list_model().iter().take(2).collect::<Vec<_>>(),
+                )));
+                app.set_page(8);
+            }
+            16 => {
+                click(ui.window(), 310.0, 197.0);
+                assert_eq!(playlist_position.get(), 0, "Play must be in the toolbar below the hero");
+                click(ui.window(), 250.0, 344.0);
+                assert_eq!(playlist_position.get(), 1, "toolbar must not cover the playlist rows");
+            }
+            17 => {
+                let mut day = app.get_history_days().row_data(0).expect("fixture history day");
+                let mut group = app.get_history_days().iter().flat_map(|day| day.groups.iter().collect::<Vec<_>>())
+                    .find(|group| group.tracks.row_count() > 1).expect("fixture history group");
+                group.tracks = slint::ModelRc::new(slint::VecModel::from(ui.get_list_model().iter().take(12).collect::<Vec<_>>()));
+                day.groups = slint::ModelRc::new(slint::VecModel::from(vec![group]));
+                app.set_history_days(slint::ModelRc::new(slint::VecModel::from(vec![day])));
+                app.on_play_history({ let action = history_position.clone(); move |_, _, position| action.set(position) });
+                app.set_page(5);
+            }
+            18 => {
+                click(ui.window(), 120.0, 192.0);
+                assert!(app.get_history_days().row_data(0).unwrap().groups.row_data(0).unwrap().expanded);
+                assert_eq!(history_position.get(), -1, "opening a group must not start playback");
+            }
+            19 => {
+                click(ui.window(), 450.0, 260.0);
+                assert_eq!(history_position.get(), 0, "expanded history header must stay above the first track");
+                ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position: slint::LogicalPosition::new(450.0, 260.0),
+                    delta_x: 0.0,
+                    delta_y: -192.0,
+                });
+            }
+            20 => {
+                click(ui.window(), 450.0, 260.0);
+                assert_eq!(history_position.get(), 3, "wheel scrolling must move the tracks inside the history group");
+                click(ui.window(), 120.0, 192.0);
+                assert!(!app.get_history_days().row_data(0).unwrap().groups.row_data(0).unwrap().expanded);
+            }
+            21 => {
+                let track = ui.get_list_model().row_data(0).expect("fixture search track");
+                let expected_track = track.index;
+                let collection = |id: &str| crate::CollectionRow {
+                    kind: crate::collections::ALBUM, id: id.into(), title: "Fixture album".into(),
+                    ..Default::default()
+                };
+                app.set_search_collections(slint::ModelRc::new(slint::VecModel::from(
+                    vec![collection("first"), collection("second")],
+                )));
+                app.set_library_rows(slint::ModelRc::new(slint::VecModel::from(vec![collection("first")])));
+                ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![track])));
+                app.on_open_collection({
+                    let action = opened_collection.clone();
+                    move |entry| action.set(entry.id.as_str() == "second")
+                });
+                app.on_play_index({
+                    let action = search_track.clone();
+                    move |index| action.set(i32::from(index == expected_track))
+                });
+                app.set_search_text("fixture".into());
+                ui.global::<Shell>().set_search_open(true);
+            }
+            22 => {
+                click(ui.window(), 385.0, 267.0);
+                assert!(opened_collection.get(), "search collections must have their own vertical rows");
+                click(ui.window(), 385.0, 331.0);
+                assert_eq!(search_track.get(), 1, "search tracks must follow the collection rows");
+                ui.global::<Shell>().set_search_open(false);
+                app.set_page(3);
+                app.on_pin_collection({
+                    let action = pinned_collection.clone();
+                    move |entry| action.set(entry.id.as_str() == "first")
+                });
+            }
+            23 => {
+                right_click(ui.window(), 145.0, 150.0);
+            }
+            24 => {
+                click(ui.window(), 205.0, 204.0);
+                assert!(pinned_collection.get(), "Library context menu must pin the selected collection");
                 println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
                 let _ = slint::quit_event_loop();
             }
@@ -579,12 +922,18 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
                 assert_eq!(play.get(), chart_index, "single click plays selected chart track");
                 play.set(-1);
                 queue.set(-1);
-                right_click(ui.window(), 170.0, 515.0);
+                right_click(ui.window(), 140.0, 685.0);
             }
             8 => {
                 assert_eq!(menu.get(), chart_index, "right click must open the selected chart track menu");
                 assert_eq!(play.get(), -1, "right click must not start playback");
                 assert_eq!(queue.get(), -1, "right click must not enqueue a track");
+                // Third 30 px row, including surface padding and row spacing.
+                click(ui.window(), 185.0, 768.0);
+            }
+            9 => {
+                assert_eq!(queue.get(), chart_index, "menu item must enqueue the chart track that opened the menu");
+                assert_eq!(play.get(), -1, "selecting a menu item must not click the track underneath");
                 println!("HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true");
                 let _ = slint::quit_event_loop();
             }
@@ -690,7 +1039,7 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
 
 /// Read-only production account smoke. Never print credentials or account data.
 /// A dedicated runner profile is mandatory; no playback, likes or shares are written.
-pub fn start_home_account(ui: &MainWindow) -> Result<Timer, Box<dyn std::error::Error>> {
+pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer, Box<dyn std::error::Error>> {
     if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
         return Err("home-account-smoke requires an isolated data directory".into());
     }
@@ -735,6 +1084,18 @@ pub fn start_home_account(ui: &MainWindow) -> Result<Timer, Box<dyn std::error::
         if !logged_in {
             logged_in = true;
             println!("HOME_ACCOUNT_STAGE login=true");
+        }
+        if settings_only {
+            assert!(!auth.get_name().is_empty());
+            app.invoke_nav(4);
+            assert!(ui.global::<Shell>().get_settings_open());
+            let settings = ui.global::<crate::Settings>();
+            settings.invoke_search("privacy".into());
+            assert_eq!(settings.get_page(), crate::SettingsPage::Profile);
+            assert!(auth.get_privacy().row_count() > 0);
+            println!("SETTINGS_ACCOUNT_SMOKE_OK login=true profile=true privacy=true");
+            let _ = slint::quit_event_loop();
+            return;
         }
         if auth.get_busy() { return; }
         if !auth.get_message().is_empty() || !app.get_likes_error().is_empty() || !app.get_history_error().is_empty() {

@@ -382,7 +382,7 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, toda
             cover_slot, explicit: release.item.explicit.unwrap_or(false), index });
         targets.push(CollectionRow { kind: crate::collections::ALBUM, id: release.item.id.as_str().into(),
             title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
-            cover_slot, cover_url: release.cover.as_str().into(), position: index });
+            cover_slot, cover_url: release.cover.as_str().into(), position: index, ..Default::default() });
     }
     let app = ui.global::<App>();
     app.set_release_model(ModelRc::new(VecModel::from(cards)));

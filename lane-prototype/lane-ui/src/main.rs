@@ -34,6 +34,11 @@ mod vibe_session;
 mod vibe_taste;
 mod vibe_blur;
 mod visible_smoke;
+mod settings;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod overlay;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod global_shortcuts;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -198,6 +203,7 @@ struct State {
     queue_model: Rc<VecModel<QueueRow>>,
     history_model: Rc<VecModel<TrackRow>>,
     history_plays: Vec<history::Play>,
+    history_mix_identities: HashMap<String, (String, i32)>,
     history_recent: Vec<i32>,
     history_last_fetch: Option<Instant>,
     history_cursor: Option<String>,
@@ -318,6 +324,7 @@ impl State {
         self.search_results.clear();
         self.history_model.set_vec(Vec::new());
         self.history_plays.clear();
+        self.history_mix_identities.clear();
         self.history_recent.clear();
         self.history_last_fetch = None;
         self.history_cursor = None;
@@ -325,6 +332,8 @@ impl State {
         ui.global::<App>().set_history_loading(false);
         ui.global::<App>().set_history_error("".into());
         ui.global::<App>().set_history_days(ModelRc::default());
+        ui.global::<App>().set_history_source_page(-1);
+        ui.global::<App>().set_history_return_page(0);
         self.list_model.set_vec(Vec::new());
         self.grid_model.set_vec(Vec::new());
         self.track_cover_slots.set_vec(Vec::new());
@@ -347,8 +356,10 @@ impl State {
         app.set_liked_query("".into());
         app.set_liked_sort(0);
         app.set_library_tab(0);
+        app.set_library_list(false);
         app.set_library_query("".into());
         app.set_library_rows(ModelRc::default());
+        settings::publish(ui, &self.desktop.player.preferences);
         app.set_search_collections(ModelRc::default());
         app.set_release_status("".into());
         app.set_release_loading(false);
@@ -947,16 +958,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .then(|| options.assets.join("data/lane-fixture.wav")));
     let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
-    let remote_enabled = !parity && (!options.profile || matches!(options.scenario.as_str(), "login" | "account-smoke" | "account-profile" | "home-account-smoke"))
-        && matches!(options.scenario.as_str(), "idle" | "catalog-smoke" | "login" | "account-smoke" | "account-profile" | "home-account-smoke")
+    let remote_enabled = !parity && (!options.profile || matches!(options.scenario.as_str(), "login" | "account-smoke" | "account-profile" | "home-account-smoke" | "settings-account-smoke"))
+        && matches!(options.scenario.as_str(), "idle" | "catalog-smoke" | "login" | "account-smoke" | "account-profile" | "home-account-smoke" | "settings-account-smoke")
         && explicit_home_snapshot.is_none()
         && std::env::var("LANE_UI_OFFLINE").as_deref() != Ok("1");
     let account_enabled = cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos"))
         && remote_enabled && options.scenario != "catalog-smoke";
-    let remember_session = !parity && !options.profile && options.scenario == "idle"
+    let settings_smoke = options.scenario == "settings-smoke";
+    if settings_smoke && std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
+        return Err("settings-smoke requires an isolated data directory".into());
+    }
+    let remember_session = !parity && !options.profile && (options.scenario == "idle" || settings_smoke)
         && options.duration.is_none() && std::env::var_os("LANE_UI_SCREENSHOT").is_none();
     let catalog = if remote_enabled { Some(Catalog::new()?) } else { None };
-    let desktop = Desktop::open(&options.assets, audio_fixture, remember_session, catalog.clone(), !account_enabled)?;
+    let desktop = Desktop::open(&options.assets, audio_fixture, remember_session && !account_enabled, catalog.clone(), !account_enabled)?;
     let mut library = match desktop.library.snapshot() {
         Some(snapshot) => Library::load(&options.assets, snapshot)?,
         None => Library::empty(),
@@ -1018,6 +1033,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue_model: queue_model.clone(),
         history_model: history_model.clone(),
         history_plays: Vec::new(),
+        history_mix_identities: HashMap::new(),
         history_recent: Vec::new(),
         history_last_fetch: None,
         history_cursor: None,
@@ -1124,12 +1140,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     new_releases::install(&ui, state.clone());
     local_media::install(&ui, state.clone());
     effects::install(&ui, state.clone());
+    settings::install(&ui, state.clone());
+    {
+        let state = state.borrow();
+        settings::publish(&ui, &state.desktop.player.preferences);
+        settings::restore_library(&ui, &state);
+    }
     lyrics::install(&ui, state.clone());
     install_window_callbacks(&ui);
     if parity {
         prepare_parity(&ui, &state);
     }
     let mut timers = install_timers(&ui, state.clone(), &options, stats.clone());
+    timers.push(settings::install_storage(&ui, state.clone()));
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    {
+        timers.push(overlay::install(&ui));
+        timers.extend(global_shortcuts::install(&ui, state.clone()));
+    }
     if account_enabled {
         timers.push(account::install(
             &ui, state.clone(), (options.scenario == "account-profile").then_some(started),
@@ -1171,8 +1199,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "history-screenshot" && seed_fixture_history {
         ui.global::<App>().invoke_nav(5);
     }
+    if let Some(page) = match options.scenario.as_str() {
+        "settings-screenshot" => Some(SettingsPage::Playback),
+        "settings-audio-screenshot" => Some(SettingsPage::Audio),
+        "settings-appearance-screenshot" => Some(SettingsPage::Appearance),
+        "settings-shortcuts-screenshot" => Some(SettingsPage::Shortcuts),
+        "settings-overlay-screenshot" => Some(SettingsPage::Overlay),
+        "settings-storage-screenshot" => Some(SettingsPage::Storage),
+        "settings-about-screenshot" => Some(SettingsPage::About),
+        _ => None,
+    } {
+        ui.global::<App>().invoke_nav(4);
+        ui.global::<Settings>().invoke_select_page(page);
+    }
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
+    }
+    if settings_smoke {
+        timers.push(visible_smoke::start_settings(&ui, state.clone(), options.assets.clone()));
     }
     if options.scenario == "home-lower-smoke" && seed_fixture_history {
         timers.push(visible_smoke::start_home_lower(&ui));
@@ -1189,9 +1233,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "catalog-smoke" {
         timers.push(visible_smoke::start_catalog(&ui));
     }
-    if options.scenario == "home-account-smoke" {
-        if !account_enabled { return Err("home-account-smoke requires the online account service".into()); }
-        timers.push(visible_smoke::start_home_account(&ui)?);
+    if matches!(options.scenario.as_str(), "home-account-smoke" | "settings-account-smoke") {
+        if !account_enabled { return Err("Account smoke requires the online account service".into()); }
+        timers.push(visible_smoke::start_home_account(&ui, options.scenario == "settings-account-smoke")?);
     }
     if options.scenario == "account-smoke" && account_enabled {
         timers.push(visible_smoke::start_account(&ui));
@@ -1498,7 +1542,13 @@ fn install_window_callbacks(ui: &MainWindow) {
     shell.on_window_action(move |action| {
         let Some(ui) = weak.upgrade() else { return };
         match action {
-            0 => ui.window().set_minimized(true),
+            0 => {
+                let settings = ui.global::<Settings>();
+                if settings.get_overlay_auto_show() && !settings.get_overlay_open() {
+                    settings.invoke_show_overlay();
+                }
+                ui.window().set_minimized(true);
+            }
             1 => {
                 // On macOS, both Slint and Winit's is_maximized() may
                 // temporarily change NSWindow's style mask. For our frameless
@@ -1515,7 +1565,11 @@ fn install_window_callbacks(ui: &MainWindow) {
                     shell.set_edge_to_edge(maximized);
                 }
             },
-            2 => { let _ = ui.hide(); }
+            2 => {
+                let settings = ui.global::<Settings>();
+                if settings.get_overlay_open() { settings.invoke_show_overlay(); }
+                let _ = ui.hide();
+            }
             _ => {}
         }
     });
@@ -1606,7 +1660,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             app.set_mix_tracks(ModelRc::new(VecModel::from(rows)));
             app.set_mix_title(title);
             app.set_active_mix(number);
-            app.set_return_home_offset(app.get_scroll_offset());
+            if app.get_page() == 0 { app.set_return_home_offset(app.get_scroll_offset()); }
             app.invoke_nav(6);
         });
     }
@@ -1730,7 +1784,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     let position = state.playlists.iter().position(|item| item.id == id).map_or(-1, |i| i as i32);
                     let kind = if kind == collections::OWNED && position < 0 { collections::PLAYLIST } else { kind };
                     let target = CollectionRow { kind, id: id.into(), title: title.into(), subtitle: subtitle.into(),
-                        cover_slot: state.register_cover(&cover_url), cover_url: cover_url.into(), position };
+                        cover_slot: state.register_cover(&cover_url), cover_url: cover_url.into(), position, ..Default::default() };
                     drop(state);
                     shell.set_search_open(false);
                     app.invoke_open_collection(target);
@@ -1792,6 +1846,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     2 => shell.invoke_open_search(),
                     4 => {
                         shell.set_search_open(false);
+                        app.set_vibe_settings_open(false);
+                        app.set_vibe_language_picker_open(false);
+                        ui.global::<Settings>().invoke_search("".into());
                         shell.set_settings_open(!shell.get_settings_open());
                     }
                     _ => {
@@ -1819,6 +1876,12 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         app.set_fullscreen_player(false);
                         let previous = app.get_page();
                         if previous != page {
+                            if page == 5 && previous != app.get_history_source_page() {
+                                app.set_history_return_page(previous);
+                            }
+                            if previous == app.get_history_source_page() {
+                                app.set_history_source_page(-1);
+                            }
                             if previous == 0 { app.set_return_home_offset(app.get_scroll_offset()); }
                             let offset = if page == 0 { app.get_return_home_offset() } else { 0.0 };
                             app.set_page(page);
@@ -1967,12 +2030,24 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let app = ui.global::<App>();
             if app.get_history_loading() { return; }
             let state = state.borrow();
-            if let (Some(cursor), Some(sender)) = (&state.history_cursor, &state.account_commands) {
-                if sender.send(account::Command::HistoryMore(cursor.clone())).is_ok() {
+            if let Some(sender) = &state.account_commands {
+                if sender.send(account::Command::HistoryMore(state.history_cursor.clone())).is_ok() {
                     app.set_history_loading(true);
                     app.set_history_error("".into());
                 }
             }
+        });
+        let weak = ui.as_weak();
+        ui.global::<App>().on_toggle_history_group(move |day, group| {
+            if let Some(ui) = weak.upgrade() { history::toggle_group(&ui, day, group); }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.global::<App>().on_history_track_liked(move |index, _revision| {
+            let Ok(index) = usize::try_from(index) else { return false };
+            let Ok(state) = state.try_borrow() else { return false };
+            state.track(index).is_some_and(|track| state.liked_ids.contains(&track.id))
         });
     }
     {
@@ -1995,7 +2070,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     ui.invoke_open_playlist(position as i32);
                 } else if let Some(index) = mix {
                     app.invoke_open_mix(index);
-                } else if let Some(code) = id.strip_prefix("country-mix-") {
+                } else if let Some(code) = history::country_code(id) {
                     app.invoke_open_collection(CollectionRow { kind: collections::COUNTRY, id: code.into(), title: row.title, ..Default::default() });
                 } else {
                     app.invoke_open_collection(CollectionRow { kind: collections::PLAYLIST, id: id.into(), title: row.title, ..Default::default() });
@@ -2005,6 +2080,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             } else {
                 app.invoke_play_history(day, group, 0);
             }
+            if app.get_page() != 5 { app.set_history_source_page(app.get_page()); }
         });
     }
     {
@@ -2016,9 +2092,16 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let (Ok(day), Ok(group), Ok(position)) = (usize::try_from(day), usize::try_from(group), usize::try_from(position)) else { return };
             let Some(group) = app.get_history_days().row_data(day).and_then(|d| d.groups.row_data(group)) else { return };
             let mut state = state.borrow_mut();
-            let indices: Vec<_> = group.tracks.iter().filter_map(|row| usize::try_from(row.index).ok()).collect();
-            if position >= indices.len() || state.track(indices[position]).is_none_or(|t| t.only_on_device.is_some()) { return; }
-            state.play_catalog(&indices, position, group.context.as_str());
+            let mut start = None;
+            let mut indices = Vec::new();
+            for (row_position, row) in group.tracks.iter().enumerate() {
+                let Ok(index) = usize::try_from(row.index) else { continue };
+                if state.track(index).is_none_or(|track| track.only_on_device.is_some()) { continue; }
+                if row_position == position { start = Some(indices.len()); }
+                indices.push(index);
+            }
+            let Some(start) = start else { return };
+            state.play_catalog(&indices, start, "recent");
             publish_player(&ui, &mut state);
         });
     }
@@ -2156,6 +2239,17 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if let Some(ui) = weak.upgrade() {
                 let mut state = state.borrow_mut();
                 state.desktop.set_volume(volume);
+                publish_player(&ui, &mut state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = weak.clone();
+        ui.global::<App>().on_toggle_mute(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.desktop.toggle_mute();
                 publish_player(&ui, &mut state);
             }
         });

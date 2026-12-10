@@ -22,6 +22,14 @@ pub enum PlaybackMode {
     Mp3,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultPlaybackContext {
+    #[default]
+    Resume,
+    Empty,
+}
+
 #[derive(Debug)]
 #[must_use]
 pub enum PlayerEffect {
@@ -59,8 +67,16 @@ impl SearchHistoryItem {
 #[serde(default = "legacy_preferences", rename_all = "camelCase")]
 pub struct Preferences {
     pub volume: f64,
+    pub volume_shortcut_step: u8,
+    pub volume_shortcut_repeats: bool,
+    pub main_shortcuts: std::collections::BTreeMap<String, ShortcutBinding>,
+    pub overlay_shortcuts: std::collections::BTreeMap<String, ShortcutBinding>,
+    pub global_shortcuts: std::collections::BTreeMap<String, ShortcutBinding>,
+    pub global_shortcuts_enabled: bool,
     pub pause_on_device_change: bool,
     pub audio_output_id: String,
+    pub audio_quality: AudioQuality,
+    pub audio_cache_limit_gb: u8,
     pub autoplay_similar: bool,
     pub playback_rate: f64,
     pub pitch_semitones: f64,
@@ -80,6 +96,16 @@ pub struct Preferences {
     pub vibe_mood: i32,
     pub vibe_language: String,
     pub track_double_click_behavior: String,
+    pub default_playback_context: DefaultPlaybackContext,
+    pub theme_preset: String,
+    pub custom_color: String,
+    pub overlay: OverlayPreferences,
+    pub show_liked_collection: bool,
+    pub show_local_collection: bool,
+    pub remember_library_category: bool,
+    pub remember_library_layout: bool,
+    pub library_category: i32,
+    pub library_list_layout: bool,
     pub hidden_recommendation_tracks: std::collections::HashSet<String>,
     pub hidden_recommendation_artists: std::collections::HashSet<String>,
 }
@@ -88,8 +114,16 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             volume: 1.0,
-            pause_on_device_change: false,
+            volume_shortcut_step: 5,
+            volume_shortcut_repeats: true,
+            main_shortcuts: Default::default(),
+            overlay_shortcuts: Default::default(),
+            global_shortcuts: Default::default(),
+            global_shortcuts_enabled: false,
+            pause_on_device_change: true,
             audio_output_id: String::new(),
+            audio_quality: AudioQuality::High,
+            audio_cache_limit_gb: 1,
             autoplay_similar: true,
             playback_rate: 1.0,
             pitch_semitones: 0.0,
@@ -108,9 +142,50 @@ impl Default for Preferences {
             vibe_mood: 0,
             vibe_language: "-".into(),
             track_double_click_behavior: "play".into(),
+            default_playback_context: DefaultPlaybackContext::Resume,
+            theme_preset: "amoled".into(),
+            custom_color: "#9288ad".into(),
+            overlay: OverlayPreferences::default(),
+            show_liked_collection: true,
+            show_local_collection: true,
+            remember_library_category: false,
+            remember_library_layout: false,
+            library_category: 0,
+            library_list_layout: false,
             hidden_recommendation_tracks: Default::default(),
             hidden_recommendation_artists: Default::default(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutBinding {
+    pub key: String,
+    pub modifiers: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioQuality {
+    Low,
+    Standard,
+    #[default]
+    #[serde(other)]
+    High,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OverlayPreferences {
+    pub enabled: bool,
+    pub topmost: bool,
+    pub auto_show: bool,
+    pub position: i32,
+}
+
+impl Default for OverlayPreferences {
+    fn default() -> Self {
+        Self { enabled: true, topmost: true, auto_show: false, position: 1 }
     }
 }
 
@@ -217,7 +292,17 @@ pub struct PlayerState {
 }
 
 impl PlayerState {
-    pub fn restore(saved: SavedPlayer) -> Self {
+    pub fn restore(mut saved: SavedPlayer) -> Self {
+        if saved.preferences.default_playback_context == DefaultPlaybackContext::Empty {
+            saved.queue = SavedQueue {
+                repeat: saved.queue.repeat,
+                shuffle: saved.queue.shuffle,
+                ..SavedQueue::default()
+            };
+            saved.playback_mode = None;
+            saved.position_ms = 0.0;
+            saved.duration_ms = 0.0;
+        }
         let queue = PlaybackQueue::restore(saved.queue);
         let status = if queue.current().is_some() {
             Status::Paused

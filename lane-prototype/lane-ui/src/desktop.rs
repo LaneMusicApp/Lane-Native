@@ -11,6 +11,7 @@ use lane_core::{
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
 };
 use lane_platform::catalog::{AudioFile, Catalog};
+use lane_platform::audio_cache::AudioCache;
 use lane_platform::streaming::StreamingPlayer;
 use lane_storage::SqliteStorage;
 
@@ -93,6 +94,9 @@ pub struct Desktop {
     pub library: LikedLibrary,
     pub player: PlayerState,
     pub audio: Option<StreamingPlayer>,
+    output_monitor: lane_platform::output_device::OutputDeviceMonitor,
+    reopen_output: bool,
+    last_unmuted_volume: Option<f32>,
     pub sidebar_expanded: bool,
     pub liked_view: i32,
     indices: HashMap<String, usize>,
@@ -101,6 +105,7 @@ pub struct Desktop {
     audio_fixture: Option<PathBuf>,
     audio_dir: Option<PathBuf>,
     catalog: Option<Catalog>,
+    pub(crate) audio_cache: Option<AudioCache>,
     remote_file: Option<AudioFile>,
     audio_request: Option<(u64, String)>,
     audio_download: Option<AudioDownload>,
@@ -127,10 +132,11 @@ impl Desktop {
     ) -> Result<Self, Box<dyn Error>> {
         if !fixture {
             return Ok(Self {
+                last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, remote_file: None, audio_request: None, audio_download: None, radio_refill: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, remote_file: None, audio_request: None, audio_download: None, radio_refill: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -174,8 +180,12 @@ impl Desktop {
             player_owner: None,
             audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
             audio: None,
+            output_monitor: Default::default(),
+            reopen_output: false,
+            last_unmuted_volume: None,
             player,
             catalog,
+            audio_cache: None,
             remote_file: None,
             audio_request: None,
             audio_download: None,
@@ -204,14 +214,24 @@ impl Desktop {
             position_ms: f64,
             duration_ms: f64,
         }
+        let mut queue = self.player.queue().snapshot();
+        let resume = self.player.preferences.default_playback_context
+            == lane_core::player_state::DefaultPlaybackContext::Resume;
+        if !resume {
+            queue.queue = &[];
+            queue.current_index = -1;
+            queue.current_track = None;
+            queue.playback_context = None;
+            queue.playback_context_cover = None;
+        }
         let bytes = serde_json::to_vec(&Session {
-            queue: self.player.queue().snapshot(),
+            queue,
             sidebar_expanded: expanded,
             liked_view: self.liked_view,
             preferences: &self.player.preferences,
-            playback_mode: self.player.playback_mode,
-            position_ms: self.player.position_ms,
-            duration_ms: self.player.duration_ms,
+            playback_mode: self.player.playback_mode.filter(|_| resume),
+            position_ms: if resume { self.player.position_ms } else { 0.0 },
+            duration_ms: if resume { self.player.duration_ms } else { 0.0 },
         })?;
         let owner = self.player_owner.clone();
         if last.as_ref().is_some_and(|(previous_owner, previous_bytes)| *previous_owner == owner && *previous_bytes == bytes) { return Ok(()); }
@@ -237,8 +257,16 @@ impl Desktop {
             self.sidebar_expanded = stored.sidebar_expanded;
             self.liked_view = stored.liked_view.clamp(0, 1);
             self.player = PlayerState::restore(stored.player);
+        } else {
+            self.sidebar_expanded = false;
+            self.liked_view = 0;
+            self.player = PlayerState::default();
         }
+        self.audio_cache = Some(AudioCache::new(
+            &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
+        ));
         self.player_owner = Some(owner);
+        self.last_unmuted_volume = None;
         self.session_storage = Some((storage, saved.map(|entry| entry.version)));
         Ok(true)
     }
@@ -247,8 +275,10 @@ impl Desktop {
         let saved = self.save_session(expanded);
         self.session_storage = None;
         self.player_owner = None;
+        self.audio_cache = None;
         self.clear_playback();
         self.player = PlayerState::default();
+        self.last_unmuted_volume = None;
         self.sidebar_expanded = false;
         self.liked_view = 0;
         saved
@@ -259,6 +289,7 @@ impl Desktop {
     }
 
     pub fn clear_playback(&mut self) {
+        self.output_monitor.reset();
         self.vibe_profile = None;
         let effect = self.player.stop_and_clear();
         self.apply(effect);
@@ -440,7 +471,9 @@ impl Desktop {
         let effect = if matches!(self.player.status, Status::Playing | Status::Loading) {
             self.player.pause(self.audio.as_ref().map(|audio| audio.position().as_millis() as f64))
         } else {
-            self.player.resume(self.audio.as_ref().is_some_and(|audio| !audio.finished() && !audio.failed()))
+            self.player.resume(self.audio.as_ref().is_some_and(|audio| {
+                self.reopen_output || !audio.finished() && !audio.failed()
+            }))
         };
         self.apply(effect);
     }
@@ -455,8 +488,21 @@ impl Desktop {
 
     pub fn set_volume(&mut self, volume: f32) {
         self.player.preferences.volume = f64::from(volume.clamp(0.0, 1.0));
+        if self.player.preferences.volume > 0.0 {
+            self.last_unmuted_volume = Some(self.player.preferences.volume as f32);
+        }
         if let Some(audio) = &self.audio {
             audio.set_volume(volume);
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        let current = self.player.preferences.volume as f32;
+        if current > 0.0 {
+            self.last_unmuted_volume = Some(current);
+            self.set_volume(0.0);
+        } else {
+            self.set_volume(self.last_unmuted_volume.unwrap_or(0.7 * 0.7));
         }
     }
 
@@ -490,11 +536,19 @@ impl Desktop {
     }
 
     pub fn tick(&mut self, advance: bool) {
+        if self.output_monitor.changed(self.audio.is_some() && self.player.status == Status::Playing
+            && self.player.preferences.pause_on_device_change)
+        {
+            self.toggle();
+            // CPAL retains the old endpoint. Keep the loaded source for
+            // resume, but open a fresh output stream when playback restarts.
+            self.reopen_output = true;
+        }
         self.poll_audio_download();
         self.poll_radio_refill();
         self.history.retry_pending();
         self.checkpoint_history(false, false, false);
-        if let Some(audio) = &self.audio {
+        if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
             self.player.position_ms = audio.position().as_millis() as f64;
             if audio.failed() {
                 self.checkpoint_history(true, true, false);
@@ -559,6 +613,7 @@ impl Desktop {
     fn apply(&mut self, effect: PlayerEffect) {
         match effect {
             PlayerEffect::Load { session, position_ms } => {
+                self.reopen_output = false;
                 self.checkpoint_history(true, true, false);
                 self.radio_refill = None;
                 self.cancel_audio_request();
@@ -578,7 +633,7 @@ impl Desktop {
                 let fixture = self.indices.contains_key(&track.id).then(|| self.audio_fixture.clone()).flatten();
                 if let Some(file) = local.or(fixture) {
                     self.open_audio(session, position_ms, &file);
-                } else if self.catalog.is_some() {
+                } else if self.catalog.is_some() || self.audio_cache.is_some() {
                     self.audio_request = Some((session, track.id.clone()));
                     self.player.set_status(Status::Loading, None);
                     self.start_audio_download();
@@ -593,21 +648,37 @@ impl Desktop {
                 self.cancel_audio_request();
                 if let Some(audio) = &self.audio { audio.pause(); }
                 if self.player.queue().current().is_none() {
+                    self.reopen_output = false;
                     self.audio = None;
                     self.remote_file = None;
                 }
             }
             PlayerEffect::Resume => {
-                if let Some(audio) = &self.audio { audio.play(); }
+                if std::mem::take(&mut self.reopen_output) {
+                    if let Some(audio) = &mut self.audio {
+                        let source = audio.path().map(Path::to_path_buf);
+                        self.history.restarted_output(audio.submitted_ms());
+                        let result = source.ok_or_else(|| "Audio source unavailable".into()).and_then(|path| {
+                            audio.play_file_at(&path, self.player.position_ms.max(0.0) as u64)
+                        });
+                        if let Err(error) = result {
+                            self.history.update(0, true, true, false);
+                            self.audio = None;
+                            self.remote_file = None;
+                            self.player.set_status(Status::Error, Some(error));
+                        }
+                    }
+                } else if let Some(audio) = &self.audio { audio.play(); }
             }
             PlayerEffect::Seek(position) => {
-                if let Some(audio) = &self.audio {
+                if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
                     if self.player.duration_ms > 0.0 {
                         let _ = audio.seek((position / self.player.duration_ms) as f32);
                     }
                 }
             }
             PlayerEffect::Stop => {
+                self.reopen_output = false;
                 self.checkpoint_history(true, true, false);
                 self.radio_refill = None;
                 self.cancel_audio_request();
@@ -707,12 +778,37 @@ impl Desktop {
             return;
         }
         let Some((session, id)) = self.audio_request.take() else { return };
-        let catalog = self.catalog.clone().expect("remote audio is enabled");
+        let catalog = self.catalog.clone();
+        let cache = self.audio_cache.clone();
+        let quality = self.player.preferences.audio_quality;
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
         match std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
-            let _ = sender.send(catalog.download_audio(&id, &flag));
+            let generation = cache.as_ref().map(AudioCache::generation);
+            let cached = cache.as_ref().and_then(|cache| cache.get(&id, quality));
+            let audio = match (cached, catalog) {
+                (Some(audio), _) => Ok(audio),
+                (None, Some(catalog)) => {
+                    let result = catalog.download_audio_with_quality(&id, quality, &flag);
+                    if let (Ok(audio), Some(cache), Some(generation)) = (&result, &cache, generation)
+                        && !flag.load(Ordering::Relaxed) {
+                        let _ = cache.put(&id, quality, audio, generation);
+                    }
+                    result
+                }
+                (None, None) => Err("Audio is unavailable offline".into()),
+            };
+            let audio = audio.or_else(|error| {
+                use lane_core::player_state::AudioQuality;
+                let fallback = cache.filter(|_| !flag.load(Ordering::Relaxed)).and_then(|cache| {
+                    [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low].into_iter()
+                        .filter(|candidate| *candidate != quality)
+                        .find_map(|candidate| cache.get(&id, candidate))
+                });
+                fallback.ok_or(error)
+            });
+            let _ = sender.send(audio);
         }) {
             Ok(_) => self.audio_download = Some(AudioDownload { session, cancelled, result }),
             Err(error) => self.player.set_status(Status::Error, Some(format!("Start audio download: {error}"))),
@@ -750,6 +846,10 @@ impl Desktop {
             download.cancelled.store(true, Ordering::Relaxed);
         }
     }
+}
+
+pub(crate) fn cache_limit_bytes(limit: u8) -> u64 {
+    u64::from(if matches!(limit, 0 | 1 | 3 | 10) { limit } else { 1 }) << 30
 }
 
 impl Drop for Desktop {

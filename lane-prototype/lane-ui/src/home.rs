@@ -35,6 +35,12 @@ pub fn country_group(group: i32) -> ModelRc<CountryMixRow> {
     ModelRc::new(VecModel::from(rows))
 }
 
+pub fn country_name(code: &str) -> Option<&'static str> {
+    COUNTRY_GROUPS.iter().flat_map(|group| group.split('|'))
+        .filter_map(|country| country.split_once(':'))
+        .find_map(|(id, name)| (id == code).then_some(name))
+}
+
 pub fn country_tile(code: SharedString, tile: i32) -> Color {
     COUNTRY_TILES.binary_search_by_key(&code.as_str(), |(code, _)| *code)
         .ok()

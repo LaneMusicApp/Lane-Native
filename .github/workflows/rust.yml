@@ -161,6 +161,29 @@ jobs:
             ./target/release/lane-ui | tee local-smoke.log
           fi
           grep -F 'LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true' local-smoke.log
+      - name: Exercise Settings controls and persistence (offline smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: settings-smoke
+          LANE_UI_WINDOW_SIZE: 1200x780
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-settings.XXXXXX")"
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee settings-smoke.log
+            export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-settings-minimum.XXXXXX")"
+            LANE_UI_WINDOW_SIZE=1100x705 xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee settings-minimum-smoke.log
+            grep -F 'SETTINGS_SMOKE_OK' settings-minimum-smoke.log
+          elif [[ "$RUNNER_OS" == 'Windows' ]]; then
+            ./target/release/lane-ui.exe | tee settings-smoke.log
+          else
+            ./target/release/lane-ui | tee settings-smoke.log
+          fi
+          grep -F 'SETTINGS_SMOKE_OK' settings-smoke.log
       - name: Exercise the synthetic Home page (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2

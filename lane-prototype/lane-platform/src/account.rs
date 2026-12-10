@@ -486,6 +486,10 @@ impl AccountClient {
 
     pub fn update_privacy(&mut self, patch: Privacy) -> Result<User, Error> {
         let body = serde_json::to_value(patch).map_err(|_| Error::InvalidResponse)?;
+        self.update_profile(body)
+    }
+
+    pub fn update_profile(&mut self, body: serde_json::Value) -> Result<User, Error> {
         self.request(Method::PATCH, self.api_url(&["v1", "me"])?, Some(body))
     }
 
@@ -554,6 +558,7 @@ impl AccountClient {
                 Some((kind, id)) => (kind, Some(id)),
                 None if value == "my-vibe" => ("radio", Some("vibe")),
                 None if value == "likes" => ("playlist", Some("likes")),
+                None if value == "recent" => ("recent", None),
                 None if value.contains("search") => ("search", None),
                 None => ("explore", Some(value)),
             };

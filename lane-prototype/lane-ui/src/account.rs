@@ -29,7 +29,7 @@ pub(crate) enum Command {
     Restore,
     Login(String, Zeroizing<String>),
     Sync,
-    HistoryMore(String),
+    HistoryMore(Option<String>),
     RefreshHistory,
     FlushPlayback,
     Logout,
@@ -47,6 +47,7 @@ pub(crate) enum Command {
     RemovePlaylistItem(String, String),
     MovePlaylistItem(String, String, Option<String>, f64),
     Privacy(Privacy),
+    UpdateProfile(serde_json::Value),
     SavePins(Vec<Pin>),
     Catalog(lane_core::catalog::DetailKind, String, mpsc::SyncSender<Result<lane_core::catalog::Details, String>>),
 }
@@ -57,7 +58,7 @@ enum Event {
     LikesFailed(&'static str, bool),
     LikesCurrent,
     LocalLikes(Vec<Track>),
-    History(lane_core::account::Page<HistoryItem>, crate::history::PageMode),
+    History(lane_core::account::Page<HistoryItem>, crate::history::PageMode, bool),
     HistoryFailed(&'static str),
     Mixes(Vec<DailyMix>),
     Playlists(Vec<UserPlaylist>),
@@ -74,6 +75,7 @@ enum Event {
     PinsSaved(Result<Vec<Pin>, &'static str>),
     Profile(Profile),
     Privacy(Privacy),
+    ProfileUpdated(User),
     SignedOut(&'static str),
     Failed(&'static str, bool),
     SyncDone(String),
@@ -123,6 +125,33 @@ fn dirs_for_lock() -> Option<std::path::PathBuf> {
     .map(|home| home.join(".lane-native"))
 }
 
+fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Option<String>) -> Result<(), Error> {
+    use crate::history::PageMode;
+    use chrono::{DateTime, Local};
+    use std::collections::HashSet;
+
+    let mut mode = if cursor.is_none() { PageMode::Initial } else { PageMode::Older };
+    let mut days = HashSet::new();
+    let mut seen: HashSet<_> = cursor.iter().cloned().collect();
+    // The fourth date marks the end of the first three complete days.
+    for batch in 0..40 {
+        let page = client.history_page(cursor.as_deref(), if batch == 0 { 50 } else { 100 })?;
+        for item in &page.items {
+            if let Ok(date) = DateTime::parse_from_rfc3339(&item.listened_at) {
+                days.insert(date.with_timezone(&Local).date_naive());
+            }
+        }
+        cursor.clone_from(&page.next_cursor);
+        if cursor.as_ref().is_some_and(|next| !seen.insert(next.clone())) {
+            return Err(Error::InvalidResponse);
+        }
+        let filling = cursor.is_some() && days.len() <= 3 && batch < 39;
+        if events.send(Event::History(page, mode, filling)).is_err() || !filling { break; }
+        mode = PageMode::Older;
+    }
+    Ok(())
+}
+
 fn run_worker(commands: Receiver<Command>, events: Events) {
     let Some(_lock) = account_lock() else {
         let _ = events.send(Event::Failed(
@@ -155,8 +184,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             Command::RefreshHistory => {
                 if client.has_session() && !account_owner.is_empty() {
                     playback_delivery.deliver(&mut client, &account_owner);
-                    match client.history_page(None, 60) {
-                        Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Refresh)); }
+                    match client.history_page(None, 50) {
+                        Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Refresh, false)); }
                         Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
                     }
                 } else {
@@ -169,9 +198,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 continue;
             }
             Command::HistoryMore(cursor) => {
-                match client.history_window(Some(&cursor)) {
-                    Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Older)); }
-                    Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
+                if let Err(error) = load_history_days(&mut client, &events, cursor) {
+                    let _ = events.send(Event::HistoryFailed(error.message()));
                 }
                 if !client.has_session() {
                     library = LikedLibrary::default();
@@ -231,6 +259,19 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         let _ = events.send(Event::Failed(error.message(), false));
                     }
                 }
+                continue;
+            }
+            Command::UpdateProfile(patch) => {
+                let result = client.update_profile(patch);
+                let event = match result {
+                    Ok(user) if client.has_session() => Event::ProfileUpdated(user),
+                    Err(error) if client.has_session() => Event::Failed(error.message(), false),
+                    _ => {
+                        library = LikedLibrary::default();
+                        Event::SignedOut(Error::Expired.message())
+                    }
+                };
+                let _ = events.send(event);
                 continue;
             }
             Command::Logout => {
@@ -436,9 +477,15 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         read_section!("Saved playlists", client.saved_collections(DetailKind::Playlist), |value| Some(Event::SavedCollections(DetailKind::Playlist, value)));
         read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| Some(Event::SavedCollections(DetailKind::Album, value)));
         read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| Some(Event::SavedCollections(DetailKind::Artist, value)));
-        read_section!("History", client.history_window(None), |value| Some(Event::History(
-            value, crate::history::PageMode::Initial
-        )));
+        if let Err(error) = load_history_days(&mut client, &events, None) {
+            if !client.has_session() {
+                library = LikedLibrary::default();
+                let _ = events.send(Event::SignedOut(error.message()));
+                continue;
+            }
+            issues.push(format!("History: {}", error.message()));
+            let _ = events.send(Event::HistoryFailed(error.message()));
+        }
         read_section!("Daily Mixes", client.mixes(), |value| Some(Event::Mixes(
             value
         )));
@@ -643,6 +690,39 @@ pub fn install(
                 Command::Privacy(patch),
                 "Saving account settings…",
             );
+        }
+    });
+    auth.on_update_profile({
+        let weak = ui.as_weak();
+        let commands = commands.clone();
+        move |field, input| {
+            let Some(ui) = weak.upgrade() else { return };
+            let auth = ui.global::<Auth>();
+            if auth.get_locked() || auth.get_busy() { return; }
+            let input = input.trim();
+            let patch = match field.as_str() {
+                "displayName" if input != auth.get_display_name().as_str() => {
+                    serde_json::json!({ "displayName": (!input.is_empty()).then_some(input) })
+                }
+                "bio" if input.encode_utf16().count() > 500 => {
+                    auth.set_message("Bio must be 500 characters or fewer.".into());
+                    return;
+                }
+                "bio" if input != auth.get_bio().as_str() => {
+                    serde_json::json!({ "bio": (!input.is_empty()).then_some(input) })
+                }
+                "username" => {
+                    let name = input.strip_prefix('@').unwrap_or(input);
+                    if name == auth.get_username().as_str() { return; }
+                    if !(3..=30).contains(&name.len()) || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+                        auth.set_message("Use 3–30 lowercase letters, digits or underscores for your username.".into());
+                        return;
+                    }
+                    serde_json::json!({ "username": name })
+                }
+                _ => return,
+            };
+            begin(&auth, &commands, Command::UpdateProfile(patch), "Saving profile…");
         }
     });
     ui.on_open_playlist({
@@ -996,6 +1076,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                     ui.global::<Shell>()
                         .set_expanded(state.desktop.sidebar_expanded);
                     app.set_view_mode(state.desktop.liked_view);
+                    crate::settings::publish(ui, &state.desktop.player.preferences);
+                    crate::settings::restore_library(ui, state);
                     state.tags.cancel();
                     app.set_tags_enabled(state.desktop.player.preferences.tags_enabled);
                     app.set_liked_tag(0);
@@ -1004,9 +1086,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 Ok(false) => {}
                 Err(error) => eprintln!("Restore account playback state: {error}"),
             }
-            auth.set_name(user.name().into());
+            show_profile_identity(&auth, &user);
             auth.set_email(user.email.as_deref().unwrap_or("").into());
-            auth.set_bio(user.bio.as_deref().unwrap_or("").into());
             let options = privacy_options(&user.privacy);
             if !options.is_empty() {
                 auth.set_privacy(model(options));
@@ -1043,8 +1124,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             app.set_history_loading(false);
             app.set_history_error(error.into());
         }
-        Event::History(page, mode) => {
-            crate::history::publish_account(ui, state, page, mode);
+        Event::History(page, mode, filling) => {
+            crate::history::publish_account(ui, state, page, mode, filling);
             super::sync_history_shortcut(ui, state);
             if !state.has_server_mixes {
                 state.mixes = crate::home::account_mix_cards(state);
@@ -1052,6 +1133,9 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
         }
         Event::Mixes(mixes) => {
+            for (position, mix) in mixes.iter().enumerate() {
+                state.history_mix_identities.insert(mix.id.clone(), (mix.title.clone(), position as i32 + 1));
+            }
             let mixes: Vec<_> = mixes
                 .into_iter()
                 .enumerate()
@@ -1260,6 +1344,11 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_busy(false);
             auth.set_message("".into());
         }
+        Event::ProfileUpdated(user) => {
+            show_profile_identity(&auth, &user);
+            auth.set_busy(false);
+            auth.set_message("".into());
+        }
         Event::Failed(message, recoverable) => {
             auth.set_busy(false);
             auth.set_recoverable(recoverable);
@@ -1279,12 +1368,21 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_busy(false);
             auth.set_message(message.into());
             auth.set_name("".into());
+            auth.set_display_name("".into());
+            auth.set_username("".into());
             auth.set_email("".into());
             auth.set_bio("".into());
             auth.set_stats("".into());
             auth.set_privacy(ModelRc::default());
         }
     }
+}
+
+fn show_profile_identity(auth: &Auth, user: &User) {
+    auth.set_name(user.name().into());
+    auth.set_display_name(user.display_name.as_deref().unwrap_or("").into());
+    auth.set_username(user.username.as_deref().unwrap_or("").into());
+    auth.set_bio(user.bio.as_deref().unwrap_or("").into());
 }
 
 pub(super) fn publish_likes(ui: &MainWindow, state: &mut State, likes: &[Arc<Track>]) {
@@ -1310,6 +1408,7 @@ fn publish_combined_likes(ui: &MainWindow, state: &mut State) {
     tracks.retain(|track| seen.insert(track.id.clone()));
     let count = tracks.len();
     state.liked_ids = tracks.iter().map(|track| track.id.clone()).collect();
+    app.set_history_likes_revision(app.get_history_likes_revision().wrapping_add(1));
     let indices = state.register_tracks(tracks);
     state.liked_indices = Some(indices);
     state.tags.invalidate();
@@ -1354,6 +1453,7 @@ fn publish_playlists(ui: &MainWindow, state: &mut State) {
             .collect(),
     ));
     collections::library_rows(ui, state);
+    crate::history::refresh_titles(ui, state);
 }
 
 fn update_playlist_summary(
