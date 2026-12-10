@@ -11,3 +11,8 @@
 *.sqlite*
 *.db
 *.log
+
+# Private fixtures may be supplied outside the repository via LANE_UI_ASSETS.
+/lane-prototype/lane-ui/assets/data/liked-tracks.json
+/lane-prototype/lane-ui/assets/home-snapshot/
+/lane-prototype/lane-ui/assets/covers/

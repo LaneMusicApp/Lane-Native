@@ -1,0 +1,811 @@
+{
+  "covers": {
+    "https://example.invalid/home-cover-0/300x300bb.png": "cover-0.png",
+    "https://example.invalid/home-cover-1/300x300bb.png": "cover-1.png",
+    "https://example.invalid/home-cover-2/300x300bb.png": "cover-2.png",
+    "https://example.invalid/home-cover-3/300x300bb.png": "cover-3.png",
+    "https://example.invalid/home-cover-4/300x300bb.png": "cover-4.png",
+    "https://example.invalid/home-cover-5/300x300bb.png": "cover-5.png",
+    "https://example.invalid/home-cover-6/300x300bb.png": "cover-6.png",
+    "https://example.invalid/home-cover-7/300x300bb.png": "cover-7.png",
+    "https://example.invalid/home-cover-8/300x300bb.png": "cover-8.png",
+    "https://example.invalid/home-cover-9/300x300bb.png": "cover-9.png",
+    "https://example.invalid/home-cover-10/300x300bb.png": "cover-10.png",
+    "https://example.invalid/home-cover-11/300x300bb.png": "cover-11.png",
+    "https://example.invalid/home-cover-12/300x300bb.png": "cover-12.png",
+    "https://example.invalid/home-cover-13/300x300bb.png": "cover-13.png",
+    "https://example.invalid/home-cover-14/300x300bb.png": "cover-14.png",
+    "https://example.invalid/home-cover-15/300x300bb.png": "cover-15.png",
+    "https://example.invalid/home-cover-16/300x300bb.png": "cover-16.png",
+    "https://example.invalid/home-cover-17/300x300bb.png": "cover-17.png",
+    "https://example.invalid/home-cover-18/300x300bb.png": "cover-18.png",
+    "https://example.invalid/home-cover-19/300x300bb.png": "cover-19.png",
+    "https://example.invalid/home-cover-20/300x300bb.png": "cover-20.png",
+    "https://example.invalid/home-cover-21/300x300bb.png": "cover-21.png",
+    "https://example.invalid/home-cover-22/300x300bb.png": "cover-22.png",
+    "https://example.invalid/home-cover-23/300x300bb.png": "cover-23.png",
+    "https://example.invalid/home-cover-24/300x300bb.png": "cover-24.png"
+  },
+  "charts": {
+    "russia": [
+      {
+        "id": "russia-0",
+        "name": "Окей — synthetic test track",
+        "artistName": "Fixture Artist 1",
+        "artworkUrl100": "https://example.invalid/home-cover-0/100x100bb.png"
+      },
+      {
+        "id": "russia-1",
+        "name": "Fixture Track 0002",
+        "artistName": "Fixture Artist 2",
+        "artworkUrl100": "https://example.invalid/home-cover-1/100x100bb.png"
+      },
+      {
+        "id": "russia-2",
+        "name": "Fixture Track 0003",
+        "artistName": "Fixture Artist 3",
+        "artworkUrl100": "https://example.invalid/home-cover-2/100x100bb.png"
+      },
+      {
+        "id": "russia-3",
+        "name": "Fixture Track 0004",
+        "artistName": "Fixture Artist 4",
+        "artworkUrl100": "https://example.invalid/home-cover-3/100x100bb.png"
+      },
+      {
+        "id": "russia-4",
+        "name": "Fixture Track 0005",
+        "artistName": "Fixture Artist 5",
+        "artworkUrl100": "https://example.invalid/home-cover-4/100x100bb.png"
+      },
+      {
+        "id": "russia-5",
+        "name": "Fixture Track 0006",
+        "artistName": "Fixture Artist 6",
+        "artworkUrl100": "https://example.invalid/home-cover-5/100x100bb.png"
+      },
+      {
+        "id": "russia-6",
+        "name": "Fixture Track 0007",
+        "artistName": "Fixture Artist 7",
+        "artworkUrl100": "https://example.invalid/home-cover-6/100x100bb.png"
+      },
+      {
+        "id": "russia-7",
+        "name": "Fixture Track 0008",
+        "artistName": "Fixture Artist 8",
+        "artworkUrl100": "https://example.invalid/home-cover-7/100x100bb.png"
+      },
+      {
+        "id": "russia-8",
+        "name": "Fixture Track 0009",
+        "artistName": "Fixture Artist 9",
+        "artworkUrl100": "https://example.invalid/home-cover-8/100x100bb.png"
+      },
+      {
+        "id": "russia-9",
+        "name": "Fixture Track 0010",
+        "artistName": "Fixture Artist 10",
+        "artworkUrl100": "https://example.invalid/home-cover-9/100x100bb.png"
+      },
+      {
+        "id": "russia-10",
+        "name": "Fixture Track 0011",
+        "artistName": "Fixture Artist 11",
+        "artworkUrl100": "https://example.invalid/home-cover-10/100x100bb.png"
+      },
+      {
+        "id": "russia-11",
+        "name": "Fixture Track 0012",
+        "artistName": "Fixture Artist 12",
+        "artworkUrl100": "https://example.invalid/home-cover-11/100x100bb.png"
+      }
+    ],
+    "world": [
+      {
+        "id": "world-0",
+        "name": "Fixture Track 0013",
+        "artistName": "Fixture Artist 13",
+        "artworkUrl100": "https://example.invalid/home-cover-12/100x100bb.png"
+      },
+      {
+        "id": "world-1",
+        "name": "Fixture Track 0014",
+        "artistName": "Fixture Artist 14",
+        "artworkUrl100": "https://example.invalid/home-cover-13/100x100bb.png"
+      },
+      {
+        "id": "world-2",
+        "name": "Fixture Track 0015",
+        "artistName": "Fixture Artist 15",
+        "artworkUrl100": "https://example.invalid/home-cover-14/100x100bb.png"
+      },
+      {
+        "id": "world-3",
+        "name": "Fixture Track 0016",
+        "artistName": "Fixture Artist 16",
+        "artworkUrl100": "https://example.invalid/home-cover-15/100x100bb.png"
+      },
+      {
+        "id": "world-4",
+        "name": "Fixture Track 0017",
+        "artistName": "Fixture Artist 17",
+        "artworkUrl100": "https://example.invalid/home-cover-16/100x100bb.png"
+      },
+      {
+        "id": "world-5",
+        "name": "Fixture Track 0018",
+        "artistName": "Fixture Artist 18",
+        "artworkUrl100": "https://example.invalid/home-cover-17/100x100bb.png"
+      },
+      {
+        "id": "world-6",
+        "name": "Fixture Track 0019",
+        "artistName": "Fixture Artist 19",
+        "artworkUrl100": "https://example.invalid/home-cover-18/100x100bb.png"
+      },
+      {
+        "id": "world-7",
+        "name": "Fixture Track 0020",
+        "artistName": "Fixture Artist 20",
+        "artworkUrl100": "https://example.invalid/home-cover-19/100x100bb.png"
+      },
+      {
+        "id": "world-8",
+        "name": "Fixture Track 0021",
+        "artistName": "Fixture Artist 21",
+        "artworkUrl100": "https://example.invalid/home-cover-20/100x100bb.png"
+      },
+      {
+        "id": "world-9",
+        "name": "Fixture Track 0022",
+        "artistName": "Fixture Artist 22",
+        "artworkUrl100": "https://example.invalid/home-cover-21/100x100bb.png"
+      },
+      {
+        "id": "world-10",
+        "name": "Fixture Track 0023",
+        "artistName": "Fixture Artist 23",
+        "artworkUrl100": "https://example.invalid/home-cover-22/100x100bb.png"
+      },
+      {
+        "id": "world-11",
+        "name": "Fixture Track 0024",
+        "artistName": "Fixture Artist 24",
+        "artworkUrl100": "https://example.invalid/home-cover-23/100x100bb.png"
+      }
+    ]
+  },
+  "previous": {
+    "russia": [
+      "russia-11",
+      "russia-10",
+      "russia-9",
+      "russia-8",
+      "russia-7",
+      "russia-6",
+      "russia-5",
+      "russia-4",
+      "russia-3",
+      "russia-2",
+      "russia-1",
+      "russia-0"
+    ],
+    "world": [
+      "world-11",
+      "world-10",
+      "world-9",
+      "world-8",
+      "world-7",
+      "world-6",
+      "world-5",
+      "world-4",
+      "world-3",
+      "world-2",
+      "world-1",
+      "world-0"
+    ]
+  },
+  "matches": {
+    "russia-0": {
+      "id": "fixture-0001",
+      "durationMs": 120000
+    },
+    "russia-1": {
+      "id": "fixture-0002",
+      "durationMs": 130000
+    },
+    "russia-2": {
+      "id": "fixture-0003",
+      "durationMs": 140000
+    },
+    "russia-3": {
+      "id": "fixture-0004",
+      "durationMs": 150000
+    },
+    "russia-4": {
+      "id": "fixture-0005",
+      "durationMs": 160000
+    },
+    "russia-5": {
+      "id": "fixture-0006",
+      "durationMs": 170000
+    },
+    "russia-6": {
+      "id": "fixture-0007",
+      "durationMs": 180000
+    },
+    "russia-7": {
+      "id": "fixture-0008",
+      "durationMs": 190000
+    },
+    "russia-8": {
+      "id": "fixture-0009",
+      "durationMs": 200000
+    },
+    "russia-9": {
+      "id": "fixture-0010",
+      "durationMs": 210000
+    },
+    "russia-10": {
+      "id": "fixture-0011",
+      "durationMs": 220000
+    },
+    "russia-11": {
+      "id": "fixture-0012",
+      "durationMs": 230000
+    },
+    "world-0": {
+      "id": "fixture-0013",
+      "durationMs": 240000
+    },
+    "world-1": {
+      "id": "fixture-0014",
+      "durationMs": 120000
+    },
+    "world-2": {
+      "id": "fixture-0015",
+      "durationMs": 130000
+    },
+    "world-3": {
+      "id": "fixture-0016",
+      "durationMs": 140000
+    },
+    "world-4": {
+      "id": "fixture-0017",
+      "durationMs": 150000
+    },
+    "world-5": {
+      "id": "fixture-0018",
+      "durationMs": 160000
+    },
+    "world-6": {
+      "id": "fixture-0019",
+      "durationMs": 170000
+    },
+    "world-7": {
+      "id": "fixture-0020",
+      "durationMs": 180000
+    },
+    "world-8": {
+      "id": "fixture-0021",
+      "durationMs": 190000
+    },
+    "world-9": {
+      "id": "fixture-0022",
+      "durationMs": 200000
+    },
+    "world-10": {
+      "id": "fixture-0023",
+      "durationMs": 210000
+    },
+    "world-11": {
+      "id": "fixture-0024",
+      "durationMs": 220000
+    }
+  },
+  "releases": [
+    {
+      "title": "Fixture Release 1",
+      "artist": "Fixture Artist 25",
+      "coverUrl": "https://example.invalid/home-cover-24/300x300bb.png",
+      "releaseDate": "2026-01-01",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 2",
+      "artist": "Fixture Artist 26",
+      "coverUrl": "https://example.invalid/home-cover-0/300x300bb.png",
+      "releaseDate": "2026-01-02",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 3",
+      "artist": "Fixture Artist 27",
+      "coverUrl": "https://example.invalid/home-cover-1/300x300bb.png",
+      "releaseDate": "2026-01-03",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 4",
+      "artist": "Fixture Artist 28",
+      "coverUrl": "https://example.invalid/home-cover-2/300x300bb.png",
+      "releaseDate": "2026-01-04",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 5",
+      "artist": "Fixture Artist 29",
+      "coverUrl": "https://example.invalid/home-cover-3/300x300bb.png",
+      "releaseDate": "2026-01-05",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 6",
+      "artist": "Fixture Artist 30",
+      "coverUrl": "https://example.invalid/home-cover-4/300x300bb.png",
+      "releaseDate": "2026-01-06",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 7",
+      "artist": "Fixture Artist 31",
+      "coverUrl": "https://example.invalid/home-cover-5/300x300bb.png",
+      "releaseDate": "2026-01-07",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 8",
+      "artist": "Fixture Artist 32",
+      "coverUrl": "https://example.invalid/home-cover-6/300x300bb.png",
+      "releaseDate": "2026-01-08",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 9",
+      "artist": "Fixture Artist 33",
+      "coverUrl": "https://example.invalid/home-cover-7/300x300bb.png",
+      "releaseDate": "2026-01-09",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 10",
+      "artist": "Fixture Artist 34",
+      "coverUrl": "https://example.invalid/home-cover-8/300x300bb.png",
+      "releaseDate": "2026-01-10",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 11",
+      "artist": "Fixture Artist 35",
+      "coverUrl": "https://example.invalid/home-cover-9/300x300bb.png",
+      "releaseDate": "2026-01-11",
+      "explicit": false
+    },
+    {
+      "title": "Fixture Release 12",
+      "artist": "Fixture Artist 36",
+      "coverUrl": "https://example.invalid/home-cover-10/300x300bb.png",
+      "releaseDate": "2026-01-12",
+      "explicit": false
+    }
+  ],
+  "popular": {
+    "7d": {
+      "items": [
+        {
+          "track": {
+            "id": "fixture-0001",
+            "title": "Окей — synthetic test track",
+            "artists": [
+              {
+                "name": "Fixture Artist 1"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-0/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 150,
+          "playedDurationMs": 18000000
+        },
+        {
+          "track": {
+            "id": "fixture-0002",
+            "title": "Fixture Track 0002",
+            "artists": [
+              {
+                "name": "Fixture Artist 2"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-1/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 143,
+          "playedDurationMs": 17160000
+        },
+        {
+          "track": {
+            "id": "fixture-0003",
+            "title": "Fixture Track 0003",
+            "artists": [
+              {
+                "name": "Fixture Artist 3"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-2/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 136,
+          "playedDurationMs": 16320000
+        },
+        {
+          "track": {
+            "id": "fixture-0004",
+            "title": "Fixture Track 0004",
+            "artists": [
+              {
+                "name": "Fixture Artist 4"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-3/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 129,
+          "playedDurationMs": 15480000
+        },
+        {
+          "track": {
+            "id": "fixture-0005",
+            "title": "Fixture Track 0005",
+            "artists": [
+              {
+                "name": "Fixture Artist 5"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-4/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 122,
+          "playedDurationMs": 14640000
+        },
+        {
+          "track": {
+            "id": "fixture-0006",
+            "title": "Fixture Track 0006",
+            "artists": [
+              {
+                "name": "Fixture Artist 6"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-5/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 115,
+          "playedDurationMs": 13800000
+        },
+        {
+          "track": {
+            "id": "fixture-0007",
+            "title": "Fixture Track 0007",
+            "artists": [
+              {
+                "name": "Fixture Artist 7"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-6/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 108,
+          "playedDurationMs": 12960000
+        },
+        {
+          "track": {
+            "id": "fixture-0008",
+            "title": "Fixture Track 0008",
+            "artists": [
+              {
+                "name": "Fixture Artist 8"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-7/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 101,
+          "playedDurationMs": 12120000
+        },
+        {
+          "track": {
+            "id": "fixture-0009",
+            "title": "Fixture Track 0009",
+            "artists": [
+              {
+                "name": "Fixture Artist 9"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-8/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 94,
+          "playedDurationMs": 11280000
+        },
+        {
+          "track": {
+            "id": "fixture-0010",
+            "title": "Fixture Track 0010",
+            "artists": [
+              {
+                "name": "Fixture Artist 10"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-9/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 87,
+          "playedDurationMs": 10440000
+        },
+        {
+          "track": {
+            "id": "fixture-0011",
+            "title": "Fixture Track 0011",
+            "artists": [
+              {
+                "name": "Fixture Artist 11"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-10/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 80,
+          "playedDurationMs": 9600000
+        },
+        {
+          "track": {
+            "id": "fixture-0012",
+            "title": "Fixture Track 0012",
+            "artists": [
+              {
+                "name": "Fixture Artist 12"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-11/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 73,
+          "playedDurationMs": 8760000
+        }
+      ]
+    },
+    "all": {
+      "items": [
+        {
+          "track": {
+            "id": "fixture-0013",
+            "title": "Fixture Track 0013",
+            "artists": [
+              {
+                "name": "Fixture Artist 13"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-12/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1500,
+          "playedDurationMs": 180000000
+        },
+        {
+          "track": {
+            "id": "fixture-0014",
+            "title": "Fixture Track 0014",
+            "artists": [
+              {
+                "name": "Fixture Artist 14"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-13/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1430,
+          "playedDurationMs": 171600000
+        },
+        {
+          "track": {
+            "id": "fixture-0015",
+            "title": "Fixture Track 0015",
+            "artists": [
+              {
+                "name": "Fixture Artist 15"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-14/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1360,
+          "playedDurationMs": 163200000
+        },
+        {
+          "track": {
+            "id": "fixture-0016",
+            "title": "Fixture Track 0016",
+            "artists": [
+              {
+                "name": "Fixture Artist 16"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-15/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1290,
+          "playedDurationMs": 154800000
+        },
+        {
+          "track": {
+            "id": "fixture-0017",
+            "title": "Fixture Track 0017",
+            "artists": [
+              {
+                "name": "Fixture Artist 17"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-16/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1220,
+          "playedDurationMs": 146400000
+        },
+        {
+          "track": {
+            "id": "fixture-0018",
+            "title": "Fixture Track 0018",
+            "artists": [
+              {
+                "name": "Fixture Artist 18"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-17/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1150,
+          "playedDurationMs": 138000000
+        },
+        {
+          "track": {
+            "id": "fixture-0019",
+            "title": "Fixture Track 0019",
+            "artists": [
+              {
+                "name": "Fixture Artist 19"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-18/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1080,
+          "playedDurationMs": 129600000
+        },
+        {
+          "track": {
+            "id": "fixture-0020",
+            "title": "Fixture Track 0020",
+            "artists": [
+              {
+                "name": "Fixture Artist 20"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-19/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 1010,
+          "playedDurationMs": 121200000
+        },
+        {
+          "track": {
+            "id": "fixture-0021",
+            "title": "Fixture Track 0021",
+            "artists": [
+              {
+                "name": "Fixture Artist 21"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-20/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 940,
+          "playedDurationMs": 112800000
+        },
+        {
+          "track": {
+            "id": "fixture-0022",
+            "title": "Fixture Track 0022",
+            "artists": [
+              {
+                "name": "Fixture Artist 22"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-21/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 870,
+          "playedDurationMs": 104400000
+        },
+        {
+          "track": {
+            "id": "fixture-0023",
+            "title": "Fixture Track 0023",
+            "artists": [
+              {
+                "name": "Fixture Artist 23"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-22/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 800,
+          "playedDurationMs": 96000000
+        },
+        {
+          "track": {
+            "id": "fixture-0024",
+            "title": "Fixture Track 0024",
+            "artists": [
+              {
+                "name": "Fixture Artist 24"
+              }
+            ],
+            "cover": {
+              "url": "https://example.invalid/home-cover-23/300x300bb.png"
+            },
+            "explicit": false
+          },
+          "playCount": 730,
+          "playedDurationMs": 87600000
+        }
+      ]
+    }
+  }
+}
