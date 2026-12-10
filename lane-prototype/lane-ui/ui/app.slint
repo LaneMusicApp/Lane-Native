@@ -253,6 +253,10 @@ export global App {
     callback nav(int);
     callback play-history(int, int, int);
     in property <[HistoryDayRow]> history-days;
+    in property <bool> history-more: false;
+    in property <bool> history-loading: false;
+    in property <string> history-error;
+    callback load-more-history();
     callback set-view(int);
     callback play-pause();
     callback next-track();
@@ -473,11 +477,11 @@ component HistoryPage inherits Rectangle {
     if App.history-days.length == 0 && root.flat-history.length == 0: Text {
         y: 64px; text: "No recently played tracks"; color: Theme.tertiary;
     }
-    if App.history-days.length == 0: ListView {
+    if App.history-days.length == 0 && !App.history-more: ListView {
         y: 60px; height: parent.height - self.y;
         for row in root.flat-history: TrackListRow { track: row; current: row.index == App.now-index; }
     }
-    if App.history-days.length > 0: Flickable {
+    if App.history-days.length > 0 || App.history-more: Flickable {
         y: 60px; width: parent.width; height: parent.height - self.y;
         content-width: self.width; content-height: sections.preferred-height;
         sections := VerticalLayout {
@@ -487,6 +491,12 @@ component HistoryPage inherits Rectangle {
                 Text { text: day.date; color: Theme.foreground; font-size: 21px; font-weight: 700; }
                 Text { text: day.summary; color: Theme.tertiary; font-size: 12px; }
                 for group[g] in day.groups: HistoryGroupCard { group: group; day-index: d; group-index: g; }
+            }
+            if App.history-error != "": Text { text: App.history-error; color: Theme.tertiary; font-size: 13px; wrap: word-wrap; }
+            if App.history-more: Button {
+                text: App.history-loading ? "Loading…" : "Load older history";
+                enabled: !App.history-loading;
+                clicked => { App.load-more-history(); }
             }
         }
     }

@@ -29,6 +29,7 @@ pub(crate) enum Command {
     Restore,
     Login(String, Zeroizing<String>),
     Sync,
+    HistoryMore(String),
     FlushPlayback,
     Logout,
     Playlist(String),
@@ -54,7 +55,8 @@ enum Event {
     LikesFailed(&'static str, bool),
     LikesCurrent,
     LocalLikes(Vec<Track>),
-    History(Vec<HistoryItem>),
+    History(lane_core::account::Page<HistoryItem>, bool),
+    HistoryFailed(&'static str),
     Mixes(Vec<DailyMix>),
     Playlists(Vec<UserPlaylist>),
     PlaylistSaved(Playlist, bool),
@@ -147,6 +149,17 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 result
             }
             Command::Sync => client.me().map(Some),
+            Command::HistoryMore(cursor) => {
+                match client.history_window(Some(&cursor)) {
+                    Ok(page) => { let _ = events.send(Event::History(page, true)); }
+                    Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
+                }
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
             Command::FlushPlayback => {
                 if client.has_session() && !account_owner.is_empty() {
                     playback_delivery.deliver(&mut client, &account_owner);
@@ -402,8 +415,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         read_section!("Saved playlists", client.saved_collections(DetailKind::Playlist), |value| Some(Event::SavedCollections(DetailKind::Playlist, value)));
         read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| Some(Event::SavedCollections(DetailKind::Album, value)));
         read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| Some(Event::SavedCollections(DetailKind::Artist, value)));
-        read_section!("History", client.history(), |value| Some(Event::History(
-            value
+        read_section!("History", client.history_window(None), |value| Some(Event::History(
+            value, false
         )));
         read_section!("Daily Mixes", client.mixes(), |value| Some(Event::Mixes(
             value
@@ -967,8 +980,12 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_busy(false);
             auth.set_message("".into());
         }
-        Event::History(history) => {
-            crate::history::publish_account(ui, state, history);
+        Event::HistoryFailed(error) => {
+            app.set_history_loading(false);
+            app.set_history_error(error.into());
+        }
+        Event::History(page, append) => {
+            crate::history::publish_account(ui, state, page, append);
             super::sync_history_shortcut(ui, state);
             if !state.has_server_mixes {
                 state.mixes = crate::home::account_mix_cards(state);
@@ -994,6 +1011,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             state.has_server_mixes = !mixes.is_empty();
             state.mixes = if state.has_server_mixes { mixes } else { crate::home::account_mix_cards(state) };
             crate::home::publish_mixes(&app, &state.mixes);
+            crate::history::refresh_titles(ui, state);
         }
         Event::Playlists(playlists) => {
             // The original client uses a hidden carrier playlist for local-file likes.

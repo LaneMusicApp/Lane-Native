@@ -197,6 +197,9 @@ struct State {
     list_model: Rc<VecModel<TrackRow>>,
     queue_model: Rc<VecModel<QueueRow>>,
     history_model: Rc<VecModel<TrackRow>>,
+    history_plays: Vec<history::Play>,
+    history_seen: HashSet<String>,
+    history_cursor: Option<String>,
     mixes: Vec<home::MixCard>,
     has_server_mixes: bool,
     shown_index: Option<usize>,
@@ -309,6 +312,12 @@ impl State {
         self.trending.clear();
         self.search_results.clear();
         self.history_model.set_vec(Vec::new());
+        self.history_plays.clear();
+        self.history_seen.clear();
+        self.history_cursor = None;
+        ui.global::<App>().set_history_more(false);
+        ui.global::<App>().set_history_loading(false);
+        ui.global::<App>().set_history_error("".into());
         ui.global::<App>().set_history_days(ModelRc::default());
         self.list_model.set_vec(Vec::new());
         self.grid_model.set_vec(Vec::new());
@@ -962,6 +971,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         list_model: list_model.clone(),
         queue_model: queue_model.clone(),
         history_model: history_model.clone(),
+        history_plays: Vec::new(),
+        history_seen: HashSet::new(),
+        history_cursor: None,
         mixes,
         has_server_mixes: false,
         shown_index: None,
@@ -1777,6 +1789,22 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let context = format!("radio:{}", track.id);
             state.play_catalog(&[index], 0, &context);
             publish_player(&ui, &mut state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_load_more_history(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            if app.get_history_loading() { return; }
+            let state = state.borrow();
+            if let (Some(cursor), Some(sender)) = (&state.history_cursor, &state.account_commands) {
+                if sender.send(account::Command::HistoryMore(cursor.clone())).is_ok() {
+                    app.set_history_loading(true);
+                    app.set_history_error("".into());
+                }
+            }
         });
     }
     {

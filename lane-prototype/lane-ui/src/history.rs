@@ -2,7 +2,7 @@
 //! deduplicate only the tracks displayed inside a source folder.
 use super::{App, HistoryDayRow, HistoryGroupRow, MainWindow, State};
 use chrono::{DateTime, Days, Local, NaiveDate};
-use lane_core::account::{HistoryContext, HistoryItem};
+use lane_core::account::{HistoryContext, HistoryItem, Page};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::collections::HashMap;
 
@@ -48,15 +48,16 @@ impl Source {
 
     fn title(&self, state: &State, track: usize) -> String {
         match self {
-            Self::Playlist(id) => state.playlists.iter().find(|p| &p.id == id).map(|p| p.title.clone()),
-            Self::Mix(id) => state.mixes.iter().find(|m| &m.id == id).map(|m| m.title.clone()),
+            Self::Playlist(id) => state.playlists.iter().find(|p| &p.id == id).map(|p| p.title.to_string()).or_else(|| state.saved_playlists.iter().find(|p| p.id.as_str() == id.as_str()).map(|p| p.title.to_string())),
+            Self::Mix(id) => state.mixes.iter().find(|m| &m.id == id).map(|m| m.title.to_string()),
             Self::Album(_) => state.track(track).and_then(|t| t.album.as_ref()).map(|a| a.title.clone()),
             _ => None,
         }.filter(|title| !title.is_empty()).unwrap_or_else(|| self.label().into())
     }
 }
 
-struct Play {
+#[derive(Clone)]
+pub(super) struct Play {
     index: usize,
     at: DateTime<Local>,
     source: Source,
@@ -174,20 +175,34 @@ fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
     ui.global::<App>().set_history_days(ModelRc::new(VecModel::from(days)));
 }
 
-pub(super) fn publish_account(ui: &MainWindow, state: &mut State, history: Vec<HistoryItem>) {
+pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<HistoryItem>, append: bool) {
+    if !append {
+        state.history_plays.clear();
+        state.history_seen.clear();
+    }
     let mut records = Vec::new();
     let mut tracks = Vec::new();
-    for item in history {
+    for item in page.items {
+        if !state.history_seen.insert(item.id) { continue; }
         let Ok(at) = DateTime::parse_from_rfc3339(&item.listened_at) else { continue };
         let source = Source::from_context(item.context.as_ref(), state);
         records.push((at.with_timezone(&Local), source, item.played_duration_ms));
         tracks.push(item.track.into());
     }
     let indices = state.register_tracks(tracks);
-    let mut plays: Vec<_> = indices.into_iter().zip(records).map(|(index, (at, source, played_ms))| Play { index, at, source, played_ms }).collect();
-    plays.sort_by(|a, b| b.at.cmp(&a.at));
-    state.history_model.set_vec(plays.iter().map(|p| state.track_row(p.index)).collect::<Vec<_>>());
-    publish(ui, state, plays);
+    state.history_plays.extend(indices.into_iter().zip(records).map(|(index, (at, source, played_ms))| Play { index, at, source, played_ms }));
+    state.history_plays.sort_by(|a, b| b.at.cmp(&a.at));
+    state.history_model.set_vec(state.history_plays.iter().map(|p| state.track_row(p.index)).collect::<Vec<_>>());
+    state.history_cursor = page.next_cursor;
+    let app = ui.global::<App>();
+    app.set_history_more(state.history_cursor.is_some());
+    app.set_history_loading(false);
+    app.set_history_error("".into());
+    publish(ui, state, state.history_plays.clone());
+}
+
+pub(super) fn refresh_titles(ui: &MainWindow, state: &State) {
+    if !state.history_plays.is_empty() { publish(ui, state, state.history_plays.clone()); }
 }
 
 // Deliberately only for the explicit offline screenshot/smoke fixture.
