@@ -578,3 +578,74 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
     });
     timer
 }
+
+
+/// Read-only production account smoke. Never print credentials or account data.
+/// A dedicated runner profile is mandatory; no playback, likes or shares are written.
+pub fn start_home_account(ui: &MainWindow) -> Result<Timer, Box<dyn std::error::Error>> {
+    if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
+        return Err("home-account-smoke requires an isolated data directory".into());
+    }
+    let email = std::env::var("LANE_NATIVE_TEST_EMAIL")?;
+    let password = zeroize::Zeroizing::new(std::env::var("LANE_NATIVE_TEST_PASSWORD")?);
+    if email.is_empty() || password.is_empty() {
+        return Err("home-account-smoke requires test credentials".into());
+    }
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let timer = Timer::default();
+    let mut submitted = false;
+    let mut logged_in = false;
+    timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let auth = ui.global::<Auth>();
+        let app = ui.global::<App>();
+        if started.elapsed() > Duration::from_secs(180) {
+            eprintln!("HOME_ACCOUNT_SMOKE_FAIL timeout login={} sync={} likes={} history={} feeds={}",
+                logged_in, !auth.get_busy(), app.get_likes_ready(),
+                !app.get_history_loading(), !app.get_home_loading());
+            std::process::exit(1);
+        }
+        if !submitted {
+            if auth.get_busy() { return; }
+            if !auth.get_locked() || auth.get_recoverable() {
+                eprintln!("HOME_ACCOUNT_SMOKE_FAIL isolated login state");
+                std::process::exit(1);
+            }
+            auth.invoke_login(email.as_str().into(), password.as_str().into());
+            submitted = true;
+            return;
+        }
+        if auth.get_locked() {
+            if !auth.get_busy() {
+                eprintln!("HOME_ACCOUNT_SMOKE_FAIL sign-in");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if !logged_in {
+            logged_in = true;
+            println!("HOME_ACCOUNT_STAGE login=true");
+        }
+        if auth.get_busy() { return; }
+        if !auth.get_message().is_empty() || !app.get_likes_error().is_empty() || !app.get_history_error().is_empty() {
+            eprintln!("HOME_ACCOUNT_SMOKE_FAIL account sync");
+            std::process::exit(1);
+        }
+        if !app.get_likes_ready() || app.get_history_loading() { return; }
+        if app.get_home_loading() || app.get_weekly_loading() || app.get_all_time_loading() || app.get_trends_loading() { return; }
+        if app.get_weekly_chart().row_count() == 0 || app.get_all_time_chart().row_count() == 0 {
+            eprintln!("HOME_ACCOUNT_SMOKE_FAIL empty chart feeds");
+            std::process::exit(1);
+        }
+        app.invoke_nav(1);
+        assert_eq!(app.get_page(), 1);
+        app.invoke_nav(5);
+        assert_eq!(app.get_page(), 5);
+        app.invoke_nav(0);
+        assert_eq!(app.get_page(), 0);
+        println!("HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true");
+        let _ = slint::quit_event_loop();
+    });
+    Ok(timer)
+}

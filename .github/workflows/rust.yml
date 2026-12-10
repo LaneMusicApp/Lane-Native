@@ -63,6 +63,32 @@ jobs:
       - name: Compile native client
         working-directory: lane-prototype
         run: cargo build --locked --release -p lane-ui -j 2
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/home-electron-parity'
+        name: Verify native Home with test account (read-only)
+        working-directory: lane-prototype
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        env:
+          LANE_NATIVE_TEST_EMAIL: ${{ secrets.LANE_NATIVE_TEST_EMAIL }}
+          LANE_NATIVE_TEST_PASSWORD: ${{ secrets.LANE_NATIVE_TEST_PASSWORD }}
+          LANE_UI_SCENARIO: home-account-smoke
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-account-home.XXXXXX")"
+          # Keep private data and any unexpected application diagnostics off the CI log.
+          private_log="$(mktemp "$RUNNER_TEMP/lane-account-smoke.XXXXXX")"
+          trap 'rm -rf -- "$LANE_SLINT_DATA_DIR" "$private_log"' EXIT
+          if [[ -z "$LANE_NATIVE_TEST_EMAIL" || -z "$LANE_NATIVE_TEST_PASSWORD" ]]; then
+            echo "HOME_ACCOUNT_SMOKE_FAIL missing secrets"
+            exit 1
+          fi
+          status=0
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui >"$private_log" 2>&1 || status=$?
+          grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
+          test "$status" -eq 0
+          grep -Fq 'HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true' "$private_log"
       - name: Launch native library window (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2

@@ -904,8 +904,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .then(|| options.assets.join("data/lane-fixture.wav")));
     let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
-    let remote_enabled = !parity && (!options.profile || matches!(options.scenario.as_str(), "login" | "account-smoke" | "account-profile"))
-        && matches!(options.scenario.as_str(), "idle" | "catalog-smoke" | "login" | "account-smoke" | "account-profile")
+    let remote_enabled = !parity && (!options.profile || matches!(options.scenario.as_str(), "login" | "account-smoke" | "account-profile" | "home-account-smoke"))
+        && matches!(options.scenario.as_str(), "idle" | "catalog-smoke" | "login" | "account-smoke" | "account-profile" | "home-account-smoke")
         && explicit_home_snapshot.is_none()
         && std::env::var("LANE_UI_OFFLINE").as_deref() != Ok("1");
     let account_enabled = cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos"))
@@ -1144,6 +1144,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "catalog-smoke" {
         timers.push(visible_smoke::start_catalog(&ui));
+    }
+    if options.scenario == "home-account-smoke" {
+        if !account_enabled { return Err("home-account-smoke requires the online account service".into()); }
+        timers.push(visible_smoke::start_home_account(&ui)?);
     }
     if options.scenario == "account-smoke" && account_enabled {
         timers.push(visible_smoke::start_account(&ui));
