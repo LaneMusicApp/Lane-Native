@@ -263,6 +263,77 @@ pub fn start_likes(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     timer
 }
 
+/// Unlike the callback-only layout smoke, this requires submitted PCM from the
+/// actual StreamingPlayer. The CI device is an isolated ALSA null PCM.
+pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
+    ui.global::<App>().invoke_nav(1);
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let mut step = 0;
+    let mut paused_ms = 0;
+    let mut resumed_ms = 0;
+    let mut opened_at = Instant::now();
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(220), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let window = ui.window();
+        let width = window.size().width as f32 / window.scale_factor();
+        let main_left = width - ui.get_content_width() - 6.0;
+        let center = main_left + ui.get_content_width() / 2.0;
+        let player_y = ui.get_player_top() + 32.0;
+        let (playing, position, submitted, failed) = {
+            let state = state.borrow();
+            state.desktop.audio.as_ref().map(|audio| (
+                audio.is_playing(), audio.position().as_millis() as u64,
+                audio.submitted_ms(), audio.failed()
+            )).unwrap_or_default()
+        };
+        if failed || started.elapsed() > Duration::from_secs(20) {
+            eprintln!("AUDIO_TRANSPORT_SMOKE_FAIL step={step} position={position} submitted={submitted} error={}", app.get_player_error());
+            std::process::exit(1);
+        }
+        match step {
+            0 => {
+                assert_eq!(app.get_page(), 1);
+                click(window, main_left + 75.0, 250.0);
+            }
+            1 if app.get_now_index() == 0 && app.get_playing() && playing && submitted >= 400 => {
+                click(window, center, player_y);
+                assert!(!app.get_playing());
+            }
+            2 if !playing => { paused_ms = position; }
+            3 if !playing => {
+                assert!(position.abs_diff(paused_ms) <= 100, "paused PCM clock advanced");
+                click(window, main_left + ui.get_content_width() * 0.3, player_y);
+                assert!((app.get_progress() - 0.3).abs() < 0.03);
+            }
+            4 if !playing && position >= 4000 && position <= 5000 => {
+                resumed_ms = position;
+                click(window, center, player_y);
+            }
+            5 if playing && position >= resumed_ms + 300 => {
+                click(window, center + 40.0, player_y);
+                assert_eq!(app.get_now_index(), 1);
+            }
+            6 if app.get_now_index() == 1 && playing && submitted >= 400 => {
+                click(window, width - 83.0, player_y);
+                assert!(app.get_fullscreen_player());
+                opened_at = Instant::now();
+            }
+            7 if opened_at.elapsed() > Duration::from_millis(350) && playing => {
+                click(window, 20.0, 18.0);
+                assert!(!app.get_fullscreen_player());
+                println!("AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true");
+                let _ = slint::quit_event_loop();
+            }
+            _ => return,
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_catalog(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let started = Instant::now();

@@ -40,7 +40,7 @@ jobs:
         name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev xvfb xauth xdotool x11-utils gnome-keyring dbus-x11
+          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev xvfb xauth xdotool x11-utils gnome-keyring dbus-x11
       - if: runner.os == 'Windows'
         name: Install static SQLite for native Rust storage
         shell: pwsh
@@ -65,6 +65,15 @@ jobs:
       - name: Test Rust workspace
         working-directory: lane-prototype
         run: cargo test --locked --workspace -j 2
+      - if: runner.os == 'Linux'
+        name: Verify native PCM transport using virtual ALSA
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'pcm.!default { type null }\n' > "$RUNNER_TEMP/lane-alsa-null.conf"
+          ALSA_CONFIG_PATH="$RUNNER_TEMP/lane-alsa-null.conf" cargo test --locked -p lane-platform actual_output_transport -j 2 -- --ignored --nocapture
       - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke
         name: Compile debug client for the account smoke
         working-directory: lane-prototype
@@ -99,6 +108,23 @@ jobs:
       - name: Compile native client
         working-directory: lane-prototype
         run: cargo build --locked --release -p lane-ui -j 2
+      - if: runner.os == 'Linux'
+        name: Exercise player controls with live PCM output (offline smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: audio-transport-smoke
+          LANE_UI_WINDOW_SIZE: 1200x780
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          export ALSA_CONFIG_PATH="$RUNNER_TEMP/lane-alsa-null.conf"
+          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-audio.XXXXXX")"
+          trap 'rm -rf -- "$LANE_SLINT_DATA_DIR"' EXIT
+          xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee audio-transport.log
+          grep -F 'AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true' audio-transport.log
       - name: Launch native library window (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2

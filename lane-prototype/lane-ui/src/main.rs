@@ -958,7 +958,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let audio_fixture = std::env::var_os("LANE_UI_AUDIO_FILE").map(PathBuf::from)
-        .or_else(|| matches!(options.scenario.as_str(), "playback" | "visible-smoke" | "likes-smoke")
+        .or_else(|| matches!(options.scenario.as_str(), "playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
             .then(|| options.assets.join("data/lane-fixture.wav")));
     let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
@@ -1242,6 +1242,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "visible-smoke" {
         timers.push(visible_smoke::start(&ui));
+    }
+    if options.scenario == "audio-transport-smoke" {
+        if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
+            return Err("audio-transport-smoke requires an isolated data directory".into());
+        }
+        timers.push(visible_smoke::start_audio_transport(&ui, state.clone()));
     }
     if options.scenario == "likes-smoke" {
         timers.push(visible_smoke::start_likes(&ui, state.clone()));

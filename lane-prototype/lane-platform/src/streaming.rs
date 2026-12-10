@@ -1,14 +1,14 @@
 //! Streaming audio playback for the native prototype.
 //!
 //! Decoding is done in-process with Symphonia, pulling packets from the file
-//! on demand. On Linux the decoded PCM is streamed to PipeWire through
-//! `pw-cat`; Windows and macOS use CPAL (WASAPI/CoreAudio) directly.
-//! Mobile output and a native Linux backend remain separate work.
+//! on demand. CPAL provides desktop PCM output (ALSA on Linux, WASAPI on
+//! Windows and CoreAudio on macOS). Linux retains explicit/fallback PipeWire
+//! output through `pw-cat`; mobile output remains separate work.
 
 use std::fs::File;
 use std::io::Write;
 use std::sync::mpsc;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[path = "desktop_output.rs"]
 mod desktop_output;
 use std::path::{Path, PathBuf};
@@ -63,7 +63,7 @@ impl Shared {
 
 pub struct StreamingPlayer {
     shared: Arc<Shared>,
-    child: Option<Arc<Mutex<Child>>>,
+    child: Option<Arc<Mutex<Option<Child>>>>,
     thread: Option<JoinHandle<()>>,
     path: Option<PathBuf>,
     duration: Duration,
@@ -122,15 +122,8 @@ impl StreamingPlayer {
         let decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|error| format!("open decoder: {error}"))?;
-        #[cfg(target_os = "linux")]
-        let (pipe, child) = {
-            let mut child = spawn_sink(sample_rate, channels)?;
-            let stdin = child.stdin.take().ok_or("missing audio pipe")?;
-            let child = Arc::new(Mutex::new(child));
-            (Some((stdin, child.clone())), Some(child))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let (pipe, child): (Option<(std::process::ChildStdin, Arc<Mutex<Child>>)>, Option<Arc<Mutex<Child>>>) = (None, None);
+        let child = Arc::new(Mutex::new(None));
+        let worker_child = child.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let start_ms = if duration.is_zero() { 0 } else { position_ms.min(duration.as_millis() as u64) };
 
@@ -153,7 +146,7 @@ impl StreamingPlayer {
         let thread = std::thread::Builder::new()
             .name("lane-audio-decode".into())
             .spawn(move || {
-                let result = match OutputSink::open(pipe, sample_rate, channels, &shared) {
+                let result = match OutputSink::open(worker_child, sample_rate, channels, &shared) {
                     Ok(mut output) => {
                         if ready_tx.send(Ok(())).is_err() { return; }
                         decode_loop(format, decoder, track_id, sample_rate.into(), &mut output, &shared)
@@ -175,17 +168,8 @@ impl StreamingPlayer {
                 };
                 shared.outcome.store(outcome, Ordering::SeqCst);
             });
-        let thread = thread.map_err(|error| {
-            if let Some(child) = child.as_ref() {
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-            format!("spawn decoder: {error}")
-        })?;
-
-        self.child = child;
+        let thread = thread.map_err(|error| format!("spawn decoder: {error}"))?;
+        self.child = Some(child);
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -195,8 +179,11 @@ impl StreamingPlayer {
             }
             Err(_) => {
                 self.shared.stop.store(true, Ordering::SeqCst);
-                // Do not wait on a stuck platform device initialization.
+                // The worker may still be inside a driver initialization.
+                // The cancelled session owns independent state and will exit
+                // when the driver returns; never block the UI on joining it.
                 self.stop_thread();
+                drop(thread);
                 return Err("audio device initialization timed out".into());
             }
         }
@@ -209,9 +196,11 @@ impl StreamingPlayer {
     fn stop_thread(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(child) = self.child.as_ref() {
-            if let Ok(mut child) = child.lock() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Ok(mut slot) = child.lock() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         }
         if let Some(thread) = self.thread.take() {
@@ -330,20 +319,42 @@ fn spawn_sink(sample_rate: u32, channels: usize) -> Result<Child, String> {
 enum OutputSink {
     #[cfg(test)]
     Test(Arc<Mutex<Vec<i16>>>),
-    Pipe { stdin: Option<std::process::ChildStdin>, child: Arc<Mutex<Child>>, rate: u32, channels: usize },
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    Pipe { stdin: Option<std::process::ChildStdin>, child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize },
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     Native(desktop_output::NativeOutput),
 }
 
 impl OutputSink {
-    fn open(pipe: Option<(std::process::ChildStdin, Arc<Mutex<Child>>)>, rate: u32, channels: usize, shared: &Arc<Shared>) -> Result<Self, String> {
-        if let Some((stdin, child)) = pipe {
-            return Ok(Self::Pipe { stdin: Some(stdin), child, rate, channels });
+    fn open(child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize, shared: &Arc<Shared>) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let force_pipe = std::env::var_os("LANE_UI_PIPEWIRE_TARGET").is_some()
+                || std::env::var_os("LANE_AUDIO_BACKEND").as_deref() == Some(std::ffi::OsStr::new("pipewire"));
+            let native_error = if force_pipe { None } else {
+                match desktop_output::NativeOutput::open(rate, channels, shared.clone()) {
+                    Ok(output) => return Ok(Self::Native(output)),
+                    Err(error) => Some(error),
+                }
+            };
+            if shared.stop.load(Ordering::Acquire) { return Err("Audio startup cancelled".into()); }
+            let result = Self::open_pipe(child, rate, channels, shared);
+            return result.map_err(|error| native_error.map_or(error.clone(), |native| format!("{native}; PipeWire fallback: {error}")));
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        { return desktop_output::NativeOutput::open(rate, channels, shared.clone()).map(Self::Native); }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        { let _ = (rate, channels, shared); Err("Audio output is not yet available on this platform".into()) }
+        { let _ = child; return desktop_output::NativeOutput::open(rate, channels, shared.clone()).map(Self::Native); }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        { let _ = (child, rate, channels, shared); Err("Audio output is not yet available on this platform".into()) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_pipe(child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize, shared: &Shared) -> Result<Self, String> {
+        let mut slot = child.lock().map_err(|_| "audio sink lock poisoned")?;
+        if shared.stop.load(Ordering::Acquire) { return Err("Audio startup cancelled".into()); }
+        let mut process = spawn_sink(rate, channels)?;
+        let stdin = process.stdin.take().ok_or("missing audio pipe")?;
+        *slot = Some(process);
+        drop(slot);
+        Ok(Self::Pipe { stdin: Some(stdin), child, rate, channels })
     }
 
     fn write(&mut self, samples: &[i16], shared: &Shared) -> Result<bool, String> {
@@ -355,7 +366,7 @@ impl OutputSink {
                     .map_err(|error| format!("write PCM: {error}"))?;
                 Ok(true)
             }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             Self::Native(output) => output.write(samples, shared),
         }
     }
@@ -368,19 +379,21 @@ impl OutputSink {
             Self::Pipe { stdin, child, rate, channels } => {
                 // A raw PipeWire pipe has no flush/seek command. Close the old
                 // stream so audio queued before the seek cannot play afterwards.
-                let mut old = child.lock().map_err(|_| "audio sink lock poisoned")?;
+                let mut slot = child.lock().map_err(|_| "audio sink lock poisoned")?;
                 stdin.take();
-                let _ = old.kill();
-                let _ = old.wait();
+                if let Some(mut old) = slot.take() {
+                    let _ = old.kill();
+                    let _ = old.wait();
+                }
                 if shared.stop.load(Ordering::SeqCst) { return Ok(()); }
                 let mut fresh = spawn_sink(*rate, *channels)?;
                 let fresh_stdin = fresh.stdin.take().ok_or("missing audio pipe")?;
-                *old = fresh;
+                *slot = Some(fresh);
                 *stdin = Some(fresh_stdin);
             }
             #[cfg(not(target_os = "linux"))]
             Self::Pipe { .. } => { let _ = shared; }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             Self::Native(output) => output.reset(),
         }
         Ok(())
@@ -396,7 +409,7 @@ impl OutputSink {
                 }
                 wait_for_sink(child, shared)
             }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             Self::Native(output) => output.drain(shared),
         }
     }
@@ -404,12 +417,15 @@ impl OutputSink {
 
 /// Poll without holding a lock across the wait: stop_thread must be able to
 /// terminate the sink even while it drains or the device has disappeared.
-fn wait_for_sink(child: &Mutex<Child>, shared: &Shared) -> Result<bool, String> {
+fn wait_for_sink(child: &Mutex<Option<Child>>, shared: &Shared) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !shared.stop.load(Ordering::SeqCst) {
         if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { return Ok(false); }
-        let status = child.lock().map_err(|_| "audio sink lock poisoned")?
-            .try_wait().map_err(|error| format!("wait for audio sink: {error}"))?;
+        let status = {
+            let mut slot = child.lock().map_err(|_| "audio sink lock poisoned")?;
+            let Some(process) = slot.as_mut() else { return Ok(true); };
+            process.try_wait().map_err(|error| format!("wait for audio sink: {error}"))?
+        };
         if let Some(status) = status {
             return if status.success() { Ok(true) } else { Err(format!("audio sink exited: {status}")) };
         }
@@ -704,14 +720,50 @@ mod tests {
         assert_eq!(shared.submitted_ms.load(Ordering::SeqCst), 100);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires a configured output device (CI uses ALSA null)"]
+    fn actual_output_transport() {
+        fn wait_for(player: &StreamingPlayer, predicate: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !predicate() && start.elapsed() < Duration::from_secs(5) {
+                assert!(!player.failed(), "audio decoder or device failed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(predicate(), "playback timed out at {:?}", player.position());
+        }
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        let mut player = StreamingPlayer::new().unwrap();
+        player.play_file(&file).expect("open actual desktop audio output");
+        assert!(player.is_playing());
+        wait_for(&player, || player.submitted_ms() >= 400);
+        assert!(player.position() >= Duration::from_millis(400));
+        player.pause();
+        std::thread::sleep(Duration::from_millis(200));
+        let paused = player.position();
+        std::thread::sleep(Duration::from_millis(220));
+        assert_eq!(player.position(), paused, "paused output advanced");
+        player.seek(0.5).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(player.position(), player.duration() / 2);
+        player.play();
+        wait_for(&player, || player.position() > player.duration() / 2 + Duration::from_millis(250));
+        player.play_file(&file).expect("switch source on actual audio output");
+        wait_for(&player, || player.submitted_ms() >= 400);
+        assert!(player.position() < Duration::from_secs(3), "old playback session leaked into next track");
+        player.seek(0.98).unwrap();
+        wait_for(&player, || player.finished());
+        assert!(!player.failed());
+    }
+
     #[cfg(unix)]
     #[test]
     fn sink_drain_can_be_interrupted_by_seek() {
         let shared = Shared::new();
-        let child = Mutex::new(Command::new("sleep").arg("30").spawn().unwrap());
+        let child = Mutex::new(Some(Command::new("sleep").arg("30").spawn().unwrap()));
         shared.seek_ms.store(1000, Ordering::SeqCst);
         assert_eq!(wait_for_sink(&child, &shared).unwrap(), false);
-        let mut child = child.into_inner().unwrap();
+        let mut child = child.into_inner().unwrap().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
     }
@@ -720,9 +772,9 @@ mod tests {
     #[test]
     fn sink_exit_status_is_not_decoder_eof() {
         let shared = Shared::new();
-        let ok = Mutex::new(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap());
+        let ok = Mutex::new(Some(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap()));
         assert!(wait_for_sink(&ok, &shared).is_ok());
-        let failed = Mutex::new(Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap());
+        let failed = Mutex::new(Some(Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap()));
         assert!(wait_for_sink(&failed, &shared).is_err());
     }
 }
