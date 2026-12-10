@@ -1324,6 +1324,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     }
     if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled() {
         state.shown_queue_session = Some(queue.session());
+        app.set_queue_context_position(-1);
         let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
             index: state.index_of(&track.id).map_or(-1, |index| index as i32),
             title: track.title.as_str().into(),

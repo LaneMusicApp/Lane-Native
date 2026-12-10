@@ -477,6 +477,20 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
     }
 }
 
+fn artist_target(state: &State, index: usize) -> Option<CollectionRow> {
+    let track = state.track(index)?;
+    let name = track.artist_list.as_ref().and_then(|credits| credits.first())
+        .map(|credit| credit.name.as_str()).filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| track.artists.split(',').next().unwrap_or_default()).trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("unknown") { return None; }
+    let id = track.artist_list.as_ref().and_then(|credits| credits.first())
+        .and_then(|credit| credit.id.as_deref()).filter(|id| !id.is_empty() && *id != "unknown")
+        .or_else(|| track.artist_id.as_deref().filter(|id| !id.is_empty() && *id != "unknown"))
+        .unwrap_or_default();
+    if id.is_empty() && state.catalog.is_none() { return None; }
+    Some(row(ARTIST, id, name, "", ""))
+}
+
 pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
     app.on_open_chart_artist({
@@ -489,17 +503,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let app = ui.global::<App>();
             let page = app.get_page();
             if page != 0 && page != 5 { return; }
-            let Some(track) = state.track(index) else { return };
-            let name = track.artist_list.as_ref().and_then(|credits| credits.first())
-                .map(|credit| credit.name.as_str()).filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| track.artists.split(',').next().unwrap_or_default()).trim();
-            if name.is_empty() || name.eq_ignore_ascii_case("unknown") { return; }
-            let id = track.artist_list.as_ref().and_then(|credits| credits.first())
-                .and_then(|credit| credit.id.as_deref()).filter(|id| !id.is_empty() && *id != "unknown")
-                .or_else(|| track.artist_id.as_deref().filter(|id| !id.is_empty() && *id != "unknown"))
-                .unwrap_or_default();
-            if id.is_empty() && state.catalog.is_none() { return; }
-            let target = row(ARTIST, id, name, "", "");
+            let Some(target) = artist_target(&state, index) else { return };
             if page == 5 {
                 state.collections.origin = page;
                 state.collections.previous.clear();
@@ -508,6 +512,19 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             } else {
                 open_home_release(&ui, &mut state, target);
             }
+        }
+    });
+    app.on_open_player_artist({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let target = { artist_target(&state.borrow(), index) };
+            let Some(target) = target else { return };
+            let app = ui.global::<App>();
+            if app.get_fullscreen_player() { app.invoke_close_fullscreen(); }
+            app.invoke_open_collection(target);
         }
     });
     app.on_open_public_playlist({

@@ -1205,4 +1205,107 @@ mod menu_tests {
         assert_eq!(queued.get(), 1);
         ui.hide().unwrap();
     }
+
+    #[test]
+    fn player_buttons_and_fullscreen_queue_are_clickable() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        ui.global::<Auth>().set_locked(false);
+        app.set_now_index(0);
+        app.set_now_title("Fixture track".into());
+        app.set_now_artists("Fixture artist".into());
+        app.set_duration_seconds(120.0);
+        app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![0, 0, 0])));
+        app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0])));
+        app.set_volume(0.49);
+        app.set_queue_position(0);
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..3).map(|index| crate::QueueRow {
+            index, title: format!("Fixture track {index}").into(), artists: "Fixture artist".into(), current: index == 0,
+        }).collect::<Vec<_>>())));
+        let artist = Rc::new(Cell::new(-1));
+        app.on_open_player_artist({ let artist = artist.clone(); move |index| artist.set(index) });
+        let transport = Rc::new(Cell::new(0));
+        app.on_play_pause({ let transport = transport.clone(); move || transport.set(1) });
+        app.on_next_track({ let transport = transport.clone(); move || transport.set(2) });
+        app.on_prev_track({ let transport = transport.clone(); move || transport.set(3) });
+        let calls = Rc::new(Cell::new(0));
+        app.on_toggle_mute({ let calls = calls.clone(); move || calls.set(calls.get() + 1) });
+        let weak = ui.as_weak();
+        app.on_open_fullscreen(move || weak.upgrade().unwrap().global::<App>().set_fullscreen_player(true));
+        let weak = ui.as_weak();
+        app.on_close_fullscreen(move || weak.upgrade().unwrap().global::<App>().set_fullscreen_player(false));
+        let seek = Rc::new(Cell::new(-1.0));
+        app.on_seek({ let seek = seek.clone(); move |value| seek.set(value) });
+        let played = Rc::new(Cell::new(-1));
+        app.on_play_queue_row({ let played = played.clone(); move |position| played.set(position) });
+        let reordered = Rc::new(Cell::new((-1, -1)));
+        app.on_reorder_queue({ let reordered = reordered.clone(); move |from, to| reordered.set((from, to)) });
+        let volume = Rc::new(Cell::new(-1.0));
+        app.on_set_volume({ let volume = volume.clone(); move |gain| volume.set(gain) });
+        let removed = Rc::new(Cell::new(-1));
+        app.on_remove_queue_row({ let removed = removed.clone(); move |position| removed.set(position) });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let player_y = ui.get_player_top() + 32.0;
+        let main_left = 1200.0 - ui.get_content_width() - 6.0;
+        let center = main_left + ui.get_content_width() / 2.0;
+        click(ui.window(), center, player_y);
+        assert_eq!(transport.get(), 1, "mini play/pause button");
+        click(ui.window(), center + 40.0, player_y);
+        assert_eq!(transport.get(), 2, "mini next button");
+        click(ui.window(), center - 40.0, player_y);
+        assert_eq!(transport.get(), 3, "mini previous button");
+        click(ui.window(), main_left + 80.0, player_y + 12.0);
+        assert_eq!(artist.get(), 0, "mini artist link");
+        artist.set(-1);
+        // Hover the mini volume tool and then click the vertical slider.
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(1053.0, player_y) });
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 1053.0, ui.get_player_top() - 52.0);
+        assert!((volume.get() - 0.25).abs() < 0.12, "mini volume popup: {}", volume.get());
+        click(ui.window(), 1158.0, player_y);
+        assert!(shell.get_queue_open(), "mini queue button");
+        click(ui.window(), 1117.0, player_y);
+        assert!(app.get_fullscreen_player(), "mini fullscreen button");
+        slint::platform::update_timers_and_animations();
+        let _: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+        let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        let bounds: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
+        assert!(bounds[1].abs() < 1.0, "fullscreen animation did not settle: {bounds:?}");
+        let controls_x = bounds[0] + cover[0] + cover[2] + 48.0;
+        let top = bounds[1] + cover[1] + (cover[3] - 198.0) / 2.0;
+        eprintln!("fullscreen bounds={bounds:?} cover={cover:?} controls={controls_x} top={top}");
+        click(ui.window(), controls_x + 10.0, top + 40.0);
+        assert_eq!(artist.get(), 0, "fullscreen artist link");
+        click(ui.window(), controls_x + 122.0, top + 186.0);
+        assert_eq!(calls.get(), 1, "fullscreen mute must be interactive");
+        click(ui.window(), controls_x + 272.0, top + 66.0);
+        assert!((seek.get() - 0.5).abs() < 0.02, "fullscreen seek");
+        click(ui.window(), controls_x + 452.0, top + 186.0);
+        assert!(app.get_fullscreen_queue_open(), "fullscreen queue button");
+        assert!(app.get_fullscreen_player(), "opening queue must not close fullscreen");
+        click(ui.window(), 820.0, 135.0);
+        assert_eq!(played.get(), 0, "fullscreen queue row click");
+        drag(ui.window(), 1114.0, 137.0, 205.0);
+        assert_eq!(reordered.get(), (0, 1), "queue drag must reorder selected occurrence");
+        right_click(ui.window(), 820.0, 135.0);
+        assert_eq!(app.get_queue_context_position(), 0, "queue context menu");
+        click(ui.window(), 860.0, 157.0);
+        assert_eq!(removed.get(), 0, "queue context remove must target selected row");
+        assert_eq!(app.get_queue_context_position(), -1);
+        click(ui.window(), 813.0, 28.0);
+        assert!(!app.get_fullscreen_queue_open(), "fullscreen queue back");
+        assert!(app.get_fullscreen_player());
+        click(ui.window(), 20.0, 18.0);
+        assert!(!app.get_fullscreen_player(), "fullscreen back");
+        assert!(shell.get_queue_open(), "normal queue state was not lost");
+        ui.hide().unwrap();
+    }
+
 }
