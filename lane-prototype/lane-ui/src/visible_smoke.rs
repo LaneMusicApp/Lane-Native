@@ -344,18 +344,25 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             1 => {
                 assert!(app.get_vibe_settings_open());
+                app.set_vibe_language_picker_open(true);
+            }
+            2 => {
+                assert!(app.get_vibe_language_picker_open());
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_vibe_language_picker_open());
+                assert!(app.get_vibe_settings_open());
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_vibe_settings_open());
                 app.set_trends_worldwide(true);
                 app.set_trends_expanded(true);
             }
-            2 => {
+            3 => {
                 assert!(app.get_trends_worldwide() && app.get_trends_expanded());
                 app.invoke_nav(1);
                 assert_eq!(app.get_page(), 1);
                 app.invoke_nav(0);
                 assert_eq!(app.get_page(), 0);
-                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true navigation=true");
+                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}

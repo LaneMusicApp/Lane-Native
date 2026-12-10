@@ -109,6 +109,7 @@ export global App {
     in property <bool> vibe-playing: false;
     in property <bool> vibe-loading: false;
     in-out property <bool> vibe-settings-open: false;
+    in-out property <bool> vibe-language-picker-open: false;
     in property <int> vibe-character: 0;
     in property <int> vibe-mood: 0;
     in property <int> vibe-language: 0;
@@ -1179,7 +1180,7 @@ component VisibleVibeHero inherits Rectangle {
                 width: 36px; height: 36px; radius: 12px; rest: #ffffff17;
                 enabled: Auth.enabled && !Auth.locked;
                 selected: App.vibe-settings-open;
-                clicked => { App.vibe-settings-open = true; }
+                clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = true; }
             }
             ChromeButton {
                 label: root.expanded ? "Collapse My Vibe" : "Expand My Vibe";
@@ -1211,6 +1212,154 @@ component VisibleVibeHero inherits Rectangle {
     }
 }
 
+// The country order and language indices mirror Electron's regional selector.
+// Flags indicate language filters, not the country of origin of a recording.
+struct VibeLanguageChoice { index: int, name: string, code: string, flag: string }
+
+component VibeLanguageGrid inherits Rectangle {
+    in property <string> title;
+    in property <[VibeLanguageChoice]> choices;
+    property <int> columns: 12;
+    height: 28px + ceil(choices.length / columns) * 62px;
+    Text { x: 0px; y: 0px; height: 24px; text: root.title; color: Theme.secondary; font-size: 14px; font-weight: 600; }
+    for choice[i] in choices: Rectangle {
+        x: Math.mod(i, root.columns) * (root.width / root.columns);
+        y: 28px + floor(i / root.columns) * 62px;
+        width: root.width / root.columns - 4px; height: 58px;
+        border-radius: 8px; border-width: App.vibe-language == choice.index ? 2px : 0px;
+        border-color: Theme.foreground;
+        background: App.vibe-language == choice.index ? Theme.active : flag-hit.has-hover ? Theme.hover : Theme.elevated;
+        Text { x: 0px; y: 2px; width: parent.width; height: 32px; text: choice.flag; font-size: 24px; horizontal-alignment: center; vertical-alignment: center; color: Theme.foreground; }
+        Text { x: 2px; y: 34px; width: parent.width - 4px; height: 21px; text: choice.name; font-size: 10px; horizontal-alignment: center; overflow: elide; color: Theme.secondary; }
+        accessible-role: button; accessible-label: choice.name + " (" + choice.code + ")";
+        accessible-action-default => { App.set-vibe-language(App.vibe-language == choice.index ? 0 : choice.index); App.vibe-language-picker-open = false; }
+        flag-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.set-vibe-language(App.vibe-language == choice.index ? 0 : choice.index); App.vibe-language-picker-open = false; } }
+    }
+}
+
+component VibeLanguagePicker inherits Rectangle {
+    border-radius: 16px; border-width: 1px; border-color: Theme.border; background: Theme.surface;
+    TouchArea {}
+    Text { x: 20px; y: 16px; height: 34px; width: parent.width - 82px; text: "By language"; color: Theme.foreground; font-size: 20px; font-weight: 700; }
+    ChromeButton { x: parent.width - 54px; y: 16px; width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
+        icon: @image-url("icons/close.svg"); label: "Close language selector"; clicked => { App.vibe-language-picker-open = false; }
+    }
+    Flickable {
+        x: 20px; y: 60px; width: parent.width - 40px; height: parent.height - 80px;
+        content-width: self.width; content-height: groups.preferred-height;
+        groups := VerticalLayout { width: parent.width; spacing: 16px;
+            VibeLanguageGrid {
+                title: "Europe";
+                choices: [
+                    {index: 7, name: "German", code: "DE", flag: "🇩🇪"},
+                    {index: 6, name: "French", code: "FR", flag: "🇫🇷"},
+                    {index: 5, name: "Spanish", code: "ES", flag: "🇪🇸"},
+                    {index: 8, name: "Italian", code: "IT", flag: "🇮🇹"},
+                    {index: 4, name: "Ukrainian", code: "UA", flag: "🇺🇦"},
+                    {index: 10, name: "Polish", code: "PL", flag: "🇵🇱"},
+                    {index: 19, name: "Dutch", code: "NL", flag: "🇳🇱"},
+                    {index: 20, name: "Swedish", code: "SE", flag: "🇸🇪"},
+                    {index: 29, name: "Norwegian", code: "NO", flag: "🇳🇴"},
+                    {index: 28, name: "Danish", code: "DK", flag: "🇩🇰"},
+                    {index: 30, name: "Finnish", code: "FI", flag: "🇫🇮"},
+                    {index: 21, name: "Greek", code: "GR", flag: "🇬🇷"},
+                    {index: 27, name: "Czech", code: "CZ", flag: "🇨🇿"},
+                    {index: 26, name: "Romanian", code: "RO", flag: "🇷🇴"},
+                    {index: 36, name: "Hungarian", code: "HU", flag: "🇭🇺"},
+                    {index: 39, name: "Serbian", code: "RS", flag: "🇷🇸"},
+                    {index: 38, name: "Croatian", code: "HR", flag: "🇭🇷"},
+                    {index: 40, name: "Bulgarian", code: "BG", flag: "🇧🇬"},
+                    {index: 18, name: "Belarusian", code: "BY", flag: "🇧🇾"},
+                    {index: 37, name: "Slovak", code: "SK", flag: "🇸🇰"},
+                    {index: 35, name: "Lithuanian", code: "LT", flag: "🇱🇹"},
+                    {index: 34, name: "Latvian", code: "LV", flag: "🇱🇻"},
+                    {index: 31, name: "Estonian", code: "EE", flag: "🇪🇪"},
+                    {index: 62, name: "Slovenian", code: "SI", flag: "🇸🇮"},
+                    {index: 59, name: "Albanian", code: "AL", flag: "🇦🇱"},
+                    {index: 60, name: "Bosnian", code: "BA", flag: "🇧🇦"},
+                    {index: 61, name: "Macedonian", code: "MK", flag: "🇲🇰"},
+                    {index: 71, name: "Catalan", code: "AD", flag: "🇦🇩"}
+                ];
+            }
+            VibeLanguageGrid {
+                title: "Asia";
+                choices: [
+                    {index: 12, name: "Japanese", code: "JP", flag: "🇯🇵"},
+                    {index: 13, name: "Korean", code: "KR", flag: "🇰🇷"},
+                    {index: 14, name: "Chinese", code: "CN", flag: "🇨🇳"},
+                    {index: 15, name: "India (Hindi and regional languages)", code: "IN", flag: "🇮🇳"},
+                    {index: 11, name: "Turkish", code: "TR", flag: "🇹🇷"},
+                    {index: 25, name: "Indonesia (Indonesian, Javanese, Sundanese)", code: "ID", flag: "🇮🇩"},
+                    {index: 24, name: "Vietnamese", code: "VN", flag: "🇻🇳"},
+                    {index: 46, name: "Filipino", code: "PH", flag: "🇵🇭"},
+                    {index: 23, name: "Thai", code: "TH", flag: "🇹🇭"},
+                    {index: 16, name: "Arabic", code: "SA", flag: "🇸🇦"},
+                    {index: 22, name: "Hebrew", code: "IL", flag: "🇮🇱"},
+                    {index: 32, name: "Malay", code: "MY", flag: "🇲🇾"},
+                    {index: 43, name: "Persian", code: "IR", flag: "🇮🇷"},
+                    {index: 53, name: "Urdu", code: "PK", flag: "🇵🇰"},
+                    {index: 44, name: "Bangla", code: "BD", flag: "🇧🇩"},
+                    {index: 17, name: "Kazakh", code: "KZ", flag: "🇰🇿"},
+                    {index: 76, name: "Sorani Kurdish", code: "IQ", flag: "🇮🇶"},
+                    {index: 47, name: "Azerbaijani", code: "AZ", flag: "🇦🇿"},
+                    {index: 48, name: "Uzbek", code: "UZ", flag: "🇺🇿"},
+                    {index: 41, name: "Armenian", code: "AM", flag: "🇦🇲"},
+                    {index: 42, name: "Georgian", code: "GE", flag: "🇬🇪"},
+                    {index: 45, name: "Tamil", code: "LK", flag: "🇱🇰"},
+                    {index: 54, name: "Nepali", code: "NP", flag: "🇳🇵"},
+                    {index: 55, name: "Burmese", code: "MM", flag: "🇲🇲"},
+                    {index: 52, name: "Mongolian", code: "MN", flag: "🇲🇳"},
+                    {index: 56, name: "Khmer", code: "KH", flag: "🇰🇭"},
+                    {index: 49, name: "Kyrgyz", code: "KG", flag: "🇰🇬"},
+                    {index: 50, name: "Tajik", code: "TJ", flag: "🇹🇯"},
+                    {index: 57, name: "Lao", code: "LA", flag: "🇱🇦"},
+                    {index: 51, name: "Turkmen", code: "TM", flag: "🇹🇲"},
+                    {index: 58, name: "Pashto", code: "AF", flag: "🇦🇫"}
+                ];
+            }
+            VibeLanguageGrid {
+                title: "Americas";
+                choices: [
+                    {index: 9, name: "Portuguese", code: "BR", flag: "🇧🇷"},
+                    {index: 73, name: "Quechua", code: "PE", flag: "🇵🇪"},
+                    {index: 74, name: "Aymara", code: "BO", flag: "🇧🇴"},
+                    {index: 72, name: "Haitian Creole", code: "HT", flag: "🇭🇹"}
+                ];
+            }
+            VibeLanguageGrid {
+                title: "Africa";
+                choices: [
+                    {index: 63, name: "Afrikaans", code: "ZA", flag: "🇿🇦"},
+                    {index: 66, name: "Hausa", code: "NG", flag: "🇳🇬"},
+                    {index: 33, name: "Swahili", code: "TZ", flag: "🇹🇿"},
+                    {index: 64, name: "Amharic", code: "ET", flag: "🇪🇹"},
+                    {index: 69, name: "Lingala", code: "CD", flag: "🇨🇩"},
+                    {index: 79, name: "Luganda", code: "UG", flag: "🇺🇬"},
+                    {index: 70, name: "Wolof", code: "SN", flag: "🇸🇳"},
+                    {index: 67, name: "Shona", code: "ZW", flag: "🇿🇼"},
+                    {index: 82, name: "Bemba", code: "ZM", flag: "🇿🇲"},
+                    {index: 85, name: "Bambara", code: "ML", flag: "🇲🇱"},
+                    {index: 77, name: "Chichewa", code: "MW", flag: "🇲🇼"},
+                    {index: 68, name: "Kinyarwanda", code: "RW", flag: "🇷🇼"},
+                    {index: 80, name: "Tswana", code: "BW", flag: "🇧🇼"},
+                    {index: 84, name: "Mooré", code: "BF", flag: "🇧🇫"},
+                    {index: 65, name: "Somali", code: "SO", flag: "🇸🇴"},
+                    {index: 78, name: "Kirundi", code: "BI", flag: "🇧🇮"},
+                    {index: 86, name: "Temne", code: "SL", flag: "🇸🇱"},
+                    {index: 81, name: "Southern Sotho", code: "LS", flag: "🇱🇸"},
+                    {index: 83, name: "Sango", code: "CF", flag: "🇨🇫"}
+                ];
+            }
+            VibeLanguageGrid {
+                title: "Oceania";
+                choices: [
+                    {index: 75, name: "Tok Pisin", code: "PG", flag: "🇵🇬"}
+                ];
+            }
+        }
+    }
+}
+
 component VibeSettingsPanel inherits Rectangle {
     border-radius: 16px; border-width: 1px; border-color: Theme.border; background: Theme.surface;
     TouchArea {}
@@ -1229,7 +1378,7 @@ component VibeSettingsPanel inherits Rectangle {
                     clicked => { App.reset-vibe-settings(); }
                 }
                 ChromeButton { width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
-                    icon: @image-url("icons/close.svg"); label: "Close My Vibe settings"; clicked => { App.vibe-settings-open = false; }
+                    icon: @image-url("icons/close.svg"); label: "Close My Vibe settings"; clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; }
                 }
             }
             Text { text: "By character"; font-size: 14px; font-weight: 600; color: Theme.secondary; }
@@ -1282,16 +1431,13 @@ component VibeSettingsPanel inherits Rectangle {
             Text { text: "By language"; font-size: 14px; font-weight: 600; color: Theme.secondary; }
             HorizontalLayout {
                 height: 44px; spacing: 6px;
-                for entry in [{label:"Russian", index:1}, {label:"English", index:2}, {label:"Instrumental", index:3}]: AccountButton {
+                for entry in [{label:"🇷🇺 RU", index:1}, {label:"🇺🇸 EN", index:2}]: AccountButton {
                     label: entry.label; primary: App.vibe-language == entry.index;
                     clicked => { App.set-vibe-language(App.vibe-language == entry.index ? 0 : entry.index); }
                 }
+                AccountButton { label: "Other"; primary: App.vibe-language > 3; clicked => { App.vibe-language-picker-open = true; } }
+                AccountButton { label: "Instrumental"; primary: App.vibe-language == 3; clicked => { App.set-vibe-language(App.vibe-language == 3 ? 0 : 3); } }
             }
-                ComboBox {
-                    model: ["Any language", "Russian", "English", "Instrumental", "Ukrainian", "Spanish", "French", "German", "Italian", "Portuguese", "Polish", "Turkish", "Japanese", "Korean", "Chinese", "India (Hindi and regional languages)", "Arabic", "Kazakh", "Belarusian", "Dutch", "Swedish", "Greek", "Hebrew", "Thai", "Vietnamese", "Indonesia (Indonesian, Javanese, Sundanese)", "Romanian", "Czech", "Danish", "Norwegian", "Finnish", "Estonian", "Malay", "Swahili", "Latvian", "Lithuanian", "Hungarian", "Slovak", "Croatian", "Serbian", "Bulgarian", "Armenian", "Georgian", "Persian", "Bangla", "Tamil", "Filipino", "Azerbaijani", "Uzbek", "Kyrgyz", "Tajik", "Turkmen", "Mongolian", "Urdu", "Nepali", "Burmese", "Khmer", "Lao", "Pashto", "Albanian", "Bosnian", "Macedonian", "Slovenian", "Afrikaans", "Amharic", "Somali", "Hausa", "Shona", "Kinyarwanda", "Lingala", "Wolof", "Catalan", "Haitian Creole", "Quechua", "Aymara", "Tok Pisin", "Sorani Kurdish", "Chichewa", "Kirundi", "Luganda", "Tswana", "Southern Sotho", "Bemba", "Sango", "Mooré", "Bambara", "Temne"];
-                    current-index: App.vibe-language;
-                    selected => { App.set-vibe-language(self.current-index); }
-                }
 
             if App.vibe-language > 0: Text { text: App.vibe-language-label; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
         }
@@ -2789,7 +2935,8 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape {
-                if App.vibe-settings-open { App.vibe-settings-open = false; }
+                if App.vibe-settings-open && App.vibe-language-picker-open { App.vibe-language-picker-open = false; }
+                else if App.vibe-settings-open { App.vibe-settings-open = false; }
                 else if App.lyrics-open { App.lyrics-open = false; }
                 else if App.effects-open { App.effects-open = false; }
                 else if App.fullscreen-player { App.close-fullscreen(); }
@@ -3358,8 +3505,13 @@ export component MainWindow inherits Window {
         }
         if App.vibe-settings-open && App.page == 0 && !Auth.locked: Rectangle {
             z: 6; background: #0009;
-            TouchArea { clicked => { App.vibe-settings-open = false; shortcuts.focus(); } }
+            TouchArea { clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; shortcuts.focus(); } }
             VibeSettingsPanel { x: parent.width - self.width - 12px; y: 12px; width: min(440px, parent.width - 24px); height: parent.height - 24px; }
+        }
+        if App.vibe-language-picker-open && App.vibe-settings-open && App.page == 0 && !Auth.locked: Rectangle {
+            z: 7; background: #0009;
+            TouchArea { clicked => { App.vibe-language-picker-open = false; shortcuts.focus(); } }
+            VibeLanguagePicker { width: min(800px, parent.width - 24px); height: min(620px, parent.height - 24px); }
         }
         login := LoginScreen {
             z: 4; visible: Auth.locked;
