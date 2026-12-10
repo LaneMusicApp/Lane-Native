@@ -76,6 +76,15 @@ impl AudioCache {
         Some(AudioFile(output))
     }
 
+    /// Legacy entries may have been accepted only by HTTP headers. Validate
+    /// the detached copy before using it, so a bad cache hit cannot prevent
+    /// a fresh download. A successful replacement overwrites the bad entry.
+    pub fn get_playable(&self, id: &str, quality: AudioQuality) -> Option<AudioFile> {
+        let audio = self.get(id, quality)?;
+        crate::streaming::validate_audio_file(audio.path()).ok()?;
+        Some(audio)
+    }
+
     pub fn put(
         &self,
         id: &str,
@@ -200,6 +209,22 @@ impl AudioCache {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn invalid_cached_audio_is_a_miss_and_a_valid_replacement_works() {
+        let profile = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(profile.path(), "account", 1024 * 1024);
+        let mut invalid = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        invalid.0.write_all(b"not audio").unwrap();
+        let generation = cache.generation();
+        cache.put("track", AudioQuality::Standard, &invalid, generation).unwrap();
+        assert!(cache.get_playable("track", AudioQuality::Standard).is_none());
+        let mut valid = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        valid.0.write_all(&fs::read(fixture).unwrap()).unwrap();
+        cache.put("track", AudioQuality::Standard, &valid, generation).unwrap();
+        assert!(cache.get_playable("track", AudioQuality::Standard).is_some());
+    }
 
     #[test]
     fn replacing_an_entry_does_not_evict_unrelated_audio() {

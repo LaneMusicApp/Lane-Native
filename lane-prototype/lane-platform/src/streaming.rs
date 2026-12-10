@@ -61,6 +61,59 @@ impl Shared {
     }
 }
 
+struct AudioSource {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    sample_rate: u32,
+    channels: usize,
+    duration: Duration,
+}
+
+/// Pick a supported audio stream, not merely the first non-null codec in a
+/// container (which may be video or another unsupported stream).
+fn open_source(path: &Path) -> Result<AudioSource, String> {
+    let file = File::open(path).map_err(|error| format!("open audio: {error}"))?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+        hint.with_extension(extension);
+    }
+    let format = symphonia::default::get_probe()
+        .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|error| format!("probe audio: {error}"))?.format;
+    let (track, decoder) = format.tracks().iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .find_map(|track| {
+            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+                .ok().map(|decoder| (track, decoder))
+        }).ok_or("no supported audio track")?;
+    let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
+    let channels = track.codec_params.channels.map(|channels| channels.count()).unwrap_or(2).max(1);
+    let duration = track.codec_params.n_frames
+        .map(|frames| Duration::from_secs_f64(frames as f64 / sample_rate as f64))
+        .unwrap_or(Duration::ZERO);
+    let track_id = track.id;
+    Ok(AudioSource { format, decoder, track_id, sample_rate, channels, duration })
+}
+
+/// Verify that downloaded/cached data actually contains decodable PCM before
+/// reporting a successful transfer. No device is opened; probe work is bounded
+/// and a valid first packet is not a claim that the entire recording is intact.
+pub fn validate_audio_file(path: &Path) -> Result<(), String> {
+    let AudioSource { mut format, mut decoder, track_id, .. } = open_source(path)?;
+    for _ in 0..128 {
+        let packet = format.next_packet().map_err(|error| format!("read audio packet: {error}"))?;
+        if packet.track_id() != track_id { continue; }
+        match decoder.decode(&packet) {
+            Ok(audio) if audio.frames() > 0 => return Ok(()),
+            Ok(_) | Err(SymphoniaError::DecodeError(_)) => {}
+            Err(error) => return Err(format!("decode audio packet: {error}")),
+        }
+    }
+    Err("No decodable audio samples found".into())
+}
+
 pub struct StreamingPlayer {
     shared: Arc<Shared>,
     child: Option<Arc<Mutex<Option<Child>>>>,
@@ -89,39 +142,7 @@ impl StreamingPlayer {
     /// cannot briefly submit the beginning of a track to the device.
     pub fn play_file_at(&mut self, path: &Path, position_ms: u64) -> Result<(), String> {
         self.stop_thread();
-        let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-        let stream = MediaSourceStream::new(Box::new(file), Default::default());
-        let mut hint = Hint::new();
-        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
-            hint.with_extension(extension);
-        }
-        let probed = symphonia::default::get_probe()
-            .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
-            .map_err(|error| format!("probe {}: {error}", path.display()))?;
-        let format = probed.format;
-        let track = format
-            .tracks()
-            .iter()
-            .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-            .ok_or("no decodable track")?;
-        let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
-        if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
-        let channels = track
-            .codec_params
-            .channels
-            .map(|channels| channels.count())
-            .unwrap_or(2)
-            .max(1);
-        let duration = track
-            .codec_params
-            .n_frames
-            .map(|frames| Duration::from_secs_f64(frames as f64 / sample_rate as f64))
-            .unwrap_or(Duration::ZERO);
-
-        let track_id = track.id;
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|error| format!("open decoder: {error}"))?;
+        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = open_source(path)?;
         let child = Arc::new(Mutex::new(None));
         let worker_child = child.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -660,6 +681,18 @@ fn bytemuck_i16(samples: &[i16]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_requires_decodable_pcm_not_just_a_mime_type() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        validate_audio_file(&fixture).unwrap();
+        let mut invalid = tempfile::NamedTempFile::new().unwrap();
+        invalid.write_all(b"<html>not an audio stream</html>").unwrap();
+        assert!(validate_audio_file(invalid.path()).is_err());
+        let mut truncated = tempfile::NamedTempFile::new().unwrap();
+        truncated.write_all(&std::fs::read(fixture).unwrap()[..44]).unwrap();
+        assert!(validate_audio_file(truncated.path()).is_err());
+    }
 
     #[test]
     fn dry_pcm_is_bit_exact_and_eq_keeps_channels_separate() {
