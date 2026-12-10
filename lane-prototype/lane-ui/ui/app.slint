@@ -202,6 +202,7 @@ export global App {
     callback import-local();
     callback play-local();
     in property <int> visible-liked-count;
+    in property <int> playable-liked-count;
     in property <string> likes-duration;
     in property <string> likes-error;
     in-out property <int> playlist-picker-track: -1;
@@ -506,23 +507,23 @@ component LibraryPage inherits Rectangle {
                     spacing: 8px; height: 44px; padding-top: 12px; alignment: start;
                     AccountButton {
                         width: 140px; height: 32px; primary: true; label: "▶  Play all";
-                        enabled: App.visible-liked-count > 0;
+                        enabled: App.playable-liked-count > 0;
                         clicked => { App.liked-action(0); }
                     }
                     ChromeButton {
                         width: 44px; icon: @image-url("icons/shuffle.svg"); label: "Shuffle"; rest: #ffffff14;
-                        enabled: App.visible-liked-count > 0;
+                        enabled: App.playable-liked-count > 0;
                         clicked => { App.liked-action(1); }
                     }
                     LineEdit {
                         width: min(220px, max(98px, root.width - 548px)); placeholder-text: "Search Liked Songs";
                         text <=> App.liked-query;
                         edited => { App.filter-likes(); }
-                        accepted => { App.liked-action(0); }
+                        accepted => { App.liked-action(3); }
                     }
                     AccountButton {
                         width: 120px; height: 32px; label: "+  Add to queue";
-                        enabled: App.visible-liked-count > 0;
+                        enabled: App.playable-liked-count > 0;
                         clicked => { App.liked-action(2); }
                     }
                     ChromeButton {
