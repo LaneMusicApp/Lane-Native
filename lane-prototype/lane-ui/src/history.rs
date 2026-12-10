@@ -12,16 +12,16 @@ enum Source {
 }
 
 impl Source {
-    fn from_context(context: Option<&HistoryContext>, state: &State) -> Self {
+    fn from_context(context: Option<&HistoryContext>, known_mix: impl Fn(&str) -> bool) -> Self {
         let Some(c) = context else { return Self::Track };
         let id = c.id.as_deref().unwrap_or_default();
         match c.kind.as_str() {
-            "playlist" if id == "likes" || id == "liked" => Self::Liked,
+            "playlist" | "library" if id == "likes" || id == "liked" => Self::Liked,
             "playlist" if id.starts_with("country-mix") || id.starts_with("lane-country-") => Self::Country(id.into()),
-            "playlist" if id.starts_with("lane-mix-") || id.starts_with("daily-mix") || id.starts_with("mix-") || state.mixes.iter().any(|m| m.id == id) => Self::Mix(id.into()),
+            "playlist" if id.starts_with("lane-mix-") || id.starts_with("daily-mix") || id.starts_with("mix-") || known_mix(id) => Self::Mix(id.into()),
             "playlist" if !id.is_empty() => Self::Playlist(id.into()),
             "album" if !id.is_empty() => Self::Album(id.into()),
-            "radio" if id.starts_with("vibe") => Self::Vibe,
+            "radio" if id.starts_with("vibe") || id == "my-vibe" => Self::Vibe,
             "radio" => Self::Radio(id.into()),
             _ => Self::Track,
         }
@@ -197,7 +197,7 @@ pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<His
     for item in page.items {
         if !state.history_seen.insert(item.id) { continue; }
         let Ok(at) = DateTime::parse_from_rfc3339(&item.listened_at) else { continue };
-        let source = Source::from_context(item.context.as_ref(), state);
+        let source = Source::from_context(item.context.as_ref(), |id| state.mixes.iter().any(|m| m.id == id));
         records.push((at.with_timezone(&Local), source, item.played_duration_ms));
         tracks.push(item.track.into());
     }
@@ -213,7 +213,13 @@ pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<His
     publish(ui, state, state.history_plays.clone());
 }
 
-pub(super) fn refresh_titles(ui: &MainWindow, state: &State) {
+pub(super) fn refresh_titles(ui: &MainWindow, state: &mut State) {
+    for play in &mut state.history_plays {
+        if let Source::Playlist(id) = &play.source
+            && state.mixes.iter().any(|m| &m.id == id) {
+            play.source = Source::Mix(id.clone());
+        }
+    }
     if !state.history_plays.is_empty() { publish(ui, state, state.history_plays.clone()); }
 }
 
@@ -234,6 +240,17 @@ mod tests {
     use super::*;
     fn play(index: usize, minute: i64, source: Source) -> Play {
         Play { index, at: chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 10, 12, 0, 0).single().unwrap() - chrono::Duration::minutes(minute), source, played_ms: 60_000.0 }
+    }
+    #[test]
+    fn native_and_electron_sources_are_compatible() {
+        let classify = |kind: &str, id: &str| Source::from_context(Some(&HistoryContext { kind: kind.into(), id: Some(id.into()) }), |id| id == "server-mix");
+        assert_eq!(classify("playlist", "likes"), Source::Liked);
+        assert_eq!(classify("library", "likes"), Source::Liked);
+        assert_eq!(classify("radio", "vibe-123"), Source::Vibe);
+        assert_eq!(classify("radio", "my-vibe"), Source::Vibe);
+        assert_eq!(classify("playlist", "server-mix"), Source::Mix("server-mix".into()));
+        assert_eq!(classify("playlist", "country-mix-RU"), Source::Country("country-mix-RU".into()));
+        assert_eq!(classify("album", "album-1"), Source::Album("album-1".into()));
     }
     #[test]
     fn repeats_count_but_group_tracks_are_unique() {

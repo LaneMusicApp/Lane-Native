@@ -552,8 +552,8 @@ impl AccountClient {
         let context = context.map(|value| {
             let (kind, id) = match value.split_once(':') {
                 Some((kind, id)) => (kind, Some(id)),
-                None if value == "my-vibe" => ("radio", Some("my-vibe")),
-                None if value == "likes" => ("library", Some("likes")),
+                None if value == "my-vibe" => ("radio", Some("vibe")),
+                None if value == "likes" => ("playlist", Some("likes")),
                 None if value.contains("search") => ("search", None),
                 None => ("explore", Some(value)),
             };
