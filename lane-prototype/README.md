@@ -43,7 +43,7 @@ time and an account-scoped durable outbox. My Vibe queues can request more
 tracks from the public Lane radio API when they run out.
 
 `LANE_UI_OFFLINE=1 bash run.sh` opens the previous fixture-based Home, library
-and local search. No account is needed for fixture-based UI and playback
+and local search. The bundled Home catalog is fully synthetic. Private local snapshots must be supplied explicitly via `LANE_UI_HOME_SNAPSHOT` and must never be committed. No account is needed for fixture-based UI and playback
 checks. In online mode, the public charts and search retain the existing Lane
 and Audius catalog adapters. Start an Audius track to check playback on Linux
 (`pw-cat` / PipeWire). Remote audio is staged in a temporary file for seeking;

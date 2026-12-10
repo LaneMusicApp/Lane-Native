@@ -867,7 +867,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let snapshot_dir = explicit_home_snapshot
         .or_else(|| (!parity && !remote_enabled && options.scenario == "idle" && !options.profile)
-            .then(|| options.assets.join("home-snapshot")));
+            .then(|| options.assets.join("home-fixture")));
     if let Some(directory) = snapshot_dir.filter(|path| path.join("catalog.json").is_file()) {
         let snapshot = home_snapshot::HomeSnapshot::load(&directory, &mut library)?;
         let app = ui.global::<App>();
