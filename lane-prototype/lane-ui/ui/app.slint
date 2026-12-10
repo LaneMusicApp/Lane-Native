@@ -21,6 +21,20 @@ export struct TrackRow {
     only-on-device: string,
 }
 
+export struct HistoryGroupRow {
+    title: string,
+    subtitle: string,
+    time: string,
+    context: string,
+    tracks: [TrackRow],
+}
+
+export struct HistoryDayRow {
+    date: string,
+    summary: string,
+    groups: [HistoryGroupRow],
+}
+
 export struct EqPresetRow {
     id: string,
     name: string,
@@ -237,6 +251,8 @@ export global App {
     callback pin-collection(CollectionRow);
     callback covers-ready();
     callback nav(int);
+    callback play-history(int, int, int);
+    in property <[HistoryDayRow]> history-days;
     callback set-view(int);
     callback play-pause();
     callback next-track();
@@ -393,6 +409,86 @@ component TrackCard inherits Rectangle {
         remove-like: true;
         available: root.track.only-on-device == "";
         play => { App.play-index(root.track.index); }
+    }
+}
+
+component HistoryGroupCard inherits Rectangle {
+    in property <HistoryGroupRow> group;
+    in property <int> day-index;
+    in property <int> group-index;
+    property <bool> expanded: false;
+    height: 72px + (expanded ? group.tracks.length * 64px : 0px);
+    border-radius: 12px;
+    background: Theme.panel;
+    Rectangle {
+        height: 72px; width: parent.width;
+        CoverArt {
+            x: 10px; y: 10px; width: 52px; height: 52px;
+            track-index: root.group.tracks.length > 0 ? root.group.tracks[0].index : -1;
+        }
+        Text {
+            x: 74px; y: 13px; width: max(0px, parent.width - 216px);
+            text: root.group.title; color: Theme.foreground; font-size: 15px; font-weight: 650;
+            overflow: elide;
+        }
+        Text {
+            x: 74px; y: 36px; width: max(0px, parent.width - 216px);
+            text: root.group.subtitle; color: Theme.tertiary; font-size: 12px;
+            overflow: elide;
+        }
+        Text {
+            x: parent.width - 132px; width: 58px; height: parent.height;
+            text: root.group.time; color: Theme.tertiary; font-size: 12px; vertical-alignment: center;
+        }
+        TouchArea {
+            width: parent.width - 72px;
+            clicked => { root.expanded = !root.expanded; }
+        }
+        Text {
+            x: parent.width - 68px; width: 30px; height: parent.height;
+            text: "▶"; color: Theme.foreground; font-size: 14px; vertical-alignment: center; horizontal-alignment: center;
+        }
+        TouchArea { x: parent.width - 68px; width: 30px; clicked => { App.play-history(root.day-index, root.group-index, 0); } }
+        Text {
+            x: parent.width - 38px; width: 30px; height: parent.height;
+            text: root.expanded ? "⌃" : "⌄"; color: Theme.foreground; font-size: 17px; vertical-alignment: center; horizontal-alignment: center;
+        }
+        TouchArea { x: parent.width - 38px; width: 38px; clicked => { root.expanded = !root.expanded; } }
+    }
+    if expanded: Rectangle {
+        x: 8px; y: 72px; width: parent.width - 16px; height: root.group.tracks.length * 64px;
+        for row[i] in root.group.tracks: TrackListRow {
+            y: i * 64px; width: parent.width;
+            track: row; number: i + 1; current: row.index == App.now-index; track-actions: true;
+            activate => { App.play-history(root.day-index, root.group-index, i); }
+        }
+    }
+}
+
+component HistoryPage inherits Rectangle {
+    in property <[TrackRow]> flat-history;
+    x: 32px; y: 58px; width: parent.width - 64px; height: parent.height - 58px;
+    Button { x: 0px; y: 5px; width: 42px; height: 36px; text: "‹"; clicked => { App.nav(0); } }
+    Text { x: 56px; text: "History"; color: Theme.foreground; font-size: 32px; font-weight: 750; }
+    if App.history-days.length == 0 && root.flat-history.length == 0: Text {
+        y: 64px; text: "No recently played tracks"; color: Theme.tertiary;
+    }
+    if App.history-days.length == 0: ListView {
+        y: 60px; height: parent.height - self.y;
+        for row in root.flat-history: TrackListRow { track: row; current: row.index == App.now-index; }
+    }
+    if App.history-days.length > 0: Flickable {
+        y: 60px; width: parent.width; height: parent.height - self.y;
+        content-width: self.width; content-height: sections.preferred-height;
+        sections := VerticalLayout {
+            width: parent.width; spacing: 20px; padding-bottom: 24px;
+            for day[d] in App.history-days: VerticalLayout {
+                spacing: 6px;
+                Text { text: day.date; color: Theme.foreground; font-size: 21px; font-weight: 700; }
+                Text { text: day.summary; color: Theme.tertiary; font-size: 12px; }
+                for group[g] in day.groups: HistoryGroupCard { group: group; day-index: d; group-index: g; }
+            }
+        }
     }
 }
 
@@ -3289,17 +3385,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if App.page == 5: Rectangle {
-                    x: 32px; y: 58px; width: parent.width - 64px; height: parent.height - 58px;
-                    Text { text: "History"; color: Theme.foreground; font-size: 32px; font-weight: 750; }
-                    if root.history-model.length == 0: Text {
-                        y: 64px; text: "No recently played tracks"; color: Theme.tertiary;
-                    }
-                    ListView {
-                        y: 60px; height: parent.height - self.y;
-                        for row in root.history-model: TrackListRow { track: row; current: row.index == App.now-index; }
-                    }
-                }
+                if App.page == 5: HistoryPage { flat-history: root.history-model; }
                 if App.page == 6: Rectangle {
                     if App.active-mix >= 0: HomeMixCollection {
                         mix-index: App.active-mix; tracks: App.mix-tracks; title: App.mix-title;

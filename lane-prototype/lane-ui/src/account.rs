@@ -968,14 +968,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message("".into());
         }
         Event::History(history) => {
-            let indices =
-                state.register_tracks(history.into_iter().map(|item| item.track.into()).collect());
-            state.history_model.set_vec(
-                indices
-                    .iter()
-                    .map(|&index| state.track_row(index))
-                    .collect::<Vec<_>>(),
-            );
+            crate::history::publish_account(ui, state, history);
             super::sync_history_shortcut(ui, state);
             if !state.has_server_mixes {
                 state.mixes = crate::home::account_mix_cards(state);

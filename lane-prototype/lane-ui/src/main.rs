@@ -18,6 +18,7 @@ mod desktop;
 mod effects;
 mod lyrics;
 mod home;
+mod history;
 mod home_snapshot;
 mod trends;
 mod track_tags;
@@ -102,7 +103,9 @@ fn sync_history_shortcut(ui: &MainWindow, state: &mut State) {
     // real artwork for thumbnails. A change to any of them invalidates the
     // shortcut, even when the most recent track is unchanged.
     let mut signature = [(-1, 0); 20];
-    for (position, row) in state.history_model.iter().take(20).enumerate() {
+    let mut seen = HashSet::new();
+    let recent: Vec<_> = state.history_model.iter().filter(|row| seen.insert(row.index)).take(20).collect();
+    for (position, row) in recent.iter().enumerate() {
         let slot = usize::try_from(row.index).ok().and_then(|i| state.track_cover_slots.row_data(i)).unwrap_or(0);
         signature[position] = (row.index, slot);
     }
@@ -110,7 +113,7 @@ fn sync_history_shortcut(ui: &MainWindow, state: &mut State) {
     state.shown_history_signature = Some(signature);
     let mut artists: Vec<String> = Vec::new();
     let mut thumbs = Vec::new();
-    for (position, row) in state.history_model.iter().take(20).enumerate() {
+    for (position, row) in recent.into_iter().enumerate() {
         let first = row.artists.split(',').next().unwrap_or_default().trim();
         if artists.len() < 3 && !first.is_empty() && !artists.iter().any(|name| name.eq_ignore_ascii_case(first)) {
             artists.push(first.to_string());
@@ -306,6 +309,7 @@ impl State {
         self.trending.clear();
         self.search_results.clear();
         self.history_model.set_vec(Vec::new());
+        ui.global::<App>().set_history_days(ModelRc::default());
         self.list_model.set_vec(Vec::new());
         self.grid_model.set_vec(Vec::new());
         self.track_cover_slots.set_vec(Vec::new());
@@ -1016,10 +1020,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|track| track.as_ref().clone()).collect();
         state.register_tracks(restored);
         if seed_fixture_history {
-            let rows = (0..state.library.len()).rev()
+            let rows: Vec<_> = (0..state.library.len()).rev()
                 .filter(|&i| state.track_cover_slots.row_data(i).is_some_and(|slot| slot > 0))
                 .take(6).map(|i| state.track_row(i)).collect();
             state.history_model.set_vec(rows);
+            history::publish_fixture(&ui, &state);
         }
         ui.global::<App>().set_tags_enabled(state.catalog.is_some() && state.desktop.player.preferences.tags_enabled);
         refresh_likes(&ui, &mut state);
@@ -1771,6 +1776,21 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(track) = state.track(index) else { return };
             let context = format!("radio:{}", track.id);
             state.play_catalog(&[index], 0, &context);
+            publish_player(&ui, &mut state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_play_history(move |day, group, position| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let (Ok(day), Ok(group), Ok(position)) = (usize::try_from(day), usize::try_from(group), usize::try_from(position)) else { return };
+            let Some(group) = app.get_history_days().row_data(day).and_then(|d| d.groups.row_data(group)) else { return };
+            let mut state = state.borrow_mut();
+            let indices: Vec<_> = group.tracks.iter().filter_map(|row| usize::try_from(row.index).ok()).collect();
+            if position >= indices.len() || state.track(indices[position]).is_none_or(|t| t.only_on_device.is_some()) { return; }
+            state.play_catalog(&indices, position, group.context.as_str());
             publish_player(&ui, &mut state);
         });
     }

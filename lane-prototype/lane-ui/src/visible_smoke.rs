@@ -342,6 +342,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_all_time_chart().row_count(), 12);
                 assert_eq!(ui.get_history_thumbs().row_count(), 3);
                 assert!(!ui.get_history_artists().is_empty());
+                let days = app.get_history_days();
+                assert!(days.row_count() >= 1);
+                assert_eq!(days.iter().map(|day| day.groups.iter().map(|group| group.tracks.row_count()).sum::<usize>()).sum::<usize>(), 6);
                 app.set_vibe_settings_open(true);
             }
             1 => {

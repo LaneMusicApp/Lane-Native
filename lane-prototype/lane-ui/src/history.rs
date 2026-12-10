@@ -1,0 +1,234 @@
+//! History projections. Retain the original playback events for day totals,
+//! deduplicate only the tracks displayed inside a source folder.
+use super::{App, HistoryDayRow, HistoryGroupRow, MainWindow, State};
+use chrono::{DateTime, Days, Local, NaiveDate};
+use lane_core::account::{HistoryContext, HistoryItem};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Source {
+    Track, Liked, Vibe, Playlist(String), Album(String), Mix(String), Country(String), Radio(String),
+}
+
+impl Source {
+    fn from_context(context: Option<&HistoryContext>, state: &State) -> Self {
+        let Some(c) = context else { return Self::Track };
+        let id = c.id.as_deref().unwrap_or_default();
+        match c.kind.as_str() {
+            "playlist" if id == "likes" || id == "liked" => Self::Liked,
+            "playlist" if id.starts_with("country-mix") || id.starts_with("lane-country-") => Self::Country(id.into()),
+            "playlist" if id.starts_with("lane-mix-") || id.starts_with("daily-mix") || id.starts_with("mix-") || state.mixes.iter().any(|m| m.id == id) => Self::Mix(id.into()),
+            "playlist" if !id.is_empty() => Self::Playlist(id.into()),
+            "album" if !id.is_empty() => Self::Album(id.into()),
+            "radio" if id.starts_with("vibe") => Self::Vibe,
+            "radio" => Self::Radio(id.into()),
+            _ => Self::Track,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Track => "Just tracks", Self::Liked => "Liked Songs", Self::Vibe => "My Vibe",
+            Self::Playlist(_) => "Playlist", Self::Album(_) => "Album", Self::Mix(_) => "Daily Mix",
+            Self::Country(_) => "Country Mix", Self::Radio(_) => "Radio",
+        }
+    }
+
+    fn context(&self) -> String {
+        match self {
+            Self::Liked => "likes".into(),
+            Self::Vibe => "my-vibe".into(),
+            Self::Playlist(id) | Self::Mix(id) | Self::Country(id) => format!("playlist:{id}"),
+            Self::Album(id) => format!("album:{id}"),
+            Self::Radio(id) if !id.is_empty() => format!("radio:{id}"),
+            _ => "catalog-history".into(),
+        }
+    }
+
+    fn title(&self, state: &State, track: usize) -> String {
+        match self {
+            Self::Playlist(id) => state.playlists.iter().find(|p| &p.id == id).map(|p| p.title.clone()),
+            Self::Mix(id) => state.mixes.iter().find(|m| &m.id == id).map(|m| m.title.clone()),
+            Self::Album(_) => state.track(track).and_then(|t| t.album.as_ref()).map(|a| a.title.clone()),
+            _ => None,
+        }.filter(|title| !title.is_empty()).unwrap_or_else(|| self.label().into())
+    }
+}
+
+struct Play {
+    index: usize,
+    at: DateTime<Local>,
+    source: Source,
+    played_ms: f64,
+}
+
+struct Group {
+    source: Source,
+    tracks: Vec<usize>,
+    at: DateTime<Local>,
+    from: DateTime<Local>,
+}
+impl Group {
+    fn absorb(&mut self, other: Self) {
+        for track in other.tracks {
+            if !self.tracks.contains(&track) { self.tracks.push(track); }
+        }
+        self.from = self.from.min(other.from);
+        self.at = self.at.max(other.at);
+    }
+    fn same_source(&self, other: &Self) -> bool {
+        self.source != Source::Track && self.source == other.source
+    }
+}
+struct Day {
+    date: NaiveDate,
+    groups: Vec<Group>,
+    plays: usize,
+    played_ms: f64,
+}
+
+fn merge_sessions(groups: &mut Vec<Group>) {
+    let mut counts = HashMap::new();
+    for g in groups.iter() { *counts.entry(g.source.clone()).or_insert(0usize) += 1; }
+    loop {
+        let mut merge = None;
+        for i in 0..groups.len() {
+            let a = &groups[i];
+            if a.source == Source::Track { continue; }
+            let mut j = i + 1;
+            while j < groups.len() && !a.same_source(&groups[j])
+                && (groups[j].source == Source::Track || (groups[j].tracks.len() == 1 && counts[&groups[j].source] <= 1)) {
+                j += 1;
+            }
+            if j < groups.len() && a.same_source(&groups[j])
+                && (i..j).all(|k| (groups[k].from - groups[k + 1].at).num_milliseconds() <= 30 * 60 * 1000) {
+                merge = Some((i, j));
+                break;
+            }
+        }
+        let Some((i, j)) = merge else { break };
+        let detours: Vec<_> = groups.drain(i + 1..=j).collect();
+        for other in detours { groups[i].absorb(other); }
+    }
+}
+
+fn group_history(mut plays: Vec<Play>) -> Vec<Day> {
+    plays.sort_by(|a, b| b.at.cmp(&a.at));
+    let mut days: Vec<Day> = Vec::new();
+    for p in plays {
+        let date = p.at.date_naive();
+        if days.last().is_none_or(|d| d.date != date) {
+            days.push(Day { date, groups: Vec::new(), plays: 0, played_ms: 0.0 });
+        }
+        let day = days.last_mut().unwrap();
+        day.plays += 1;
+        if p.played_ms.is_finite() { day.played_ms += p.played_ms.max(0.0); }
+        let group = Group { source: p.source, tracks: vec![p.index], at: p.at, from: p.at };
+        if let Some(last) = day.groups.last_mut().filter(|last| last.same_source(&group)) {
+            last.absorb(group);
+        } else {
+            day.groups.push(group);
+        }
+    }
+    for day in &mut days {
+        merge_sessions(&mut day.groups);
+        let mut consolidated: Vec<Group> = Vec::new();
+        for group in day.groups.drain(..) {
+            if let Some(prev) = consolidated.iter_mut().find(|prev| prev.source == group.source) {
+                prev.absorb(group);
+            } else {
+                consolidated.push(group);
+            }
+        }
+        day.groups = consolidated;
+    }
+    days
+}
+
+fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
+    let today = Local::now().date_naive();
+    let days: Vec<_> = group_history(plays).into_iter().map(|day| {
+        let date = if day.date == today { "Today".into() }
+            else if today.checked_sub_days(Days::new(1)) == Some(day.date) { "Yesterday".into() }
+            else { day.date.format("%B %-d, %Y").to_string() };
+        let minutes = (day.played_ms / 60_000.0).floor() as u64;
+        let summary = if minutes >= 60 {
+            format!("{} plays · {}h {}m listened", day.plays, minutes / 60, minutes % 60)
+        } else {
+            format!("{} plays · {}m listened", day.plays, minutes)
+        };
+        let groups: Vec<_> = day.groups.into_iter().map(|group| {
+            let title = group.source.title(state, group.tracks[0]);
+            let rows: Vec<_> = group.tracks.into_iter().map(|i| state.track_row(i)).collect();
+            HistoryGroupRow {
+                title: title.into(),
+                subtitle: format!("{} {} played · {}", rows.len(), if rows.len() == 1 { "song" } else { "songs" }, group.source.label()).into(),
+                time: group.at.format("%H:%M").to_string().into(),
+                context: group.source.context().into(),
+                tracks: ModelRc::new(VecModel::from(rows)),
+            }
+        }).collect();
+        HistoryDayRow { date: date.into(), summary: summary.into(), groups: ModelRc::new(VecModel::from(groups)) }
+    }).collect();
+    ui.global::<App>().set_history_days(ModelRc::new(VecModel::from(days)));
+}
+
+pub(super) fn publish_account(ui: &MainWindow, state: &mut State, history: Vec<HistoryItem>) {
+    let mut records = Vec::new();
+    let mut tracks = Vec::new();
+    for item in history {
+        let Ok(at) = DateTime::parse_from_rfc3339(&item.listened_at) else { continue };
+        let source = Source::from_context(item.context.as_ref(), state);
+        records.push((at.with_timezone(&Local), source, item.played_duration_ms));
+        tracks.push(item.track.into());
+    }
+    let indices = state.register_tracks(tracks);
+    let mut plays: Vec<_> = indices.into_iter().zip(records).map(|(index, (at, source, played_ms))| Play { index, at, source, played_ms }).collect();
+    plays.sort_by(|a, b| b.at.cmp(&a.at));
+    state.history_model.set_vec(plays.iter().map(|p| state.track_row(p.index)).collect::<Vec<_>>());
+    publish(ui, state, plays);
+}
+
+// Deliberately only for the explicit offline screenshot/smoke fixture.
+pub(super) fn publish_fixture(ui: &MainWindow, state: &State) {
+    let now = Local::now();
+    let plays = state.history_model.iter().enumerate().map(|(i, row)| Play {
+        index: row.index as usize,
+        at: now - chrono::Duration::minutes(i as i64 * 4),
+        source: if i < 3 { Source::Vibe } else { Source::Liked },
+        played_ms: 120_000.0,
+    }).collect();
+    publish(ui, state, plays);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn play(index: usize, minute: i64, source: Source) -> Play {
+        Play { index, at: chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 10, 12, 0, 0).single().unwrap() - chrono::Duration::minutes(minute), source, played_ms: 60_000.0 }
+    }
+    #[test]
+    fn repeats_count_but_group_tracks_are_unique() {
+        let days = group_history(vec![play(1, 0, Source::Liked), play(2, 1, Source::Liked), play(1, 2, Source::Liked)]);
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].plays, 3);
+        assert_eq!(days[0].played_ms, 180_000.0);
+        assert_eq!(days[0].groups[0].tracks, vec![1, 2]);
+    }
+    #[test]
+    fn absorbs_short_detour_but_not_long_detour() {
+        let days = group_history(vec![play(1, 0, Source::Vibe), play(2, 2, Source::Track), play(3, 4, Source::Vibe)]);
+        assert_eq!(days[0].groups.len(), 1);
+        assert_eq!(days[0].groups[0].tracks, vec![1, 2, 3]);
+        let days = group_history(vec![play(1, 0, Source::Vibe), play(2, 40, Source::Track), play(3, 45, Source::Vibe)]);
+        assert_eq!(days[0].groups.len(), 2);
+    }
+    #[test]
+    fn days_and_source_folders_are_separate() {
+        let days = group_history(vec![play(1, 1440, Source::Track), play(2, 0, Source::Track), play(3, 1, Source::Liked), play(4, 2, Source::Track)]);
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].groups[0].tracks, vec![2, 4]);
+        assert_eq!(days[0].groups[1].source, Source::Liked);
+    }
+}

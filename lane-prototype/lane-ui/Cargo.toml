@@ -6,6 +6,7 @@ edition = "2024"
 build = "build.rs"
 
 [dependencies]
+chrono = "0.4"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

@@ -57,7 +57,18 @@ pub struct HistoryItem {
     pub id: String,
     pub track: AccountTrack,
     pub listened_at: String,
+    #[serde(default)]
     pub played_duration_ms: f64,
+    #[serde(default)]
+    pub context: Option<HistoryContext>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryContext {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
