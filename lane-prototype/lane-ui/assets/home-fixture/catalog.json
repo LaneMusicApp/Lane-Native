@@ -261,47 +261,47 @@
     },
     "world-1": {
       "id": "fixture-0014",
-      "durationMs": 250000
+      "durationMs": 120000
     },
     "world-2": {
       "id": "fixture-0015",
-      "durationMs": 260000
+      "durationMs": 130000
     },
     "world-3": {
       "id": "fixture-0016",
-      "durationMs": 270000
+      "durationMs": 140000
     },
     "world-4": {
       "id": "fixture-0017",
-      "durationMs": 280000
+      "durationMs": 150000
     },
     "world-5": {
       "id": "fixture-0018",
-      "durationMs": 290000
+      "durationMs": 160000
     },
     "world-6": {
       "id": "fixture-0019",
-      "durationMs": 300000
+      "durationMs": 170000
     },
     "world-7": {
       "id": "fixture-0020",
-      "durationMs": 310000
+      "durationMs": 180000
     },
     "world-8": {
       "id": "fixture-0021",
-      "durationMs": 320000
+      "durationMs": 190000
     },
     "world-9": {
       "id": "fixture-0022",
-      "durationMs": 330000
+      "durationMs": 200000
     },
     "world-10": {
       "id": "fixture-0023",
-      "durationMs": 340000
+      "durationMs": 210000
     },
     "world-11": {
       "id": "fixture-0024",
-      "durationMs": 350000
+      "durationMs": 220000
     }
   },
   "releases": [

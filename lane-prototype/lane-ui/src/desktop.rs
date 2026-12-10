@@ -51,6 +51,41 @@ mod synthetic_fixture_tests {
         assert!(snapshot.tracks()[0].title.contains("Окей"));
         assert!(snapshot.tracks().iter().all(|track| track.cover_url.starts_with("https://example.invalid/")));
     }
+    #[test]
+    fn bundled_home_fixture_matches_synthetic_library() {
+        use slint::Model;
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let snapshot: LikedSnapshot = serde_json::from_slice(&synthetic_liked_snapshot().unwrap()).unwrap();
+        let mut library = crate::library::Library::load(&assets, &snapshot).unwrap();
+        let home = crate::home_snapshot::HomeSnapshot::load(&assets.join("home-fixture"), &mut library).unwrap();
+        assert_eq!(library.len(), 1850);
+        for (region, offset) in [(&home.russia, 0usize), (&home.world, 12)] {
+            assert_eq!(region.row_count(), 12);
+            for (position, row) in region.iter().enumerate() {
+                let track = &library.tracks[offset + position];
+                assert_eq!(row.rank, position as i32 + 1);
+                assert_eq!(row.index, (offset + position) as i32);
+                assert_eq!(row.title, track.title);
+                assert_eq!(row.artist, track.artists);
+                assert_eq!(row.duration, track.duration);
+                assert_eq!(row.movement, if position < 6 { 1 } else { -1 });
+                assert!(row.cover_slot > 0);
+                assert!(library.covers[row.cover_slot as usize - 1].path(300).is_file());
+            }
+        }
+        for (shelf, offset) in [(&home.weekly, 0usize), (&home.all_time, 12)] {
+            assert_eq!(shelf.row_count(), 12);
+            for (position, row) in shelf.iter().enumerate() {
+                assert_eq!(row.index, (offset + position) as i32);
+                assert_eq!(row.title, library.tracks[offset + position].title);
+                assert!(row.metadata.contains(" plays"));
+                assert!(row.cover_slot > 0);
+            }
+        }
+        assert_eq!(home.releases.row_count(), 12);
+        assert!(home.releases.iter().all(|row| row.index == -1 && row.cover_slot > 0));
+    }
+
 }
 
 
