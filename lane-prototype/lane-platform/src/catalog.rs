@@ -727,11 +727,12 @@ impl Catalog {
 
     pub fn download_audio(&self, id: &str, cancelled_flag: &AtomicBool) -> Result<AudioFile, String> {
         self.download_audio_with_quality(id, lane_core::player_state::AudioQuality::Standard, cancelled_flag)
+            .map(|(audio, _)| audio)
     }
 
     pub fn download_audio_with_quality(
         &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
-    ) -> Result<AudioFile, String> {
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         use lane_core::player_state::AudioQuality;
         let cancelled = || cancelled_flag.load(Ordering::Relaxed);
         if cancelled() {
@@ -740,12 +741,12 @@ impl Catalog {
         if let Some(raw) = id.strip_prefix("au:").filter(|raw| valid_id(raw)) {
             let url = format!("{AUDIUS_API}/tracks/{raw}/stream");
             let request = self.client.get(url).query(&[("app_name", "Lane")]);
-            return self.save_audio(request, ".mp3", "Audius audio", cancelled);
+            return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
         }
         if let Some(raw) = crate::soundcloud::track_id(id).filter(|_| id.starts_with("sc:") || id.starts_with("soundcloud:") || id.bytes().all(|b| b.is_ascii_digit())) {
             return self.soundcloud.download(raw, cancelled_flag, |request, suffix| {
                 self.save_audio(request, suffix, "SoundCloud audio", cancelled)
-            });
+            }).map(|audio| (audio, quality));
         }
         if id.len() == 11 && valid_id(id) {
             // Same public AAC proxy and anonymous Invidious fallback used by Lane.
@@ -764,13 +765,13 @@ impl Catalog {
                     request, ".m4a", "Lane YouTube audio", Duration::from_secs(8), cancelled,
                 );
                 if audio.is_ok() || cancelled() {
-                    return audio;
+                    return audio.map(|audio| (audio, quality));
                 }
             }
             let request = self.client.get(proxy).query(&[("itag", "140")]);
             let primary = self.save_audio(request, ".m4a", "Lane YouTube audio", cancelled);
             if primary.is_ok() || cancelled() {
-                return primary;
+                return primary.map(|audio| (audio, AudioQuality::Standard));
             }
             let request = self
                 .client
@@ -778,6 +779,7 @@ impl Catalog {
                 .query(&[("id", id), ("itag", "140"), ("local", "true")]);
             return self
                 .save_audio(request, ".m4a", "Invidious audio", cancelled)
+                .map(|audio| (audio, AudioQuality::Standard))
                 .map_err(|fallback| format!("{}; {fallback}", primary.err().unwrap_or_default()));
         }
         Err("No native playback source for this provider".into())

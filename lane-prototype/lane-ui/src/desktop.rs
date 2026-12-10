@@ -781,21 +781,23 @@ impl Desktop {
         let catalog = self.catalog.clone();
         let cache = self.audio_cache.clone();
         let quality = self.player.preferences.audio_quality;
+        // Capture at scheduling time: a clear/limit change before the worker
+        // starts must invalidate this request too.
+        let generation = cache.as_ref().map(AudioCache::generation);
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
         match std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
-            let generation = cache.as_ref().map(AudioCache::generation);
             let cached = cache.as_ref().and_then(|cache| cache.get(&id, quality));
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
                     let result = catalog.download_audio_with_quality(&id, quality, &flag);
-                    if let (Ok(audio), Some(cache), Some(generation)) = (&result, &cache, generation)
+                    if let (Ok((audio, retrieved_quality)), Some(cache), Some(generation)) = (&result, &cache, generation)
                         && !flag.load(Ordering::Relaxed) {
-                        let _ = cache.put(&id, quality, audio, generation);
+                        let _ = cache.put(&id, *retrieved_quality, audio, generation);
                     }
-                    result
+                    result.map(|(audio, _)| audio)
                 }
                 (None, None) => Err("Audio is unavailable offline".into()),
             };

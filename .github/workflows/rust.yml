@@ -14,6 +14,11 @@ on:
       - 'native/**'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
+    inputs:
+      authenticated_smoke:
+        description: Run read-only account acceptance with configured test credentials
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -60,11 +65,11 @@ jobs:
       - name: Test Rust workspace
         working-directory: lane-prototype
         run: cargo test --locked --workspace -j 2
-      - if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/home-electron-parity'
+      - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke
         name: Compile debug client for the account smoke
         working-directory: lane-prototype
         run: cargo build --locked -p lane-ui -j 2
-      - if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/home-electron-parity'
+      - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke
         name: Verify native Home with test account (read-only)
         working-directory: lane-prototype
         timeout-minutes: 8
@@ -83,30 +88,14 @@ jobs:
           private_log="$(mktemp "$RUNNER_TEMP/lane-account-smoke.XXXXXX")"
           trap 'rm -rf -- "$LANE_SLINT_DATA_DIR" "$private_log"' EXIT
           if [[ -z "$LANE_NATIVE_TEST_EMAIL" || -z "$LANE_NATIVE_TEST_PASSWORD" ]]; then
-            echo "HOME_ACCOUNT_SMOKE_SKIPPED no test credentials"
-            exit 0
+            echo "HOME_ACCOUNT_SMOKE_FAIL no test credentials configured for requested acceptance"
+            exit 1
           fi
           status=0
           dbus-run-session -- bash -c 'printf "%s" "ephemeral-ci-keyring" | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true; exec xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/lane-ui' >"$private_log" 2>&1 || status=$?
           grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|restore_complete=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
           test "$status" -eq 0
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true' "$private_log"
-      - if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/home-electron-parity'
-        name: Verify Linux Home context menus before release build
-        working-directory: lane-prototype
-        timeout-minutes: 3
-        shell: bash
-        env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: home-smoke
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_NATIVE_POINTER_SMOKE: '1'
-          LIBGL_ALWAYS_SOFTWARE: '1'
-        run: |
-          set -euo pipefail
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/debug/lane-ui | tee home-debug-smoke.log
-          grep -F DAILY_MIX_CONTEXT_SMOKE_OK home-debug-smoke.log
-          grep -F HOME_SMOKE_OK home-debug-smoke.log
       - name: Compile native client
         working-directory: lane-prototype
         run: cargo build --locked --release -p lane-ui -j 2
@@ -196,7 +185,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            export LANE_UI_NATIVE_POINTER_SMOKE=1
             xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee home-smoke.log
           elif [[ "$RUNNER_OS" == 'Windows' ]]; then
             ./target/release/lane-ui.exe | tee home-smoke.log
@@ -204,7 +192,21 @@ jobs:
             ./target/release/lane-ui | tee home-smoke.log
           fi
           grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
-          if [[ "$RUNNER_OS" == Linux ]]; then grep -F DAILY_MIX_CONTEXT_SMOKE_OK home-smoke.log; fi
+      - if: runner.os == 'Linux'
+        name: Exercise Daily Mix with real X11 pointer events (fresh process)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: home-native-pointer-smoke
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LANE_UI_WINDOW_SIZE: '1200x780'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee home-native-pointer-smoke.log
+          grep -F 'DAILY_MIX_CONTEXT_SMOKE_OK' home-native-pointer-smoke.log
       - if: runner.os == 'Linux'
         name: Exercise lower Home cards (offline click smoke)
         working-directory: lane-prototype

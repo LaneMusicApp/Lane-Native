@@ -599,6 +599,54 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position: end, button });
 }
 
+/// Run OS pointer input in a fresh process, without any injected Slint
+/// WindowEvents in the same event stream. This keeps the actual X11 context
+/// menu acceptance separate from the cross-platform synthetic Home tests.
+pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let queued = Rc::new(Cell::new(0));
+    let played = Rc::new(Cell::new(0));
+    let opened = Rc::new(Cell::new(0));
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        match step {
+            0 => {
+                assert_eq!(app.get_page(), 0);
+                assert!(app.get_mix_model().row_count() > 0);
+                app.on_enqueue_mix({ let queued = queued.clone(); move |mix| queued.set(mix) });
+                app.on_play_mix({ let played = played.clone(); move |mix, _| played.set(mix) });
+                app.on_open_mix({ let opened = opened.clone(); move |mix| opened.set(mix) });
+                native_pointer_move(165, 620, true);
+            }
+            1 => native_pointer_button(3, true),
+            2 => native_pointer_button(3, false),
+            3 => {
+                assert_eq!(app.get_daily_context_mix(), 1, "native right click must open the selected mix menu");
+                assert_eq!(queued.get(), 0);
+                assert_eq!(played.get(), 0);
+                assert_eq!(opened.get(), 0);
+                native_pointer_move(205, 673, false);
+            }
+            4 => native_pointer_button(1, true),
+            5 => native_pointer_button(1, false),
+            6 => {
+                assert_eq!(queued.get(), 1, "native Daily Mix menu must queue selected mix");
+                assert_eq!(played.get(), 0);
+                assert_eq!(opened.get(), 0);
+                assert_eq!(app.get_daily_context_mix(), -1);
+                println!("DAILY_MIX_CONTEXT_SMOKE_OK");
+                slint::quit_event_loop().expect("quit native pointer smoke");
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_home(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
@@ -704,51 +752,16 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(opened_mix.get(), 0);
                 queued_mix.set(0);
                 played_mix.set(0);
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    // Give Winit an event-loop turn between native focus,
-                    // motion, press and release (xdotool is synchronous).
-                    native_pointer_move(165, 620, true);
-                } else {
-                    right_click(ui.window(), 165.0, 620.0);
-                }
+                right_click(ui.window(), 165.0, 620.0);
             }
             9 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(3, true);
-                }
-            }
-            10 => {
                 assert_eq!(app.get_daily_context_mix(), 1, "right click must open the selected mix menu");
                 assert_eq!(queued_mix.get(), 0);
                 assert_eq!(played_mix.get(), 0);
                 assert_eq!(opened_mix.get(), 0);
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(3, false);
-                }
             }
-            11 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_move(205, 673, false);
-                }
-            }
-            12 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(1, true);
-                }
-            }
-            13 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(1, false);
-                }
-            }
+            10..=13 => {}
             14 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    assert_eq!(queued_mix.get(), 1, "Daily Mix context menu must queue selected mix");
-                    assert_eq!(played_mix.get(), 0);
-                    assert_eq!(opened_mix.get(), 0);
-                    assert_eq!(app.get_daily_context_mix(), -1, "selected menu must close after action");
-                    println!("DAILY_MIX_CONTEXT_SMOKE_OK");
-                }
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 ui.on_unpin({ let action = unpinned.clone(); move |index| action.set(index) });
                 right_click(ui.window(), 34.0, 352.0);
@@ -773,6 +786,15 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(playlist_position.get(), 1, "toolbar must not cover the playlist rows");
             }
             17 => {
+                // A history row must reflect likes immediately while the
+                // account/offline callback is mutating the shared State.
+                let first = app.get_history_days().row_data(0).unwrap().groups.row_data(0).unwrap().tracks;
+                let index = first.row_data(0).unwrap().index;
+                assert!(first.row_data(0).unwrap().liked);
+                app.invoke_toggle_like(index);
+                assert!(!first.row_data(0).unwrap().liked);
+                app.invoke_toggle_like(index);
+                assert!(first.row_data(0).unwrap().liked);
                 let mut day = app.get_history_days().row_data(0).expect("fixture history day");
                 let mut group = app.get_history_days().iter().flat_map(|day| day.groups.iter().collect::<Vec<_>>())
                     .find(|group| group.tracks.row_count() > 1).expect("fixture history group");

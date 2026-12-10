@@ -22,6 +22,7 @@ export struct TrackRow {
     artists: string,
     duration: string,
     only-on-device: string,
+    liked: bool,
 }
 
 export struct HistoryGroupRow {
@@ -266,8 +267,6 @@ export global App {
     callback play-history(int, int, int);
     callback open-history-source(int, int);
     callback toggle-history-group(int, int);
-    in property <int> history-likes-revision;
-    pure callback history-track-liked(int, int) -> bool;
     in-out property <int> history-return-page: 0;
     in-out property <int> history-source-page: -1;
     in property <[HistoryDayRow]> history-days;
@@ -503,7 +502,7 @@ component TrackListRow inherits Rectangle {
     in property <bool> liked-actions;
     in property <bool> track-actions: root.liked-actions;
     in property <bool> history-row: false;
-    property <bool> liked: root.history-row && App.history-track-liked(track.index, App.history-likes-revision);
+    property <bool> liked: root.history-row && track.liked;
     in property <int> number: track.index + 1;
     callback activate();
     activate => { App.play-index(root.track.index); }

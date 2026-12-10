@@ -14,8 +14,10 @@ pub struct OutputDeviceMonitor {
 impl OutputDeviceMonitor {
     pub fn changed(&mut self, playing: bool) -> bool {
         if !playing {
-            self.last = None;
-            self.next_check = None;
+            // Do not let a probe started before pause become the baseline
+            // of a later playback session.
+            self.reset();
+            return false;
         }
         let changed = match self.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(device)) => {
@@ -110,4 +112,25 @@ fn default_output() -> Option<String> {
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn default_output() -> Option<String> {
     None
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pausing_discards_in_flight_device_probe() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let mut monitor = OutputDeviceMonitor {
+            last: Some("old".into()),
+            pending: Some(receive),
+            next_check: Some(Instant::now()),
+        };
+        assert!(!monitor.changed(false));
+        assert!(monitor.last.is_none());
+        assert!(monitor.pending.is_none());
+        assert!(monitor.next_check.is_none());
+        assert!(send.send(Some("stale".into())).is_err());
+    }
 }
