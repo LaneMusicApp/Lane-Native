@@ -49,8 +49,10 @@ impl Source {
     fn title(&self, state: &State, track: usize) -> String {
         match self {
             Self::Playlist(id) => state.playlists.iter().find(|p| &p.id == id).map(|p| p.title.to_string()).or_else(|| state.saved_playlists.iter().find(|p| p.id.as_str() == id.as_str()).map(|p| p.title.to_string())),
-            Self::Mix(id) => state.mixes.iter().find(|m| &m.id == id).map(|m| m.title.to_string()),
-            Self::Album(_) => state.track(track).and_then(|t| t.album.as_ref()).map(|a| a.title.clone()),
+            Self::Mix(id) => state.mixes.iter().find(|m| &m.id == id).map(|m| m.title.to_string()).or_else(|| id.rsplit('-').next().and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0).map(|n| format!("Daily Mix {n}"))),
+            Self::Album(_) => state.track(track).and_then(|t| t.album.as_ref()).map(|a| a.title.to_string()),
+            Self::Radio(_) => state.track(track).map(|t| format!("Radio · {}", t.title)),
+            Self::Country(id) => id.strip_prefix("country-mix-").or_else(|| id.strip_prefix("lane-country-")).map(|code| format!("Top 25 · {}", code.to_uppercase())),
             _ => None,
         }.filter(|title| !title.is_empty()).unwrap_or_else(|| self.label().into())
     }
@@ -164,11 +166,17 @@ fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
             format!("{} plays · {}m listened", day.plays, minutes)
         };
         let groups: Vec<_> = day.groups.into_iter().map(|group| {
-            let title = group.source.title(state, group.tracks[0]);
+            let first = group.tracks[0];
+            let single = group.source == Source::Track && group.tracks.len() == 1;
+            let title = if single { state.track_row(first).title.to_string() } else { group.source.title(state, first) };
+            let source_kind = match &group.source { Source::Liked => 1, Source::Vibe => 2, Source::Track if !single => 3, _ => 0 };
             let rows: Vec<_> = group.tracks.into_iter().map(|i| state.track_row(i)).collect();
+            let count = format!("{} {} played", rows.len(), if rows.len() == 1 { "song" } else { "songs" });
+            let subtitle = if single { rows[0].artists.to_string() } else if matches!(&group.source, Source::Playlist(_) | Source::Album(_)) { format!("{} · {}", count, group.source.label()) } else { count };
             HistoryGroupRow {
+                source_kind,
                 title: title.into(),
-                subtitle: format!("{} {} played · {}", rows.len(), if rows.len() == 1 { "song" } else { "songs" }, group.source.label()).into(),
+                subtitle: subtitle.into(),
                 time: group.at.format("%H:%M").to_string().into(),
                 context: group.source.context().into(),
                 tracks: ModelRc::new(VecModel::from(rows)),

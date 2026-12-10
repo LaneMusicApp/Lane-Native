@@ -22,6 +22,7 @@ export struct TrackRow {
 }
 
 export struct HistoryGroupRow {
+    source-kind: int,
     title: string,
     subtitle: string,
     time: string,
@@ -252,6 +253,7 @@ export global App {
     callback covers-ready();
     callback nav(int);
     callback play-history(int, int, int);
+    callback open-history-source(int, int);
     in property <[HistoryDayRow]> history-days;
     in property <bool> history-more: false;
     in property <bool> history-loading: false;
@@ -416,91 +418,6 @@ component TrackCard inherits Rectangle {
     }
 }
 
-component HistoryGroupCard inherits Rectangle {
-    in property <HistoryGroupRow> group;
-    in property <int> day-index;
-    in property <int> group-index;
-    property <bool> expanded: false;
-    height: 72px + (expanded ? group.tracks.length * 64px : 0px);
-    border-radius: 12px;
-    background: Theme.panel;
-    Rectangle {
-        height: 72px; width: parent.width;
-        CoverArt {
-            x: 10px; y: 10px; width: 52px; height: 52px;
-            track-index: root.group.tracks.length > 0 ? root.group.tracks[0].index : -1;
-        }
-        Text {
-            x: 74px; y: 13px; width: max(0px, parent.width - 216px);
-            text: root.group.title; color: Theme.foreground; font-size: 15px; font-weight: 650;
-            overflow: elide;
-        }
-        Text {
-            x: 74px; y: 36px; width: max(0px, parent.width - 216px);
-            text: root.group.subtitle; color: Theme.tertiary; font-size: 12px;
-            overflow: elide;
-        }
-        Text {
-            x: parent.width - 132px; width: 58px; height: parent.height;
-            text: root.group.time; color: Theme.tertiary; font-size: 12px; vertical-alignment: center;
-        }
-        TouchArea {
-            width: parent.width - 72px;
-            clicked => { root.expanded = !root.expanded; }
-        }
-        Text {
-            x: parent.width - 68px; width: 30px; height: parent.height;
-            text: "▶"; color: Theme.foreground; font-size: 14px; vertical-alignment: center; horizontal-alignment: center;
-        }
-        TouchArea { x: parent.width - 68px; width: 30px; clicked => { App.play-history(root.day-index, root.group-index, 0); } }
-        Text {
-            x: parent.width - 38px; width: 30px; height: parent.height;
-            text: root.expanded ? "⌃" : "⌄"; color: Theme.foreground; font-size: 17px; vertical-alignment: center; horizontal-alignment: center;
-        }
-        TouchArea { x: parent.width - 38px; width: 38px; clicked => { root.expanded = !root.expanded; } }
-    }
-    if expanded: Rectangle {
-        x: 8px; y: 72px; width: parent.width - 16px; height: root.group.tracks.length * 64px;
-        for row[i] in root.group.tracks: TrackListRow {
-            y: i * 64px; width: parent.width;
-            track: row; number: i + 1; current: row.index == App.now-index; track-actions: true;
-            activate => { App.play-history(root.day-index, root.group-index, i); }
-        }
-    }
-}
-
-component HistoryPage inherits Rectangle {
-    in property <[TrackRow]> flat-history;
-    Button { x: 0px; y: 5px; width: 42px; height: 36px; text: "‹"; clicked => { App.nav(0); } }
-    Text { x: 56px; text: "History"; color: Theme.foreground; font-size: 32px; font-weight: 750; }
-    if App.history-days.length == 0 && root.flat-history.length == 0: Text {
-        y: 64px; text: "No recently played tracks"; color: Theme.tertiary;
-    }
-    if App.history-days.length == 0 && !App.history-more: ListView {
-        y: 60px; height: parent.height - self.y;
-        for row in root.flat-history: TrackListRow { track: row; current: row.index == App.now-index; }
-    }
-    if App.history-days.length > 0 || App.history-more: Flickable {
-        y: 60px; width: parent.width; height: parent.height - self.y;
-        content-width: self.width; content-height: sections.preferred-height;
-        sections := VerticalLayout {
-            width: parent.width; spacing: 20px; padding-bottom: 24px;
-            for day[d] in App.history-days: VerticalLayout {
-                spacing: 6px;
-                Text { text: day.date; color: Theme.foreground; font-size: 21px; font-weight: 700; }
-                Text { text: day.summary; color: Theme.tertiary; font-size: 12px; }
-                for group[g] in day.groups: HistoryGroupCard { group: group; day-index: d; group-index: g; }
-            }
-            if App.history-error != "": Text { text: App.history-error; color: Theme.tertiary; font-size: 13px; wrap: word-wrap; }
-            if App.history-more: Button {
-                text: App.history-loading ? "Loading…" : "Load older history";
-                enabled: !App.history-loading;
-                clicked => { App.load-more-history(); }
-            }
-        }
-    }
-}
-
 component TrackListRow inherits Rectangle {
     in property <TrackRow> track;
     in property <bool> current: false;
@@ -599,6 +516,109 @@ component LikedTile inherits Rectangle {
     Image {
         source: @image-url("icons/liked.svg"); width: parent.width * root.heart-ratio;
         height: self.width; colorize: #d0cfd5;
+    }
+}
+
+component HistoryGroupCard inherits Rectangle {
+    in property <HistoryGroupRow> group;
+    in property <int> day-index;
+    in property <int> group-index;
+    property <bool> expanded: false;
+    height: 72px + (expanded ? group.tracks.length * 64px : 0px);
+    border-radius: 12px;
+    background: expanded ? rgba(255,255,255,0.035) : transparent;
+    Rectangle {
+        height: 72px; width: parent.width; border-radius: 12px;
+        background: header-hit.has-hover ? rgba(255,255,255,0.035) : transparent;
+        if root.group.source-kind == 1: LikedTile { x: 8px; y: 10px; width: 52px; height: 52px; heart-ratio: 0.5; }
+        if root.group.source-kind == 2: Rectangle {
+            x: 8px; y: 10px; width: 52px; height: 52px; border-radius: 6px;
+            background: @linear-gradient(145deg, #6a0f96 0%, #c126c9 48%, #110613 100%);
+            Image { source: @image-url("icons/history.svg"); width: 22px; height: 22px; colorize: white; }
+        }
+        if root.group.source-kind == 3: Rectangle {
+            x: 8px; y: 10px; width: 52px; height: 52px; border-radius: 6px;
+            background: @linear-gradient(145deg, #3b82f6, #1e3a8a);
+            Image { source: @image-url("icons/music.svg"); width: 22px; height: 22px; colorize: white; }
+        }
+        if root.group.source-kind == 0: CoverArt {
+            x: 8px; y: 10px; width: 52px; height: 52px; radius: 6px;
+            track-index: root.group.tracks.length > 0 ? root.group.tracks[0].index : -1;
+        }
+        Text {
+            x: 74px; y: 13px; width: max(0px, parent.width - 216px);
+            text: root.group.title; color: Theme.foreground; font-size: 15px; font-weight: 650;
+            overflow: elide;
+        }
+        Text {
+            x: 74px; y: 36px; width: max(0px, parent.width - 216px);
+            text: root.group.subtitle; color: Theme.tertiary; font-size: 12px;
+            overflow: elide;
+        }
+        Text {
+            x: parent.width - 132px; width: 58px; height: parent.height;
+            text: root.group.time; color: Theme.tertiary; font-size: 12px; vertical-alignment: center;
+        }
+        header-hit := TouchArea {
+            width: parent.width - 72px; height: parent.height;
+            clicked => {
+                if root.group.tracks.length > 1 { root.expanded = !root.expanded; }
+                else { App.open-history-source(root.day-index, root.group-index); }
+            }
+        }
+        Text {
+            x: parent.width - 68px; width: 30px; height: parent.height;
+            text: "▶"; color: Theme.foreground; font-size: 14px; vertical-alignment: center; horizontal-alignment: center;
+        }
+        TouchArea { x: parent.width - 68px; width: 30px; height: parent.height; clicked => { App.play-history(root.day-index, root.group-index, 0); } }
+        if root.group.tracks.length > 1: Text {
+            x: parent.width - 38px; width: 30px; height: parent.height;
+            text: root.expanded ? "⌃" : "⌄"; color: Theme.foreground; font-size: 17px; vertical-alignment: center; horizontal-alignment: center;
+        }
+        if root.group.tracks.length > 1: TouchArea { x: parent.width - 38px; width: 38px; height: parent.height; clicked => { root.expanded = !root.expanded; } }
+    }
+    if expanded: Rectangle {
+        x: 8px; y: 72px; width: parent.width - 16px; height: root.group.tracks.length * 64px;
+        for row[i] in root.group.tracks: TrackListRow {
+            y: i * 64px; width: parent.width;
+            track: row; number: i + 1; current: row.index == App.now-index; track-actions: true;
+            activate => { App.play-history(root.day-index, root.group-index, i); }
+        }
+    }
+}
+
+component HistoryPage inherits Rectangle {
+    in property <[TrackRow]> flat-history;
+    ChromeButton { x: 0px; y: 1px; width: 36px; height: 36px; icon: @image-url("icons/arrow-left.svg"); label: "Back"; clicked => { App.nav(0); } }
+    Text { x: 44px; y: 1px; text: "History"; color: Theme.foreground; font-size: 26px; font-weight: 700; }
+    if App.history-days.length == 0 && root.flat-history.length == 0: Text {
+        y: 64px; text: "No recently played tracks"; color: Theme.tertiary;
+    }
+    if App.history-days.length == 0 && !App.history-more: ListView {
+        y: 60px; height: parent.height - self.y;
+        for row in root.flat-history: TrackListRow { track: row; current: row.index == App.now-index; }
+    }
+    if App.history-days.length > 0 || App.history-more: Flickable {
+        y: 60px; width: parent.width; height: parent.height - self.y;
+        content-width: self.width; content-height: sections.preferred-height;
+        sections := VerticalLayout {
+            width: parent.width; spacing: 20px; padding-bottom: 24px;
+            for day[d] in App.history-days: VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    height: 28px; spacing: 10px; alignment: start; padding-left: 8px;
+                    Text { text: day.date; color: Theme.foreground; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                    Text { text: day.summary; color: Theme.tertiary; font-size: 13px; vertical-alignment: center; }
+                }
+                for group[g] in day.groups: HistoryGroupCard { group: group; day-index: d; group-index: g; }
+            }
+            if App.history-error != "": Text { text: App.history-error; color: Theme.tertiary; font-size: 13px; wrap: word-wrap; }
+            if App.history-more: Button {
+                text: App.history-loading ? "Loading…" : "Load older history";
+                enabled: !App.history-loading;
+                clicked => { App.load-more-history(); }
+            }
+        }
     }
 }
 

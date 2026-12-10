@@ -1813,6 +1813,38 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     {
         let weak = weak.clone();
         let state = state.clone();
+        ui.global::<App>().on_open_history_source(move |day, group| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let (Ok(d), Ok(g)) = (usize::try_from(day), usize::try_from(group)) else { return };
+            let Some(row) = app.get_history_days().row_data(d).and_then(|d| d.groups.row_data(g)) else { return };
+            let context = row.context.as_str();
+            if context == "likes" {
+                app.invoke_nav(1);
+            } else if let Some(id) = context.strip_prefix("playlist:") {
+                let (owned, mix) = {
+                    let state = state.borrow();
+                    (state.playlists.iter().position(|p| p.id == id), state.mixes.iter().find(|m| m.id == id).map(|m| m.index))
+                };
+                if let Some(position) = owned {
+                    ui.invoke_open_playlist(position as i32);
+                } else if let Some(index) = mix {
+                    app.invoke_open_mix(index);
+                } else if let Some(code) = id.strip_prefix("country-mix-") {
+                    app.invoke_open_collection(CollectionRow { kind: collections::COUNTRY, id: code.into(), title: row.title, ..Default::default() });
+                } else {
+                    app.invoke_open_collection(CollectionRow { kind: collections::PLAYLIST, id: id.into(), title: row.title, ..Default::default() });
+                }
+            } else if let Some(id) = context.strip_prefix("album:") {
+                app.invoke_open_collection(CollectionRow { kind: collections::ALBUM, id: id.into(), title: row.title, ..Default::default() });
+            } else {
+                app.invoke_play_history(day, group, 0);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
         ui.global::<App>().on_play_history(move |day, group, position| {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
