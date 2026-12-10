@@ -166,6 +166,23 @@ jobs:
           xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui | tee home-wide-timing.log
           test -s home-wide.png
       - if: runner.os == 'Linux'
+        name: Capture lower Home shelves
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LANE_UI_WINDOW_SIZE: '1920x1164'
+          LANE_PARITY_HOME_SCROLL: '1400'
+          LANE_UI_SCREENSHOT: home-lower.png
+          LANE_UI_SCREENSHOT_DELAY_MS: '2000'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui
+          test -s home-lower.png
+      - if: runner.os == 'Linux'
         name: Capture the native History screen
         working-directory: lane-prototype
         timeout-minutes: 2
@@ -188,6 +205,7 @@ jobs:
           path: |
             lane-prototype/home.png
             lane-prototype/home-wide.png
+            lane-prototype/home-lower.png
             lane-prototype/history.png
             lane-prototype/home-wide-timing.log
   windows-snap:

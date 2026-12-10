@@ -290,6 +290,8 @@ export global App {
     callback play-index(int);
     callback play-chart(int);
     callback open-release(int);
+    callback save-release(int);
+    callback open-chart-artist(int);
     callback open-mix(int);
     callback play-mix(int, int);
     callback enqueue-mix(int);
@@ -2016,6 +2018,8 @@ component HomeShelfCard inherits Rectangle {
     in property <ShelfRow> entry;
     in property <bool> busy;
     in property <bool> track-actions;
+    in property <bool> release-actions;
+    in property <bool> valid-release: release-actions && entry.index >= 0 && entry.index < App.release-targets.length;
     callback open;
     width: 175px;
     height: 242px;
@@ -2050,10 +2054,10 @@ component HomeShelfCard inherits Rectangle {
             horizontal-alignment: center; vertical-alignment: center;
         }
     }
-    Text {
+    artist-caption := Text {
         x: root.entry.explicit ? 21px : 0px; y: 204px;
         width: parent.width - self.x; height: 19.5px;
-        text: root.entry.subtitle; color: Theme.tertiary;
+        text: root.entry.subtitle; color: artist-link.has-hover ? Theme.foreground : Theme.tertiary;
         font-size: 13px; overflow: elide; vertical-alignment: center;
     }
     Text {
@@ -2084,6 +2088,37 @@ component HomeShelfCard inherits Rectangle {
         pointer-event(event) => {
             if root.track-actions && root.entry.index >= 0 && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                 pending-open.stop(); options.open();
+            } else if root.valid-release && !root.busy && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                release-menu.show();
+            }
+        }
+    }
+    artist-link := TouchArea {
+        x: artist-caption.x; y: artist-caption.y;
+        width: min(artist-caption.width, artist-caption.preferred-width); height: artist-caption.height;
+        enabled: root.track-actions && root.entry.index >= 0 && root.entry.subtitle != "";
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { pending-open.stop(); App.open-chart-artist(root.entry.index); }
+    }
+    release-menu := PopupWindow {
+        x: 0px; y: 44px; width: 194px; height: 112px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.elevated; border-radius: 10px;
+            VerticalLayout {
+                padding: 4px; spacing: 2px;
+                Button {
+                    text: "Open album"; enabled: root.valid-release;
+                    clicked => { release-menu.close(); App.open-collection(App.release-targets[root.entry.index]); }
+                }
+                Button {
+                    text: "Save to Library"; enabled: root.valid-release && Auth.enabled && !Auth.busy;
+                    clicked => { release-menu.close(); App.save-release(root.entry.index); }
+                }
+                Button {
+                    text: "Pin / unpin"; enabled: root.valid-release && !App.pin-busy;
+                    clicked => { release-menu.close(); App.pin-collection(App.release-targets[root.entry.index]); }
+                }
             }
         }
     }
@@ -2149,6 +2184,7 @@ component HomeShelf inherits Rectangle {
                 entry: card;
                 busy: root.releases && card.index >= 0 && App.release-opening == card.index;
                 track-actions: root.track-actions;
+                release-actions: root.releases;
                 open => { root.open(card); }
             }
         }
@@ -2716,7 +2752,7 @@ component CollectionDetail inherits Rectangle {
             height: 32px; spacing: 8px; alignment: start;
             HomeTextButton { text: "‹ Back"; clicked => { App.detail-back(); } }
             if App.detail-tracks.length > 0: HomeTextButton { text: "Play"; clicked => { App.play-collection(0); } }
-            if entry.kind >= 1 && entry.kind != 6: HomeTextButton {
+            if entry.kind >= 1 && entry.kind != 6 && entry.id != "": HomeTextButton {
                 text: App.pin-busy ? "Saving…" : App.detail-pinned ? "Unpin" : "Pin";
                 clicked => { App.pin-collection(root.entry); }
             }

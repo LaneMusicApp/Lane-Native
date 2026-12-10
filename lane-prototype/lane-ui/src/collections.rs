@@ -69,6 +69,7 @@ pub fn from_pin(pin: &Pin) -> CollectionRow {
 }
 
 pub fn to_pin(row: &CollectionRow) -> Option<Pin> {
+    if row.id.is_empty() { return None; }
     let (kind, id, href) = match row.kind {
         ALBUM => (PinKind::Album, row.id.to_string(), "/collection?type=album&id="),
         ARTIST => (PinKind::Artist, row.id.to_string(), "/artist?id="),
@@ -357,6 +358,15 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
         } else if target_kind == COUNTRY {
             catalog.country_mix(&target_id, title.split_once(" · ").map_or(title.as_str(), |(_, name)| name))
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
+        } else if target_kind == ARTIST && target_id.is_empty() {
+            catalog.artist_id_by_name(&title).and_then(|resolved| {
+                let id = resolved.filter(|id| !id.is_empty()).ok_or_else(|| "Artist unavailable".to_owned())?;
+                catalog.details(DetailKind::Artist, &id).map(|details| {
+                    let mut collection = from_details(&catalog, details);
+                    collection.playlist_id = Some(id);
+                    collection
+                })
+            })
         } else if target_id.starts_with("au_user_") || target_id.starts_with("au_playlist_") {
             catalog.audius_collection(kind(target_kind), &target_id)
                 .map(|(tracks, related)| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related })
@@ -461,6 +471,28 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
 
 pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
+    app.on_open_chart_artist({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let mut state = state.borrow_mut();
+            if ui.global::<App>().get_page() != 0 { return; }
+            let Some(track) = state.track(index) else { return };
+            let name = track.artist_list.as_ref().and_then(|credits| credits.first())
+                .map(|credit| credit.name.as_str()).filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| track.artists.split(',').next().unwrap_or_default()).trim();
+            if name.is_empty() || name.eq_ignore_ascii_case("unknown") { return; }
+            let id = track.artist_list.as_ref().and_then(|credits| credits.first())
+                .and_then(|credit| credit.id.as_deref()).filter(|id| !id.is_empty() && *id != "unknown")
+                .or_else(|| track.artist_id.as_deref().filter(|id| !id.is_empty() && *id != "unknown"))
+                .unwrap_or_default();
+            if id.is_empty() && state.catalog.is_none() { return; }
+            let target = row(ARTIST, id, name, "", "");
+            open_home_release(&ui, &mut state, target);
+        }
+    });
     app.on_open_public_playlist({
         let weak = ui.as_weak();
         move |input| {

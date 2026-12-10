@@ -181,7 +181,7 @@ impl Candidate {
     fn fallback_to_album(self) -> bool { self.count <= 0.0 && !self.single }
 }
 
-enum OpenResult { Play(Track), Album, Unavailable }
+enum OpenResult { Play(Track), Album, Unavailable, Save(lane_core::catalog::Album), SaveUnavailable }
 struct Opening {
     target: CollectionRow,
     session: u64,
@@ -272,11 +272,45 @@ fn poll_open(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
         }
         OpenResult::Album => crate::collections::open_home_release(ui, state, target),
         OpenResult::Unavailable => app.set_release_open_error(format!("Track unavailable: {}", target.title).into()),
+        OpenResult::Save(album) => {
+            if let Some(commands) = &state.account_commands {
+                crate::account::begin(&ui.global::<Auth>(), commands,
+                    crate::account::Command::SaveCollection(lane_core::catalog::SearchResult::Album(album), true),
+                    "Updating Library…");
+            }
+        }
+        OpenResult::SaveUnavailable => app.set_release_open_error(format!("Album unavailable: {}", target.title).into()),
     }
 }
 
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let weak = ui.as_weak();
+    ui.global::<App>().on_save_release({
+        let weak = weak.clone();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let Ok(position) = usize::try_from(index) else { return };
+            let Some(target) = app.get_release_targets().row_data(position) else { return };
+            let mut state = state.borrow_mut();
+            if app.get_page() != 0 || ui.global::<Auth>().get_busy() || state.account_commands.is_none() { return; }
+            if state.saved_albums.iter().any(|entry| entry.id == target.id) { return; }
+            let Some(catalog) = state.catalog.clone() else { return };
+            let (id, title) = (target.id.to_string(), target.title.to_string());
+            let (sender, receiver) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let result = match catalog.details(DetailKind::Album, &id) {
+                    Ok(Details::Album(detail)) if detail.album.id == id && normalized(&detail.album.title) == normalized(&title) => OpenResult::Save(detail.album),
+                    _ => OpenResult::SaveUnavailable,
+                };
+                let _ = sender.send(result);
+            });
+            app.set_release_open_error("".into());
+            state.releases.opening = Some(Opening { target, session: state.desktop.player.queue().session(), receiver });
+            app.set_release_opening(index);
+        }
+    });
     ui.global::<App>().on_open_release(move |index| {
         if let Some(ui) = weak.upgrade() {
             open(&ui, &mut state.borrow_mut(), index);
