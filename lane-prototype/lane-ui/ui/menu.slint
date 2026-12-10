@@ -1,0 +1,79 @@
+import { Shell, Theme } from "chrome.slint";
+
+// Coordinates are local to the trigger's parent. Clamp against the window,
+// rather than a scrolling row or carousel that can clip the trigger.
+export component LaneMenu inherits PopupWindow {
+    in property <Point> origin;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <length> trigger-height: 0px;
+    in property <length> inset: 6px;
+    width: 184px;
+    height: rows.preferred-height;
+    x: clamp(origin.x + anchor-x, 8px, max(8px, Shell.window-width - self.width - 8px)) - origin.x;
+    y: clamp(origin.y + anchor-y + self.height > Shell.window-height - 8px
+        ? origin.y + anchor-y - self.height - trigger-height - 8px
+        : origin.y + anchor-y, 8px, max(8px, Shell.window-height - self.height - 8px)) - origin.y;
+    close-policy: close-on-click-outside;
+
+    Rectangle {
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.hover;
+        background: Theme.light ? Theme.surface : #141416;
+        rows := VerticalLayout {
+            padding: root.inset;
+            spacing: 2px;
+            @children
+        }
+    }
+}
+
+export component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <color> icon-color: Theme.secondary;
+    in property <bool> enabled: true;
+    in property <bool> separator: false;
+    in property <length> row-height: 34px;
+    callback clicked();
+    height: row-height + (separator ? 11px : 0px);
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    if root.separator: Rectangle {
+        x: 4px; y: 5px; width: parent.width - 8px; height: 1px;
+        background: Theme.ink.transparentize(0.86);
+    }
+    Rectangle {
+        y: parent.height - self.height; height: root.row-height;
+        border-radius: 7px;
+        background: root.enabled && (hit.has-hover || keys.has-focus) ? Theme.hover : transparent;
+        opacity: root.enabled ? 1 : 0.4;
+        Image {
+            x: 8px; width: 16px; height: 16px;
+            source: root.icon; colorize: root.icon-color;
+        }
+        Text {
+            x: 32px; width: parent.width - 40px;
+            text: root.text; color: Theme.foreground; font-size: 13px;
+            vertical-alignment: center; overflow: elide;
+        }
+        keys := FocusScope {
+            enabled: root.enabled;
+            key-pressed(event) => {
+                if event.text == " " || event.text == Key.Return {
+                    root.clicked(); return accept;
+                }
+                return reject;
+            }
+        }
+        hit := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+}

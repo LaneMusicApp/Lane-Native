@@ -23,6 +23,9 @@ fn hydrates_legacy_player_session_paused_without_losing_cursor_or_preferences() 
     assert_eq!(player.playback_mode, Some(PlaybackMode::Hls));
     assert_eq!(player.position_ms, 4300.5);
     assert_eq!(player.preferences.volume, 0.4);
+    assert_eq!(player.preferences.volume_shortcut_step, 5);
+    assert!(player.preferences.volume_shortcut_repeats);
+    assert!(player.preferences.overlay_shortcuts.is_empty());
     assert_eq!(player.preferences.audio_output_id, "output");
     assert!(player.preferences.is_pitch_linked);
     assert!(!player.preferences.autoplay_similar);
@@ -39,6 +42,28 @@ fn hydrates_legacy_player_session_paused_without_losing_cursor_or_preferences() 
             .preferences
             .is_pitch_linked
     );
+}
+
+#[test]
+fn empty_start_discards_the_queue_without_discarding_preferences() {
+    let restored = from_value(json!({
+        "defaultPlaybackContext": "empty", "queue": [track()], "currentTrack": track(),
+        "currentIndex": 0, "repeat": "one", "shuffle": true,
+        "positionMs": 4000, "durationMs": 9000, "playbackMode": "hls", "volume": 0.4,
+        "themePreset": "violet", "rememberLibraryLayout": true, "libraryListLayout": true
+    })).unwrap();
+    let player = PlayerState::restore(restored);
+    assert_eq!(player.status, Status::Idle);
+    assert!(player.queue().entries().is_empty());
+    assert!(player.queue().current().is_none());
+    assert_eq!(player.queue().repeat(), lane_core::models::RepeatMode::One);
+    assert!(player.queue().is_shuffled());
+    assert_eq!(player.position_ms, 0.0);
+    assert_eq!(player.duration_ms, 0.0);
+    assert_eq!(player.playback_mode, None);
+    assert_eq!(player.preferences.volume, 0.4);
+    assert_eq!(player.preferences.theme_preset, "violet");
+    assert!(player.preferences.remember_library_layout && player.preferences.library_list_layout);
 }
 
 #[test]

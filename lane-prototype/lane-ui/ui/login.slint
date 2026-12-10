@@ -11,6 +11,8 @@ export global Auth {
     in-out property <bool> recoverable;
     in-out property <string> message;
     in-out property <string> name;
+    in-out property <string> display-name;
+    in-out property <string> username;
     in-out property <string> email;
     in-out property <string> bio;
     in-out property <[PrivacyOption]> privacy;
@@ -19,6 +21,7 @@ export global Auth {
     callback retry();
     callback logout();
     callback set-privacy(int, bool);
+    callback update-profile(string, string);
 }
 
 export component AccountButton inherits Rectangle {

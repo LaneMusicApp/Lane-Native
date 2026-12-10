@@ -13,7 +13,7 @@ use reqwest::{
     Url,
     blocking::{Client, RequestBuilder, Response},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const LANE_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
 const AUDIUS_API: &str = "https://api.audius.co/v1";
@@ -131,12 +131,22 @@ struct RawChartEntry {
     played_duration_ms: Option<f64>,
 }
 
-pub struct AudioFile(tempfile::NamedTempFile);
+pub struct AudioFile(pub(crate) tempfile::NamedTempFile);
 
 impl AudioFile {
     pub fn path(&self) -> &Path {
         self.0.path()
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectivityCheck {
+    pub service: &'static str,
+    pub reachable: bool,
+    pub http_status: Option<u16>,
+    pub elapsed_ms: u64,
+    pub result: &'static str,
 }
 
 impl Catalog {
@@ -157,6 +167,40 @@ impl Catalog {
             .build()
             .map_err(|_| "Could not initialize the catalog HTTP client")?;
         Ok(Self { client, lane, soundcloud: crate::soundcloud::SoundCloud::new()? })
+    }
+
+    pub fn check_connectivity(&self) -> Result<Vec<ConnectivityCheck>, String> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .build().map_err(|_| "Could not initialize connectivity checks")?;
+        let public = [
+            ("Cover service", "https://covers.tryliner.fun/"),
+            ("Share service", "https://lane-app.site/health"),
+            ("YouTube Music", "https://music.youtube.com/"),
+            ("SoundCloud", "https://soundcloud.com/"),
+        ];
+        let health = self.lane.join("/health").expect("valid endpoint");
+        let requests = std::iter::once(("Lane API", client.get(health), true))
+            .chain(public.into_iter().map(|(service, url)| (service, client.head(url), false)));
+        Ok(std::thread::scope(|scope| {
+            let workers = requests.map(|(service, request, require_success)| scope.spawn(move || {
+                let start = Instant::now();
+                let (reachable, http_status, result) = match request.send() {
+                    Ok(response) => {
+                        let status = response.status();
+                        let ok = !require_success || status.is_success();
+                        (ok, Some(status.as_u16()), if ok { "responded" } else { "unhealthy" })
+                    }
+                    Err(error) if error.is_timeout() => (false, None, "timeout"),
+                    Err(error) if error.is_connect() => (false, None, "connection_failed"),
+                    Err(_) => (false, None, "request_failed"),
+                };
+                ConnectivityCheck { service, reachable, http_status, elapsed_ms: start.elapsed().as_millis() as u64, result }
+            })).collect::<Vec<_>>();
+            workers.into_iter().filter_map(|worker| worker.join().ok()).collect()
+        }))
     }
 
     /// Public Apple Music chart, identical to the web client's source.
@@ -682,6 +726,13 @@ impl Catalog {
     }
 
     pub fn download_audio(&self, id: &str, cancelled_flag: &AtomicBool) -> Result<AudioFile, String> {
+        self.download_audio_with_quality(id, lane_core::player_state::AudioQuality::Standard, cancelled_flag)
+    }
+
+    pub fn download_audio_with_quality(
+        &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
+    ) -> Result<AudioFile, String> {
+        use lane_core::player_state::AudioQuality;
         let cancelled = || cancelled_flag.load(Ordering::Relaxed);
         if cancelled() {
             return Err("Audio load cancelled".into());
@@ -702,6 +753,20 @@ impl Catalog {
                 .lane
                 .join(&format!("/v1/public/youtube/stream/{id}"))
                 .expect("valid endpoint");
+            let preferred = match quality {
+                AudioQuality::Low => Some("139"),
+                AudioQuality::Standard => None,
+                AudioQuality::High => Some("141"),
+            };
+            if let Some(itag) = preferred {
+                let request = self.client.get(proxy.clone()).query(&[("itag", itag)]);
+                let audio = self.save_audio_with_timeout(
+                    request, ".m4a", "Lane YouTube audio", Duration::from_secs(8), cancelled,
+                );
+                if audio.is_ok() || cancelled() {
+                    return audio;
+                }
+            }
             let request = self.client.get(proxy).query(&[("itag", "140")]);
             let primary = self.save_audio(request, ".m4a", "Lane YouTube audio", cancelled);
             if primary.is_ok() || cancelled() {
@@ -725,7 +790,14 @@ impl Catalog {
         service: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<AudioFile, String> {
-        let request = request.timeout(Duration::from_secs(35));
+        self.save_audio_with_timeout(request, suffix, service, Duration::from_secs(35), cancelled)
+    }
+
+    fn save_audio_with_timeout(
+        &self, request: RequestBuilder, suffix: &str, service: &str, timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<AudioFile, String> {
+        let request = request.timeout(timeout);
         let mut response = send(request, service)?;
         let mime = response
             .headers()

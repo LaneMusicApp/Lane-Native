@@ -1,0 +1,113 @@
+//! A bounded background probe for the current desktop playback route.
+use std::{
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+pub struct OutputDeviceMonitor {
+    last: Option<String>,
+    pending: Option<Receiver<Option<String>>>,
+    next_check: Option<Instant>,
+}
+
+impl OutputDeviceMonitor {
+    pub fn changed(&mut self, playing: bool) -> bool {
+        if !playing {
+            self.last = None;
+            self.next_check = None;
+        }
+        let changed = match self.pending.as_ref().map(Receiver::try_recv) {
+            Some(Ok(device)) => {
+                self.pending = None;
+                playing
+                    && device.is_some_and(|device| {
+                        self.last
+                            .replace(device.clone())
+                            .is_some_and(|last| last != device)
+                    })
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.pending = None;
+                false
+            }
+            _ => false,
+        };
+        let now = Instant::now();
+        if playing && self.pending.is_none() && self.next_check.is_none_or(|next| next <= now) {
+            self.next_check = Some(now + Duration::from_secs(2));
+            let (send, receive) = mpsc::sync_channel(1);
+            if std::thread::Builder::new()
+                .name("lane-output-device".into())
+                .spawn(move || {
+                    let _ = send.send(default_output());
+                })
+                .is_ok()
+            {
+                self.pending = Some(receive);
+            }
+        }
+        changed
+    }
+
+    pub fn reset(&mut self) {
+        // An in-flight result may belong to the previous account or stream.
+        self.pending = None;
+        self.last = None;
+        self.next_check = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn default_output() -> Option<String> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+
+    let mut child = Command::new("wpctl")
+        .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) if status.code() == Some(3) => return Some(String::new()),
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut output = String::new();
+    child
+        .stdout
+        .take()?
+        .take(16_384)
+        .read_to_string(&mut output)
+        .ok()?;
+    output.lines().find_map(|line| {
+        let (key, serial) = line.trim_start_matches([' ', '*']).split_once(" = ")?;
+        (key == "object.serial").then(|| serial.trim_matches('"').to_owned())
+    })
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn default_output() -> Option<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    match cpal::default_host().default_output_device() {
+        Some(device) => device.name().ok(),
+        None => Some(String::new()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn default_output() -> Option<String> {
+    None
+}

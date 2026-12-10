@@ -12,12 +12,14 @@
 //! can be built and tested without a real audio backend.
 
 pub mod account;
+pub mod audio_cache;
 pub mod audio_adapter;
 pub mod catalog;
 pub mod streaming;
 pub mod lyrics;
 pub mod track_tags;
 pub mod local_media;
+pub mod output_device;
 mod soundcloud;
 mod chart_match;
 

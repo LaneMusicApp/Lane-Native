@@ -1,0 +1,940 @@
+import { LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
+import { ChromeButton, Shell, Theme } from "chrome.slint";
+import { Auth, AccountButton } from "login.slint";
+import { LaneMenu, MenuItem } from "menu.slint";
+
+export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
+export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Theme, CustomColor, Sidebar, Liked, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
+export struct SettingEntry { id: SettingId, title: string, description: string }
+export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
+export enum ShortcutScope { Main, Overlay, System }
+export struct ShortcutEntry { action: ShortcutAction, title: string, keys: string, customized: bool }
+export struct SettingsTab { page: SettingsPage, title: string }
+export struct SettingsGroup { title: string, tabs: [SettingsTab] }
+
+export global Settings {
+    in property <[SettingsGroup]> groups;
+    in property <[SettingEntry]> playback-entries;
+    in property <[SettingEntry]> theme-entries;
+    in property <[SettingEntry]> library-entries;
+    in property <[SettingEntry]> overlay-entries;
+    in property <[SettingEntry]> storage-entries;
+    in property <[ShortcutEntry]> shortcut-entries;
+    in property <[ShortcutEntry]> overlay-keys;
+    in property <[ShortcutEntry]> global-entries;
+    in property <bool> show-global-keys;
+    in property <bool> global-available;
+    in property <bool> global-enabled;
+    in property <string> global-status: "System-wide shortcuts are unavailable on this platform.";
+    in property <string> query;
+    in property <ShortcutAction> recording;
+    in property <ShortcutScope> recording-scope;
+    in property <string> shortcut-message;
+    in property <bool> macos;
+    in property <bool> searching;
+    in property <bool> show-volume-keys;
+    in property <bool> show-quality;
+    in property <bool> show-audio-volume;
+    in property <bool> show-audio-effects;
+    in property <bool> show-diagnostics;
+    in property <bool> diagnostics-available;
+    in property <bool> diagnostics-busy;
+    in property <bool> can-export-diagnostics;
+    in property <string> diagnostics-message: "Connectivity checks have not run yet.";
+    in property <string> diagnostics-report;
+    in property <string> diagnostics-json;
+    in property <[string]> quality-modes;
+    in property <int> quality;
+    in property <int> volume-step: 5;
+    in property <bool> volume-repeats: true;
+    in property <SettingsPage> page;
+    in property <string> title;
+    in property <string> description;
+    in property <string> version;
+    in property <bool> about-links-available;
+    in property <string> about-message;
+    in property <bool> autoplay;
+    in property <bool> resume;
+    in property <bool> pause-on-device-change;
+    in property <bool> show-liked;
+    in property <bool> show-local;
+    in property <bool> remember-category;
+    in property <bool> remember-layout;
+    in property <[string]> themes;
+    in property <int> theme;
+    in property <string> custom-color;
+    in property <bool> show-custom-color;
+    in property <bool> overlay-available;
+    in property <bool> overlay-enabled;
+    in property <bool> overlay-topmost;
+    in property <bool> overlay-auto-show;
+    in property <int> overlay-position;
+    in property <bool> overlay-open;
+    in property <string> overlay-message;
+    in property <bool> cache-available;
+    in property <bool> cache-busy;
+    in property <bool> cache-has-files;
+    in property <int> cache-limit;
+    in property <string> cache-usage;
+    in property <string> local-usage;
+    callback search(string);
+    callback select-page(SettingsPage);
+    callback set-toggle(SettingsToggle, bool);
+    callback set-volume-step(int);
+    callback set-quality(int);
+    callback run-diagnostics();
+    callback export-diagnostics();
+    callback set-theme(int);
+    callback set-custom-color(string) -> bool;
+    callback set-overlay-position(int);
+    callback show-overlay();
+    callback open-about-link(int);
+    callback clear-cache();
+    callback set-cache-limit(int);
+    callback save-library-display(int, bool);
+    callback find-shortcut(ShortcutScope, string, int) -> ShortcutAction;
+    callback bind-shortcut(ShortcutScope, ShortcutAction, string, int);
+    callback reset-shortcut(ShortcutScope, ShortcutAction);
+    callback reset-shortcut-section(ShortcutScope);
+    callback supported-global-key(string, int) -> bool;
+
+    public pure function modifier-mask(event: KeyEvent) -> int {
+        // Slint treats Command as its Control modifier on macOS.
+        return (event.modifiers.control ? (macos ? 8 : 1) : 0) + (event.modifiers.alt ? 2 : 0)
+            + (event.modifiers.shift ? 4 : 0) + (event.modifiers.meta ? (macos ? 1 : 8) : 0);
+    }
+}
+
+component SettingButton inherits Rectangle {
+    in property <string> label;
+    in property <string> description: root.label;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    in property <image> icon;
+    in property <bool> trailing-icon;
+    in property <bool> left-aligned;
+    in property <length> font-size: root.left-aligned ? 14.5px : 13px;
+    in property <length> corner-radius: 8px;
+    callback clicked();
+    height: 34px;
+    border-radius: root.corner-radius;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.tertiary;
+    background: root.selected ? Theme.ink.transparentize(0.88) : hit.has-hover ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+
+    if root.icon.width > 0: Image {
+        x: root.trailing-icon ? parent.width - 26px : 10px;
+        width: 18px; height: 18px;
+        source: root.icon; colorize: root.selected ? Theme.foreground : Theme.tertiary;
+    }
+    Text {
+        x: root.left-aligned ? (root.trailing-icon ? 12px : 38px) : 0px;
+        width: parent.width - self.x - (root.trailing-icon ? 27px : 0px);
+        text: root.label; font-size: root.font-size;
+        font-weight: root.selected ? 500 : 400;
+        color: root.selected || hit.has-hover ? Theme.foreground : Theme.secondary;
+        horizontal-alignment: root.left-aligned ? left : center;
+        vertical-alignment: center; overflow: elide;
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked(); return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+}
+
+export component SettingSwitch inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    width: 40px; height: 22px;
+    border-radius: 12px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.foreground;
+    background: root.checked ? Theme.foreground : Theme.ink.transparentize(hit.has-hover ? 0.89 : 0.93);
+    opacity: root.enabled ? 1 : 0.4;
+    animate background { duration: 130ms; }
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.toggled(!root.checked); } }
+    forward-focus: keys;
+
+    Rectangle {
+        x: root.checked ? 21px : 3px; width: 16px; height: 16px;
+        border-radius: 8px; background: root.checked ? Theme.surface : Theme.foreground;
+        animate x { duration: 130ms; easing: ease-out; }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.toggled(!root.checked); return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { keys.focus(); root.toggled(!root.checked); }
+    }
+}
+
+component SettingSegments inherits Rectangle {
+    in property <string> label;
+    in property <string> left;
+    in property <string> right;
+    in property <bool> checked;
+    in property <length> left-width: 106px;
+    in property <length> right-width: 106px;
+    callback selected(bool);
+    width: left-width + right-width + 6px; height: 34px;
+    border-radius: 11px; background: Theme.ink.transparentize(0.93);
+    HorizontalLayout {
+        padding: 3px;
+        SettingButton { width: root.left-width; height: 28px; label: root.left; description: root.label + ": " + self.label; selected: !root.checked; clicked => { root.selected(false); } }
+        SettingButton { width: root.right-width; height: 28px; label: root.right; description: root.label + ": " + self.label; selected: root.checked; clicked => { root.selected(true); } }
+    }
+}
+
+component SettingCard inherits Rectangle {
+    border-radius: 14px; background: Theme.ink.transparentize(0.93);
+    VerticalLayout {
+        padding-top: 4px; padding-bottom: 4px;
+        alignment: start;
+        @children
+    }
+}
+
+component SettingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> description;
+    min-height: root.description == "" ? 52px : 58px;
+    padding-left: 16px; padding-right: 16px;
+    padding-top: 10px; padding-bottom: 10px;
+    spacing: 14px;
+    VerticalLayout {
+        spacing: 3px;
+        horizontal-stretch: 1;
+        alignment: center;
+        Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-weight: 500; wrap: word-wrap; min-height: 18px; }
+        if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; wrap: word-wrap; min-height: 17px; }
+    }
+    VerticalLayout {
+        alignment: center;
+        @children
+    }
+}
+
+component SettingSelect inherits Rectangle {
+    in property <string> label;
+    in property <[string]> options;
+    in property <int> selected;
+    in property <bool> enabled: true;
+    callback chosen(int);
+    private property <image> empty-icon;
+    width: 130px; height: 36px;
+    border-radius: 10px; background: Theme.ink.transparentize(0.94);
+    SettingButton {
+        enabled: root.enabled;
+        label: root.selected >= 0 && root.options.length > root.selected ? root.options[root.selected] : "";
+        description: root.label + ": " + self.label;
+        icon: @image-url("icons/down.svg");
+        trailing-icon: true;
+        left-aligned: true;
+        font-size: 13px;
+        height: parent.height;
+        clicked => { choices.show(); }
+    }
+    choices := LaneMenu {
+        width: root.width;
+        origin: root.absolute-position; anchor-x: 0px;
+        anchor-y: root.height + 5px; trigger-height: root.height;
+        for label[index] in root.options: MenuItem {
+            text: label;
+            icon: index == root.selected ? @image-url("icons/check.svg") : root.empty-icon;
+            clicked => { root.chosen(index); choices.close(); }
+        }
+    }
+}
+
+component CustomThemeColor inherits VerticalLayout {
+    property <bool> invalid;
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle { width: 22px; height: 22px; border-radius: 5px; background: Theme.accent; }
+        color-input := LineEdit {
+            width: 94px;
+            text: Settings.custom-color;
+            accessible-label: "Custom color in hexadecimal";
+            edited => { root.invalid = false; }
+            accepted => { apply-color.clicked(); }
+        }
+        apply-color := SettingButton {
+            label: "Apply"; width: 54px;
+            clicked => {
+                root.invalid = !Settings.set-custom-color(color-input.text);
+                if !root.invalid { color-input.text = Settings.custom-color; }
+            }
+        }
+    }
+    if root.invalid: Text { text: "Use #RRGGBB."; color: #e85d60; font-size: 12px; }
+}
+
+component ProfileField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> field;
+    in property <string> value;
+    property <bool> editing;
+    property <string> draft;
+    changed value => { self.editing = false; self.draft = ""; }
+    if !root.editing: SettingRow {
+        title: root.label; description: root.value == "" ? "Not set" : root.value;
+        AccountButton {
+            width: 76px; height: 32px; label: "Edit"; description: "Edit " + root.label; enabled: !Auth.busy;
+            clicked => { root.draft = root.value; root.editing = true; }
+        }
+    }
+    if root.editing: VerticalLayout {
+        padding: 16px; spacing: 8px;
+        Text { text: root.label; color: Theme.foreground; font-size: 13.5px; font-weight: 500; }
+        if root.field != "bio": LineEdit {
+            init => { self.focus(); }
+            text <=> root.draft; enabled: !Auth.busy;
+            accepted => { root.save(); }
+        }
+        if root.field == "bio": TextEdit {
+            init => { self.focus(); }
+            height: 80px; text <=> root.draft; read-only: Auth.busy;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px; alignment: end;
+            AccountButton {
+                width: 76px; height: 32px; label: "Cancel"; enabled: !Auth.busy;
+                clicked => { root.editing = false; }
+            }
+            AccountButton {
+                width: 76px; height: 32px; label: "Save"; primary: true; enabled: !Auth.busy;
+                clicked => { root.save(); }
+            }
+        }
+    }
+    function save() {
+        if root.draft == root.value { root.editing = false; }
+        else { Auth.update-profile(root.field, root.draft); }
+    }
+}
+
+component ProfileSettings inherits VerticalLayout {
+    spacing: 16px;
+    if !Auth.enabled: SettingCard {
+        SettingRow { title: "Offline session"; description: "Sign in to Lane to manage your profile and account settings."; }
+    }
+    if Auth.enabled: SettingCard {
+        SettingRow { title: Auth.name; description: Auth.email; }
+        ProfileField { label: "Display name"; field: "displayName"; value: Auth.display-name; }
+        ProfileField { label: "Username"; field: "username"; value: Auth.username; }
+        ProfileField { label: "Bio"; field: "bio"; value: Auth.bio; }
+        if Auth.message != "": SettingRow { title: "Account status"; description: Auth.message; }
+        if Auth.stats != "": SettingRow { title: "Listening statistics"; description: Auth.stats; }
+    }
+    if Auth.enabled && Auth.privacy.length > 0: SettingCard {
+        for option in Auth.privacy: SettingRow {
+            title: option.title;
+            SettingSwitch {
+                label: option.title; enabled: !Auth.busy; checked: option.checked;
+                toggled(value) => { Auth.set-privacy(option.key, value); }
+            }
+        }
+    }
+    if Auth.enabled: SettingCard {
+        SettingRow {
+            title: "Account synchronization";
+            AccountButton { width: 100px; height: 32px; label: "Sync now"; enabled: !Auth.busy; clicked => { Auth.retry(); } }
+        }
+        SettingRow {
+            title: "Sign out";
+            AccountButton { width: 100px; height: 32px; label: "Sign out"; enabled: !Auth.busy; clicked => { Auth.logout(); } }
+        }
+    }
+}
+
+component ShortcutGrid inherits VerticalLayout {
+    in property <[ShortcutEntry]> entries;
+    in property <string> title;
+    in property <ShortcutScope> shortcut-scope;
+    callback record();
+    spacing: 8px;
+    Rectangle {
+        height: 36px; border-radius: 12px; background: Theme.foreground;
+        Text {
+            text: root.title + " · " + root.entries.length;
+            color: Theme.surface; font-size: 13px; font-weight: 500;
+            vertical-alignment: center; horizontal-alignment: center;
+        }
+    }
+    Rectangle {
+        property <int> columns: self.width >= 540px ? 2 : 1;
+        property <length> gap: 8px;
+        property <length> card-height: 60px;
+        height: ceil(root.entries.length / self.columns) * (self.card-height + self.gap) - self.gap;
+        for shortcut[index] in root.entries: card := Rectangle {
+            property <bool> recording: Settings.recording-scope == root.shortcut-scope
+                && Settings.recording == shortcut.action;
+            width: (parent.width + parent.gap) / parent.columns - parent.gap;
+            height: parent.card-height;
+            x: Math.mod(index, parent.columns) * (self.width + parent.gap);
+            y: floor(index / parent.columns) * (self.height + parent.gap);
+            border-radius: 12px; background: Theme.ink.transparentize(0.94);
+            VerticalLayout {
+                x: 12px; width: max(0px, keycap.x - self.x - 10px);
+                height: parent.height;
+                alignment: center; spacing: 3px;
+                Text {
+                    text: shortcut.title; color: Theme.foreground;
+                    font-size: 13.5px; font-weight: 500; overflow: elide;
+                }
+                Rectangle {
+                    width: scope-label.preferred-width + 16px; height: 17px;
+                    border-radius: 8px; background: Theme.ink.transparentize(0.93);
+                    scope-label := Text {
+                        text: root.title; color: Theme.secondary; font-size: 10.5px;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+            }
+            keycap := Rectangle {
+                x: parent.width - self.width - (shortcut.customized ? 41px : 12px);
+                width: keys-text.preferred-width + 16px; height: 26px;
+                border-radius: 8px; background: Theme.ink.transparentize(0.93);
+                keys-text := Text {
+                    text: card.recording ? "Press keys…" : shortcut.keys;
+                    visible: shortcut.action == ShortcutAction.Back;
+                    color: Theme.foreground; font-size: 11px;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+            if shortcut.action != ShortcutAction.Back: SettingButton {
+                x: keycap.x; y: keycap.y; width: keycap.width; height: keycap.height;
+                label: keys-text.text;
+                description: (root.shortcut-scope == ShortcutScope.Overlay ? "Miniplayer: " : "") + "Change shortcut: " + shortcut.title;
+                selected: card.recording;
+                clicked => {
+                    Settings.recording-scope = root.shortcut-scope;
+                    Settings.recording = shortcut.action;
+                    Settings.shortcut-message = "Press a new shortcut, or Esc to cancel.";
+                    root.record();
+                }
+            }
+            if shortcut.customized: ChromeButton {
+                x: parent.width - 36px; width: 26px; height: 26px; icon-size: 13px;
+                icon: @image-url("icons/reset.svg");
+                label: (root.shortcut-scope == ShortcutScope.Overlay ? "Miniplayer: " : "") + "Reset shortcut: " + shortcut.title;
+                clicked => { Settings.reset-shortcut(root.shortcut-scope, shortcut.action); }
+            }
+        }
+    }
+}
+
+component ResetShortcutRow inherits SettingRow {
+    in property <ShortcutScope> shortcut-scope;
+    property <bool> confirming;
+    HorizontalLayout {
+        spacing: 6px;
+        if root.confirming: AccountButton {
+            width: 68px; height: 32px; label: "Cancel";
+            clicked => { root.confirming = false; }
+        }
+        AccountButton {
+            width: 106px; height: 32px;
+            label: root.confirming ? "Confirm reset" : "Reset";
+            clicked => {
+                if root.confirming {
+                    root.confirming = false;
+                    Settings.reset-shortcut-section(root.shortcut-scope);
+                } else {
+                    root.confirming = true;
+                }
+            }
+        }
+    }
+}
+
+export component SettingsDialog inherits Rectangle {
+    in property <bool> double-click-queues;
+    callback changed-track-click(bool);
+    callback dismiss();
+    callback open-local-tracks();
+    public function activate() { scope.focus(); }
+    border-radius: 24px;
+    border-width: 1px; border-color: Theme.ink.transparentize(0.93);
+    background: Theme.surface.transparentize(0.08);
+    backdrop-blur: 28px;
+    drop-shadow-color: #0008; drop-shadow-blur: 48px; drop-shadow-offset-y: 16px;
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if Settings.recording != ShortcutAction.None {
+                if event.text == Key.Escape {
+                    Settings.recording = ShortcutAction.None;
+                    Settings.shortcut-message = "";
+                } else if !event.repeat {
+                    Settings.bind-shortcut(Settings.recording-scope, Settings.recording, event.text, Settings.modifier-mask(event));
+                }
+                return accept;
+            }
+            if event.text == Key.Escape { root.dismiss(); return accept; }
+            if (event.modifiers.control || (Settings.macos && event.modifiers.meta))
+                && (event.text == "k" || event.text == "K") { search.focus(); return accept; }
+            return reject;
+        }
+        TouchArea {}
+        Rectangle {
+            x: 0px; y: 0px; width: 248px; height: parent.height;
+            Rectangle {
+                x: 12px; y: 14px; width: parent.width - 24px; height: 40px;
+                border-radius: 8px; background: Theme.hover;
+                border-width: search.has-focus ? 1px : 0px; border-color: Theme.tertiary;
+                Image { x: 10px; width: 15px; height: 15px; source: @image-url("icons/search.svg"); colorize: Theme.tertiary; }
+                Text {
+                    x: 30px; text: "Search settings..."; visible: search.text == "";
+                    color: Theme.tertiary; font-size: 13px; vertical-alignment: center;
+                }
+                                search := TextInput {
+                    x: 30px; width: parent.width - 58px; height: parent.height;
+                    font-size: 13px; color: Theme.foreground; vertical-alignment: center;
+                    single-line: true; accessible-label: "Search settings";
+                    edited => { Settings.search(self.text); nav.content-y = 0px; body.content-y = 0px; }
+                    key-pressed(event) => { if event.text == Key.Escape { root.dismiss(); return accept; } return reject; }
+                }
+                if search.text != "": ChromeButton {
+                    x: parent.width - 28px; width: 24px; height: 24px; icon-size: 14px;
+                    icon: @image-url("icons/clear.svg"); label: "Clear settings search";
+                    clicked => { search.text = ""; Settings.search(""); nav.content-y = 0px; body.content-y = 0px; search.focus(); }
+                }
+            }
+            nav := ScrollView {
+                x: 13px; y: 62px; width: parent.width - 24px; height: parent.height - 62px;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 14px; alignment: start;
+                    padding-bottom: 12px;
+                    if Settings.groups.length == 0: Text {
+                        height: 34px; text: "No settings found"; color: Theme.tertiary; font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    for group in Settings.groups: VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            Text { height: 26px; text: group.title; color: Theme.tertiary; font-size: 12px; font-weight: 500; }
+                        }
+                        Rectangle {
+                            border-radius: 14px; background: Theme.ink.transparentize(0.94);
+                            VerticalLayout {
+                                padding: 4px; spacing: 2px;
+                                for tab in group.tabs: SettingButton {
+                                    label: tab.title; selected: tab.page == Settings.page; left-aligned: true;
+                                    corner-radius: 10px;
+                                    icon: root.page-icon(tab.page);
+                                    clicked => { Settings.select-page(tab.page); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            x: 251px; y: 3px; width: parent.width - self.x - 3px; height: parent.height - 6px;
+            border-radius: 20px; background: Theme.light ? #f5f5f7 : #0004; clip: true;
+            VerticalLayout {
+                padding-left: 24px; padding-right: 24px; padding-top: 24px; padding-bottom: 16px;
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 16px;
+                    VerticalLayout {
+                        spacing: 3px;
+                        Text { text: Settings.title; color: Theme.foreground; font-size: 20px; font-weight: 650; height: 30px; vertical-alignment: center; }
+                        Text { text: Settings.description; color: Theme.tertiary; font-size: 13px; wrap: word-wrap; min-height: 18px; }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        ChromeButton { width: 28px; height: 28px; icon: @image-url("icons/close.svg"); label: "Close settings"; clicked => { root.dismiss(); } }
+                    }
+                }
+                body := ScrollView {
+                    property <SettingsPage> page: Settings.page;
+                    property <bool> confirm-cache-clear;
+                    changed page => {
+                        self.content-y = 0px;
+                        self.confirm-cache-clear = false;
+                    }
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    content-width: self.visible-width;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 16px; alignment: start;
+                        if Settings.page == SettingsPage.Playback && Settings.playback-entries.length > 0: SettingCard {
+                            for entry in Settings.playback-entries: SettingRow {
+                                title: entry.title; description: entry.description;
+                                min-height: entry.id == SettingId.TrackClick ? 75px : 58px;
+                                if entry.id == SettingId.Autoplay: SettingSwitch {
+                                    label: entry.title; checked: Settings.autoplay;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.Autoplay, value); }
+                                }
+                                if entry.id == SettingId.TrackClick: SettingSegments {
+                                    label: entry.title; left: "Play instantly"; right: "Add to queue";
+                                    left-width: 107px; right-width: 107px;
+                                    checked: root.double-click-queues;
+                                    selected(value) => { root.changed-track-click(value); }
+                                }
+                                if entry.id == SettingId.Resume: SettingSegments {
+                                    label: entry.title; left: "Resume last queue"; right: "Start empty";
+                                    left-width: 142px; right-width: 97px;
+                                    checked: !Settings.resume; selected(value) => { Settings.set-toggle(SettingsToggle.Resume, !value); }
+                                }
+                                if entry.id == SettingId.PauseOnDeviceChange: SettingSwitch {
+                                    label: entry.title; checked: Settings.pause-on-device-change;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.PauseOnDeviceChange, value); }
+                                }
+                            }
+                        }
+                        if Settings.page == SettingsPage.Appearance: VerticalLayout {
+                            spacing: 28px;
+                            if Settings.theme-entries.length > 0 || (Settings.show-custom-color && Settings.theme == 10): SettingCard {
+                                for entry in Settings.theme-entries: SettingRow {
+                                    title: entry.title; description: entry.description;
+                                    if entry.id == SettingId.Theme: SettingSelect {
+                                        label: entry.title; options: Settings.themes; selected: Settings.theme;
+                                        chosen(index) => { Settings.set-theme(index); }
+                                    }
+                                    if entry.id == SettingId.Sidebar: SettingSwitch {
+                                        label: entry.title; checked: Shell.expanded;
+                                        toggled(value) => { Shell.expanded = value; }
+                                    }
+                                }
+                                if Settings.show-custom-color && Settings.theme == 10: SettingRow {
+                                    title: "Custom color"; description: "Set the color used by the Custom theme.";
+                                    CustomThemeColor {}
+                                }
+                            }
+                            if Settings.library-entries.length > 0: VerticalLayout {
+                                spacing: 8px;
+                                Text { text: "Library display"; font-size: 14px; font-weight: 600; height: 20px; vertical-alignment: center; color: Theme.foreground; }
+                                SettingCard {
+                                    for entry in Settings.library-entries: SettingRow {
+                                        title: entry.title; description: entry.description;
+                                        SettingSwitch {
+                                            property <SettingsToggle> setting: entry.id == SettingId.Liked ? SettingsToggle.Liked :
+                                                entry.id == SettingId.Local ? SettingsToggle.Local :
+                                                entry.id == SettingId.RememberCategory ? SettingsToggle.RememberCategory : SettingsToggle.RememberLayout;
+                                            label: entry.title;
+                                            checked: entry.id == SettingId.Liked ? Settings.show-liked :
+                                                entry.id == SettingId.Local ? Settings.show-local :
+                                                entry.id == SettingId.RememberCategory ? Settings.remember-category : Settings.remember-layout;
+                                            toggled(value) => { Settings.set-toggle(self.setting, value); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if Settings.page == SettingsPage.Audio && Settings.show-quality: SettingCard {
+                            SettingRow {
+                                title: "Streaming Quality";
+                                description: "Choose the preferred quality for YouTube playback.";
+                                SettingSelect {
+                                    width: 210px; label: "Streaming Quality";
+                                    options: Settings.quality-modes; selected: Settings.quality;
+                                    chosen(index) => { Settings.set-quality(index); }
+                                }
+                            }
+                        }
+                        if Settings.page == SettingsPage.Profile: ProfileSettings {}
+                        if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0: SettingCard {
+                            for entry in Settings.storage-entries: SettingRow {
+                                title: entry.title;
+                                description: entry.id == SettingId.LocalFiles && Settings.local-usage != "" ? Settings.local-usage :
+                                    entry.id == SettingId.AudioCache ? (!Settings.cache-available ? "Sign in to use the account audio cache." :
+                                        Settings.cache-usage != "" ? Settings.cache-usage : entry.description) : entry.description;
+                                if entry.id == SettingId.LocalFiles: AccountButton {
+                                    width: 100px; height: 32px; label: "Open"; clicked => { root.open-local-tracks(); }
+                                }
+                                if entry.id == SettingId.AudioCache: HorizontalLayout {
+                                    spacing: 6px;
+                                    if body.confirm-cache-clear: AccountButton {
+                                        width: 68px; height: 32px; label: "Cancel";
+                                        clicked => { body.confirm-cache-clear = false; }
+                                    }
+                                    AccountButton {
+                                        width: 112px; height: 32px;
+                                        label: body.confirm-cache-clear ? "Confirm clear" : "Clear cache";
+                                        enabled: Settings.cache-has-files && !Settings.cache-busy;
+                                        clicked => {
+                                            if body.confirm-cache-clear {
+                                                body.confirm-cache-clear = false;
+                                                Settings.clear-cache();
+                                            } else {
+                                                body.confirm-cache-clear = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if entry.id == SettingId.CacheLimit && Settings.cache-available: SettingSelect {
+                                    width: 126px; label: entry.title;
+                                    enabled: !Settings.cache-busy;
+                                    options: ["Off", "1 GB", "3 GB", "10 GB"];
+                                    selected: Settings.cache-limit == 0 ? 0 : Settings.cache-limit == 1 ? 1 : Settings.cache-limit == 3 ? 2 : 3;
+                                    chosen(index) => { Settings.set-cache-limit([0, 1, 3, 10][index]); }
+                                }
+                            }
+                        }
+                        if Settings.page == SettingsPage.Shortcuts: VerticalLayout {
+                            spacing: 8px;
+                            if Settings.shortcut-message != "": Text {
+                                text: Settings.shortcut-message; color: Theme.secondary;
+                                font-size: 13px; wrap: word-wrap;
+                            }
+                            if Settings.shortcut-entries.length > 0: ShortcutGrid {
+                                title: "Main App"; entries: Settings.shortcut-entries;
+                                record => { scope.focus(); }
+                            }
+                            if Settings.overlay-keys.length > 0: ShortcutGrid {
+                                title: "Miniplayer"; entries: Settings.overlay-keys;
+                                shortcut-scope: ShortcutScope.Overlay;
+                                record => { scope.focus(); }
+                            }
+                            if Settings.show-volume-keys: Text {
+                                text: "Volume keys"; color: Theme.foreground; font-size: 14px; font-weight: 600;
+                            }
+                            if Settings.show-volume-keys: SettingCard {
+                                SettingRow {
+                                    title: "When holding a key";
+                                    SettingSegments {
+                                        label: "When holding a key"; left: "Keep changing"; right: "One step";
+                                        checked: !Settings.volume-repeats;
+                                        selected(value) => { Settings.set-toggle(SettingsToggle.VolumeRepeats, !value); }
+                                    }
+                                }
+                                SettingRow {
+                                    title: "Volume step";
+                                    Rectangle {
+                                        width: 194px; height: 34px; border-radius: 11px; background: Theme.ink.transparentize(0.93);
+                                        HorizontalLayout {
+                                            padding: 3px; spacing: 4px;
+                                            for step in [1, 2, 5, 10]: SettingButton {
+                                                width: 44px; height: 28px;
+                                                label: step + "%"; description: "Volume step: " + self.label;
+                                                selected: Settings.volume-step == step;
+                                                clicked => { Settings.set-volume-step(step); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if Settings.show-global-keys: SettingCard {
+                                SettingRow {
+                                    title: "Global shortcuts";
+                                    description: Settings.recording-scope == ShortcutScope.System && Settings.recording != ShortcutAction.None
+                                        ? Settings.shortcut-message : Settings.global-status;
+                                    SettingSwitch {
+                                        label: "Enable global shortcuts"; enabled: Settings.global-available;
+                                        checked: Settings.global-enabled && Settings.global-available;
+                                        toggled(value) => { Settings.set-toggle(SettingsToggle.GlobalShortcuts, value); }
+                                    }
+                                }
+                                if Settings.global-available: VerticalLayout {
+                                    for shortcut in Settings.global-entries: SettingRow {
+                                        title: shortcut.title;
+                                        HorizontalLayout {
+                                            width: 185px; spacing: 4px; alignment: end;
+                                            SettingButton {
+                                                width: 150px; height: 30px;
+                                                label: Settings.recording == shortcut.action ? "Press keys…" : shortcut.keys;
+                                                description: "Change global shortcut: " + shortcut.title;
+                                                selected: Settings.recording == shortcut.action;
+                                                clicked => {
+                                                    Settings.recording = shortcut.action;
+                                                    Settings.recording-scope = ShortcutScope.System;
+                                                    Settings.shortcut-message = "Press a new shortcut, or Esc to cancel.";
+                                                    scope.focus();
+                                                }
+                                            }
+                                            if shortcut.customized: ChromeButton {
+                                                width: 26px; height: 26px; icon-size: 13px;
+                                                icon: @image-url("icons/reset.svg"); label: "Reset shortcut: " + shortcut.title;
+                                                clicked => { Settings.reset-shortcut(ShortcutScope.System, shortcut.action); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !Settings.searching: SettingCard {
+                                ResetShortcutRow { title: "Reset main window shortcuts"; }
+                                ResetShortcutRow {
+                                    title: "Reset miniplayer shortcuts";
+                                    shortcut-scope: ShortcutScope.Overlay;
+                                }
+                            }
+                        }
+                        if Settings.page == SettingsPage.About: VerticalLayout {
+                            padding-top: 8px;
+                            Rectangle {
+                                height: 340px; border-radius: 20px; background: Theme.hover;
+                                VerticalLayout {
+                                    padding: 28px; spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Image {
+                                            width: 48px; height: 48px; source: @image-url("icons/logo.svg");
+                                            colorize: Theme.foreground;
+                                        }
+                                        Text { text: "Lane Native"; font-size: 22px; font-weight: 600; color: Theme.foreground; }
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                    Text {
+                                        text: "Updates"; font-size: 15px; font-weight: 600; color: Theme.foreground;
+                                    }
+                                    Text {
+                                        text: Settings.about-message == "" ? "This development build has no automatic update channel." : Settings.about-message;
+                                        font-size: 13px; wrap: word-wrap; color: Theme.secondary;
+                                    }
+                                    if Settings.about-links-available: HorizontalLayout {
+                                        spacing: 8px;
+                                        for label[index] in ["Telegram", "Support", "GitHub"]: AccountButton {
+                                            label: label; height: 38px; horizontal-stretch: 1;
+                                            clicked => { Settings.open-about-link(index); }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    x: parent.width - self.width - 28px; y: 28px;
+                                    width: 164px; height: 34px; border-radius: 17px;
+                                    background: Theme.ink.transparentize(0.90);
+                                    Rectangle { x: 14px; width: 8px; height: 8px; border-radius: 4px; background: #35cf94; }
+                                    Text {
+                                        x: 30px; width: parent.width - 42px; height: parent.height;
+                                        text: Settings.version; color: Theme.foreground; font-size: 13px;
+                                        font-weight: 600; vertical-alignment: center; overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                        if Settings.page == SettingsPage.Overlay && Settings.overlay-available: SettingCard {
+                            for entry in Settings.overlay-entries: SettingRow {
+                                title: entry.title; description: entry.description;
+                                if entry.id == SettingId.OverlayEnabled: HorizontalLayout {
+                                    spacing: 8px; alignment: end;
+                                    AccountButton {
+                                        width: 106px; height: 32px;
+                                        label: Settings.overlay-open ? "Close overlay" : "Show overlay";
+                                        enabled: Settings.overlay-enabled;
+                                        clicked => { Settings.show-overlay(); }
+                                    }
+                                    SettingSwitch {
+                                        label: entry.title; checked: Settings.overlay-enabled;
+                                        toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayEnabled, value); }
+                                    }
+                                }
+                                if entry.id == SettingId.OverlayPosition: Rectangle {
+                                    width: 254px; height: 34px; border-radius: 11px;
+                                    background: Theme.ink.transparentize(0.93);
+                                    HorizontalLayout {
+                                        padding: 3px; spacing: 2px;
+                                        for label[index] in ["Top Left", "Top Middle", "Top Right"]: SettingButton {
+                                            width: 81px; height: 28px;
+                                            label: label; description: entry.title + ": " + label;
+                                            enabled: Settings.overlay-enabled;
+                                            selected: Settings.overlay-position == index;
+                                            clicked => { Settings.set-overlay-position(index); }
+                                        }
+                                    }
+                                }
+                                if entry.id == SettingId.OverlayGlobal: AccountButton {
+                                    width: 106px; height: 32px; label: "Shortcuts";
+                                    clicked => { Settings.select-page(SettingsPage.Shortcuts); }
+                                }
+                                if entry.id == SettingId.OverlayAutoShow: SettingSwitch {
+                                    label: entry.title; enabled: Settings.overlay-enabled; checked: Settings.overlay-auto-show;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayAutoShow, value); }
+                                }
+                                if entry.id == SettingId.OverlayTopmost: SettingSwitch {
+                                    label: entry.title; enabled: Settings.overlay-enabled; checked: Settings.overlay-topmost;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayTopmost, value); }
+                                }
+                            }
+                            if Settings.overlay-message != "": SettingRow { title: Settings.overlay-message; }
+                        }
+                        if (Settings.page == SettingsPage.Overlay && !Settings.overlay-available) || Settings.page == SettingsPage.Youtube
+                            || Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify
+                            || Settings.page == SettingsPage.Connect || Settings.page == SettingsPage.Discord: SettingCard {
+                            SettingRow { title: Settings.title; description: "This integration is not available in Native yet."; }
+                        }
+                        @children
+                        if Settings.page == SettingsPage.Audio && Settings.show-diagnostics && Settings.diagnostics-available: SettingCard {
+                            SettingRow {
+                                title: "Connectivity checks"; description: Settings.diagnostics-message;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    if Settings.can-export-diagnostics: AccountButton {
+                                        width: 84px; height: 32px; label: "Export";
+                                        clicked => { Settings.export-diagnostics(); }
+                                    }
+                                    AccountButton {
+                                        width: 104px; height: 32px;
+                                        label: Settings.diagnostics-busy ? "Checking…" : "Run checks";
+                                        enabled: !Settings.diagnostics-busy;
+                                        clicked => { Settings.run-diagnostics(); }
+                                    }
+                                }
+                            }
+                            if Settings.diagnostics-report != "": SettingRow {
+                                title: "Results"; description: Settings.diagnostics-report;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    function page-icon(page: SettingsPage) -> image {
+        if page == SettingsPage.Playback { return @image-url("icons/play.svg"); }
+        if page == SettingsPage.Audio { return @image-url("icons/headphones.svg"); }
+        if page == SettingsPage.Shortcuts { return @image-url("icons/keyboard.svg"); }
+        if page == SettingsPage.Appearance { return @image-url("icons/sparkles.svg"); }
+        if page == SettingsPage.Overlay { return @image-url("icons/grid-fill.svg"); }
+        if page == SettingsPage.Youtube { return @image-url("icons/youtube.svg"); }
+        if page == SettingsPage.Spotify { return @image-url("icons/spotify.svg"); }
+        if page == SettingsPage.Connect { return @image-url("icons/connect.svg"); }
+        if page == SettingsPage.Discord { return @image-url("icons/discord.svg"); }
+        if page == SettingsPage.Profile { return @image-url("icons/artists.svg"); }
+        if page == SettingsPage.Storage { return @image-url("icons/cached.svg"); }
+        if page == SettingsPage.About { return @image-url("icons/logo.svg"); }
+        return @image-url("icons/music.svg");
+    }
+}
+

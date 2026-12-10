@@ -1,6 +1,8 @@
-import { ScrollView } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 
 export global Shell {
+    in-out property <length> window-width;
+    in-out property <length> window-height;
     in-out property <bool> expanded: false;
     in-out property <bool> search-open: false;
     in-out property <bool> settings-open: false;
@@ -14,19 +16,45 @@ export global Shell {
     callback search(string);
 }
 
-// AMOLED dark theme of the web client (`data-color-theme="amoled"`):
-// canvas/surface are pure black, cards sit on #09090b.
+struct LanePalette { canvas: color, surface: color, elevated: color, panel: color, border: color }
+
 export global Theme {
-    out property <color> canvas: #000;
-    out property <color> surface: #000;
-    out property <color> elevated: #09090b;
-    out property <color> panel: #0b0b0d;
-    out property <color> border: #161619;
-    out property <color> foreground: #fff;
-    out property <color> secondary: #ffffffb3;
-    out property <color> tertiary: #ffffff73;
-    out property <color> hover: #ffffff14;
-    out property <color> active: #ffffff33;
+    in property <int> preset: 0;
+    in property <color> custom-seed: #9288ad;
+    out property <bool> light: preset == 8 || (preset == 9 && Palette.color-scheme == ColorScheme.light);
+    private property <bool> custom: preset == 10;
+    out property <color> accent: custom ? custom-seed.mix(#bfc0c9, 0.25) : foreground;
+    private property <color> custom-surface: custom-seed.mix(#111216, 0.08);
+    private property <[LanePalette]> palettes: [
+        { canvas: #000000, surface: #000000, elevated: #09090b, panel: #0b0b0d, border: #161619 },
+        { canvas: #000000, surface: #0a0a0a, elevated: #141414, panel: #1a1a1a, border: #1a1a1a },
+        { canvas: #0d0a14, surface: #11101a, elevated: #1b1725, panel: #211c2d, border: #262137 },
+        { canvas: #071117, surface: #0b151c, elevated: #12232c, panel: #162a35, border: #112d3b },
+        { canvas: #16090b, surface: #210e12, elevated: #33171c, panel: #401e24, border: #3f1c1f },
+        { canvas: #151105, surface: #1d180a, elevated: #302713, panel: #3c3118, border: #3c310c },
+        { canvas: #14100d, surface: #1e1814, elevated: #30261f, panel: #3c3027, border: #382e27 },
+        { canvas: #000000, surface: #121212, elevated: #1f1f1f, panel: #282828, border: #282828 },
+    ];
+    private property <LanePalette> colors: light ? {
+        canvas: #e4e4e7, surface: #ffffff, elevated: #e6e6eb, panel: #dedee3, border: #d4d4d8
+    } : custom ? {
+        canvas: custom-seed.mix(#0c0d10, 0.05),
+        surface: custom-surface,
+        elevated: custom-seed.mix(#1a1b20, 0.09),
+        panel: custom-seed.mix(#202126, 0.10),
+        border: accent.mix(custom-surface, 0.17)
+    } : palettes[preset == 9 ? 1 : clamp(preset, 0, palettes.length - 1)];
+    out property <color> canvas: colors.canvas;
+    out property <color> surface: colors.surface;
+    out property <color> elevated: colors.elevated;
+    out property <color> panel: colors.panel;
+    out property <color> border: colors.border;
+    out property <color> ink: light ? #000 : #fff;
+    out property <color> foreground: light ? #18181b : custom ? #f4f3f6 : #fff;
+    out property <color> secondary: light ? #000000a6 : custom ? #c8c7d0 : #ffffffb3;
+    out property <color> tertiary: light ? #00000073 : custom ? #a6a5af : #ffffff73;
+    out property <color> hover: ink.transparentize(0.92);
+    out property <color> active: ink.transparentize(0.80);
 }
 
 // A pinned playlist / artist in the side menu (SidebarPins.tsx).
@@ -77,7 +105,7 @@ export component ChromeButton inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: root.radius;
-        background: root.primary ? #f4f4f4 : root.enabled && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? #292929 : root.rest;
+        background: root.primary ? (Theme.light ? Theme.foreground : #f4f4f4) : root.enabled && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? (Theme.light ? Theme.panel : #292929) : root.rest;
         border-width: keys.has-focus && root.enabled ? 1px : 0px;
         border-color: Theme.secondary;
         animate width, height { duration: 100ms; easing: ease-out; }
@@ -88,7 +116,7 @@ export component ChromeButton inherits Rectangle {
             x: root.icon-left; y: (parent.height - self.height) / 2;
             width: root.icon-size; height: root.icon-size;
             source: alternate ? root.alternate-icon : root.icon;
-            colorize: root.preserve-icon-color ? transparent : root.primary ? #000 : root.tint;
+            colorize: root.preserve-icon-color ? transparent : root.primary ? (Theme.light ? #fff : #000) : root.tint;
             opacity: root.show-alternate == alternate ? plate.icon-opacity : 0;
             animate opacity { duration: 150ms; }
         }
@@ -132,6 +160,7 @@ export component LaneSidebar inherits Rectangle {
     callback navigate(int);
     callback drag(bool);
     callback open-pin(int);
+    callback pin-menu(int, length, length);
     pure callback pin-art(int, bool) -> image;
     function track-tooltip(active: bool, label: string, center: length) {
         if active {
@@ -151,7 +180,7 @@ export component LaneSidebar inherits Rectangle {
     border-bottom-left-radius: self.border-top-left-radius;
     border-top-right-radius: 4px;
     border-bottom-right-radius: 4px;
-    background: Shell.expanded ? @linear-gradient(90deg, #00000080 0%, #00000047 100%) : Theme.surface;
+    background: Shell.expanded && !Theme.light ? @linear-gradient(90deg, #00000080 0%, #00000047 100%) : Theme.surface;
     backdrop-blur: Shell.expanded && page == 0 ? 18px : 0px;
     clip: true;
     tooltip-delay := Timer {
@@ -213,57 +242,74 @@ export component LaneSidebar inherits Rectangle {
         height: 1px;
         background: Theme.border;
     }
-    pin-list := ScrollView {
-    x: 11px; y: 285px; width: parent.width - 22px; height: max(0px, parent.height - 345px);
-    content-height: root.pins.length * 46px;
-    content-width: self.width;
-    for pin[i] in root.pins: Rectangle {
-        x: 0;
-        y: i * 46px;
-        width: pin-list.width;
-        height: 36px;
-        border-radius: 8px;
-        background: pin-hit.has-hover ? Theme.hover : transparent;
-        animate background { duration: 150ms; }
-        Rectangle {
-            width: 36px;
+    pin-list := Flickable {
+        x: 11px; y: 285px; width: parent.width - 22px; height: max(0px, parent.height - 345px);
+        content-height: max(self.height, root.pins.length * 46px - 10px);
+        content-width: self.width;
+        for pin[i] in root.pins: Rectangle {
+            x: 0px;
+            y: i * 46px;
+            width: pin-list.width;
             height: 36px;
-            border-radius: pin.round ? 18px : 8px;
-            clip: true;
-            background: #ffffff14;
-            Image {
-                width: parent.width;
-                height: parent.height;
-                source: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round) : pin.cover;
-                image-fit: cover;
+            border-radius: 8px;
+            background: pin-hit.has-hover ? Theme.hover : transparent;
+            animate background { duration: 150ms; }
+            accessible-role: button;
+            accessible-label: pin.title;
+            accessible-action-default => { root.open-pin(i); }
+            Rectangle {
+                x: 0px;
+                width: 36px;
+                height: 36px;
+                border-radius: pin.round ? 18px : 8px;
+                clip: true;
+                background: Theme.hover;
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round) : pin.cover;
+                    image-fit: cover;
+                }
+                if pin.cover-slot <= 0 && pin.cover.width == 0: Image {
+                    width: 18px; height: 18px;
+                    source: pin.round ? @image-url("icons/artists.svg") : @image-url("icons/playlists.svg");
+                    colorize: Theme.tertiary;
+                }
+                if pin.active: Rectangle {
+                    border-width: 2px;
+                    border-color: #ff4d4d;
+                    border-radius: parent.border-radius;
+                }
             }
-            if pin.active: Rectangle {
-                border-width: 2px;
-                border-color: #ff4d4d;
-                border-radius: parent.border-radius;
+            Text {
+                x: 44px;
+                width: max(0px, parent.width - 52px);
+                text: pin.title;
+                font-size: 13px;
+                font-weight: 500;
+                color: Theme.foreground;
+                vertical-alignment: center;
+                overflow: elide;
+                opacity: Shell.expanded ? 1 : 0;
+                animate opacity { duration: 140ms; easing: ease-out; }
+            }
+            property <bool> tooltip-active: pin-hit.has-hover;
+            changed tooltip-active => {
+                root.track-tooltip(self.tooltip-active, pin.title, pin-list.y + pin-list.content-y + self.y + self.height / 2);
+            }
+            pin-hit := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.open-pin(i); }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                        tooltip-delay.stop();
+                        root.tooltip-visible = false;
+                        root.pin-menu(i, self.absolute-position.x + self.mouse-x,
+                            self.absolute-position.y + self.mouse-y);
+                    }
+                }
             }
         }
-        Text {
-            x: 44px;
-            width: max(0px, parent.width - 52px);
-            text: pin.title;
-            font-size: 13px;
-            font-weight: 500;
-            color: Theme.foreground;
-            vertical-alignment: center;
-            overflow: elide;
-            opacity: Shell.expanded ? 1 : 0;
-            animate opacity { duration: 140ms; easing: ease-out; }
-        }
-        property <bool> tooltip-active: pin-hit.has-hover;
-        changed tooltip-active => {
-            root.track-tooltip(self.tooltip-active, pin.title, pin-list.y + pin-list.content-y + self.y + self.height / 2);
-        }
-        pin-hit := TouchArea {
-            mouse-cursor: MouseCursor.pointer;
-            clicked => { root.open-pin(i); }
-        }
-    }
     }
     ChromeButton {
         x: 11px; y: parent.height - 52px; width: parent.width - 22px; height: 36px;
@@ -284,13 +330,13 @@ export component SidebarTooltip inherits Rectangle {
     visible: self.opacity > 0;
     animate opacity, width { duration: 120ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     border-radius: 4px;
-    background: #1c1c1f;
+    background: Theme.light ? Theme.elevated : #1c1c1f;
     drop-shadow-color: #00000080;
     drop-shadow-blur: 10px;
     drop-shadow-offset-y: 3px;
     Rectangle {
         x: -3.5px; width: 7px; height: 7px;
-        background: #1c1c1f; border-radius: 1px;
+        background: Theme.light ? Theme.elevated : #1c1c1f; border-radius: 1px;
         transform-rotation: 45deg;
     }
     caption := Text {
@@ -305,7 +351,7 @@ export component WindowControls inherits Rectangle {
     width: fullscreen ? 90px : 86px;
     height: fullscreen ? 32px : 30px;
     border-radius: 8px;
-    background: fullscreen ? transparent : #111113;
+    background: fullscreen ? transparent : Theme.light ? Theme.elevated : #111113;
     HorizontalLayout {
         padding: 2px;
         padding-left: root.fullscreen ? 6px : 2px;
