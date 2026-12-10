@@ -98,23 +98,27 @@ fn liked_thumbs(state: &State) -> Vec<TrackRow> {
 }
 
 fn sync_history_shortcut(ui: &MainWindow, state: &mut State) {
-    let first = state.history_model.row_data(0).map_or(-1, |row| row.index);
-    if first == state.shown_history_first {
-        return;
+    // Electron uses the last 20 tracks for artists and the first three with
+    // real artwork for thumbnails. A change to any of them invalidates the
+    // shortcut, even when the most recent track is unchanged.
+    let mut signature = [(-1, 0); 20];
+    for (position, row) in state.history_model.iter().take(20).enumerate() {
+        let slot = usize::try_from(row.index).ok().and_then(|i| state.track_cover_slots.row_data(i)).unwrap_or(0);
+        signature[position] = (row.index, slot);
     }
-    state.shown_history_first = first;
-    let recent: Vec<TrackRow> = state.history_model.iter().take(3).collect();
+    if state.shown_history_signature == Some(signature) { return; }
+    state.shown_history_signature = Some(signature);
     let mut artists: Vec<String> = Vec::new();
-    for row in &recent {
+    let mut thumbs = Vec::new();
+    for (position, row) in state.history_model.iter().take(20).enumerate() {
         let first = row.artists.split(',').next().unwrap_or_default().trim();
-        if !first.is_empty() && !artists.iter().any(|name| name.eq_ignore_ascii_case(first)) {
+        if artists.len() < 3 && !first.is_empty() && !artists.iter().any(|name| name.eq_ignore_ascii_case(first)) {
             artists.push(first.to_string());
         }
-        if artists.len() == 3 {
-            break;
-        }
+        if thumbs.len() < 3 && signature[position].1 > 0 { thumbs.push(row); }
+        if thumbs.len() == 3 && artists.len() == 3 { break; }
     }
-    ui.set_history_thumbs(ModelRc::new(VecModel::from(recent)));
+    ui.set_history_thumbs(ModelRc::new(VecModel::from(thumbs)));
     ui.set_history_artists(artists.join(", ").into());
 }
 
@@ -206,7 +210,7 @@ struct State {
     popular: Vec<usize>,
     trending: Vec<usize>,
     search_results: Vec<usize>,
-    shown_history_first: i32,
+    shown_history_signature: Option<[(i32, i32); 20]>,
     home_pending: usize,
     home_errors: Vec<String>,
     catalog: Option<Catalog>,
@@ -312,7 +316,7 @@ impl State {
         });
         self.shown_index = None;
         self.shown_queue_session = None;
-        self.shown_history_first = -2;
+        self.shown_history_signature = None;
         self.home_errors.clear();
         self.fetches = None;
         self.home_pending = 0;
@@ -341,6 +345,8 @@ impl State {
         app.set_trends_russia(ModelRc::default());
         app.set_trends_world(ModelRc::default());
         app.set_scroll_offset(0.0);
+        app.set_return_home_offset(0.0);
+        app.set_vibe_language_picker_open(false);
         app.set_now_index(-1);
         app.set_now_title("".into());
         app.set_now_artists("".into());
@@ -896,9 +902,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(snapshot) => Library::load(&options.assets, snapshot)?,
         None => Library::empty(),
     };
+    let explicit_fixture = explicit_home_snapshot.is_some();
     let snapshot_dir = explicit_home_snapshot
         .or_else(|| (!parity && !remote_enabled && options.scenario == "idle" && !options.profile)
             .then(|| options.assets.join("home-fixture")));
+    let seed_fixture_history = explicit_fixture && snapshot_dir.as_ref().is_some_and(|path| path.join("catalog.json").is_file());
     if let Some(directory) = snapshot_dir.filter(|path| path.join("catalog.json").is_file()) {
         let snapshot = home_snapshot::HomeSnapshot::load(&directory, &mut library)?;
         let app = ui.global::<App>();
@@ -966,7 +974,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         popular: Vec::new(),
         trending: Vec::new(),
         search_results: Vec::new(),
-        shown_history_first: -2,
+        shown_history_signature: None,
         home_pending: if remote_enabled && !account_enabled { remote::HOME_FEED_COUNT } else { 0 },
         home_errors: Vec::new(),
         catalog,
@@ -1007,6 +1015,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|track| state.desktop.index_of(&track.id).is_none())
             .map(|track| track.as_ref().clone()).collect();
         state.register_tracks(restored);
+        if seed_fixture_history {
+            let rows = (0..state.library.len()).rev()
+                .filter(|&i| state.track_cover_slots.row_data(i).is_some_and(|slot| slot > 0))
+                .take(6).map(|i| state.track_row(i)).collect();
+            state.history_model.set_vec(rows);
+        }
         ui.global::<App>().set_tags_enabled(state.catalog.is_some() && state.desktop.player.preferences.tags_enabled);
         refresh_likes(&ui, &mut state);
         collections::library_rows(&ui, &state);
@@ -1199,6 +1213,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_duration_text(time_text(player.duration_ms).into());
     app.set_duration_seconds((player.duration_ms / 1000.0) as f32);
     app.set_volume(player.preferences.volume as f32);
+    app.set_double_click_queues(player.preferences.track_double_click_behavior == "queue");
     app.set_shuffle(queue.is_shuffled());
     app.set_repeat(state.desktop.repeat_index());
     app.set_player_loading(player.status == Status::Loading);
@@ -1689,7 +1704,10 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if let Some(ui) = weak.upgrade() {
                 let app = ui.global::<App>();
                 let shell = ui.global::<Shell>();
-                if page != 0 { app.set_vibe_settings_open(false); }
+                if page != 0 && page != 2 && page != 4 {
+                    app.set_vibe_settings_open(false);
+                    app.set_vibe_language_picker_open(false);
+                }
                 match page {
                     2 if shell.get_search_open() => shell.set_search_open(false),
                     2 => shell.invoke_open_search(),
@@ -1711,13 +1729,10 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         app.set_fullscreen_player(false);
                         let previous = app.get_page();
                         if previous != page {
-                            let offset = if matches!(previous, 6 | 9) && page == 0 {
-                                app.get_return_home_offset()
-                            } else {
-                                0.0
-                            };
-                            app.set_scroll_offset(offset);
+                            if previous == 0 { app.set_return_home_offset(app.get_scroll_offset()); }
+                            let offset = if page == 0 { app.get_return_home_offset() } else { 0.0 };
                             app.set_page(page);
+                            app.set_scroll_offset(offset);
                         }
                     }
                 }
@@ -1734,6 +1749,16 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 app.set_view_mode(mode);
                 app.set_scroll_offset(0.0);
             }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_set_double_click_queues(move |queue| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.track_double_click_behavior = if queue { "queue" } else { "play" }.into();
+            ui.global::<App>().set_double_click_queues(queue);
         });
     }
     {
@@ -2229,7 +2254,7 @@ fn install_timers(
             }
             let mut state = state.borrow_mut();
             let started = Instant::now();
-            let resized = state.vibe.resize(ui.get_content_width(), ui.get_vibe_height() + 70.0);
+            let resized = state.vibe.resize(ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0);
             let resumed = last_vibe_tick.is_none();
             let now = Instant::now();
             let dt = last_vibe_tick.map(|last| now.duration_since(last).as_secs_f32()).unwrap_or(0.016);

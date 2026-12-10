@@ -245,6 +245,8 @@ export global App {
     callback close-fullscreen();
     callback seek(float);
     callback set-volume(float);
+    in property <bool> double-click-queues: false;
+    callback set-double-click-queues(bool);
     callback set-eq-enabled(bool);
     callback set-eq-band(int, float);
     callback set-eq-category(int);
@@ -1111,6 +1113,10 @@ component HomeShortcut inherits Rectangle {
                 text: root.likes ? (!App.likes-ready ? "Loading · " : "") + App.track-count + (App.track-count == 1 ? " song" : " songs") : root.history-artists;
                 font-size: 12.5px; color: Theme.tertiary; overflow: elide;
             }
+            if root.likes && !App.likes-ready: Rectangle {
+                height: 2px; border-radius: 1px; background: Theme.hover;
+                Rectangle { x: 0px; width: parent.width / 3; height: 2px; background: Theme.secondary; border-radius: 1px; }
+            }
         }
         if root.thumbs.length > 0: Rectangle {
             width: 52px + (root.thumbs.length - 1) * 18px;
@@ -1140,7 +1146,8 @@ component VisibleVibeHero inherits Rectangle {
     callback toggle-expanded;
     background: Theme.surface;
     Image {
-        x: 0; y: -70px; width: parent.width; height: parent.height + 70px;
+        x: (parent.width - self.width) / 2; y: -70px;
+        width: root.expanded ? parent.width : min(parent.width, 1200px); height: parent.height + 70px;
         source: App.vibe-image; image-fit: fill; opacity: App.hero-opacity;
     }
     VerticalLayout {
@@ -1929,9 +1936,34 @@ component HomeShelfCard inherits Rectangle {
         text: root.entry.metadata; color: Theme.tertiary;
         font-size: 12px; overflow: elide; vertical-alignment: center;
     }
-    hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { if !root.busy { root.open(); } } }
+    pending-open := Timer {
+        interval: 200ms; running: false;
+        triggered => { self.stop(); if !root.busy { root.open(); } }
+    }
+    hit := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => {
+            if !root.busy {
+                if root.track-actions { pending-open.stop(); pending-open.start(); }
+                else { root.open(); }
+            }
+        }
+        double-clicked => {
+            if root.track-actions && root.entry.index >= 0 {
+                pending-open.stop();
+                if App.double-click-queues { App.enqueue-track(root.entry.index, false); }
+                else { root.open(); }
+            }
+        }
+        pointer-event(event) => {
+            if root.track-actions && root.entry.index >= 0 && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                pending-open.stop(); options.open();
+            }
+        }
+    }
     if root.busy: Rectangle { x: 0px; y: 0px; width: 175px; height: 175px; border-radius: 6px; background: #0009; Text { text: "Loading…"; color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; } }
-    if root.track-actions && root.entry.index >= 0: LikedTrackMenu {
+    options := LikedTrackMenu {
+        visible: root.track-actions && root.entry.index >= 0;
         x: parent.width - 36px; y: 4px; index: root.entry.index; opacity: hit.has-hover || self.hovering ? 1 : 0;
         play => { root.open(); }
     }
@@ -2919,6 +2951,7 @@ export component MainWindow inherits Window {
     out property <length> liked-grid-width: max(0px, surface.width - 32px);
     out property <length> liked-grid-height: max(0px, surface.height - 204px - (App.tags-enabled ? 44px : 0px));
     out property <length> vibe-height: vibe-expanded ? max(400px, surface.height) : 400px;
+    out property <length> vibe-render-width: vibe-expanded ? surface.width : min(1200px, max(1px, surface.width - 10px));
     out property <length> player-top: surface.y + surface.height + 6px;
     out property <[float]> window-controls-bounds: [window-controls.x / 1px, window-controls.y / 1px, window-controls.width / 1px, window-controls.height / 1px];
     out property <[float]> fullscreen-cover-bounds: fullscreen-player.cover-bounds;
@@ -2993,7 +3026,7 @@ export component MainWindow inherits Window {
                         in { animate opacity, y { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
                     }
                 ]
-                changed page => { self.entering = true; effects.start(); }
+                changed page => { if self.page != 0 { root.vibe-expanded = false; } self.entering = true; effects.start(); }
                 effects := Timer {
                     interval: 16ms;
                     running: false;
@@ -3445,6 +3478,12 @@ export component MainWindow inherits Window {
                 AccountButton {
                     x: 24px; y: 175px; width: 116px; height: 28px;
                     label: "Audio effects"; clicked => { Shell.settings-open = false; App.effects-open = true; }
+                }
+                Text { x: 156px; y: 175px; height: 28px; text: "Home track double-click"; color: Theme.secondary; font-size: 13px; vertical-alignment: center; }
+                AccountButton {
+                    x: parent.width - 136px; y: 175px; width: 112px; height: 28px;
+                    label: App.double-click-queues ? "Add to queue" : "Play";
+                    clicked => { App.set-double-click-queues(!App.double-click-queues); }
                 }
                 if Auth.enabled: VerticalLayout {
                     x: 24px; y: 214px; width: parent.width - 48px; height: parent.height - 238px;

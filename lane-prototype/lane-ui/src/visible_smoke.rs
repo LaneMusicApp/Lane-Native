@@ -340,6 +340,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_release_model().row_count(), 12);
                 assert_eq!(app.get_weekly_chart().row_count(), 12);
                 assert_eq!(app.get_all_time_chart().row_count(), 12);
+                assert_eq!(ui.get_history_thumbs().row_count(), 3);
+                assert!(!ui.get_history_artists().is_empty());
                 app.set_vibe_settings_open(true);
             }
             1 => {
@@ -358,11 +360,18 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             3 => {
                 assert!(app.get_trends_worldwide() && app.get_trends_expanded());
+                app.set_scroll_offset(-180.0);
                 app.invoke_nav(1);
                 assert_eq!(app.get_page(), 1);
+                assert!((app.get_return_home_offset() + 180.0).abs() < 1.0);
                 app.invoke_nav(0);
                 assert_eq!(app.get_page(), 0);
-                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true");
+                assert!((app.get_scroll_offset() + 180.0).abs() < 1.0);
+                app.invoke_set_double_click_queues(true);
+                assert!(app.get_double_click_queues());
+                app.invoke_set_double_click_queues(false);
+                assert!(!app.get_double_click_queues());
+                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}

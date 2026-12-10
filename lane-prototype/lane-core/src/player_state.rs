@@ -79,6 +79,7 @@ pub struct Preferences {
     pub vibe_character: i32,
     pub vibe_mood: i32,
     pub vibe_language: String,
+    pub track_double_click_behavior: String,
 }
 
 impl Default for Preferences {
@@ -104,6 +105,7 @@ impl Default for Preferences {
             vibe_character: 0,
             vibe_mood: 0,
             vibe_language: "-".into(),
+            track_double_click_behavior: "play".into(),
         }
     }
 }
@@ -328,6 +330,15 @@ impl PlayerState {
 mod transport_tests {
     use super::*;
     use crate::client_track::Track;
+
+    #[test]
+    fn electron_double_click_preference_round_trips_and_defaults_to_play() {
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.track_double_click_behavior, "play");
+        let prefs: Preferences = serde_json::from_str(r#"{"trackDoubleClickBehavior":"queue"}"#).unwrap();
+        assert_eq!(prefs.track_double_click_behavior, "queue");
+        assert_eq!(serde_json::to_value(prefs).unwrap()["trackDoubleClickBehavior"], "queue");
+    }
 
     #[test]
     fn resume_without_source_enters_loading_before_async_result() {

@@ -115,7 +115,7 @@ impl HomeSnapshot {
                     let movement = if previous.is_empty() { 0 } else {
                         match previous.get(song.id.as_str()) {
                             Some(&previous_position) => (previous_position as i32 - position as i32).signum(),
-                            None => 1,
+                            None => 2,
                         }
                     };
                     let url = song.artwork_url100.rsplit_once('/').and_then(|(base, file)| {
