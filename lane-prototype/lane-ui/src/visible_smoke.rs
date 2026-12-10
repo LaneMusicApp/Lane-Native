@@ -1,5 +1,5 @@
 //! Drives the real Slint window through public pointer/key events.
-use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}};
 
 use slint::{
     ComponentHandle, LogicalPosition, Model, PhysicalSize, Timer, TimerMode, Window,
@@ -315,6 +315,56 @@ fn click(window: &Window, x: f32, y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
 }
 
+// Winit's simulated WindowEvent is delivered to the main component. Real
+// X11 pointer events also reach its independently rendered PopupWindow.
+fn native_pointer_move(x: i32, y: i32, focus_main: bool) {
+    // A frameless Slint window may have no WM_NAME in a bare Xvfb session.
+    // Find the client by the process ID, or by its exact fixture geometry.
+    let pid = std::process::id().to_string();
+    let output = std::process::Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--pid", &pid]).output().expect("xdotool search");
+    let ids = String::from_utf8_lossy(&output.stdout);
+    let id = ids.lines().find(|id| {
+        let geometry = std::process::Command::new("xdotool").args(["getwindowgeometry", "--shell", id]).output();
+        geometry.is_ok_and(|value| {
+            let text = String::from_utf8_lossy(&value.stdout);
+            text.lines().any(|line| line == "WIDTH=1200") && text.lines().any(|line| line == "HEIGHT=780")
+        })
+    }).map(str::to_owned).or_else(|| {
+        let output = std::process::Command::new("xwininfo").args(["-root", "-tree"]).output().ok()?;
+        let tree = String::from_utf8_lossy(&output.stdout);
+        tree.lines().find(|line| line.contains(" 1200x780+"))
+            .and_then(|line| line.trim().split_whitespace().next()).map(str::to_owned)
+    }).expect("native smoke window missing (1200x780 fixture)");
+    if focus_main {
+        let status = std::process::Command::new("xdotool")
+            .args(["windowfocus", &id]).status().expect("xdotool focus");
+        assert!(status.success(), "native smoke window focus failed");
+    }
+    let status = std::process::Command::new("xdotool")
+        .args(["mousemove", "--window", &id, &x.to_string(), &y.to_string()])
+        .status().expect("xdotool move");
+    assert!(status.success(), "native pointer move failed");
+    let location = std::process::Command::new("xdotool")
+        .args(["getmouselocation", "--shell"]).output().expect("xdotool pointer location");
+    eprintln!("HOME_NATIVE_POINTER target={id} x={x} y={y} {}", String::from_utf8_lossy(&location.stdout).trim().replace('\n', " "));
+}
+
+fn native_pointer_button(button: u8, down: bool) {
+    let status = std::process::Command::new("xdotool")
+        .args([if down { "mousedown" } else { "mouseup" }, &button.to_string()])
+        .status().expect("xdotool button");
+    assert!(status.success(), "native pointer button {button} down={down} failed");
+}
+
+fn right_click(window: &Window, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Right;
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
 fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
     let start = LogicalPosition::new(x, start_y);
     let end = LogicalPosition::new(x, end_y);
@@ -323,6 +373,226 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
     window.dispatch_event(WindowEvent::PointerPressed { position: start, button });
     window.dispatch_event(WindowEvent::PointerMoved { position: end });
     window.dispatch_event(WindowEvent::PointerReleased { position: end, button });
+}
+
+pub fn start_home(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let queued_mix = Rc::new(Cell::new(0));
+    let played_mix = Rc::new(Cell::new(0));
+    let opened_mix = Rc::new(Cell::new(0));
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        match step {
+            0 => {
+                assert_eq!(app.get_page(), 0);
+                assert_eq!(app.get_track_count(), 1850);
+                assert_eq!(app.get_trends_russia().row_count(), 12);
+                assert_eq!(app.get_trends_world().row_count(), 12);
+                assert_eq!(app.get_release_model().row_count(), 12);
+                assert_eq!(app.get_weekly_chart().row_count(), 12);
+                assert_eq!(app.get_all_time_chart().row_count(), 12);
+                assert_eq!(ui.get_history_thumbs().row_count(), 3);
+                assert!(!ui.get_history_artists().is_empty());
+                let days = app.get_history_days();
+                assert!(days.row_count() >= 1);
+                assert_eq!(days.iter().map(|day| day.groups.iter().map(|group| group.tracks.row_count()).sum::<usize>()).sum::<usize>(), 6);
+                app.set_vibe_settings_open(true);
+            }
+            1 => {
+                assert!(app.get_vibe_settings_open());
+                app.set_vibe_language_picker_open(true);
+            }
+            2 => {
+                assert!(app.get_vibe_language_picker_open());
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_vibe_language_picker_open());
+                assert!(app.get_vibe_settings_open());
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_vibe_settings_open());
+                app.set_trends_worldwide(true);
+                app.set_trends_expanded(true);
+            }
+            3 => {
+                assert!(app.get_trends_worldwide() && app.get_trends_expanded());
+                app.set_scroll_offset(-180.0);
+                app.invoke_nav(1);
+                assert_eq!(app.get_page(), 1);
+                assert!((app.get_return_home_offset() + 180.0).abs() < 1.0);
+                app.invoke_nav(0);
+                assert_eq!(app.get_page(), 0);
+                assert!((app.get_scroll_offset() + 180.0).abs() < 1.0);
+                // Intercept only this isolated fixture's playback callbacks.
+                // Drive the real Daily Mix card with clicks rather than calling
+                // the callback directly: no audio/network or account mutation.
+                app.on_enqueue_mix({ let queued = queued_mix.clone(); move |mix| queued.set(mix) });
+                app.on_play_mix({ let played = played_mix.clone(); move |mix, _| played.set(mix) });
+                app.on_open_mix({ let opened = opened_mix.clone(); move |mix| opened.set(mix) });
+                app.set_scroll_offset(0.0);
+                app.invoke_set_double_click_queues(true);
+                assert!(app.get_double_click_queues());
+            }
+            4 => {
+                click(ui.window(), 165.0, 620.0);
+                click(ui.window(), 165.0, 620.0);
+            }
+            5 => {
+                assert_eq!(queued_mix.get(), 1);
+                assert_eq!(played_mix.get(), 0);
+                assert_eq!(opened_mix.get(), 0);
+                app.invoke_set_double_click_queues(false);
+                assert!(!app.get_double_click_queues());
+            }
+            6 => {}
+            7 => {
+                click(ui.window(), 165.0, 620.0);
+                click(ui.window(), 165.0, 620.0);
+            }
+            8 => {
+                assert_eq!(played_mix.get(), 1);
+                assert_eq!(opened_mix.get(), 0);
+                queued_mix.set(0);
+                played_mix.set(0);
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    // Give Winit an event-loop turn between native focus,
+                    // motion, press and release (xdotool is synchronous).
+                    native_pointer_move(165, 620, true);
+                } else {
+                    right_click(ui.window(), 165.0, 620.0);
+                }
+            }
+            9 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_button(3, true);
+                }
+            }
+            10 => {
+                assert_eq!(app.get_daily_context_mix(), 1, "right click must open the selected mix menu");
+                assert_eq!(queued_mix.get(), 0);
+                assert_eq!(played_mix.get(), 0);
+                assert_eq!(opened_mix.get(), 0);
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_button(3, false);
+                }
+            }
+            11 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_move(205, 673, false);
+                }
+            }
+            12 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_button(1, true);
+                }
+            }
+            13 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_button(1, false);
+                }
+            }
+            14 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    assert_eq!(queued_mix.get(), 1, "Daily Mix context menu must queue selected mix");
+                    assert_eq!(played_mix.get(), 0);
+                    assert_eq!(opened_mix.get(), 0);
+                    assert_eq!(app.get_daily_context_mix(), -1, "selected menu must close after action");
+                    println!("DAILY_MIX_CONTEXT_SMOKE_OK");
+                }
+                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
+
+// Dedicated fixed-size offline lower-Home interaction test. Synthetic release
+// IDs exist only in this test, and action callbacks never touch the account.
+pub fn start_home_lower(ui: &MainWindow) -> Timer {
+    let app = ui.global::<App>();
+    let mut releases: Vec<_> = app.get_release_model().iter().collect();
+    let targets: Vec<_> = releases.iter_mut().enumerate().map(|(index, row)| {
+        row.index = index as i32;
+        crate::CollectionRow {
+            kind: crate::collections::ALBUM,
+            id: format!("fixture-release-{index}").into(),
+            title: row.title.clone(),
+            subtitle: row.subtitle.clone(),
+            cover_slot: row.cover_slot,
+            ..Default::default()
+        }
+    }).collect();
+    app.set_release_model(slint::ModelRc::new(slint::VecModel::from(releases)));
+    app.set_release_targets(slint::ModelRc::new(slint::VecModel::from(targets)));
+    let chart_index = app.get_weekly_chart().row_data(0).expect("weekly chart").index;
+    assert!(chart_index >= 0);
+    let release = Rc::new(Cell::new(-1));
+    let artist = Rc::new(Cell::new(-1));
+    let play = Rc::new(Cell::new(-1));
+    let queue = Rc::new(Cell::new(-1));
+    let menu = Rc::new(Cell::new(-1));
+    app.on_prepare_chart_menu({ let action = menu.clone(); move |index| action.set(index) });
+    app.on_open_release({ let action = release.clone(); move |index| action.set(index) });
+    app.on_open_chart_artist({ let action = artist.clone(); move |index| action.set(index) });
+    app.on_play_chart({ let action = play.clone(); move |index| action.set(index) });
+    app.on_enqueue_track({ let action = queue.clone(); move |index, _| action.set(index) });
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        match step {
+            0 => {
+                let size = ui.window().size();
+                assert_eq!((size.width, size.height), (1920, 1164));
+                app.set_scroll_offset(-1400.0);
+            }
+            1 => {
+                assert!((-app.get_scroll_offset() - 1400.0).abs() < 5.0);
+                click(ui.window(), 170.0, 205.0);
+            }
+            2 => {
+                assert_eq!(release.get(), 0, "release card must open selected release");
+                click(ui.window(), 140.0, 685.0);
+            }
+            3 => {
+                assert_eq!(artist.get(), chart_index, "artist must open the selected track's artist");
+                assert_eq!(play.get(), -1, "artist link must not start playback");
+                app.invoke_set_double_click_queues(true);
+            }
+            4 => {
+                click(ui.window(), 170.0, 515.0);
+                click(ui.window(), 170.0, 515.0);
+            }
+            5 => {
+                assert_eq!(queue.get(), chart_index, "double-click queues selected chart track");
+                assert_eq!(play.get(), -1, "queued track must not replace playback");
+                app.invoke_set_double_click_queues(false);
+            }
+            6 => { click(ui.window(), 170.0, 515.0); }
+            7 => {
+                assert_eq!(play.get(), chart_index, "single click plays selected chart track");
+                play.set(-1);
+                queue.set(-1);
+                right_click(ui.window(), 170.0, 515.0);
+            }
+            8 => {
+                assert_eq!(menu.get(), chart_index, "right click must open the selected chart track menu");
+                assert_eq!(play.get(), -1, "right click must not start playback");
+                assert_eq!(queue.get(), -1, "right click must not enqueue a track");
+                println!("HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true");
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
 }
 
 pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, Box<dyn std::error::Error>> {
@@ -415,4 +685,76 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
         }
     });
     timer
+}
+
+
+/// Read-only production account smoke. Never print credentials or account data.
+/// A dedicated runner profile is mandatory; no playback, likes or shares are written.
+pub fn start_home_account(ui: &MainWindow) -> Result<Timer, Box<dyn std::error::Error>> {
+    if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
+        return Err("home-account-smoke requires an isolated data directory".into());
+    }
+    let email = std::env::var("LANE_NATIVE_TEST_EMAIL")?;
+    let password = zeroize::Zeroizing::new(std::env::var("LANE_NATIVE_TEST_PASSWORD")?);
+    if email.is_empty() || password.is_empty() {
+        return Err("home-account-smoke requires test credentials".into());
+    }
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let timer = Timer::default();
+    let mut submitted = false;
+    let mut logged_in = false;
+    timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let auth = ui.global::<Auth>();
+        let app = ui.global::<App>();
+        if started.elapsed() > Duration::from_secs(180) {
+            eprintln!("HOME_ACCOUNT_SMOKE_FAIL timeout login={} sync={} likes={} history={} feeds={}",
+                logged_in, !auth.get_busy(), app.get_likes_ready(),
+                !app.get_history_loading(), !app.get_home_loading());
+            std::process::exit(1);
+        }
+        if !submitted {
+            if auth.get_busy() { return; }
+            if !auth.get_locked() {
+                eprintln!("HOME_ACCOUNT_SMOKE_FAIL isolated login state");
+                std::process::exit(1);
+            }
+            println!("HOME_ACCOUNT_STAGE restore_complete=true vault_warning={}", auth.get_recoverable());
+            auth.invoke_login(email.as_str().into(), password.as_str().into());
+            submitted = true;
+            return;
+        }
+        if auth.get_locked() {
+            if !auth.get_busy() {
+                eprintln!("HOME_ACCOUNT_SMOKE_FAIL sign-in");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if !logged_in {
+            logged_in = true;
+            println!("HOME_ACCOUNT_STAGE login=true");
+        }
+        if auth.get_busy() { return; }
+        if !auth.get_message().is_empty() || !app.get_likes_error().is_empty() || !app.get_history_error().is_empty() {
+            eprintln!("HOME_ACCOUNT_SMOKE_FAIL account sync");
+            std::process::exit(1);
+        }
+        if !app.get_likes_ready() || app.get_history_loading() { return; }
+        if app.get_home_loading() || app.get_weekly_loading() || app.get_all_time_loading() || app.get_trends_loading() { return; }
+        if app.get_weekly_chart().row_count() == 0 || app.get_all_time_chart().row_count() == 0 {
+            eprintln!("HOME_ACCOUNT_SMOKE_FAIL empty chart feeds");
+            std::process::exit(1);
+        }
+        app.invoke_nav(1);
+        assert_eq!(app.get_page(), 1);
+        app.invoke_nav(5);
+        assert_eq!(app.get_page(), 5);
+        app.invoke_nav(0);
+        assert_eq!(app.get_page(), 0);
+        println!("HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true");
+        let _ = slint::quit_event_loop();
+    });
+    Ok(timer)
 }

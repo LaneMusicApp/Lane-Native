@@ -667,7 +667,8 @@ impl Desktop {
             return;
         }
         match result {
-            Ok(tracks) => {
+            Ok(mut tracks) => {
+                tracks.retain(|track| self.player.preferences.can_recommend(track));
                 let autoplay = self.player.preferences.autoplay_similar;
                 let _ = self.player.edit_queue(0.0, |queue| {
                     queue.finish_refill(refill.request, tracks, autoplay, |track| track.catalog_unavailable != Some(true));

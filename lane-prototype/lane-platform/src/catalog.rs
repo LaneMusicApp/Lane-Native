@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::chart_match;
 
 use lane_core::{catalog, client_track::Track};
 use reqwest::{
@@ -475,6 +477,57 @@ impl Catalog {
         Ok(detail)
     }
 
+    /// Resolve a chart recording using the same provider order as Electron.
+    /// No video-tab search: versions with different audio are not interchangeable.
+    pub fn chart_track(&self, title: &str, artist: &str) -> Result<Option<Track>, String> {
+        self.chart_track_until(title, artist, Instant::now() + Duration::from_secs(18))
+    }
+
+    fn chart_track_until(&self, title: &str, artist: &str, deadline: Instant) -> Result<Option<Track>, String> {
+        if title.trim().is_empty() || artist.trim().is_empty() { return Ok(None); }
+        let query = format!("{} {}", artist.trim(), title.trim());
+        let mut successful = false;
+        let mut last_error = String::new();
+        let mut attempted = HashSet::new();
+        for (text, kind) in [(query.as_str(), "track"), (query.as_str(), "all"), (title, "track")] {
+            if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
+            if !attempted.insert((text, kind)) { continue; }
+            match self.search_lane(text, kind) {
+                Ok(items) => {
+                    successful = true;
+                    let candidates = items.into_iter().filter_map(|item| match item {
+                        catalog::SearchResult::Track { track, .. } => Some(self.lane_track(track)),
+                        _ => None,
+                    });
+                    if let Some(track) = chart_match::select(title, artist, candidates) { return Ok(Some(track)); }
+                }
+                Err(error) => {
+                    if error.contains("429") { return Err(error); }
+                    last_error = error;
+                }
+            }
+        }
+        if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
+        match self.audius_tracks("search", &[("query", query.as_str()), ("limit", "20")], 20) {
+            Ok(tracks) => {
+                successful = true;
+                if let Some(track) = chart_match::select(title, artist, tracks) { return Ok(Some(track)); }
+            }
+            Err(error) => last_error = error,
+        }
+        if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
+        match self.search_soundcloud(&query) {
+            Ok(tracks) => {
+                successful = true;
+                if let Some(track) = chart_match::select(title, artist, tracks.into_iter().filter(|t| t.duration_ms > 60_000.0).take(10)) {
+                    return Ok(Some(track));
+                }
+            }
+            Err(error) => last_error = error,
+        }
+        if successful { Ok(None) } else { Err(last_error) }
+    }
+
     pub fn country_mix(&self, code: &str, name: &str) -> Result<Vec<Track>, String> {
         #[derive(Deserialize)]
         struct Chart { feed: Feed }
@@ -498,7 +551,7 @@ impl Catalog {
         let mut seen = HashSet::new();
         let mut add = |tracks: &mut Vec<Track>, candidates: Vec<Track>| {
             tracks.extend(candidates.into_iter()
-                .filter(|track| track.duration_ms > 0.0 && track.duration_ms <= 900_000.0 && seen.insert(track.id.clone()))
+                .filter(|track| chart_match::is_playable(track) && track.duration_ms <= 900_000.0 && seen.insert(track.id.clone()))
                 .take(25_usize.saturating_sub(tracks.len())));
         };
         if let Ok(chart) = chart {
@@ -507,9 +560,7 @@ impl Catalog {
                 if tracks.len() == 25 || std::time::Instant::now() >= deadline { break; }
                 let matches = std::thread::scope(|scope| {
                     let jobs: Vec<_> = batch.iter().map(|song| scope.spawn(move || {
-                        self.search(&format!("{} {}", song.artist_name, song.name)).ok()?
-                            .into_iter().find(|track| track.title.to_lowercase() == song.name.to_lowercase()
-                                && track.artists.to_lowercase().contains(&song.artist_name.to_lowercase()))
+                        self.chart_track_until(&song.name, &song.artist_name, deadline).ok().flatten()
                     })).collect();
                     jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect()
                 });
@@ -882,4 +933,22 @@ mod public_profile_tests {
         assert!(!valid_profile_query("a?backend=x", false));
         assert!(!valid_profile_query(&"a".repeat(65), false));
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires public network; no credentials or account writes"]
+fn live_home_catalog_smoke() {
+    let catalog = Catalog::new().expect("public catalog client");
+    for (period, window) in [("weekly", ChartWindow::Week), ("all-time", ChartWindow::AllTime)] {
+        let entries = catalog.chart(window).expect("public Lane chart");
+        assert!(!entries.is_empty(), "{period} chart is empty");
+        assert!(entries.len() <= 20);
+        assert!(entries.iter().all(|entry| !entry.track.id.is_empty() && !entry.track.title.is_empty()));
+        assert!(entries.windows(2).all(|pair| pair[0].track.play_count >= pair[1].track.play_count));
+        println!("LIVE_HOME_CHART {period} count={}", entries.len());
+    }
+    let apple = catalog.apple_chart("ru", 50).expect("public Apple chart");
+    assert!(!apple.is_empty());
+    println!("LIVE_HOME_APPLE count={}", apple.len());
 }

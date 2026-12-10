@@ -17,7 +17,7 @@ use lane_core::{
     library::LikedLibrary,
 };
 use lane_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX, LOCAL_LIKES_TITLE, read_local_entries, playlist_cover, playlist_description};
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -29,6 +29,8 @@ pub(crate) enum Command {
     Restore,
     Login(String, Zeroizing<String>),
     Sync,
+    HistoryMore(String),
+    RefreshHistory,
     FlushPlayback,
     Logout,
     Playlist(String),
@@ -38,6 +40,7 @@ pub(crate) enum Command {
     DeletePlaylist(String),
     PlaylistCover(String, Option<std::path::PathBuf>),
     SharePlaylist(String, String),
+    ShareCatalog(String, String, String, String, String),
     SavePlaylist(Playlist, bool),
     SaveCollection(SearchResult, bool),
     AddPlaylistTrack(String, Box<Track>),
@@ -54,7 +57,8 @@ enum Event {
     LikesFailed(&'static str, bool),
     LikesCurrent,
     LocalLikes(Vec<Track>),
-    History(Vec<HistoryItem>),
+    History(lane_core::account::Page<HistoryItem>, crate::history::PageMode),
+    HistoryFailed(&'static str),
     Mixes(Vec<DailyMix>),
     Playlists(Vec<UserPlaylist>),
     PlaylistSaved(Playlist, bool),
@@ -64,6 +68,7 @@ enum Event {
     PlaylistCreated(UserPlaylist),
     PlaylistDeleted(String, Option<Vec<Pin>>, Option<&'static str>),
     PlaylistShared(String, String),
+    CatalogShared(String),
     PlaylistStale(String, &'static str),
     Pins(Vec<Pin>),
     PinsSaved(Result<Vec<Pin>, &'static str>),
@@ -147,6 +152,33 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 result
             }
             Command::Sync => client.me().map(Some),
+            Command::RefreshHistory => {
+                if client.has_session() && !account_owner.is_empty() {
+                    playback_delivery.deliver(&mut client, &account_owner);
+                    match client.history_page(None, 60) {
+                        Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Refresh)); }
+                        Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
+                    }
+                } else {
+                    let _ = events.send(Event::HistoryFailed(Error::Expired.message()));
+                }
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
+            Command::HistoryMore(cursor) => {
+                match client.history_window(Some(&cursor)) {
+                    Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Older)); }
+                    Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
+                }
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
             Command::FlushPlayback => {
                 if client.has_session() && !account_owner.is_empty() {
                     playback_delivery.deliver(&mut client, &account_owner);
@@ -270,6 +302,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         let write = client.change_playlist_cover(&id, jpeg.as_deref()).map(drop);
                         after_playlist_write(&mut client, id, write)
                     }
+                    Command::ShareCatalog(kind, id, title, subtitle, cover) => client.share_catalog_entity(&kind, &id, &title, &subtitle, &cover)
+                        .map(Event::CatalogShared),
                     Command::SharePlaylist(id, title) => client.share_playlist(&id, &title)
                         .map(|url| Event::PlaylistShared(id, url)),
                     Command::SaveCollection(snapshot, saved) => client.set_saved_collection(&snapshot, saved)
@@ -402,8 +436,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         read_section!("Saved playlists", client.saved_collections(DetailKind::Playlist), |value| Some(Event::SavedCollections(DetailKind::Playlist, value)));
         read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| Some(Event::SavedCollections(DetailKind::Album, value)));
         read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| Some(Event::SavedCollections(DetailKind::Artist, value)));
-        read_section!("History", client.history(), |value| Some(Event::History(
-            value
+        read_section!("History", client.history_window(None), |value| Some(Event::History(
+            value, crate::history::PageMode::Initial
         )));
         read_section!("Daily Mixes", client.mixes(), |value| Some(Event::Mixes(
             value
@@ -694,6 +728,44 @@ pub fn install(
                 Command::DeletePlaylist(state.borrow().playlist_id.clone()), "Deleting playlist…");
         }
     });
+    ui.global::<App>().on_share_chart_track({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let commands = commands.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let auth = ui.global::<Auth>();
+            let app = ui.global::<App>();
+            if auth.get_busy() || auth.get_locked() { return; }
+            let Ok(index) = usize::try_from(index) else { return };
+            let state = state.borrow();
+            let Some(track) = state.track(index) else { return };
+            if ["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| track.id.starts_with(*prefix)) { return; }
+            app.set_home_share_link("".into());
+            app.set_home_share_open(true);
+            begin(&auth, &commands,
+                Command::ShareCatalog("track".into(), track.id.clone(), track.title.clone(), track.artists.clone(), track.cover_url.clone()),
+                "Creating public link…");
+        }
+    });
+    ui.global::<App>().on_share_release({
+        let weak = ui.as_weak();
+        let commands = commands.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let auth = ui.global::<Auth>();
+            let app = ui.global::<App>();
+            if auth.get_busy() || auth.get_locked() { return; }
+            let Ok(index) = usize::try_from(index) else { return };
+            let Some(target) = app.get_release_targets().row_data(index) else { return };
+            if target.kind != collections::ALBUM || target.id.is_empty() { return; }
+            app.set_home_share_link("".into());
+            app.set_home_share_open(true);
+            begin(&auth, &commands,
+                Command::ShareCatalog("album".into(), target.id.to_string(), target.title.to_string(),
+                    target.subtitle.to_string(), target.cover_url.to_string()), "Creating public link…");
+        }
+    });
     ui.on_share_playlist({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -907,6 +979,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 state.fetches = state.catalog.clone().map(crate::remote::Fetches::new);
                 state.home_pending = if state.fetches.is_some() { crate::remote::HOME_FEED_COUNT } else { 0 };
                 app.set_home_loading(true);
+                app.set_weekly_loading(state.fetches.is_some());
+                app.set_all_time_loading(state.fetches.is_some());
             }
             match state.desktop.restore_account_player(owner) {
                 Ok(true) => {
@@ -965,15 +1039,12 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_busy(false);
             auth.set_message("".into());
         }
-        Event::History(history) => {
-            let indices =
-                state.register_tracks(history.into_iter().map(|item| item.track.into()).collect());
-            state.history_model.set_vec(
-                indices
-                    .iter()
-                    .map(|&index| state.track_row(index))
-                    .collect::<Vec<_>>(),
-            );
+        Event::HistoryFailed(error) => {
+            app.set_history_loading(false);
+            app.set_history_error(error.into());
+        }
+        Event::History(page, mode) => {
+            crate::history::publish_account(ui, state, page, mode);
             super::sync_history_shortcut(ui, state);
             if !state.has_server_mixes {
                 state.mixes = crate::home::account_mix_cards(state);
@@ -999,6 +1070,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             state.has_server_mixes = !mixes.is_empty();
             state.mixes = if state.has_server_mixes { mixes } else { crate::home::account_mix_cards(state) };
             crate::home::publish_mixes(&app, &state.mixes);
+            crate::history::refresh_titles(ui, state);
         }
         Event::Playlists(playlists) => {
             // The original client uses a hidden carrier playlist for local-file likes.
@@ -1128,6 +1200,11 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
             publish_playlists(ui, state);
             if let Some(pins) = pins { collections::publish_pins(ui, state, pins); }
+        }
+        Event::CatalogShared(url) => {
+            if app.get_home_share_open() { app.set_home_share_link(url.into()); }
+            auth.set_busy(false);
+            auth.set_message("".into());
         }
         Event::PlaylistShared(id, url) => {
             if state.playlist_id == id { ui.set_playlist_share_link(url.into()); }

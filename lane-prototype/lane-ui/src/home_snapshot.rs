@@ -115,7 +115,7 @@ impl HomeSnapshot {
                     let movement = if previous.is_empty() { 0 } else {
                         match previous.get(song.id.as_str()) {
                             Some(&previous_position) => (previous_position as i32 - position as i32).signum(),
-                            None => 1,
+                            None => 2,
                         }
                     };
                     let url = song.artwork_url100.rsplit_once('/').and_then(|(base, file)| {
@@ -192,7 +192,7 @@ pub fn format_play_stats(play_count: u64, played_duration_ms: Option<f64>) -> St
     formatted
 }
 
-fn release_date_text(date: &str) -> String {
+pub(crate) fn release_date_text(date: &str) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];

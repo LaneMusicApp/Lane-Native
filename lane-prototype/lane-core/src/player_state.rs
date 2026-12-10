@@ -79,6 +79,9 @@ pub struct Preferences {
     pub vibe_character: i32,
     pub vibe_mood: i32,
     pub vibe_language: String,
+    pub track_double_click_behavior: String,
+    pub hidden_recommendation_tracks: std::collections::HashSet<String>,
+    pub hidden_recommendation_artists: std::collections::HashSet<String>,
 }
 
 impl Default for Preferences {
@@ -104,11 +107,39 @@ impl Default for Preferences {
             vibe_character: 0,
             vibe_mood: 0,
             vibe_language: "-".into(),
+            track_double_click_behavior: "play".into(),
+            hidden_recommendation_tracks: Default::default(),
+            hidden_recommendation_artists: Default::default(),
         }
     }
 }
 
 impl Preferences {
+    pub fn recommendation_artist_key(name: &str) -> String {
+        name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    }
+
+    pub fn primary_recommendation_artist(track: &crate::client_track::Track) -> String {
+        let name = track.artist_list.as_ref().and_then(|artists| artists.first()).map(|artist| artist.name.as_str())
+            .unwrap_or_else(|| track.artists.split(',').next().unwrap_or(""));
+        Self::recommendation_artist_key(name)
+    }
+
+    pub fn can_recommend(&self, track: &crate::client_track::Track) -> bool {
+        if self.hidden_recommendation_tracks.contains(&track.id) { return false; }
+        if let Some(artists) = &track.artist_list {
+            return !artists.iter().any(|artist| self.hidden_recommendation_artists.contains(&Self::recommendation_artist_key(&artist.name)));
+        }
+        !track.artists.split(',').any(|name| self.hidden_recommendation_artists.contains(&Self::recommendation_artist_key(name)))
+    }
+
+    pub fn toggle_recommendation_track(&mut self, id: &str) {
+        if !self.hidden_recommendation_tracks.remove(id) { self.hidden_recommendation_tracks.insert(id.into()); }
+    }
+
+    pub fn toggle_recommendation_artist(&mut self, key: &str) {
+        if !key.is_empty() && !self.hidden_recommendation_artists.remove(key) { self.hidden_recommendation_artists.insert(key.into()); }
+    }
     pub fn migrate_search_history(&mut self) {
         if self.search_items.is_empty() && !self.search_history.is_empty() {
             self.search_items = self.search_history.iter().take(30).map(|title|
@@ -330,6 +361,15 @@ mod transport_tests {
     use crate::client_track::Track;
 
     #[test]
+    fn electron_double_click_preference_round_trips_and_defaults_to_play() {
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.track_double_click_behavior, "play");
+        let prefs: Preferences = serde_json::from_str(r#"{"trackDoubleClickBehavior":"queue"}"#).unwrap();
+        assert_eq!(prefs.track_double_click_behavior, "queue");
+        assert_eq!(serde_json::to_value(prefs).unwrap()["trackDoubleClickBehavior"], "queue");
+    }
+
+    #[test]
     fn resume_without_source_enters_loading_before_async_result() {
         let track = Track { id: "track".into(), duration_ms: 120000.0, ..Track::default() };
         let mut player = PlayerState {
@@ -400,5 +440,28 @@ mod transport_tests {
         let mut player = PlayerState::default();
         assert!(matches!(player.resume(false), PlayerEffect::None));
         assert_eq!(player.status, Status::Idle);
+    }
+}
+
+#[cfg(test)]
+mod recommendation_tests {
+    use super::Preferences;
+    use crate::client_track::{ArtistCredit, Track};
+    #[test]
+    fn hidden_recommendations_roundtrip_and_match_all_artist_credits() {
+        let mut prefs = Preferences::default();
+        let track = Track { id: "track-1".into(), artists: "Other, Test Artist".into(), artist_list: Some(vec![ArtistCredit { id: None, name: "Other".into() }, ArtistCredit { id: None, name: "  TEST   Artist ".into() }]), ..Default::default() };
+        assert!(prefs.can_recommend(&track));
+        prefs.toggle_recommendation_artist("test artist");
+        assert!(!prefs.can_recommend(&track));
+        prefs.toggle_recommendation_artist("test artist");
+        assert!(prefs.can_recommend(&track));
+        prefs.toggle_recommendation_track(&track.id);
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let mut restored: Preferences = serde_json::from_str(&encoded).unwrap();
+        assert!(!restored.can_recommend(&track));
+        restored.toggle_recommendation_track(&track.id);
+        assert!(restored.can_recommend(&track));
+        assert!(serde_json::from_str::<Preferences>("{}").unwrap().can_recommend(&track));
     }
 }

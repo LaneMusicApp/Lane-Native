@@ -5,17 +5,17 @@
 //! three composited layers (glow, bloom, silk) of wobbling closed rings built
 //! from harmonics, coloured by a rotating conic light function.
 //!
-//! The web client paints conic gradients; tiny-skia has no conic shader, so
-//! each ring is stroked in the same number of colour segments as the original
-//! gradient has stops (36) and every segment takes the light colour at its
-//! geometric midpoint angle. That keeps the rotating lobes and the colour
-//! blend without inventing a different effect.
+//! The web client paints each continuous ring with a conic gradient. Rasterize
+//! the whole closed stroke once, then shade its coverage with the original 36
+//! interpolated colour stops. Separate round-capped arcs overexposed their
+//! joins under additive composition, producing dots and an excessively bright
+//! halo, especially on the wide glow stroke.
 
 use std::f32::consts::TAU;
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Paint, PathBuilder,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineJoin, Paint, PathBuilder,
     Pixmap, PixmapPaint, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
@@ -232,17 +232,14 @@ fn light_stop(angle: f32, time: f32) -> f32 {
     0.12 + 0.88 * (first * first).max(0.85 * second * second * second)
 }
 
-fn lit(angle: f32, time: f32, from: Rgb, to: Rgb, amount: f32, alpha: f32) -> Color {
-    let k = light_stop(angle, time);
-    let mixed = lerp(from, to, k * amount);
-    color(mixed, (alpha * k).min(1.0))
-}
-
 pub struct VibeRenderer {
     pixmap: Pixmap,
     glow: Pixmap,
     bloom: Pixmap,
     scratch: Pixmap,
+    stroke_mask: Pixmap,
+    silk_angles: Vec<u16>,
+    soft_angles: Vec<u16>,
     glow_age: u32,
     mode: VibeRenderMode,
     frame_interval: f32,
@@ -271,6 +268,9 @@ impl VibeRenderer {
             glow: Pixmap::new(4, 4).unwrap(),
             bloom: Pixmap::new(4, 4).unwrap(),
             scratch: Pixmap::new(4, 4).unwrap(),
+            stroke_mask: Pixmap::new(4, 4).unwrap(),
+            silk_angles: Vec::new(),
+            soft_angles: Vec::new(),
             glow_age: 0,
             mode: VibeRenderMode::from_env(),
             frame_interval: 0.05,
@@ -334,7 +334,11 @@ impl VibeRenderer {
         self.logical_height = logical_height;
         // The silk layer carries the fine neon tubes, so it keeps most of the
         // resolution; the blurred layers are cheap at a third of it.
-        let scale = (900.0 / logical_width).min(1.0);
+        // The normal hero is already cropped to a centered 1200px stage by
+        // the UI. Keep silk at 1 logical pixel per texel at desktop widths.
+        // Expanded hero can be larger: retain the existing bounded texture.
+        let max_width = if logical_height > HERO_HEIGHT + BLEED + 50.0 { 900.0 } else { 1200.0 };
+        let scale = (max_width / logical_width).min(1.0);
         self.width = (self.logical_width * scale).round().max(1.0) as u32;
         self.height = (self.logical_height * scale).round().max(1.0) as u32;
         let soft_scale = 0.4_f32.min(scale);
@@ -344,6 +348,11 @@ impl VibeRenderer {
         self.glow = Pixmap::new(soft_width, soft_height).unwrap();
         self.bloom = Pixmap::new(soft_width, soft_height).unwrap();
         self.scratch = Pixmap::new(soft_width, soft_height).unwrap();
+        self.stroke_mask = Pixmap::new(self.width, self.height).unwrap();
+        let cx = logical_width / 2.0;
+        let cy = BLEED + (logical_height - BLEED).max(1.0) / 2.0;
+        self.silk_angles = conic_angles(self.width, self.height, self.width as f32 / logical_width, cx, cy);
+        self.soft_angles = conic_angles(soft_width, soft_height, soft_width as f32 / logical_width, cx, cy);
         self.glow_age = 0;
         true
     }
@@ -466,7 +475,7 @@ impl VibeRenderer {
                 ]);
             }
             let points = Self::strand(cx, cy, r * 1.02, self.time + 0.6, b);
-            Self::stroke_lit(&mut self.glow, &points, r * 0.34, cx, cy, self.time, main, hi, 1.0, 1.0, BlendMode::Plus, soft_transform);
+            Self::stroke_lit(&mut self.glow, &mut self.scratch, &self.soft_angles, &points, r * 0.34, self.time, main, hi, 1.0, 1.0, soft_transform);
             if self.pulse > 0.02 {
                 let wave = Self::strand_path(cx, cy, r * (1.1 + (1.0 - self.pulse) * 0.6), self.time, 0.0);
                 let mut paint = Paint::default();
@@ -483,8 +492,11 @@ impl VibeRenderer {
             paint.blend_mode = BlendMode::DestinationOut;
             paint.anti_alias = true;
             self.glow.fill_path(&center, &paint, FillRule::Winding, soft_transform, None);
-            blur(&mut self.glow, &mut self.scratch, (20.0 * soft_scale).round() as usize);
+            // Two box filters have lower variance than a CSS Gaussian at the same
+            // radius; use sqrt(3/2) times sigma to match the browser blur.
+            blur(&mut self.glow, &mut self.scratch, (24.5 * soft_scale).round() as usize);
             saturate(&mut self.glow, 1.4);
+            mask_bottom(&mut self.glow);
         }
         self.glow_age = self.glow_age.wrapping_add(1);
         report("glow", &mut lap);
@@ -503,18 +515,22 @@ impl VibeRenderer {
                 // Optimized composite: add the soft glow strand straight into
                 // the frame image instead of routing it through a blurred
                 // intermediate pixmap.
-                Self::stroke_lit(&mut self.pixmap, &points, 14.0 * thick, cx, cy, t, main, hi, 0.6, 0.95 * fade, BlendMode::Plus, transform);
+                Self::stroke_lit(&mut self.pixmap, &mut self.stroke_mask, &self.silk_angles, &points, 14.0 * thick, t, main, hi, 0.6, 0.95 * fade, transform);
             } else if refresh_soft_layers {
-                Self::stroke_lit(&mut self.bloom, &points, 14.0 * thick, cx, cy, t, main, hi, 0.6, 0.95 * fade, BlendMode::Plus, soft_transform);
+                Self::stroke_lit(&mut self.bloom, &mut self.scratch, &self.soft_angles, &points, 14.0 * thick, t, main, hi, 0.6, 0.95 * fade, soft_transform);
             }
-            Self::stroke_lit(&mut self.pixmap, &points, 3.2 * thick, cx, cy, t, main, hi, 1.0, 0.9 * fade, BlendMode::Plus, transform);
-            Self::stroke_lit(&mut self.pixmap, &points, 1.4 * thick, cx, cy, t, hi, WHITE, 1.0, 0.95 * fade, BlendMode::Plus, transform);
+            Self::stroke_lit(&mut self.pixmap, &mut self.stroke_mask, &self.silk_angles, &points, 3.2 * thick, t, main, hi, 1.0, 0.9 * fade, transform);
+            Self::stroke_lit(&mut self.pixmap, &mut self.stroke_mask, &self.silk_angles, &points, 1.4 * thick, t, hi, WHITE, 1.0, 0.95 * fade, transform);
         }
         report("strands", &mut lap);
         if !self.mode.bloom_direct() && refresh_soft_layers {
-            blur(&mut self.bloom, &mut self.scratch, (9.0 * soft_scale).round() as usize);
+            blur(&mut self.bloom, &mut self.scratch, (11.0 * soft_scale).round() as usize);
             saturate(&mut self.bloom, 1.3);
+            mask_bottom(&mut self.bloom);
         }
+        // The CSS mask applies to each of the three canvases before they are
+        // composited. Fading the already-composited image makes a visible band.
+        mask_bottom(&mut self.pixmap);
         let behind = PixmapPaint {
             blend_mode: BlendMode::DestinationOver,
             quality: FilterQuality::Bilinear,
@@ -530,16 +546,6 @@ impl VibeRenderer {
         } else {
             for layer in [&self.bloom, &self.glow] {
                 self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &behind, upscale, None);
-            }
-        }
-        // STAGE_MASK: black to 72%, then a soft fade to transparent.
-        let stride = self.width as usize * 4;
-        for (y, row) in self.pixmap.data_mut().chunks_exact_mut(stride).enumerate() {
-            let fade = ((1.0 - (y as f32 + 0.5) / self.height as f32) / 0.28).min(1.0);
-            if fade < 1.0 {
-                for channel in row {
-                    *channel = (*channel as f32 * fade).round() as u8;
-                }
             }
         }
         report("composite", &mut lap);
@@ -626,49 +632,114 @@ impl VibeRenderer {
         builder.finish().unwrap()
     }
 
-    /// Stroke one closed ring in `COLOR_SEGMENTS` arcs, each coloured by the
-    /// conic light sampled at its own angle around the ring centre.
+    /// Rasterize a closed stroke once. Interpolate the conic colour in
+    /// premultiplied sRGB, exactly once for each covered pixel.
     #[allow(clippy::too_many_arguments)]
     fn stroke_lit(
         target: &mut Pixmap,
+        mask: &mut Pixmap,
+        angles: &[u16],
         points: &[(f32, f32)],
         width: f32,
-        cx: f32,
-        cy: f32,
         time: f32,
         from: Rgb,
         to: Rgb,
         amount: f32,
         alpha: f32,
-        blend: BlendMode,
         transform: Transform,
     ) {
         let n = points.len();
+        if n < 3 { return; }
+        let mut builder = PathBuilder::new();
+        let start = midpoint(points[n - 1], points[0]);
+        builder.move_to(start.0, start.1);
+        for i in 0..n {
+            let control = points[i];
+            let end = midpoint(points[i], points[(i + 1) % n]);
+            builder.quad_to(control.0, control.1, end.0, end.1);
+        }
+        builder.close();
+        let Some(path) = builder.finish() else { return };
+        mask.fill(Color::TRANSPARENT);
         let mut paint = Paint::default();
+        paint.set_color(Color::WHITE);
         paint.anti_alias = true;
-        paint.blend_mode = blend;
-        let stroke = Stroke {
-            width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        for segment in 0..COLOR_SEGMENTS {
-            let first = segment * n / COLOR_SEGMENTS;
-            let last = (segment + 1) * n / COLOR_SEGMENTS;
-            let mut builder = PathBuilder::new();
-            let start = midpoint(points[(first + n - 1) % n], points[first]);
-            builder.move_to(start.0, start.1);
-            for i in first..last {
-                let control = points[i % n];
-                let end = midpoint(points[i % n], points[(i + 1) % n]);
-                builder.quad_to(control.0, control.1, end.0, end.1);
+        mask.stroke_path(&path, &paint, &Stroke {
+            width, line_join: LineJoin::Round, ..Stroke::default()
+        }, transform, None);
+
+        // Only visit the stroke's bounding rectangle, and calculate the
+        // angular shade only on pixels actually covered by the rasterizer.
+        let sx = transform.sx;
+        let sy = transform.sy;
+        let pad = width / 2.0 + 3.0 / sx.min(sy);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &(x, y) in points {
+            x0 = x0.min(x); y0 = y0.min(y);
+            x1 = x1.max(x); y1 = y1.max(y);
+        }
+        let tw = target.width() as usize;
+        let th = target.height() as usize;
+        let left = (((x0 - pad) * sx).floor() as usize).min(tw);
+        let right = (((x1 + pad) * sx).ceil() as usize).min(tw);
+        let top = (((y0 - pad) * sy).floor() as usize).min(th);
+        let bottom = (((y1 + pad) * sy).ceil() as usize).min(th);
+        let stops: [[f32; 4]; COLOR_SEGMENTS + 1] = std::array::from_fn(|i| {
+            let k = light_stop(i as f32 / COLOR_SEGMENTS as f32 * TAU, time);
+            let mixed = lerp(from, to, k * amount);
+            let a = (alpha * k).clamp(0.0, 1.0);
+            [mixed.0[0] * a, mixed.0[1] * a, mixed.0[2] * a, a]
+        });
+        let mask_pixels = mask.data();
+        let dst = target.data_mut();
+        for y in top..bottom {
+            for x in left..right {
+                let pixel = y * tw + x;
+                let idx = pixel * 4;
+                let coverage = mask_pixels[idx + 3];
+                if coverage == 0 { continue; }
+                // The conic centre is invariant during an animation. Reuse an
+                // angle lookup from resize instead of atan2 for every stroke.
+                let angle = angles[pixel] as usize;
+                let first = angle / 256;
+                let fraction = (angle % 256) as f32 / 256.0;
+                for c in 0..4 {
+                    let value = stops[first][c] + (stops[first + 1][c] - stops[first][c]) * fraction;
+                    dst[idx + c] = dst[idx + c].saturating_add((value * coverage as f32).round() as u8);
+                }
             }
-            let Some(path) = builder.finish() else { continue };
-            let sample = points[(first + last) / 2 % n];
-            let angle = (sample.1 - cy).atan2(sample.0 - cx).rem_euclid(TAU);
-            paint.set_color(lit(angle, time, from, to, amount, alpha));
-            target.stroke_path(&path, &paint, &stroke, transform, None);
+        }
+    }
+}
+
+// The per-pixel lookup costs two bytes per texel, and is rebuilt only on
+// resize. Quantize the conic stop fraction to 1/256; colour error < 1 byte.
+fn conic_angles(width: u32, height: u32, scale: f32, cx: f32, cy: f32) -> Vec<u16> {
+    let count = COLOR_SEGMENTS * 256;
+    let mut result = Vec::with_capacity(width as usize * height as usize);
+    for y in 0..height {
+        let dy = (y as f32 + 0.5) / scale - cy;
+        for x in 0..width {
+            let dx = (x as f32 + 0.5) / scale - cx;
+            let position = dy.atan2(dx).rem_euclid(TAU) * (count as f32 / TAU);
+            result.push((position as usize).min(count - 1) as u16);
+        }
+    }
+    result
+}
+
+/// Preserve the original 72%-to-bottom range while smoothing the abrupt
+/// derivative at the start of the fade (the bright horizontal shelf).
+fn mask_bottom(layer: &mut Pixmap) {
+    let h = layer.height() as f32;
+    let stride = layer.width() as usize * 4;
+    for (y, row) in layer.data_mut().chunks_exact_mut(stride).enumerate() {
+        let t = ((1.0 - (y as f32 + 0.5) / h) / 0.28).clamp(0.0, 1.0);
+        let fade = t * t * (3.0 - 2.0 * t);
+        if fade < 1.0 {
+            for channel in row {
+                *channel = (*channel as f32 * fade).round() as u8;
+            }
         }
     }
 }
@@ -690,6 +761,30 @@ mod tests {
         assert!(!renderer.tick(0.016, false, None));
         assert!(renderer.tick(0.016, false, None));
         assert!(!renderer.tick(0.016, false, None));
+    }
+
+    #[test]
+    fn conic_closed_stroke_never_accumulates_at_arc_joins() {
+        let mut target = Pixmap::new(100, 100).unwrap();
+        let mut mask = target.clone();
+        let points = VibeRenderer::strand(50.0, 50.0, 25.0, 0.0, 0.0);
+        let angles = conic_angles(100, 100, 1.0, 50.0, 50.0);
+        VibeRenderer::stroke_lit(&mut target, &mut mask, &angles, &points, 12.0,
+            0.0, WHITE, WHITE, 1.0, 0.5, Transform::identity());
+        let max_alpha = target.data().chunks_exact(4).map(|p| p[3]).max().unwrap();
+        assert!(max_alpha > 100 && max_alpha <= 128, "a stroke must not add itself: {max_alpha}");
+        assert!(target.data().chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+    }
+
+    #[test]
+    fn normal_hero_retains_silk_resolution_with_bounded_stage() {
+        let mut renderer = VibeRenderer::new();
+        renderer.resize(1200.0, 470.0);
+        assert_eq!((renderer.width, renderer.height), (1200, 470));
+        assert_eq!(renderer.silk_angles.len(), 1200 * 470);
+        assert!(renderer.silk_angles.iter().all(|&angle| usize::from(angle) < COLOR_SEGMENTS * 256));
+        renderer.resize(1920.0, 1100.0);
+        assert!(renderer.width <= 900);
     }
 
     #[test]

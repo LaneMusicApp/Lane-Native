@@ -19,6 +19,7 @@ pub mod lyrics;
 pub mod track_tags;
 pub mod local_media;
 mod soundcloud;
+mod chart_match;
 
 use serde::{Deserialize, Serialize};
 use lane_audio::AudioBackend;
