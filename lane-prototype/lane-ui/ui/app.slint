@@ -1213,7 +1213,6 @@ component VisibleVibeHero inherits Rectangle {
 
 component VibeSettingsPanel inherits Rectangle {
     border-radius: 16px; border-width: 1px; border-color: Theme.border; background: Theme.surface;
-    accessible-label: "Customize My Vibe";
     TouchArea {}
     Flickable {
         x: 18px; y: 16px; width: parent.width - 36px; height: parent.height - 36px;
@@ -2012,8 +2011,8 @@ component HomeTrends inherits Rectangle {
             Rectangle { width: 26px; height: 12px; background: Theme.hover; border-radius: 4px; }
             Rectangle { width: 44px; height: 44px; background: Theme.hover; border-radius: 6px; }
             VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 6px;
-                Rectangle { width: parent.width * 0.68; height: 12px; background: Theme.hover; border-radius: 4px; }
-                Rectangle { width: parent.width * 0.46; height: 10px; background: Theme.hover; border-radius: 4px; }
+                Rectangle { width: 90px; height: 12px; background: Theme.hover; border-radius: 4px; }
+                Rectangle { width: 60px; height: 10px; background: Theme.hover; border-radius: 4px; }
             }
             Rectangle { width: 34px; height: 30px; background: Theme.hover; border-radius: 6px; }
             Rectangle { width: 32px; height: 12px; background: Theme.hover; border-radius: 4px; }
