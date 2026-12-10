@@ -258,7 +258,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     }
     if (app.get_page() == 0 || charts.play.is_some()) && charts.pending.is_none() {
         let requested = charts.play.as_ref().and_then(|(region, id, _)| charts.regions[*region].songs.iter().find(|song| &song.id == id));
-        let candidate = requested.or_else(|| charts.regions[selected].songs.iter().take(10)
+        let candidate = requested.or_else(|| charts.regions[selected].songs.iter().take(if app.get_trends_expanded() { usize::MAX } else { 10 })
             .find(|song| !charts.cache.as_ref().unwrap().known(&song.id))).cloned();
         if let Some(song) = candidate {
             let id = song.id.clone();
@@ -273,6 +273,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     for (i, dirty) in changed.into_iter().enumerate() { if dirty { publish(ui, state, &charts, i); } }
     if save { charts.cache.as_mut().unwrap().save(); }
     let r = &charts.regions[selected];
+    app.set_trends_loading(r.songs.is_empty() && r.pending.is_some());
     let status = if charts.failed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) { "This chart recording could not be matched." } else if charts.play.is_some() { "Finding chart recording…" }
         else if r.songs.is_empty() && r.pending.is_some() { "Loading daily charts…" }
         else if r.songs.is_empty() && r.last.is_some() { "Chart unavailable; retrying shortly." }

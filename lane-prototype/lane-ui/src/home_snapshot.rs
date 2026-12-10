@@ -192,7 +192,7 @@ pub fn format_play_stats(play_count: u64, played_duration_ms: Option<f64>) -> St
     formatted
 }
 
-fn release_date_text(date: &str) -> String {
+pub(crate) fn release_date_text(date: &str) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];

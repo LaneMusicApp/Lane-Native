@@ -4,7 +4,8 @@ use crate::{App, Auth, CollectionRow, MainWindow, ShelfRow, State};
 use lane_core::{catalog::{ArtistRelease, DetailKind, Details}, client_track::Track};
 use lane_platform::catalog::Catalog;
 use serde::{Deserialize, Serialize};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::{cell::RefCell, rc::Rc};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}};
@@ -157,7 +158,132 @@ pub(crate) struct Controller {
     day: u64,
     owner: Option<String>,
     next_refresh: Option<Instant>,
+    candidates: HashMap<String, Candidate>,
+    opening: Option<Opening>,
 }
+#[derive(Clone, Copy, Debug, Default)]
+struct Candidate {
+    count: f64,
+    single: bool,
+    excluded: bool,
+}
+impl Candidate {
+    fn from_release(release: &ArtistRelease) -> Self {
+        let kind = release.release_type.as_deref().unwrap_or("").trim().to_lowercase();
+        let kind = kind.replace('.', "");
+        Self {
+            count: release.total_tracks.unwrap_or(0.0).max(release.track_count.unwrap_or(0.0)),
+            single: kind == "single",
+            excluded: matches!(kind.as_str(), "ep" | "episode"),
+        }
+    }
+    fn try_play(self) -> bool { !self.excluded && self.count <= 1.0 }
+    fn fallback_to_album(self) -> bool { self.count <= 0.0 && !self.single }
+}
+
+enum OpenResult { Play(Track), Album, Unavailable }
+struct Opening {
+    target: CollectionRow,
+    session: u64,
+    receiver: Receiver<OpenResult>,
+}
+
+fn normalized(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+fn decide_release(
+    candidate: Candidate,
+    id: &str,
+    title: &str,
+    artist_name: &str,
+    details: Result<Details, String>,
+    catalog: &Catalog,
+) -> OpenResult {
+    let Ok(Details::Album(detail)) = details else {
+        return if candidate.fallback_to_album() { OpenResult::Album } else { OpenResult::Unavailable };
+    };
+    let artist = normalized(artist_name);
+    let verified = detail.album.id == id
+        && normalized(&detail.album.title) == normalized(title)
+        && (artist.is_empty() || detail.album.artists.iter().chain(detail.tracks.iter().flat_map(|track| &track.track.artists))
+            .any(|credit| normalized(&credit.name) == artist));
+    if !verified {
+        return if candidate.fallback_to_album() { OpenResult::Album } else { OpenResult::Unavailable };
+    }
+    if detail.track_count.unwrap_or(0.0).max(detail.tracks.len() as f64) > 1.0 {
+        return OpenResult::Album;
+    }
+    match detail.tracks.into_iter().next() {
+        Some(track) if track.track.catalog_unavailable != Some(true) && !track.track.id.is_empty() => {
+            OpenResult::Play(catalog.lane_track(track.track))
+        }
+        _ => OpenResult::Unavailable,
+    }
+}
+
+fn open(ui: &MainWindow, state: &mut State, index: i32) {
+    let app = ui.global::<App>();
+    if app.get_page() != 0 { return; }
+    let Ok(index) = usize::try_from(index) else { return };
+    let Some(target) = app.get_release_targets().row_data(index) else { return };
+    state.releases.opening = None;
+    app.set_release_open_error("".into());
+    app.set_release_opening(-1);
+    let Some(candidate) = state.releases.candidates.get(target.id.as_str()).copied() else {
+        crate::collections::open_home_release(ui, state, target);
+        return;
+    };
+    if !candidate.try_play() {
+        crate::collections::open_home_release(ui, state, target);
+        return;
+    }
+    let Some(catalog) = state.catalog.clone() else { return };
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let (id, title, artist) = (target.id.to_string(), target.title.to_string(), target.subtitle.to_string());
+    std::thread::spawn(move || {
+        let details = catalog.details(DetailKind::Album, &id);
+        let _ = sender.send(decide_release(candidate, &id, &title, &artist, details, &catalog));
+    });
+    state.releases.opening = Some(Opening { target, session: state.desktop.player.queue().session(), receiver });
+    app.set_release_opening(index as i32);
+}
+
+fn poll_open(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
+    let app = ui.global::<App>();
+    let Some(opening) = controller.opening.as_ref() else { return };
+    if app.get_page() != 0 || state.desktop.player.queue().session() != opening.session {
+        controller.opening = None;
+        app.set_release_opening(-1);
+        return;
+    }
+    let result = match opening.receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Disconnected) => OpenResult::Unavailable,
+        Err(TryRecvError::Empty) => return,
+    };
+    let target = controller.opening.take().unwrap().target;
+    app.set_release_opening(-1);
+    match result {
+        OpenResult::Play(track) => {
+            let context = format!("album:{}", target.id);
+            let index = state.register_tracks(vec![track])[0];
+            state.play_catalog(&[index], 0, &context);
+            crate::publish_player(ui, state);
+        }
+        OpenResult::Album => crate::collections::open_home_release(ui, state, target),
+        OpenResult::Unavailable => app.set_release_open_error(format!("Track unavailable: {}", target.title).into()),
+    }
+}
+
+pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    let weak = ui.as_weak();
+    ui.global::<App>().on_open_release(move |index| {
+        if let Some(ui) = weak.upgrade() {
+            open(&ui, &mut state.borrow_mut(), index);
+        }
+    });
+}
+
 fn start(catalog: Catalog, queue: Vec<Artist>, today: u64) -> Work {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -180,7 +306,7 @@ fn start(catalog: Catalog, queue: Vec<Artist>, today: u64) -> Work {
     Work { receiver: rx, cancel, total, done: 0, errors: 0 }
 }
 
-fn publish(ui: &MainWindow, state: &mut State, controller: &Controller, today: u64) {
+fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, today: u64) {
     let mut releases: Vec<_> = controller.cache.iter().filter(|(key, _)| controller.keys.contains(*key))
         .flat_map(|(_, entry)| &entry.releases).filter(|release| in_week(&release.date, today)).collect();
     releases.sort_by(|a,b| b.date.cmp(&a.date).then(a.item.id.cmp(&b.item.id)).then(a.artist.cmp(&b.artist)));
@@ -188,11 +314,13 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &Controller, today: u
     releases.retain(|release| seen.insert(release.item.id.clone()));
     let mut cards = Vec::new();
     let mut targets = Vec::new();
+    let mut candidates = HashMap::new();
     for release in releases {
+        candidates.insert(release.item.id.clone(), Candidate::from_release(&release.item));
         let index = cards.len() as i32;
         let cover_slot = state.register_cover(&release.cover);
         cards.push(ShelfRow { title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
-            metadata: release.item.release_type.as_deref().unwrap_or("Album").into(),
+            metadata: crate::home_snapshot::release_date_text(&release.date).into(),
             cover_slot, explicit: release.item.explicit.unwrap_or(false), index });
         targets.push(CollectionRow { kind: crate::collections::ALBUM, id: release.item.id.as_str().into(),
             title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
@@ -201,6 +329,11 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &Controller, today: u
     let app = ui.global::<App>();
     app.set_release_model(ModelRc::new(VecModel::from(cards)));
     app.set_release_targets(ModelRc::new(VecModel::from(targets)));
+    controller.candidates = candidates;
+    if let Some(opening) = &controller.opening {
+        let position = app.get_release_targets().iter().position(|target| target.id == opening.target.id);
+        app.set_release_opening(position.map_or(-1, |index| index as i32));
+    }
 }
 
 pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
@@ -208,6 +341,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     let Some(catalog) = state.catalog.clone() else { return };
     let app = ui.global::<App>();
     if !app.get_likes_ready() {
+        app.set_release_loading(true);
         if app.get_page() == 0 && app.get_release_status().as_str() != "Waiting for liked songs…" {
             app.set_release_status("Waiting for liked songs…".into());
         }
@@ -220,6 +354,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
         if let Some(owner) = owner.as_deref() { controller.cache = read_cache(owner); }
         controller.owner = owner;
     }
+    poll_open(ui, state, &mut controller);
     let at = now();
     let today = at / 86400;
     let mut dirty = controller.day != today;
@@ -285,7 +420,8 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
         if let Some(owner) = controller.owner.as_deref() { save_cache(owner, &controller.cache); }
         dirty = true;
     }
-    if dirty { publish(ui, state, &controller, today); }
+    if dirty { publish(ui, state, &mut controller, today); }
+    app.set_release_loading(controller.work.is_some());
     let status = if controller.work.is_some() { "Finding new releases from liked artists…" }
         else if controller.had_error { "Release catalog unavailable. Try again later." }
         else { "" };
@@ -306,6 +442,14 @@ mod tests {
         assert!(!in_week("2026-12-27", today));
         assert!(!in_week("2027-01-04", today));
         assert_eq!(oldest_year(today), 2026);
+    }
+    #[test]
+    fn single_candidate_never_autoplays_known_multi_track_or_ep() {
+        assert!(Candidate { count: 1.0, single: true, excluded: false }.try_play());
+        assert!(!Candidate { count: 2.0, single: false, excluded: false }.try_play());
+        assert!(!Candidate { count: 1.0, single: false, excluded: true }.try_play());
+        assert!(Candidate::default().fallback_to_album());
+        assert!(!Candidate { count: 1.0, single: true, excluded: false }.fallback_to_album());
     }
     #[test]
     fn names_with_ids_are_not_queried_twice() {

@@ -907,6 +907,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 state.fetches = state.catalog.clone().map(crate::remote::Fetches::new);
                 state.home_pending = if state.fetches.is_some() { crate::remote::HOME_FEED_COUNT } else { 0 };
                 app.set_home_loading(true);
+                app.set_weekly_loading(state.fetches.is_some());
+                app.set_all_time_loading(state.fetches.is_some());
             }
             match state.desktop.restore_account_player(owner) {
                 Ok(true) => {

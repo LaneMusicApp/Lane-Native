@@ -324,6 +324,47 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position: end, button });
 }
 
+pub fn start_home(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        match step {
+            0 => {
+                assert_eq!(app.get_page(), 0);
+                assert_eq!(app.get_track_count(), 1850);
+                assert_eq!(app.get_trends_russia().row_count(), 12);
+                assert_eq!(app.get_trends_world().row_count(), 12);
+                assert_eq!(app.get_release_model().row_count(), 12);
+                assert_eq!(app.get_weekly_chart().row_count(), 12);
+                assert_eq!(app.get_all_time_chart().row_count(), 12);
+                app.set_vibe_settings_open(true);
+            }
+            1 => {
+                assert!(app.get_vibe_settings_open());
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_vibe_settings_open());
+                app.set_trends_worldwide(true);
+                app.set_trends_expanded(true);
+            }
+            2 => {
+                assert!(app.get_trends_worldwide() && app.get_trends_expanded());
+                app.invoke_nav(1);
+                assert_eq!(app.get_page(), 1);
+                app.invoke_nav(0);
+                assert_eq!(app.get_page(), 0);
+                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true navigation=true");
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, Box<dyn std::error::Error>> {
     // Never write test media into someone's normal library.
     if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {

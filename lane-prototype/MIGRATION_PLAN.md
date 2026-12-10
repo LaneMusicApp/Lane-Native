@@ -253,3 +253,9 @@ Separate algorithm tests, CI compilation, device behavior, and visual parity.
 ## Public development snapshot
 
 The public repository contains a clean source snapshot of the latest stacked desktop work, including the macOS window-event fix. No prior commits, user snapshots, downloaded audio, real artwork, or signing secrets were copied. The 1850-track benchmark uses synthetic data. All inherited implementations remain subject to fresh CI and manual parity verification. Do not treat a public development snapshot as a stable release.
+
+## Home parity follow-up (10 Dec 2026)
+
+- Desktop My Vibe controls now use the original right-side 440 px settings panel geometry, character selectors, mood swatches, quick language controls, full existing language list, reset and toggle-to-clear. Settings changes immediately restart an active station; in-flight work is superseded with one worker and stale results discarded. Renderer pauses under the settings panel. The separate flag-grid language picker, exact animation and visual A/B remain open.
+- Home sections keep showing loaded independent content while charts/releases load; release shelves and trend rows display bounded placeholders. Extended chart view resolves all displayed rows, not just the first ten. Weekly release cards display dates and verify candidate album identity before playing a single; multi-track releases open album detail. The original direct-provider fallback and live provider tests remain open.
+- The synthetic Home smoke exercises all sections, right panel/escape and navigation on desktop CI; Linux runner captures a Home PNG. Screenshot comparison against the same Electron state and physical audio/provider tests are still required before describing Home as fully equivalent.

@@ -114,6 +114,45 @@ jobs:
             ./target/release/lane-ui | tee local-smoke.log
           fi
           grep -F 'LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true' local-smoke.log
+      - name: Exercise the synthetic Home page (offline smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: home-smoke
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee home-smoke.log
+          elif [[ "$RUNNER_OS" == 'Windows' ]]; then
+            ./target/release/lane-ui.exe | tee home-smoke.log
+          else
+            ./target/release/lane-ui | tee home-smoke.log
+          fi
+          grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true navigation=true' home-smoke.log
+      - if: runner.os == 'Linux'
+        name: Capture the native Home screen
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LANE_UI_SCREENSHOT: home.png
+          LANE_UI_SCREENSHOT_DELAY_MS: '2000'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui
+          test -s home.png
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-home-screenshot
+          path: lane-prototype/home.png
   windows-snap:
     runs-on: windows-2022
     steps:

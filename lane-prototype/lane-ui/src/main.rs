@@ -169,6 +169,7 @@ struct VibeLaunch {
     mood: vibe_taste::Mood,
     language: vibe_language::Language,
     cancelled: bool,
+    restart: bool,
     result: std::sync::mpsc::Receiver<(vibe_session::Profile, Vec<Track>)>,
 }
 
@@ -262,6 +263,7 @@ impl State {
         self.charts = trends::Controller::default();
         self.releases = new_releases::Controller::default();
         ui.global::<App>().set_vibe_loading(false);
+        ui.global::<App>().set_vibe_settings_open(false);
         ui.global::<App>().set_vibe_message("".into());
         ui.global::<App>().set_vibe_character(0);
         ui.global::<App>().set_vibe_mood(0);
@@ -325,6 +327,12 @@ impl State {
         app.set_library_rows(ModelRc::default());
         app.set_search_collections(ModelRc::default());
         app.set_release_status("".into());
+        app.set_release_loading(false);
+        app.set_release_opening(-1);
+        app.set_release_open_error("".into());
+        app.set_weekly_loading(false);
+        app.set_all_time_loading(false);
+        app.set_trends_loading(false);
         app.set_release_targets(ModelRc::default());
         app.set_release_model(ModelRc::default());
         app.set_weekly_chart(ModelRc::default());
@@ -486,6 +494,7 @@ impl State {
         let app = ui.global::<App>();
         if let Some(pending) = &mut self.vibe_launch {
             pending.cancelled = true;
+            pending.restart = false;
             app.set_vibe_loading(false);
             app.set_vibe_message("Previous request cancelled. Try again when it finishes.".into());
             return;
@@ -506,12 +515,30 @@ impl State {
             let _ = sender.send((profile, batch));
         }) {
             Ok(_) => {
-                self.vibe_launch = Some(VibeLaunch { session, character, mood, language, cancelled: false, result });
+                self.vibe_launch = Some(VibeLaunch { session, character, mood, language, cancelled: false, restart: false, result });
                 app.set_vibe_loading(true);
                 app.set_vibe_message("Preparing My Vibe…".into());
             }
             Err(_) => app.set_vibe_message("Could not start My Vibe. Try again.".into()),
         }
+    }
+
+    // The original applies changes immediately while My Vibe is active.
+    // Keep at most one network worker, superseding an in-flight batch with
+    // the latest settings when it returns.
+    fn apply_vibe_settings(&mut self, ui: &MainWindow) {
+        let app = ui.global::<App>();
+        if let Some(pending) = &mut self.vibe_launch {
+            pending.cancelled = true;
+            pending.restart = true;
+            app.set_vibe_loading(true);
+            app.set_vibe_message("Updating My Vibe…".into());
+        } else if vibe_taste::Character::from_context(self.desktop.player.queue().context()).is_some() {
+            self.start_account_vibe(ui);
+        } else {
+            app.set_vibe_message("".into());
+        }
+        publish_player(ui, self);
     }
 
     fn poll_vibe(&mut self, ui: &MainWindow) {
@@ -525,6 +552,10 @@ impl State {
         let Some(pending) = self.vibe_launch.take() else { return };
         let app = ui.global::<App>();
         app.set_vibe_loading(false);
+        if pending.restart && pending.session == self.desktop.player.queue().session() {
+            self.start_account_vibe(ui);
+            return;
+        }
         if pending.cancelled || pending.session != self.desktop.player.queue().session()
             || pending.character != vibe_taste::Character::from_index(self.desktop.player.preferences.vibe_character)
             || pending.mood != vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood)
@@ -984,6 +1015,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if remote_enabled && !account_enabled {
             app.set_home_status("Loading catalog…".into());
             app.set_home_loading(true);
+            app.set_weekly_loading(true);
+            app.set_all_time_loading(true);
         }
         app.set_track_count(state.library.len() as i32);
         app.set_likes_ready(!account_enabled);
@@ -1007,6 +1040,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     install_callbacks(&ui, state.clone(), cover_epochs);
     collections::install(&ui, state.clone());
+    new_releases::install(&ui, state.clone());
     local_media::install(&ui, state.clone());
     effects::install(&ui, state.clone());
     lyrics::install(&ui, state.clone());
@@ -1052,6 +1086,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "window-state-smoke" {
         ui.global::<App>().invoke_nav(1);
         timers.push(visible_smoke::start_window_state(&ui));
+    }
+    if options.scenario == "home-smoke" {
+        timers.push(visible_smoke::start_home(&ui));
     }
     if options.scenario == "local-smoke" {
         timers.push(visible_smoke::start_local(&ui, state.clone())?);
@@ -1652,6 +1689,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if let Some(ui) = weak.upgrade() {
                 let app = ui.global::<App>();
                 let shell = ui.global::<Shell>();
+                if page != 0 { app.set_vibe_settings_open(false); }
                 match page {
                     2 if shell.get_search_open() => shell.set_search_open(false),
                     2 => shell.invoke_open_search(),
@@ -1908,10 +1946,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let character = vibe_taste::Character::from_index(index);
             if state.desktop.player.preferences.vibe_character != character.index() {
                 state.desktop.player.preferences.vibe_character = character.index();
-                if let Some(pending) = &mut state.vibe_launch { pending.cancelled = true; }
-                ui.global::<App>().set_vibe_loading(false);
-                ui.global::<App>().set_vibe_message("".into());
-                publish_player(&ui, &mut state);
+                state.apply_vibe_settings(&ui);
             }
         }
     });
@@ -1924,10 +1959,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let mood = vibe_taste::Mood::from_index(index);
             if state.desktop.player.preferences.vibe_mood != mood.index() {
                 state.desktop.player.preferences.vibe_mood = mood.index();
-                if let Some(pending) = &mut state.vibe_launch { pending.cancelled = true; }
-                ui.global::<App>().set_vibe_loading(false);
-                ui.global::<App>().set_vibe_message("".into());
-                publish_player(&ui, &mut state);
+                state.apply_vibe_settings(&ui);
             }
         }
     });
@@ -1940,11 +1972,20 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let language = vibe_language::Language::from_index(index);
             if state.desktop.player.preferences.vibe_language != language.key() {
                 state.desktop.player.preferences.vibe_language = language.key().into();
-                if let Some(pending) = &mut state.vibe_launch { pending.cancelled = true; }
-                ui.global::<App>().set_vibe_loading(false);
-                ui.global::<App>().set_vibe_message("".into());
-                publish_player(&ui, &mut state);
+                state.apply_vibe_settings(&ui);
             }
+        }
+    });
+    ui.global::<App>().on_reset_vibe_settings({
+        let weak = weak.clone();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            if state.liked_indices.is_none() { return; }
+            state.desktop.player.preferences.vibe_character = 0;
+            state.desktop.player.preferences.vibe_mood = 0;
+            state.desktop.player.preferences.vibe_language = vibe_language::Language::from_index(0).key().into();
+            state.apply_vibe_settings(&ui);
         }
     });
     ui.global::<App>().on_toggle_shuffle({
@@ -2061,9 +2102,16 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
     }
     if state.fetches.is_none() {
         app.set_home_loading(false);
+        app.set_weekly_loading(false);
+        app.set_all_time_loading(false);
     }
     while let Some((feed, result)) = state.fetches.as_ref().and_then(remote::Fetches::next_feed) {
         state.home_pending = state.home_pending.saturating_sub(1);
+        match feed {
+            remote::Feed::Popular => app.set_weekly_loading(false),
+            remote::Feed::AllTime => app.set_all_time_loading(false),
+            remote::Feed::Trending => {},
+        }
         match result {
             Ok(entries) => {
                 let mut indices = Vec::with_capacity(entries.len());
@@ -2173,7 +2221,7 @@ fn install_timers(
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
             let visible = !ui.global::<Auth>().get_locked()
-                && app.get_page() == 0 && !app.get_fullscreen_player() && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
+                && app.get_page() == 0 && !app.get_fullscreen_player() && !app.get_vibe_settings_open() && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
                 && !ui.window().is_minimized();
             if !visible {
                 last_vibe_tick = None;

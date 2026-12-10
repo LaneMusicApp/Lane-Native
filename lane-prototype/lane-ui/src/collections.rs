@@ -312,6 +312,14 @@ fn fixture_indices(state: &State, target: &CollectionRow) -> Vec<usize> {
     }).collect()
 }
 
+pub(crate) fn open_home_release(ui: &MainWindow, state: &mut State, target: CollectionRow) {
+    let app = ui.global::<App>();
+    state.collections.origin = 0;
+    state.collections.previous.clear();
+    app.set_return_home_offset(app.get_scroll_offset());
+    load(ui, state, target);
+}
+
 fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let app = ui.global::<App>();
     let collections = &mut state.collections;

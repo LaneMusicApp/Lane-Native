@@ -108,6 +108,7 @@ export global App {
     in-out property <bool> playing: false;
     in property <bool> vibe-playing: false;
     in property <bool> vibe-loading: false;
+    in-out property <bool> vibe-settings-open: false;
     in property <int> vibe-character: 0;
     in property <int> vibe-mood: 0;
     in property <int> vibe-language: 0;
@@ -162,6 +163,7 @@ export global App {
     in property <[TrendRow]> trends-russia;
     in property <[TrendRow]> trends-world;
     in property <string> trends-status;
+    in property <bool> trends-loading: false;
     in-out property <bool> trends-worldwide: false;
     in-out property <bool> trends-expanded: false;
     in-out property <int> country-group-selection: 0;
@@ -169,6 +171,11 @@ export global App {
     in-out property <length> daily-row-offset: 0px;
     in property <[ShelfRow]> release-model;
     in property <string> release-status;
+    in property <bool> release-loading: false;
+    in property <int> release-opening: -1;
+    in property <string> release-open-error;
+    in property <bool> weekly-loading: false;
+    in property <bool> all-time-loading: false;
     in property <[ShelfRow]> weekly-chart;
     in property <[ShelfRow]> all-time-chart;
     in-out property <string> offline-collection;
@@ -257,6 +264,7 @@ export global App {
     callback cycle-repeat();
     callback play-index(int);
     callback play-chart(int);
+    callback open-release(int);
     callback open-mix(int);
     callback play-mix(int, int);
     callback enqueue-mix(int);
@@ -270,6 +278,7 @@ export global App {
     callback set-vibe-character(int);
     callback set-vibe-mood(int);
     callback set-vibe-language(int);
+    callback reset-vibe-settings();
     callback cycle-vibe-render();
 }
 
@@ -304,8 +313,9 @@ component LikedTrackMenu inherits Rectangle {
     in property <bool> available: true;
     callback play();
     public function open() { actions.show(); }
+    out property <bool> hovering: menu-button.hovered || menu-button.focused;
     width: 32px; height: 32px;
-    ChromeButton {
+    menu-button := ChromeButton {
         icon: @image-url("icons/more-vertical.svg"); label: "Track options";
         clicked => { root.open(); }
     }
@@ -1096,7 +1106,7 @@ component HomeShortcut inherits Rectangle {
                 Image { source: @image-url("icons/right.svg"); width: 16px; height: 16px; opacity: 0.45; }
             }
             if root.likes || root.history-artists != "": Text {
-                text: root.likes ? App.track-count + " songs" : root.history-artists;
+                text: root.likes ? (!App.likes-ready ? "Loading · " : "") + App.track-count + (App.track-count == 1 ? " song" : " songs") : root.history-artists;
                 font-size: 12.5px; color: Theme.tertiary; overflow: elide;
             }
         }
@@ -1124,7 +1134,6 @@ component HomeShortcut inherits Rectangle {
 
 component VisibleVibeHero inherits Rectangle {
     clip: true;
-    property <bool> settings-open: false;
     in property <bool> expanded;
     callback toggle-expanded;
     background: Theme.surface;
@@ -1169,8 +1178,8 @@ component VisibleVibeHero inherits Rectangle {
                 label: "Customize My Vibe"; icon: @image-url("icons/eq.svg");
                 width: 36px; height: 36px; radius: 12px; rest: #ffffff17;
                 enabled: Auth.enabled && !Auth.locked;
-                selected: root.settings-open;
-                clicked => { root.settings-open = !root.settings-open; }
+                selected: App.vibe-settings-open;
+                clicked => { App.vibe-settings-open = true; }
             }
             ChromeButton {
                 label: root.expanded ? "Collapse My Vibe" : "Expand My Vibe";
@@ -1180,38 +1189,7 @@ component VisibleVibeHero inherits Rectangle {
                 clicked => { root.toggle-expanded(); }
             }
         }
-        if root.settings-open: Rectangle {
-            height: 210px;
-            width: min(parent.width - 32px, 460px);
-            background: #222328e8; border-radius: 12px;
-            VerticalLayout {
-                padding: 8px; spacing: 5px;
-                Text { text: "Character"; color: Theme.foreground; font-size: 13px; horizontal-alignment: center; }
-                HorizontalLayout {
-                    spacing: 5px; alignment: center;
-                    for label[i] in ["Any", "Favorite", "Unfamiliar", "Popular"]: Button {
-                        text: (App.vibe-character == i ? "✓ " : "") + label;
-                        clicked => { App.set-vibe-character(i); }
-                    }
-                }
-                Text { text: "Mood"; color: Theme.foreground; font-size: 13px; horizontal-alignment: center; }
-                HorizontalLayout {
-                    spacing: 5px; alignment: center;
-                    for label[i] in ["Any", "Energetic", "Happy", "Calm", "Sad"]: Button {
-                        text: (App.vibe-mood == i ? "✓ " : "") + label;
-                        clicked => { App.set-vibe-mood(i); }
-                    }
-                }
-                Text { text: "Language"; color: Theme.foreground; font-size: 13px; horizontal-alignment: center; }
-                ComboBox {
-                    model: ["Any language", "Russian", "English", "Instrumental", "Ukrainian", "Spanish", "French", "German", "Italian", "Portuguese", "Polish", "Turkish", "Japanese", "Korean", "Chinese", "India (Hindi and regional languages)", "Arabic", "Kazakh", "Belarusian", "Dutch", "Swedish", "Greek", "Hebrew", "Thai", "Vietnamese", "Indonesia (Indonesian, Javanese, Sundanese)", "Romanian", "Czech", "Danish", "Norwegian", "Finnish", "Estonian", "Malay", "Swahili", "Latvian", "Lithuanian", "Hungarian", "Slovak", "Croatian", "Serbian", "Bulgarian", "Armenian", "Georgian", "Persian", "Bangla", "Tamil", "Filipino", "Azerbaijani", "Uzbek", "Kyrgyz", "Tajik", "Turkmen", "Mongolian", "Urdu", "Nepali", "Burmese", "Khmer", "Lao", "Pashto", "Albanian", "Bosnian", "Macedonian", "Slovenian", "Afrikaans", "Amharic", "Somali", "Hausa", "Shona", "Kinyarwanda", "Lingala", "Wolof", "Catalan", "Haitian Creole", "Quechua", "Aymara", "Tok Pisin", "Sorani Kurdish", "Chichewa", "Kirundi", "Luganda", "Tswana", "Southern Sotho", "Bemba", "Sango", "Mooré", "Bambara", "Temne"];
-                    current-index: App.vibe-language;
-                    selected => { App.set-vibe-language(self.current-index); }
-                }
-                Text { text: "Choose settings, then play My Vibe."; color: Theme.secondary; font-size: 11px; horizontal-alignment: center; }
-            }
-        }
-        if !root.settings-open && (App.vibe-character > 0 || App.vibe-mood > 0 || App.vibe-language > 0): HorizontalLayout {
+        if (App.vibe-character > 0 || App.vibe-mood > 0 || App.vibe-language > 0): HorizontalLayout {
             alignment: center;
             if App.vibe-character > 0: Button {
                 text: (App.vibe-character == 1 ? "Favorite" : App.vibe-character == 2 ? "Unfamiliar" : "Popular") + " ×";
@@ -1229,6 +1207,94 @@ component VisibleVibeHero inherits Rectangle {
         if App.vibe-message != "": Text {
             text: App.vibe-message; color: Theme.secondary;
             font-size: 12px; horizontal-alignment: center; wrap: word-wrap;
+        }
+    }
+}
+
+component VibeSettingsPanel inherits Rectangle {
+    border-radius: 16px; border-width: 1px; border-color: Theme.border; background: Theme.surface;
+    accessible-label: "Customize My Vibe";
+    TouchArea {}
+    Flickable {
+        x: 18px; y: 16px; width: parent.width - 36px; height: parent.height - 36px;
+        content-height: vibe-settings-content.preferred-height;
+        content-width: self.width;
+        vibe-settings-content := VerticalLayout {
+            width: parent.width; spacing: 12px;
+            HorizontalLayout {
+                height: 36px; spacing: 8px; cross-axis-alignment: center;
+                Text { horizontal-stretch: 1; text: "Customize My Vibe"; font-size: 20px; font-weight: 700; color: Theme.foreground; }
+                ChromeButton { width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
+                    icon: @image-url("icons/restore.svg"); label: "Reset My Vibe";
+                    enabled: App.vibe-character != 0 || App.vibe-mood != 0 || App.vibe-language != 0;
+                    clicked => { App.reset-vibe-settings(); }
+                }
+                ChromeButton { width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
+                    icon: @image-url("icons/close.svg"); label: "Close My Vibe settings"; clicked => { App.vibe-settings-open = false; }
+                }
+            }
+            Text { text: "By character"; font-size: 14px; font-weight: 600; color: Theme.secondary; }
+            Rectangle {
+                height: 72px; border-radius: 12px; background: Theme.elevated;
+                HorizontalLayout {
+                    padding: 4px; spacing: 2px;
+                    for item[i] in [{name: "Favorite", icon: @image-url("icons/liked.svg"), tint: #ff3b5c},
+                                    {name: "Unfamiliar", icon: @image-url("icons/sparkles.svg"), tint: #ffc531},
+                                    {name: "Popular", icon: @image-url("icons/fire-fill.svg"), tint: #ffffff}]: Rectangle {
+                        border-radius: 8px; background: App.vibe-character == i + 1 ? Theme.active : character-hit.has-hover ? Theme.hover : transparent;
+                        animate background { duration: 180ms; }
+                        VerticalLayout {
+                            alignment: center; spacing: 4px;
+                            Image { width: 22px; height: 22px; source: item.icon; colorize: item.tint; }
+                            Text { text: item.name; font-size: 12px; font-weight: 550; color: Theme.foreground; horizontal-alignment: center; }
+                        }
+                        accessible-role: button; accessible-label: item.name;
+                        accessible-action-default => { App.set-vibe-character(App.vibe-character == i + 1 ? 0 : i + 1); }
+                        character-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.set-vibe-character(App.vibe-character == i + 1 ? 0 : i + 1); } }
+                    }
+                }
+            }
+            Rectangle { height: 8px; }
+            Text { text: "By mood"; font-size: 14px; font-weight: 600; color: Theme.secondary; }
+            HorizontalLayout {
+                height: 98px; spacing: 8px;
+                for label[i] in ["Energetic", "Happy", "Calm", "Sad"]: Rectangle {
+                    VerticalLayout {
+                        alignment: center; spacing: 8px;
+                        Rectangle {
+                            width: 72px; height: 72px; border-radius: 36px;
+                            border-width: App.vibe-mood == i + 1 ? 3px : 0px; border-color: Theme.foreground;
+                            Rectangle {
+                                width: 64px; height: 64px; border-radius: 32px;
+                                background: i == 0 ? @linear-gradient(160deg, #ff9a8a 0%, #ff3c46 55%, #aa143c 100%)
+                                    : i == 1 ? @linear-gradient(160deg, #ffec96 0%, #ffaa1e 55%, #dc640a 100%)
+                                    : i == 2 ? @linear-gradient(160deg, #e1ebe8 0%, #96afaa 55%, #506468 100%)
+                                    : @linear-gradient(160deg, #bebeff 0%, #685af5 55%, #4628aa 100%);
+                            }
+                        }
+                        Text { text: label; color: Theme.foreground; font-size: 13.5px; font-weight: 550; horizontal-alignment: center; }
+                    }
+                    accessible-role: button; accessible-label: label;
+                    accessible-action-default => { App.set-vibe-mood(App.vibe-mood == i + 1 ? 0 : i + 1); }
+                    TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.set-vibe-mood(App.vibe-mood == i + 1 ? 0 : i + 1); } }
+                }
+            }
+            Rectangle { height: 8px; }
+            Text { text: "By language"; font-size: 14px; font-weight: 600; color: Theme.secondary; }
+            HorizontalLayout {
+                height: 44px; spacing: 6px;
+                for entry in [{label:"Russian", index:1}, {label:"English", index:2}, {label:"Instrumental", index:3}]: AccountButton {
+                    label: entry.label; primary: App.vibe-language == entry.index;
+                    clicked => { App.set-vibe-language(App.vibe-language == entry.index ? 0 : entry.index); }
+                }
+            }
+                ComboBox {
+                    model: ["Any language", "Russian", "English", "Instrumental", "Ukrainian", "Spanish", "French", "German", "Italian", "Portuguese", "Polish", "Turkish", "Japanese", "Korean", "Chinese", "India (Hindi and regional languages)", "Arabic", "Kazakh", "Belarusian", "Dutch", "Swedish", "Greek", "Hebrew", "Thai", "Vietnamese", "Indonesia (Indonesian, Javanese, Sundanese)", "Romanian", "Czech", "Danish", "Norwegian", "Finnish", "Estonian", "Malay", "Swahili", "Latvian", "Lithuanian", "Hungarian", "Slovak", "Croatian", "Serbian", "Bulgarian", "Armenian", "Georgian", "Persian", "Bangla", "Tamil", "Filipino", "Azerbaijani", "Uzbek", "Kyrgyz", "Tajik", "Turkmen", "Mongolian", "Urdu", "Nepali", "Burmese", "Khmer", "Lao", "Pashto", "Albanian", "Bosnian", "Macedonian", "Slovenian", "Afrikaans", "Amharic", "Somali", "Hausa", "Shona", "Kinyarwanda", "Lingala", "Wolof", "Catalan", "Haitian Creole", "Quechua", "Aymara", "Tok Pisin", "Sorani Kurdish", "Chichewa", "Kirundi", "Luganda", "Tswana", "Southern Sotho", "Bemba", "Sango", "Mooré", "Bambara", "Temne"];
+                    current-index: App.vibe-language;
+                    selected => { App.set-vibe-language(self.current-index); }
+                }
+
+            if App.vibe-language > 0: Text { text: App.vibe-language-label; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
         }
     }
 }
@@ -1667,6 +1733,8 @@ component CountryMixSection inherits Rectangle {
 
 component HomeShelfCard inherits Rectangle {
     in property <ShelfRow> entry;
+    in property <bool> busy;
+    in property <bool> track-actions;
     callback open;
     width: 175px;
     height: 242px;
@@ -1713,18 +1781,26 @@ component HomeShelfCard inherits Rectangle {
         text: root.entry.metadata; color: Theme.tertiary;
         font-size: 12px; overflow: elide; vertical-alignment: center;
     }
-    hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open(); } }
+    hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { if !root.busy { root.open(); } } }
+    if root.busy: Rectangle { x: 0px; y: 0px; width: 175px; height: 175px; border-radius: 6px; background: #0009; Text { text: "Loading…"; color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; } }
+    if root.track-actions && root.entry.index >= 0: LikedTrackMenu {
+        x: parent.width - 36px; y: 4px; index: root.entry.index; opacity: hit.has-hover || self.hovering ? 1 : 0;
+        play => { root.open(); }
+    }
 }
 
 component HomeShelf inherits Rectangle {
     in property <string> title;
     in property <image> icon;
     in property <string> empty-text;
+    in property <bool> loading: false;
+    in property <bool> releases: false;
+    in property <bool> track-actions: false;
     in property <[ShelfRow]> cards;
     in property <bool> near-viewport;
     in property <length> bleed;
     callback open(ShelfRow);
-    height: cards.length > 0 ? 304px : 74px;
+    height: cards.length > 0 || loading ? 304px : 74px;
     HomeSectionHeading {
         x: 32px;
         y: 22px;
@@ -1733,7 +1809,7 @@ component HomeShelf inherits Rectangle {
         icon: root.icon;
         text-size: 21px;
     }
-    if cards.length == 0: Text {
+    if cards.length == 0 && !loading: Text {
         x: 32px;
         y: 54px;
         height: 20px;
@@ -1747,8 +1823,16 @@ component HomeShelf inherits Rectangle {
         height: 244px;
         width: parent.width + root.bleed;
         covered-left: root.bleed;
-        visible: root.cards.length > 0;
-        content-width: max(self.width, root.bleed + 64px + root.cards.length * 203px - 28px);
+        visible: root.cards.length > 0 || root.loading;
+        content-width: max(self.width, root.bleed + 64px + (root.loading && root.cards.length == 0 ? 5 : root.cards.length) * 203px - 28px);
+        if root.loading && root.cards.length == 0: Rectangle {
+            for i in 5: Rectangle {
+                x: root.bleed + 32px + i * 203px; width: 175px; height: 242px;
+                Rectangle { y: 0px; width: 175px; height: 175px; border-radius: 6px; background: Theme.hover; }
+                Rectangle { y: 183px; width: 132px; height: 14px; border-radius: 4px; background: Theme.hover; }
+                Rectangle { y: 205px; width: 88px; height: 12px; border-radius: 4px; background: Theme.hover; }
+            }
+        }
         for card[index] in root.cards: Rectangle {
             x: root.bleed + 32px + index * 203px;
             y: 0px;
@@ -1757,6 +1841,8 @@ component HomeShelf inherits Rectangle {
             if root.near-viewport && self.x + self.width + shelf.content-x > -175px
                 && self.x + shelf.content-x < shelf.width + 175px: HomeShelfCard {
                 entry: card;
+                busy: root.releases && card.index >= 0 && App.release-opening == card.index;
+                track-actions: root.track-actions;
                 open => { root.open(card); }
             }
         }
@@ -1889,8 +1975,9 @@ component HomeTrends inherits Rectangle {
     in-out property <bool> expanded;
     callback toggle;
     property <[TrendRow]> rows: App.trends-worldwide ? App.trends-world : App.trends-russia;
-    property <int> count: expanded ? rows.length : min(rows.length, 10);
-    property <length> status-height: App.trends-status == "" ? 0px : 24px;
+    property <bool> loading: App.trends-loading && rows.length == 0;
+    property <int> count: loading ? 10 : expanded ? rows.length : min(rows.length, 10);
+    property <length> status-height: loading || App.trends-status == "" ? 0px : 24px;
     height: 26px + 32px + 10px + status-height + ceil(count / 2) * 60px + (rows.length > 10 ? 42px : 0px);
     HomeSectionHeading {
         x: 32px; y: 26px;
@@ -1914,11 +2001,25 @@ component HomeTrends inherits Rectangle {
             }
         }
     }
-    if App.trends-status != "": Text {
+    if !root.loading && App.trends-status != "": Text {
         x: 32px; y: 68px; width: parent.width - 64px; height: 24px;
         text: App.trends-status; color: Theme.tertiary; font-size: 12px;
     }
-    for index in root.count: HomeTrendRow {
+    for index in (root.loading ? 10 : 0): Rectangle {
+        x: 32px + Math.mod(index, 2) * (self.width + 16px); y: 68px + floor(index / 2) * 60px;
+        width: (parent.width - 80px) / 2; height: 60px;
+        HorizontalLayout { padding: 8px; spacing: 12px; cross-axis-alignment: center;
+            Rectangle { width: 26px; height: 12px; background: Theme.hover; border-radius: 4px; }
+            Rectangle { width: 44px; height: 44px; background: Theme.hover; border-radius: 6px; }
+            VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 6px;
+                Rectangle { width: parent.width * 0.68; height: 12px; background: Theme.hover; border-radius: 4px; }
+                Rectangle { width: parent.width * 0.46; height: 10px; background: Theme.hover; border-radius: 4px; }
+            }
+            Rectangle { width: 34px; height: 30px; background: Theme.hover; border-radius: 6px; }
+            Rectangle { width: 32px; height: 12px; background: Theme.hover; border-radius: 4px; }
+        }
+    }
+    for index in (root.loading ? 0 : root.count): HomeTrendRow {
         x: 32px + Math.mod(index, 2) * (self.width + 16px);
         y: 68px + root.status-height + floor(index / 2) * 60px;
         width: (parent.width - 80px) / 2;
@@ -1987,7 +2088,7 @@ component VisibleHome inherits Rectangle {
     content := Flickable {
         width: parent.width;
         height: parent.height;
-        interactive: true;
+        interactive: !root.vibe-expanded && !App.vibe-settings-open;
         content-y <=> App.scroll-offset;
         content-height: content-layout.preferred-height;
         content-layout := VerticalLayout {
@@ -2063,18 +2164,22 @@ component VisibleHome inherits Rectangle {
             title: "New releases";
             icon: @image-url("icons/album-fill.svg");
             empty-text: App.release-status != "" ? App.release-status : "No releases this week from artists in your liked songs.";
+            loading: App.release-loading; releases: true;
             cards: App.release-model;
             near-viewport: self.y + App.scroll-offset < root.height + 100px
                 && self.y + self.height + App.scroll-offset > -100px;
             open(card) => {
                 if card.index >= 0 && card.index < App.release-targets.length {
-                    App.open-collection(App.release-targets[card.index]);
+                    App.open-release(card.index);
                 }
             }
         }
+        if !root.vibe-expanded && App.release-open-error != "": Text { height: 28px; text: App.release-open-error; color: Theme.secondary; horizontal-alignment: center; font-size: 13px; }
         for chart[index] in [App.weekly-chart, App.all-time-chart]: HomeShelf {
             bleed: root.sidebar-bleed;
-            visible: !root.vibe-expanded && chart.length > 0;
+            loading: index == 0 ? App.weekly-loading : App.all-time-loading;
+            track-actions: true;
+            visible: !root.vibe-expanded && (chart.length > 0 || self.loading);
             height: self.visible ? 304px : 0px;
             title: index == 0 ? "Listening right now" : "Most listened of all time";
             icon: index == 0 ? @image-url("icons/fire-fill.svg") : @image-url("icons/trophy-fill.svg");
@@ -2093,19 +2198,7 @@ component VisibleHome inherits Rectangle {
         offset: -App.scroll-offset;
         seek(value) => { App.scroll-offset = -value; }
     }
-    if App.home-loading: Rectangle {
-        x: 0; y: 0; width: parent.width; height: parent.height;
-        background: #000000b3;
-        loading := VerticalLayout {
-            alignment: center;
-            spacing: 14px;
-            width: parent.width;
-            height: parent.height;
-            Image { source: @image-url("icons/logo.svg"); width: 64px; height: 64px; }
-            Text { text: "Loading…"; color: Theme.foreground; font-size: 22px; font-weight: 700; }
-            Text { text: "Fetching your mixes…"; color: Theme.secondary; font-size: 14px; }
-        }
-    }
+
 }
 
 component HomeMixCollection inherits Rectangle {
@@ -2697,7 +2790,8 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape {
-                if App.lyrics-open { App.lyrics-open = false; }
+                if App.vibe-settings-open { App.vibe-settings-open = false; }
+                else if App.lyrics-open { App.lyrics-open = false; }
                 else if App.effects-open { App.effects-open = false; }
                 else if App.fullscreen-player { App.close-fullscreen(); }
                 else if Shell.search-open { Shell.search-open = false; self.focus(); }
@@ -3262,6 +3356,11 @@ export component MainWindow inherits Window {
                 TouchArea {}
                 AudioEffectsPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
             }
+        }
+        if App.vibe-settings-open && App.page == 0 && !Auth.locked: Rectangle {
+            z: 6; background: #0009;
+            TouchArea { clicked => { App.vibe-settings-open = false; shortcuts.focus(); } }
+            VibeSettingsPanel { x: parent.width - self.width - 12px; y: 12px; width: min(440px, parent.width - 24px); height: parent.height - 24px; }
         }
         login := LoginScreen {
             z: 4; visible: Auth.locked;
