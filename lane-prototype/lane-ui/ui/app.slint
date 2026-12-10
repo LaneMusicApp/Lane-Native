@@ -185,6 +185,8 @@ export global App {
     in-out property <string> status-text: "Ready";
     in property <[MixRow]> mix-model;
     in-out property <int> daily-context-mix: -1;
+    in-out property <length> daily-context-x;
+    in-out property <length> daily-context-y;
     in-out property <string> mix-title;
     in property <[TrendRow]> trends-russia;
     in property <[TrendRow]> trends-world;
@@ -1836,8 +1838,6 @@ component VibeSettingsPanel inherits Rectangle {
 // --- Daily Mixes -----------------------------------------------------------
 component DailyMixCard inherits Rectangle {
     in property <MixRow> mix;
-    property <length> menu-x;
-    property <length> menu-y;
     width: 175px;
     height: 222px;
     background: transparent;
@@ -1891,24 +1891,9 @@ component DailyMixCard inherits Rectangle {
             // can consume the release after a native pointer press.
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                 pending-open.stop();
-                root.menu-x = self.mouse-x;
-                root.menu-y = self.mouse-y;
+                App.daily-context-x = root.absolute-position.x + self.mouse-x;
+                App.daily-context-y = root.absolute-position.y + self.mouse-y;
                 App.daily-context-mix = root.mix.index;
-                menu.show();
-            }
-        }
-    }
-    menu := LaneMenu {
-        origin: root.absolute-position;
-        anchor-x: root.menu-x; anchor-y: root.menu-y;
-        for entry in [{ title: "Play", icon: @image-url("icons/play.svg"), queue: false },
-                      { title: "Add to queue", icon: @image-url("icons/list-plus.svg"), queue: true }]: MenuItem {
-            text: entry.title; icon: entry.icon;
-            clicked => {
-                menu.close();
-                App.daily-context-mix = -1;
-                if entry.queue { App.enqueue-mix(root.mix.index); }
-                else { App.play-mix(root.mix.index, 0); }
             }
         }
     }
@@ -3369,6 +3354,9 @@ export component MainWindow inherits Window {
     property <length> inset: Shell.edge-to-edge ? 0px : 6px;
     property <bool> show-player: App.now-index >= 0;
     property <bool> vibe-expanded: false;
+    property <bool> daily-menu-allowed: App.page == 0 && !Auth.locked && !Shell.settings-open
+        && !Shell.search-open && !App.fullscreen-player && !App.vibe-settings-open;
+    changed daily-menu-allowed => { if !self.daily-menu-allowed { App.daily-context-mix = -1; } }
     property <int> pin-menu-index: -1;
     property <length> pin-menu-x;
     property <length> pin-menu-y;
@@ -3383,8 +3371,8 @@ export component MainWindow inherits Window {
         shortcuts.focus();
     }
     init => { Shell.window-width = self.width; Shell.window-height = self.height; }
-    changed width => { Shell.window-width = self.width; pin-options.close(); }
-    changed height => { Shell.window-height = self.height; pin-options.close(); }
+    changed width => { Shell.window-width = self.width; pin-options.close(); App.daily-context-mix = -1; }
+    changed height => { Shell.window-height = self.height; pin-options.close(); App.daily-context-mix = -1; }
     changed sidebar-pins => { pin-options.close(); }
 
     shortcuts := FocusScope {
@@ -3395,7 +3383,8 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape {
-                if App.vibe-settings-open && App.vibe-language-picker-open { App.vibe-language-picker-open = false; }
+                if App.daily-context-mix > 0 { App.daily-context-mix = -1; }
+                else if App.vibe-settings-open && App.vibe-language-picker-open { App.vibe-language-picker-open = false; }
                 else if App.vibe-settings-open { App.vibe-settings-open = false; }
                 else if App.lyrics-open { App.lyrics-open = false; }
                 else if App.effects-open { App.effects-open = false; }
@@ -4022,6 +4011,52 @@ export component MainWindow inherits Window {
             z: 7; background: #0009;
             TouchArea { clicked => { App.vibe-language-picker-open = false; shortcuts.focus(); } }
             VibeLanguagePicker { width: min(800px, parent.width - 24px); height: min(620px, parent.height - 24px); }
+        }
+        // The menu lives at window level, outside the two nested Flickables.
+        // On X11 a popup owned by a scrolled card could open yet lose the
+        // subsequent pointer selection to its original input grab.
+        if root.daily-menu-allowed && App.daily-context-mix > 0: Rectangle {
+            z: 8;
+            TouchArea {
+                clicked => { App.daily-context-mix = -1; shortcuts.focus(); }
+                pointer-event(event) => {
+                    if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                        App.daily-context-mix = -1; shortcuts.focus();
+                    }
+                }
+            }
+            Rectangle {
+                width: 184px;
+                height: 82px;
+                x: clamp(App.daily-context-x, 8px, max(8px, parent.width - self.width - 8px));
+                y: clamp(App.daily-context-y + self.height > parent.height - 8px
+                    ? App.daily-context-y - self.height - 8px : App.daily-context-y,
+                    8px, max(8px, parent.height - self.height - 8px));
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.hover;
+                background: Theme.light ? Theme.surface : #141416;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 6px; spacing: 2px;
+                    MenuItem {
+                        text: "Play"; icon: @image-url("icons/play.svg");
+                        clicked => {
+                            let mix = App.daily-context-mix;
+                            App.daily-context-mix = -1; shortcuts.focus();
+                            if mix > 0 { App.play-mix(mix, 0); }
+                        }
+                    }
+                    MenuItem {
+                        text: "Add to queue"; icon: @image-url("icons/list-plus.svg");
+                        clicked => {
+                            let mix = App.daily-context-mix;
+                            App.daily-context-mix = -1; shortcuts.focus();
+                            if mix > 0 { App.enqueue-mix(mix); }
+                        }
+                    }
+                }
+            }
         }
         login := LoginScreen {
             z: 4; visible: Auth.locked;

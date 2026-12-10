@@ -760,7 +760,25 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(played_mix.get(), 0);
                 assert_eq!(opened_mix.get(), 0);
             }
-            10..=13 => {}
+            10 => click(ui.window(), 205.0, 673.0),
+            11 => {
+                assert_eq!(queued_mix.get(), 1, "context menu must queue selected mix");
+                assert_eq!(played_mix.get(), 0);
+                assert_eq!(opened_mix.get(), 0);
+                assert_eq!(app.get_daily_context_mix(), -1);
+                right_click(ui.window(), 165.0, 620.0);
+            }
+            12 => {
+                assert_eq!(app.get_daily_context_mix(), 1);
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert_eq!(app.get_daily_context_mix(), -1, "Escape must dismiss Daily Mix menu");
+                right_click(ui.window(), 165.0, 620.0);
+            }
+            13 => {
+                click(ui.window(), 500.0, 500.0);
+                assert_eq!(app.get_daily_context_mix(), -1, "outside click must dismiss menu");
+                assert_eq!(queued_mix.get(), 1);
+            }
             14 => {
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 ui.on_unpin({ let action = unpinned.clone(); move |index| action.set(index) });
@@ -1140,4 +1158,51 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
         let _ = slint::quit_event_loop();
     });
     Ok(timer)
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod menu_tests {
+    use super::*;
+    use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn daily_mix_menu_selects_and_dismisses_in_window() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        app.set_page(0);
+        ui.global::<Auth>().set_locked(false);
+        app.set_mix_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::MixRow {
+            index: 1, title: "Fixture Mix".into(), artists: "Fixture artist".into(),
+        }])));
+        let queued = Rc::new(Cell::new(0));
+        app.on_enqueue_mix({ let queued = queued.clone(); move |mix| queued.set(mix) });
+        let played = Rc::new(Cell::new(0));
+        app.on_play_mix({ let played = played.clone(); move |mix, _| played.set(mix) });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        right_click(ui.window(), 165.0, 620.0);
+        assert_eq!(app.get_daily_context_mix(), 1);
+        click(ui.window(), 205.0, 673.0);
+        assert_eq!(queued.get(), 1);
+        assert_eq!(played.get(), 0);
+        assert_eq!(app.get_daily_context_mix(), -1);
+        right_click(ui.window(), 165.0, 620.0);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert_eq!(app.get_daily_context_mix(), -1);
+        right_click(ui.window(), 165.0, 620.0);
+        click(ui.window(), 500.0, 500.0);
+        assert_eq!(app.get_daily_context_mix(), -1);
+        assert_eq!(queued.get(), 1);
+        ui.hide().unwrap();
+    }
 }
