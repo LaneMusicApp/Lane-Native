@@ -1740,7 +1740,9 @@ component DailyMixCard inherits Rectangle {
             else { App.play-mix(root.mix.index, 0); }
         }
         pointer-event(event) => {
-            if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
+            // Open on press, as for the other Home context menus. A Flickable
+            // can consume the release after a native pointer press.
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                 pending-open.stop();
                 root.menu-x = self.mouse-x;
                 root.menu-y = self.mouse-y;

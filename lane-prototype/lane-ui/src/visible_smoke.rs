@@ -316,7 +316,7 @@ fn click(window: &Window, x: f32, y: f32) {
 
 // Winit's simulated WindowEvent is delivered to the main component. Real
 // X11 pointer events also reach its independently rendered PopupWindow.
-fn native_pointer_click(x: i32, y: i32, button: u8) {
+fn native_pointer_move(x: i32, y: i32, focus_main: bool) {
     // A frameless Slint window may have no WM_NAME in a bare Xvfb session.
     // Find the client by the process ID, or by its exact fixture geometry.
     let pid = std::process::id().to_string();
@@ -335,10 +335,25 @@ fn native_pointer_click(x: i32, y: i32, button: u8) {
         tree.lines().find(|line| line.contains(" 1200x780+"))
             .and_then(|line| line.trim().split_whitespace().next()).map(str::to_owned)
     }).expect("native smoke window missing (1200x780 fixture)");
-    let result = std::process::Command::new("xdotool")
-        .args(["mousemove", "--window", &id, &x.to_string(), &y.to_string(), "click", &button.to_string()])
-        .status().expect("xdotool pointer");
-    assert!(result.success(), "native pointer event failed");
+    if focus_main {
+        let status = std::process::Command::new("xdotool")
+            .args(["windowfocus", &id]).status().expect("xdotool focus");
+        assert!(status.success(), "native smoke window focus failed");
+    }
+    let status = std::process::Command::new("xdotool")
+        .args(["mousemove", "--window", &id, &x.to_string(), &y.to_string()])
+        .status().expect("xdotool move");
+    assert!(status.success(), "native pointer move failed");
+    let location = std::process::Command::new("xdotool")
+        .args(["getmouselocation", "--shell"]).output().expect("xdotool pointer location");
+    eprintln!("HOME_NATIVE_POINTER target={id} x={x} y={y} {}", String::from_utf8_lossy(&location.stdout).trim().replace('\n', " "));
+}
+
+fn native_pointer_button(button: u8, down: bool) {
+    let status = std::process::Command::new("xdotool")
+        .args([if down { "mousedown" } else { "mouseup" }, &button.to_string()])
+        .status().expect("xdotool button");
+    assert!(status.success(), "native pointer button {button} down={down} failed");
 }
 
 fn right_click(window: &Window, x: f32, y: f32) {
@@ -440,20 +455,48 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 queued_mix.set(0);
                 played_mix.set(0);
                 if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_click(165, 620, 3);
+                    // Give Winit an event-loop turn between native focus,
+                    // motion, press and release (xdotool is synchronous).
+                    native_pointer_move(165, 620, true);
+                } else {
+                    right_click(ui.window(), 165.0, 620.0);
                 }
             }
             9 => {
                 if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    assert_eq!(app.get_daily_context_mix(), 1, "right click must open the selected mix menu");
-                    native_pointer_click(205, 673, 1);
+                    native_pointer_button(3, true);
                 }
             }
             10 => {
+                assert_eq!(app.get_daily_context_mix(), 1, "right click must open the selected mix menu");
+                assert_eq!(queued_mix.get(), 0);
+                assert_eq!(played_mix.get(), 0);
+                assert_eq!(opened_mix.get(), 0);
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_button(3, false);
+                }
+            }
+            11 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_move(205, 673, false);
+                }
+            }
+            12 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_button(1, true);
+                }
+            }
+            13 => {
+                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
+                    native_pointer_button(1, false);
+                }
+            }
+            14 => {
                 if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
                     assert_eq!(queued_mix.get(), 1, "Daily Mix context menu must queue selected mix");
                     assert_eq!(played_mix.get(), 0);
                     assert_eq!(opened_mix.get(), 0);
+                    assert_eq!(app.get_daily_context_mix(), -1, "selected menu must close after action");
                     println!("DAILY_MIX_CONTEXT_SMOKE_OK");
                 }
                 println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
