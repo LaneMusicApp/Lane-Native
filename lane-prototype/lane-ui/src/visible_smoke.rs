@@ -317,13 +317,26 @@ fn click(window: &Window, x: f32, y: f32) {
 // Winit's simulated WindowEvent is delivered to the main component. Real
 // X11 pointer events also reach its independently rendered PopupWindow.
 fn native_pointer_click(x: i32, y: i32, button: u8) {
+    // A frameless Slint window may have no WM_NAME in a bare Xvfb session.
+    // Find the client by the process ID, or by its exact fixture geometry.
+    let pid = std::process::id().to_string();
     let output = std::process::Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--name", "Lane · Slint"]).output().expect("xdotool search");
-    assert!(output.status.success(), "native smoke window missing");
+        .args(["search", "--onlyvisible", "--pid", &pid]).output().expect("xdotool search");
     let ids = String::from_utf8_lossy(&output.stdout);
-    let id = ids.lines().next().expect("native smoke window id");
+    let id = ids.lines().find(|id| {
+        let geometry = std::process::Command::new("xdotool").args(["getwindowgeometry", "--shell", id]).output();
+        geometry.is_ok_and(|value| {
+            let text = String::from_utf8_lossy(&value.stdout);
+            text.lines().any(|line| line == "WIDTH=1200") && text.lines().any(|line| line == "HEIGHT=780")
+        })
+    }).map(str::to_owned).or_else(|| {
+        let output = std::process::Command::new("xwininfo").args(["-root", "-tree"]).output().ok()?;
+        let tree = String::from_utf8_lossy(&output.stdout);
+        tree.lines().find(|line| line.contains(" 1200x780+"))
+            .and_then(|line| line.trim().split_whitespace().next()).map(str::to_owned)
+    }).expect("native smoke window missing (1200x780 fixture)");
     let result = std::process::Command::new("xdotool")
-        .args(["mousemove", "--window", id, &x.to_string(), &y.to_string(), "click", &button.to_string()])
+        .args(["mousemove", "--window", &id, &x.to_string(), &y.to_string(), "click", &button.to_string()])
         .status().expect("xdotool pointer");
     assert!(result.success(), "native pointer event failed");
 }

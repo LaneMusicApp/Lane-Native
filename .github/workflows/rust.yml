@@ -35,7 +35,7 @@ jobs:
         name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev xvfb xauth xdotool gnome-keyring dbus-x11
+          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev xvfb xauth xdotool x11-utils gnome-keyring dbus-x11
       - if: runner.os == 'Windows'
         name: Install static SQLite for native Rust storage
         shell: pwsh
@@ -91,6 +91,22 @@ jobs:
           grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|restore_complete=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
           test "$status" -eq 0
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true' "$private_log"
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/home-electron-parity'
+        name: Verify Linux Home context menus before release build
+        working-directory: lane-prototype
+        timeout-minutes: 3
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: home-smoke
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LANE_UI_NATIVE_POINTER_SMOKE: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/debug/lane-ui | tee home-debug-smoke.log
+          grep -F DAILY_MIX_CONTEXT_SMOKE_OK home-debug-smoke.log
+          grep -F HOME_SMOKE_OK home-debug-smoke.log
       - name: Compile native client
         working-directory: lane-prototype
         run: cargo build --locked --release -p lane-ui -j 2
