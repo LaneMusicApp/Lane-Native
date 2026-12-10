@@ -290,6 +290,22 @@ export global App {
     callback cycle-repeat();
     callback play-index(int);
     callback play-chart(int);
+    callback share-chart-track(int);
+    callback prepare-chart-menu(int);
+    callback toggle-chart-recommendation(int, bool);
+    in property <bool> chart-track-hidden;
+    in property <bool> chart-artist-hidden;
+    in property <bool> chart-has-artist;
+    in property <bool> chart-track-liked;
+    in property <bool> chart-can-share;
+    in property <bool> chart-can-download;
+    callback download-chart-track(int);
+    in-out property <bool> home-download-open: false;
+    in property <bool> home-download-busy;
+    in property <string> home-download-status;
+    callback share-release(int);
+    in-out property <bool> home-share-open: false;
+    in property <string> home-share-link;
     callback open-release(int);
     callback save-release(int);
     callback open-chart-artist(int);
@@ -338,9 +354,10 @@ component CoverArt inherits Rectangle {
 component LikedTrackMenu inherits Rectangle {
     in property <int> index;
     in property <bool> remove-like;
+    in property <bool> chart-actions: false;
     in property <bool> available: true;
     callback play();
-    public function open() { actions.show(); }
+    public function open() { if root.chart-actions { App.prepare-chart-menu(root.index); } actions.show(); }
     out property <bool> hovering: menu-button.hovered || menu-button.focused;
     width: 32px; height: 32px;
     menu-button := ChromeButton {
@@ -348,14 +365,14 @@ component LikedTrackMenu inherits Rectangle {
         clicked => { root.open(); }
     }
     actions := PopupWindow {
-        x: parent.width - 184px; y: parent.height;
-        width: 184px; height: 184px;
+        x: parent.width - (root.chart-actions ? 240px : 184px); y: parent.height;
+        width: root.chart-actions ? 240px : 184px; height: root.chart-actions ? (App.chart-has-artist ? 292px : 256px) + (App.chart-can-download ? 36px : 0px) : 184px;
         close-policy: close-on-click-outside;
         Rectangle {
             background: Theme.elevated; border-radius: 10px;
             VerticalLayout {
                 padding: 4px; spacing: 2px;
-                Button { text: "Play"; enabled: root.available; clicked => { actions.close(); root.play(); } }
+                Button { text: root.chart-actions ? "Start radio" : "Play"; enabled: root.available; clicked => { actions.close(); root.play(); } }
                 Button { text: "Play next"; enabled: root.available; clicked => { actions.close(); App.enqueue-track(root.index, true); } }
                 Button { text: "Add to queue"; enabled: root.available; clicked => { actions.close(); App.enqueue-track(root.index, false); } }
                 Button {
@@ -363,9 +380,25 @@ component LikedTrackMenu inherits Rectangle {
                     clicked => { actions.close(); App.playlist-picker-track = root.index; Shell.search-open = false; }
                 }
                 Button {
-                    text: root.remove-like ? "Remove from Liked Songs" : "Toggle Liked Songs";
+                    text: root.remove-like ? "Remove from Liked Songs" : root.chart-actions ? (App.chart-track-liked ? "Unlike" : "Like") : "Toggle Liked Songs";
                     enabled: App.likes-ready && !Auth.busy;
                     clicked => { actions.close(); App.toggle-like(root.index); }
+                }
+                if root.chart-actions: Button {
+                    text: "Share"; enabled: root.available && App.chart-can-share && Auth.enabled && !Auth.locked && !Auth.busy;
+                    clicked => { actions.close(); App.share-chart-track(root.index); }
+                }
+                if root.chart-actions && App.chart-can-download: Button {
+                    text: "Download audio"; enabled: !App.home-download-busy;
+                    clicked => { actions.close(); App.download-chart-track(root.index); }
+                }
+                if root.chart-actions: Button {
+                    text: App.chart-track-hidden ? "Recommend track again" : "Don’t recommend track";
+                    clicked => { actions.close(); App.toggle-chart-recommendation(root.index, false); }
+                }
+                if root.chart-actions && App.chart-has-artist: Button {
+                    text: App.chart-artist-hidden ? "Recommend artist again" : "Don’t recommend artist";
+                    clicked => { actions.close(); App.toggle-chart-recommendation(root.index, true); }
                 }
             }
         }
@@ -2102,7 +2135,7 @@ component HomeShelfCard inherits Rectangle {
         clicked => { pending-open.stop(); App.open-chart-artist(root.entry.index); }
     }
     release-menu := PopupWindow {
-        x: 0px; y: 44px; width: 194px; height: 112px;
+        x: 0px; y: 44px; width: 194px; height: 148px;
         close-policy: close-on-click-outside;
         Rectangle {
             background: Theme.elevated; border-radius: 10px;
@@ -2120,12 +2153,17 @@ component HomeShelfCard inherits Rectangle {
                     text: "Pin / unpin"; enabled: root.valid-release && !App.pin-busy;
                     clicked => { release-menu.close(); App.pin-collection(App.release-targets[root.entry.index]); }
                 }
+                Button {
+                    text: "Share"; enabled: root.valid-release && Auth.enabled && !Auth.locked && !Auth.busy;
+                    clicked => { release-menu.close(); App.share-release(root.entry.index); }
+                }
             }
         }
     }
     if root.busy: Rectangle { x: 0px; y: 0px; width: 175px; height: 175px; border-radius: 6px; background: #0009; Text { text: "Loading…"; color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; } }
     options := LikedTrackMenu {
         visible: root.track-actions && root.entry.index >= 0;
+        chart-actions: true;
         x: parent.width - 36px; y: 4px; index: root.entry.index; opacity: hit.has-hover || self.hovering ? 1 : 0;
         play => { root.open(); }
     }
@@ -3427,6 +3465,39 @@ export component MainWindow inherits Window {
                     x: 16px; y: 8px; width: root.liked-grid-width; height: parent.height - 8px;
                     grid-model: root.grid-model; list-model: root.list-model;
                     card-width: root.card-width;
+                }
+                if App.home-download-open: Rectangle {
+                    z: 6; background: #000a;
+                    TouchArea { clicked => { if !App.home-download-busy { App.home-download-open = false; } } }
+                    Rectangle {
+                        width: min(440px, parent.width); height: 164px;
+                        background: Theme.elevated; border-radius: 12px;
+                        TouchArea { }
+                        VerticalLayout {
+                            padding: 16px; spacing: 10px;
+                            Text { text: "Download audio"; color: Theme.foreground; font-size: 20px; }
+                            Text { text: App.home-download-status; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
+                            Button { text: "Close"; enabled: !App.home-download-busy; clicked => { App.home-download-open = false; } }
+                        }
+                    }
+                }
+                if App.home-share-open: Rectangle {
+                    z: 6; background: #000a;
+                    TouchArea { clicked => { App.home-share-open = false; } }
+                    Rectangle {
+                        width: min(440px, parent.width); height: 184px;
+                        background: Theme.elevated; border-radius: 12px;
+                        TouchArea { }
+                        VerticalLayout {
+                            padding: 16px; spacing: 10px;
+                            Text { text: "Share"; color: Theme.foreground; font-size: 20px; }
+                            Text { text: App.home-share-link != "" ? "Select and copy the link." : Auth.message; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
+                            if App.home-share-link != "": LineEdit {
+                                text: App.home-share-link; read-only: true;
+                            }
+                            Button { text: "Close"; clicked => { App.home-share-open = false; } }
+                        }
+                    }
                 }
                 if App.playlist-picker-track >= 0: Rectangle {
                     z: 5; background: #000a;

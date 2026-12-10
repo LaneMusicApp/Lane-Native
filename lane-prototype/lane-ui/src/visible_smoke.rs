@@ -314,6 +314,14 @@ fn click(window: &Window, x: f32, y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
 }
 
+fn right_click(window: &Window, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Right;
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
 fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
     let start = LogicalPosition::new(x, start_y);
     let end = LogicalPosition::new(x, end_y);
@@ -402,7 +410,16 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             8 => {
                 assert_eq!(played_mix.get(), 1);
                 assert_eq!(opened_mix.get(), 0);
-                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
+                queued_mix.set(0);
+                played_mix.set(0);
+                right_click(ui.window(), 165.0, 620.0);
+            }
+            9 => { click(ui.window(), 205.0, 673.0); }
+            10 => {
+                assert_eq!(queued_mix.get(), 1, "Daily Mix context menu must queue selected mix");
+                assert_eq!(played_mix.get(), 0);
+                assert_eq!(opened_mix.get(), 0);
+                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true mix_context_menu=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}
@@ -436,6 +453,8 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
     let artist = Rc::new(Cell::new(-1));
     let play = Rc::new(Cell::new(-1));
     let queue = Rc::new(Cell::new(-1));
+    let menu = Rc::new(Cell::new(-1));
+    app.on_prepare_chart_menu({ let action = menu.clone(); move |index| action.set(index) });
     app.on_open_release({ let action = release.clone(); move |index| action.set(index) });
     app.on_open_chart_artist({ let action = artist.clone(); move |index| action.set(index) });
     app.on_play_chart({ let action = play.clone(); move |index| action.set(index) });
@@ -477,7 +496,15 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
             6 => { click(ui.window(), 170.0, 515.0); }
             7 => {
                 assert_eq!(play.get(), chart_index, "single click plays selected chart track");
-                println!("HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true");
+                play.set(-1);
+                queue.set(-1);
+                right_click(ui.window(), 170.0, 515.0);
+            }
+            8 => {
+                assert_eq!(menu.get(), chart_index, "right click must open the selected chart track menu");
+                assert_eq!(play.get(), -1, "right click must not start playback");
+                assert_eq!(queue.get(), -1, "right click must not enqueue a track");
+                println!("HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}

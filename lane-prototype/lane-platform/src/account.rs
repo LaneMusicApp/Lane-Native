@@ -659,6 +659,25 @@ impl AccountClient {
         Ok(share.url)
     }
 
+    /// Public links for catalog tracks and albums, using the same share service as playlists.
+    pub fn share_catalog_entity(&mut self, kind: &str, id: &str, title: &str, subtitle: &str, cover_url: &str) -> Result<String, Error> {
+        if !matches!(kind, "track" | "album") || id.is_empty()
+            || ["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| id.starts_with(*prefix)) {
+            return Err(Error::InvalidResponse);
+        }
+        #[derive(Deserialize)]
+        struct Share { url: String }
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let share: Share = self.request(Method::POST, endpoint(LEGACY_API, &["v1", "shares"]),
+            Some(json!({
+                "type": kind, "entityId": id,
+                "snapshot": { "title": title, "subtitle": subtitle, "coverUrl": cover_url },
+                "authBackend": backend,
+            })))?;
+        if !share.url.starts_with("https://") { return Err(Error::InvalidResponse); }
+        Ok(share.url)
+    }
+
     pub fn change_playlist_cover(&mut self, id: &str, jpeg: Option<&[u8]>) -> Result<UserPlaylist, Error> {
         #[derive(Deserialize)]
         struct Artwork { url: String }

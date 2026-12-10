@@ -158,7 +158,7 @@ jobs:
           else
             ./target/release/lane-ui | tee home-smoke.log
           fi
-          grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
+          grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true mix_context_menu=true' home-smoke.log
       - if: runner.os == 'Linux'
         name: Exercise lower Home cards (offline click smoke)
         working-directory: lane-prototype
@@ -174,7 +174,7 @@ jobs:
         run: |
           set -euo pipefail
           xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui | tee home-lower-smoke.log
-          grep -F 'HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true' home-lower-smoke.log
+          grep -F 'HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true' home-lower-smoke.log
       - if: runner.os == 'Linux'
         name: Verify live public Home feeds (read-only network smoke)
         working-directory: lane-prototype

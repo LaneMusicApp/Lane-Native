@@ -260,6 +260,8 @@ impl State {
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        ui.global::<App>().set_home_share_open(false);
+        ui.global::<App>().set_home_share_link("".into());
         self.lyrics_view.reset(ui);
         self.tags.cancel();
         self.local_media.invalidate();
@@ -585,6 +587,10 @@ impl State {
             app.set_vibe_message("".into());
             return;
         }
+        let result = result.map(|(profile, mut tracks)| {
+            tracks.retain(|track| self.desktop.player.preferences.can_recommend(track));
+            (profile, tracks)
+        });
         let Some((profile, tracks)) = result.filter(|(_, tracks)| !tracks.is_empty()) else {
             app.set_vibe_message("No matching recommendations yet. Choose another setting or try again.".into());
             return;
@@ -1805,6 +1811,101 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let mut state = state.borrow_mut();
             state.desktop.player.preferences.track_double_click_behavior = if queue { "queue" } else { "play" }.into();
             ui.global::<App>().set_double_click_queues(queue);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_download_chart_track(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            if app.get_home_download_busy() { return; }
+            let state = state.borrow();
+            let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)).cloned() else { return };
+            let Some(catalog) = state.catalog.clone() else { return };
+            if track.catalog_unavailable == Some(true) || track.id.starts_with("local:") { return; }
+            drop(state);
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            {
+                app.set_home_download_open(true);
+                app.set_home_download_busy(true);
+                app.set_home_download_status("Downloading audio in its original format…".into());
+                let weak = ui.as_weak();
+                let result = std::thread::Builder::new().name("lane-user-download".into()).spawn(move || {
+                    let result = catalog.download_audio(&track.id, &std::sync::atomic::AtomicBool::new(false));
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        let app = ui.global::<App>();
+                        let status = match result {
+                            Ok(file) => {
+                                let extension = file.path().extension().and_then(|value| value.to_str()).unwrap_or("audio");
+                                let stem: String = format!("{} - {}", track.artists, track.title).chars()
+                                    .map(|c| if c.is_control() || "<>:\\\"/|?*".contains(c) { '_' } else { c })
+                                    .take(100).collect();
+                                let path = rfd::FileDialog::new()
+                                    .add_filter("Original audio", &[extension])
+                                    .set_file_name(format!("{stem}.{extension}")).save_file();
+                                if let Some(path) = path {
+                                    let path = if path.extension().is_none() { path.with_extension(extension) } else { path };
+                                    if !path.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case(extension)) {
+                                        "Choose the original audio format for this file.".into()
+                                    } else {
+                                        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                                            Ok(mut output) => {
+                                                let copied = std::fs::File::open(file.path()).and_then(|mut source| std::io::copy(&mut source, &mut output));
+                                                drop(output);
+                                                match copied {
+                                                    Ok(_) => "Download saved.".into(),
+                                                    Err(_) => { let _ = std::fs::remove_file(&path); "Unable to write the download.".into() }
+                                                }
+                                            }
+                                            Err(_) => "Unable to create the file. Choose a new filename.".into(),
+                                        }
+                                    }
+                                } else { "Download cancelled.".into() }
+                            }
+                            Err(error) => error,
+                        };
+                        app.set_home_download_busy(false);
+                        app.set_home_download_status(status.into());
+                    });
+                });
+                if result.is_err() {
+                    app.set_home_download_busy(false);
+                    app.set_home_download_status("Unable to start the download.".into());
+                }
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_prepare_chart_menu(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let state = state.borrow();
+            let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)) else { return };
+            let prefs = &state.desktop.player.preferences;
+            let artist = lane_core::player_state::Preferences::primary_recommendation_artist(track);
+            app.set_chart_track_hidden(prefs.hidden_recommendation_tracks.contains(&track.id));
+            app.set_chart_artist_hidden(prefs.hidden_recommendation_artists.contains(&artist));
+            app.set_chart_has_artist(!artist.is_empty());
+            app.set_chart_track_liked(state.liked_ids.contains(&track.id));
+            app.set_chart_can_share(!["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| track.id.starts_with(*prefix)));
+            app.set_chart_can_download(state.catalog.is_some() && track.catalog_unavailable != Some(true) && !track.id.starts_with("local:"));
+        });
+    }
+    {
+        let state = state.clone();
+        ui.global::<App>().on_toggle_chart_recommendation(move |index, artist| {
+            let mut state = state.borrow_mut();
+            let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)).cloned() else { return };
+            if artist {
+                let key = lane_core::player_state::Preferences::primary_recommendation_artist(&track);
+                state.desktop.player.preferences.toggle_recommendation_artist(&key);
+            } else {
+                state.desktop.player.preferences.toggle_recommendation_track(&track.id);
+            }
         });
     }
     {
