@@ -615,7 +615,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |action| {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = state.borrow_mut();
-            let indices = state.visible_likes.clone();
+            let indices = state.playable_likes.clone();
             if indices.is_empty() { return; }
             match action {
                 1 => {
@@ -623,6 +623,14 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     state.desktop.shuffle_tracks(tracks, "likes");
                 }
                 2 => state.enqueue(&indices, false),
+                3 => {
+                    // Enter on a search selects the first playable visible result
+                    // while retaining every playable track in the ordered context.
+                    if ui.global::<App>().get_liked_query().trim().is_empty() { return; }
+                    let Some(start) = state.visible_likes.iter()
+                        .find_map(|index| indices.iter().position(|row| row == index)) else { return };
+                    state.play_catalog(&indices, start, "likes");
+                }
                 _ => state.play_catalog(&indices, 0, "likes"),
             }
             publish_player(&ui, &mut state);

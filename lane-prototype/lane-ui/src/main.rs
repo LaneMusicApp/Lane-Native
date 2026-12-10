@@ -228,6 +228,7 @@ struct State {
     playlist_context: String,
     collections: collections::Collections,
     visible_likes: Vec<usize>,
+    playable_likes: Vec<usize>,
     tags: track_tags::Controller,
     local_media: local_media::View,
 }
@@ -278,6 +279,7 @@ impl State {
         self.catalog_likes.clear();
         self.local_likes.clear();
         self.visible_likes.clear();
+        self.playable_likes.clear();
         self.collections = collections::Collections::default();
         self.playlists.clear();
         self.saved_playlists.clear();
@@ -318,6 +320,7 @@ impl State {
         app.set_page(0);
         app.set_track_count(0);
         app.set_visible_liked_count(0);
+        app.set_playable_liked_count(0);
         app.set_liked_query("".into());
         app.set_liked_sort(0);
         app.set_library_tab(0);
@@ -582,15 +585,39 @@ fn rebuild_grid(ui: &MainWindow, state: &mut State) {
     ui.set_card_width(card_width);
 }
 
+fn liked_projection(
+    ordered: &[usize],
+    matches_query: impl Fn(usize) -> bool,
+    is_playable: impl Fn(usize) -> bool,
+) -> (Vec<usize>, Vec<usize>) {
+    let visible = ordered.iter().copied().filter(|&index| matches_query(index)).collect();
+    let playable = ordered.iter().copied().filter(|&index| is_playable(index)).collect();
+    (visible, playable)
+}
+
+#[cfg(test)]
+mod liked_projection_tests {
+    use super::liked_projection;
+
+    #[test]
+    fn text_search_does_not_change_ordered_playback_context() {
+        let ordered = [3, 1, 0, 2];
+        let (visible, playable) = liked_projection(&ordered, |index| index == 0 || index == 1, |index| index != 1);
+        assert_eq!(visible, [1, 0]);
+        assert_eq!(playable, [3, 0, 2]);
+        assert_eq!(visible.iter().find_map(|index| playable.iter().position(|row| row == index)), Some(1));
+        let (empty, unchanged) = liked_projection(&ordered, |_| false, |index| index != 1);
+        assert!(empty.is_empty());
+        assert_eq!(unchanged, playable);
+    }
+}
+
 fn refresh_likes(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<App>();
     let query = app.get_liked_query().trim().to_lowercase();
-    let mut indices: Vec<_> = state.liked_rows().filter(|&index| {
-        state.track(index).is_some_and(|track| query.is_empty()
-            || track.title.to_lowercase().contains(&query)
-            || track.artists.to_lowercase().contains(&query)
-            || track.album.as_ref().is_some_and(|album| album.title.to_lowercase().contains(&query)))
-    }).collect();
+    // Original Lane sorts/filters by genre first; text search only projects the
+    // displayed rows. Keep playback independent of the text query.
+    let mut indices: Vec<_> = state.liked_rows().filter(|&index| state.track(index).is_some()).collect();
     track_tags::counts_and_filter(ui, state, &mut indices);
     match app.get_liked_sort() {
         1 => indices.reverse(),
@@ -608,8 +635,17 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
         }),
         _ => {}
     }
-    state.list_model.set_vec(indices.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>());
-    app.set_visible_liked_count(indices.len() as i32);
+    let (visible, playable) = liked_projection(
+        &indices,
+        |index| state.track(index).is_some_and(|track| query.is_empty()
+            || track.title.to_lowercase().contains(&query)
+            || track.artists.to_lowercase().contains(&query)
+            || track.album.as_ref().is_some_and(|album| album.title.to_lowercase().contains(&query))),
+        |index| state.track(index).is_some_and(|track| track.only_on_device.is_none()),
+    );
+    state.list_model.set_vec(visible.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>());
+    app.set_visible_liked_count(visible.len() as i32);
+    app.set_playable_liked_count(playable.len() as i32);
     let duration = state.liked_rows().filter_map(|index| state.track(index))
         .map(|track| track.duration_ms).sum::<f64>() as u64 / 1000;
     app.set_likes_duration(if duration >= 3600 {
@@ -617,7 +653,8 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
     } else {
         format!("{} min {} sec", duration / 60, duration % 60)
     }.into());
-    state.visible_likes = indices;
+    state.visible_likes = visible;
+    state.playable_likes = playable;
     state.columns = 0;
     rebuild_grid(ui, state);
 }
@@ -958,6 +995,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         playlist_context: String::new(),
         collections: collections::Collections::default(),
         visible_likes: Vec::new(),
+        playable_likes: Vec::new(),
         tags: track_tags::Controller::default(),
         local_media: local_media::View::default(),
     }));
@@ -1731,9 +1769,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 return;
             }
             if ui.global::<App>().get_page() == 1 && !shell.get_search_open()
-                && let Some(start) = state.visible_likes.iter().position(|row| *row == index)
+                && let Some(start) = state.playable_likes.iter().position(|row| *row == index)
             {
-                let indices = state.visible_likes.clone();
+                let indices = state.playable_likes.clone();
                 state.play_catalog(&indices, start, "likes");
             } else if ui.global::<App>().get_page() == 10 && let Some(start) = state.local_media.indices.iter().position(|row| *row == index) {
                 let indices = state.local_media.indices.clone();

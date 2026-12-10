@@ -231,6 +231,7 @@ fn exercise_likes(ui: &MainWindow, state: &RefCell<State>, step: i32) -> Result<
             app.set_liked_query("Окей".into());
             app.invoke_filter_likes();
             require((1..1850).contains(&app.get_visible_liked_count()), "liked search did not filter the collection")?;
+            require(app.get_playable_liked_count() == 1850, "liked text search changed playback context")?;
             app.set_liked_query("".into());
             app.set_liked_sort(1);
             app.invoke_filter_likes();
