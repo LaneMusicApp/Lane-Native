@@ -166,12 +166,29 @@ jobs:
           xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui | tee home-wide-timing.log
           test -s home-wide.png
       - if: runner.os == 'Linux'
+        name: Capture the native History screen
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: history-screenshot
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LANE_UI_SCREENSHOT: history.png
+          LANE_UI_SCREENSHOT_DELAY_MS: '2000'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui
+          test -s history.png
+      - if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: native-home-screenshot
           path: |
             lane-prototype/home.png
             lane-prototype/home-wide.png
+            lane-prototype/history.png
             lane-prototype/home-wide-timing.log
   windows-snap:
     runs-on: windows-2022

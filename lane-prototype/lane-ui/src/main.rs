@@ -1118,6 +1118,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.global::<App>().invoke_nav(1);
         timers.push(visible_smoke::start_window_state(&ui));
     }
+    if options.scenario == "history-screenshot" && seed_fixture_history {
+        ui.global::<App>().invoke_nav(5);
+    }
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
     }

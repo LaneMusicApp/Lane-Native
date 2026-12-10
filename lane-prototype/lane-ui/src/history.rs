@@ -149,12 +149,16 @@ fn group_history(mut plays: Vec<Play>) -> Vec<Day> {
 
 fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
     let today = Local::now().date_naive();
-    let days: Vec<_> = group_history(plays).into_iter().map(|day| {
+    let grouped = group_history(plays);
+    let last = grouped.len().saturating_sub(1);
+    let days: Vec<_> = grouped.into_iter().enumerate().map(|(index, day)| {
         let date = if day.date == today { "Today".into() }
             else if today.checked_sub_days(Days::new(1)) == Some(day.date) { "Yesterday".into() }
             else { day.date.format("%B %-d, %Y").to_string() };
         let minutes = (day.played_ms / 60_000.0).floor() as u64;
-        let summary = if minutes >= 60 {
+        let summary = if state.history_cursor.is_some() && index == last {
+            "More plays may be available for this day".into()
+        } else if minutes >= 60 {
             format!("{} plays · {}h {}m listened", day.plays, minutes / 60, minutes % 60)
         } else {
             format!("{} plays · {}m listened", day.plays, minutes)

@@ -471,7 +471,6 @@ component HistoryGroupCard inherits Rectangle {
 
 component HistoryPage inherits Rectangle {
     in property <[TrackRow]> flat-history;
-    x: 32px; y: 58px; width: parent.width - 64px; height: parent.height - 58px;
     Button { x: 0px; y: 5px; width: 42px; height: 36px; text: "‹"; clicked => { App.nav(0); } }
     Text { x: 56px; text: "History"; color: Theme.foreground; font-size: 32px; font-weight: 750; }
     if App.history-days.length == 0 && root.flat-history.length == 0: Text {
@@ -3395,7 +3394,10 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if App.page == 5: HistoryPage { flat-history: root.history-model; }
+                if App.page == 5: HistoryPage {
+                    x: 32px; y: 58px; width: parent.width - 64px; height: parent.height - 58px;
+                    flat-history: root.history-model;
+                }
                 if App.page == 6: Rectangle {
                     if App.active-mix >= 0: HomeMixCollection {
                         mix-index: App.active-mix; tracks: App.mix-tracks; title: App.mix-title;
