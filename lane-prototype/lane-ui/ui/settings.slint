@@ -9,7 +9,7 @@ export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Theme
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
-export struct ShortcutEntry { action: ShortcutAction, scope: ShortcutScope, title: string, keys: [string], card-width: length }
+export struct ShortcutEntry { action: ShortcutAction, scope: ShortcutScope, title: string, keys: [string], customized: bool, card-width: length }
 export struct ShortcutRow { entries: [ShortcutEntry] }
 export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
@@ -28,6 +28,7 @@ export global Settings {
     in-out property <ShortcutScope> shortcut-scope;
     in-out property <string> shortcut-query;
     in property <bool> searching-shortcuts;
+    in property <bool> show-volume-keys: true;
     in property <bool> global-available;
     in property <bool> global-enabled;
     in property <string> global-status: "System-wide shortcuts are unavailable on this platform.";
@@ -417,6 +418,7 @@ component ShortcutCard inherits Rectangle {
     in property <ShortcutEntry> shortcut;
     in property <image> icon;
     callback record();
+    callback reset();
     private property <bool> recording: Settings.recording-scope == shortcut.scope && Settings.recording == shortcut.action;
     private property <string> badge: shortcut.scope == ShortcutScope.Main ? "Main App" : shortcut.scope == ShortcutScope.Overlay ? "Overlay" : "Global";
     width: shortcut.card-width;
@@ -455,7 +457,7 @@ component ShortcutCard inherits Rectangle {
         }
     }
     chips := HorizontalLayout {
-        x: parent.width - self.width - 12px;
+        x: parent.width - self.width - (root.shortcut.customized ? 42px : 12px);
         width: self.preferred-width; height: 24px;
         spacing: 4px;
         for chip in root.recording ? [] : root.shortcut.keys: Rectangle {
@@ -467,7 +469,7 @@ component ShortcutCard inherits Rectangle {
             }
         }
         if root.recording: Rectangle {
-            width: min(root.width - 62px, waiting.preferred-width + 20px); height: 24px; border-radius: 6px;
+            width: min(root.width - (root.shortcut.customized ? 92px : 62px), waiting.preferred-width + 20px); height: 24px; border-radius: 6px;
             background: Settings.shortcut-message == "" ? Theme.ink.transparentize(0.80) : #f43f5e33;
             waiting := Text {
                 text: Settings.recording-hint;
@@ -490,6 +492,11 @@ component ShortcutCard inherits Rectangle {
         }
     }
     hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.record(); } }
+    if root.shortcut.customized: ChromeButton {
+        x: parent.width - 35px; width: 26px; height: 26px; icon-size: 13px;
+        icon: @image-url("icons/reset.svg"); label: "Reset shortcut: " + root.shortcut.title;
+        clicked => { root.reset(); }
+    }
 }
 
 component ShortcutScopeButton inherits Rectangle {
@@ -877,7 +884,7 @@ export component SettingsDialog inherits Rectangle {
                             }
                             VerticalLayout {
                                 padding-top: 2px; spacing: 8px;
-                                if Settings.shortcut-rows.length == 0: Text {
+                                if Settings.shortcut-rows.length == 0 && !Settings.show-volume-keys: Text {
                                     height: 84px; text: "No results found"; font-size: 13px; font-family: Settings.shortcut-font;
                                     color: Theme.tertiary; vertical-alignment: center;
                                 }
@@ -896,10 +903,17 @@ export component SettingsDialog inherits Rectangle {
                                             }
                                             scope.focus();
                                         }
+                                        reset => {
+                                            root.cancel-recording();
+                                            Settings.recording-scope = shortcut.scope;
+                                            Settings.recording = shortcut.action;
+                                            Settings.reset-shortcut(shortcut.scope, shortcut.action);
+                                            scope.focus();
+                                        }
                                     }
                                 }
                             }
-                            if !Settings.searching-shortcuts: VerticalLayout {
+                            if Settings.show-volume-keys: VerticalLayout {
                                 padding-top: 12px; spacing: 8px;
                                 Text { text: "Volume keys"; height: 20px; color: Theme.foreground; font-size: 14px; font-weight: 600; font-family: Settings.shortcut-font; vertical-alignment: center; }
                                 Rectangle {
@@ -938,7 +952,7 @@ export component SettingsDialog inherits Rectangle {
                                         }
                                     }
                                 }
-                                if Settings.shortcut-scope == ShortcutScope.System: SettingCard {
+                                if !Settings.searching-shortcuts && Settings.shortcut-scope == ShortcutScope.System: SettingCard {
                                     SettingRow {
                                         title: "Global shortcuts"; description: Settings.global-status;
                                         SettingSwitch {

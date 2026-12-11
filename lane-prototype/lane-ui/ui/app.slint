@@ -494,10 +494,30 @@ component TrackCard inherits Rectangle {
             height: 16px;
         }
     }
+    pending-play := Timer {
+        interval: 520ms;
+        running: false;
+        triggered => {
+            self.stop();
+            if root.track.only-on-device == "" { App.play-index(root.track.index); }
+        }
+    }
     TouchArea {
-        clicked => { if root.track.only-on-device == "" { App.play-index(root.track.index); } }
+        property <int> track-index: root.track.index;
+        changed track-index => { pending-play.stop(); }
+        clicked => {
+            if root.track.only-on-device == "" { pending-play.stop(); pending-play.start(); }
+        }
+        double-clicked => {
+            pending-play.stop();
+            if root.track.only-on-device == "" {
+                if App.double-click-queues { App.enqueue-track(root.track.index, false); }
+                else { App.play-index(root.track.index); }
+            }
+        }
         pointer-event(event) => {
             if root.liked-actions && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                pending-play.stop();
                 options.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px);
             }
         }
@@ -591,7 +611,7 @@ component TrackListRow inherits Rectangle {
         clicked => {
             if root.track.only-on-device == "" {
                 if root.history-row { row-keys.focus(); }
-                if root.song-card { play-single-click.start(); }
+                if root.song-card { play-single-click.stop(); play-single-click.start(); }
                 else { root.activate(); }
             }
         }
@@ -603,14 +623,16 @@ component TrackListRow inherits Rectangle {
             }
         }
         pointer-event(event) => {
-            if event.kind == PointerEventKind.down { play-single-click.stop(); }
             if root.track-actions && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                play-single-click.stop();
                 options.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px);
             }
         }
     }
     play-single-click := Timer {
-        interval: 200ms;
+        // Slint's default double-click interval is 500 ms. Allow the
+        // second click to cancel the pending single-click action.
+        interval: 520ms;
         running: false;
         triggered => {
             self.stop();
@@ -1930,7 +1952,7 @@ component DailyMixCard inherits Rectangle {
         overflow: elide;
     }
     pending-open := Timer {
-        interval: 200ms;
+        interval: 520ms;
         running: false;
         triggered => {
             self.stop();
@@ -2279,7 +2301,7 @@ component HomeShelfCard inherits Rectangle {
         font-size: 12px; overflow: elide; vertical-alignment: center;
     }
     pending-open := Timer {
-        interval: 200ms; running: false;
+        interval: 520ms; running: false;
         triggered => { self.stop(); if !root.busy { root.open(); } }
     }
     hit := TouchArea {
@@ -2299,6 +2321,7 @@ component HomeShelfCard inherits Rectangle {
         }
         pointer-event(event) => {
             if root.track-actions && root.entry.index >= 0 && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                pending-open.stop();
                 root.open-track-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             } else if root.valid-release && !root.busy && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                 root.release-menu-x = self.mouse-x;
@@ -2814,7 +2837,7 @@ component HomeMixCollection inherits Rectangle {
         x: 320px; y: 56px;
         width: parent.width - 336px; height: parent.height - self.y - 16px;
         for track[position] in root.tracks: TrackListRow {
-            track: track; number: position + 1; current: track.index == App.now-index;
+            track: track; number: position + 1; current: track.index == App.now-index; song-card: true;
             activate => { App.play-mix(root.mix-index, position); }
         }
     }
@@ -3030,7 +3053,7 @@ component LocalTracksPage inherits Rectangle {
         ListView {
             vertical-stretch: 1;
             for row[i] in App.local-tracks: TrackListRow {
-                track: row; number: i + 1; current: row.index == App.now-index; track-actions: true;
+                track: row; number: i + 1; current: row.index == App.now-index; track-actions: true; song-card: true;
             }
         }
     }

@@ -585,16 +585,22 @@ fn shortcut_font() -> Option<&'static ShortcutFont> {
     .as_ref()
 }
 
+const VOLUME_KEYS: &[&str] = &[
+    "Volume keys", "Volume step", "When holding a key", "Keep changing", "One step",
+    "шаг громкости", "при удержании", "клавиши громкости",
+];
+
 fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
     let local_query = settings.get_shortcut_query();
     let global_query = settings.get_query();
-    let query = if local_query.is_empty() {
+    let query = if local_query.trim().is_empty() {
         &global_query
     } else {
         &local_query
     };
     let query = query.trim().to_lowercase();
     settings.set_searching_shortcuts(!query.is_empty());
+    settings.set_show_volume_keys(matches(&query, VOLUME_KEYS));
 
     // Measure the labels in the same face used by the cards before wrapping each row.
     let bundled = include_bytes!("../assets/fonts/Inter-VariableFont.ttf");
@@ -619,7 +625,9 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
             continue;
         }
         for shortcut in visible_shortcuts(scope) {
-            let keys = shortcut_caps(&shortcut.effective_binding(scope, prefs));
+            let binding = shortcut.effective_binding(scope, prefs);
+            let customized = binding != shortcut.default_binding();
+            let keys = shortcut_caps(&binding);
             if !shortcut_matches(scope, shortcut, &keys, &query) {
                 continue;
             }
@@ -635,7 +643,7 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
             };
             let label_width = text_width(shortcut.title, 13.5, 0.0)
                 .max(text_width(scope.label(), 10.5, 0.2625) + 16.0);
-            let card_width = (72.0 + label_width + key_width).min(width);
+            let card_width = (72.0 + label_width + key_width + if customized { 30.0 } else { 0.0 }).min(width);
             if !row.is_empty() && used + 8.0 + card_width > width {
                 rows.push(ShortcutRow { entries: model(std::mem::take(&mut row)) });
                 used = 0.0;
@@ -646,6 +654,7 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
                 scope,
                 title: shortcut.title.into(),
                 keys: model(keys.into_iter().map(Into::into).collect()),
+                customized,
                 card_width,
             });
         }
@@ -814,7 +823,7 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                     };
                     (tab_matches
                         || entries.iter().any(|entry| entry_matches(entry, &query))
-                         || page == SettingsPage::Shortcuts && has_shortcuts
+                         || page == SettingsPage::Shortcuts && (has_shortcuts || matches(&query, VOLUME_KEYS))
                         || page == SettingsPage::Audio
                             && [
                                 QUALITY_SEARCH,
@@ -1312,14 +1321,17 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 show_shortcut_error(&ui, &feedback, "Use a supported key with at least one modifier.");
                 return;
             }
-            update_shortcut(
+            let mut state = state.borrow_mut();
+            if update_shortcut(
                 &ui,
-                &mut state.borrow_mut().desktop.player.preferences,
+                &mut state.desktop.player.preferences,
                 scope,
                 shortcut,
                 binding,
                 &feedback,
-            );
+            ) {
+                state.save_playback_preferences(&ui);
+            }
         }
     });
     settings.on_reset_shortcut({
@@ -1335,14 +1347,17 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             else {
                 return;
             };
-            update_shortcut(
+            let mut state = state.borrow_mut();
+            if update_shortcut(
                 &ui,
-                &mut state.borrow_mut().desktop.player.preferences,
+                &mut state.desktop.player.preferences,
                 scope,
                 shortcut,
                 shortcut.default_binding(),
                 &feedback,
-            );
+            ) {
+                state.save_playback_preferences(&ui);
+            }
         }
     });
     settings.on_reset_all_shortcuts({
@@ -1361,6 +1376,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             publish(&ui, prefs);
             let settings = ui.global::<Settings>();
             search(&settings, prefs, &settings.get_query());
+            state.save_playback_preferences(&ui);
         }
     });
 
@@ -1376,6 +1392,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar != value,
                 crate::SettingsToggle::PauseOnDeviceChange => prefs.pause_on_device_change != value,
                 crate::SettingsToggle::Resume => (prefs.default_playback_context == DefaultPlaybackContext::Resume) != value,
+                crate::SettingsToggle::VolumeRepeats => prefs.volume_shortcut_repeats != value,
+                crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled != value,
                 _ => false,
             };
             match setting {
@@ -1422,8 +1440,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             if matches!(step, 1 | 2 | 5 | 10) {
                 let mut state = state.borrow_mut();
                 let prefs = &mut state.desktop.player.preferences;
+                if prefs.volume_shortcut_step == step as u8 { return; }
                 prefs.volume_shortcut_step = step as u8;
                 publish(&ui, prefs);
+                state.save_playback_preferences(&ui);
             }
         }
     });
@@ -1606,7 +1626,7 @@ fn update_shortcut(
     shortcut: &Shortcut,
     binding: ShortcutBinding,
     feedback: &Timer,
-) {
+) -> bool {
     let settings = ui.global::<Settings>();
     let conflicting = ShortcutScope::ALL
         .into_iter()
@@ -1623,7 +1643,7 @@ fn update_shortcut(
         });
     if let Some(other) = conflicting {
         show_shortcut_error(ui, feedback, &format!("Already used by \"{}\"", other.title));
-        return;
+        return false;
     }
     let bindings = scope.bindings_mut(prefs);
     if binding == shortcut.default_binding() {
@@ -1634,6 +1654,7 @@ fn update_shortcut(
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
     search(&settings, prefs, &settings.get_query());
+    true
 }
 
 fn show_shortcut_error(ui: &MainWindow, timer: &Timer, message: &str) {
@@ -1680,5 +1701,10 @@ mod tests {
         assert_eq!(matching_entries(APPEARANCE, "overall appearance").len(), 1);
         assert_eq!(matching_entries(APPEARANCE, "remember").len(), 2);
         assert!(matching_entries(APPEARANCE, "youtube").is_empty());
+        for query in ["volume step", "when holding a key", "шаг громкости"] {
+            assert!(matches(query, VOLUME_KEYS));
+            assert!(groups(query, false).iter().any(|group|
+                group.tabs.iter().any(|tab| tab.page == SettingsPage::Shortcuts)));
+        }
     }
 }

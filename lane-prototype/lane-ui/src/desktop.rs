@@ -1,6 +1,7 @@
 //! Desktop boundary: the fixture is loaded into Core, and Slint sends transport intents.
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}};
+use std::time::{Duration, Instant};
 
 use lane_core::{
     client_track::Track,
@@ -52,6 +53,40 @@ mod synthetic_fixture_tests {
         assert!(snapshot.tracks()[0].title.contains("Окей"));
         assert!(snapshot.tracks().iter().all(|track| track.cover_url.starts_with("https://example.invalid/")));
     }
+    #[test]
+    fn autoplay_prefetch_appends_without_restarting_playback_and_discards_stale_results() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let seed = Track { id: "seed".into(), ..Track::default() };
+        let suggested = Track { id: "suggested".into(), ..Track::default() };
+        desktop.play_tracks(vec![seed.clone()], 0, "test");
+        desktop.player.preferences.autoplay_similar = true;
+        desktop.player.set_status(Status::Playing, None);
+        let session = desktop.player.queue().session();
+        let pending = |desktop: &Desktop| {
+            let request = desktop.player.queue().refill_request(true).unwrap();
+            let (send, result) = mpsc::sync_channel(1);
+            send.send(Ok(vec![suggested.clone()])).unwrap();
+            RadioRefill { request, session: desktop.player.queue().session(), result }
+        };
+        desktop.autoplay_prefetch = Some(pending(&desktop));
+        desktop.poll_autoplay_prefetch();
+        assert_eq!(desktop.player.queue().entries().len(), 2);
+        assert_eq!(desktop.player.queue().session(), session);
+        assert_eq!(desktop.player.status, Status::Playing);
+        assert_eq!(desktop.player.queue().current().unwrap().id, "seed");
+
+        desktop.autoplay_prefetch = Some(pending(&desktop));
+        desktop.play_tracks(vec![Track { id: "new".into(), ..Track::default() }], 0, "test");
+        desktop.poll_autoplay_prefetch();
+        assert_eq!(desktop.player.queue().entries().len(), 1);
+        assert_eq!(desktop.player.queue().current().unwrap().id, "new");
+
+        desktop.autoplay_prefetch = Some(pending(&desktop));
+        desktop.player.preferences.autoplay_similar = false;
+        desktop.poll_autoplay_prefetch();
+        assert_eq!(desktop.player.queue().entries().len(), 1);
+    }
+
     #[test]
     fn bundled_home_fixture_matches_synthetic_library() {
         use slint::Model;
@@ -110,6 +145,9 @@ pub struct Desktop {
     audio_request: Option<(u64, Track)>,
     audio_downloads: AudioDownloads,
     radio_refill: Option<RadioRefill>,
+    autoplay_prefetch: Option<RadioRefill>,
+    prefetch_due: Option<(u64, Instant)>,
+    prefetch_attempted: Option<u64>,
     vibe_profile: Option<crate::vibe_session::Profile>,
     history: crate::playback_history::Recorder,
 }
@@ -182,7 +220,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_request: None, audio_downloads: Default::default(), radio_refill: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, remote_file: None, audio_request: None, audio_downloads: Default::default(), radio_refill: None, autoplay_prefetch: None, prefetch_due: None, prefetch_attempted: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -236,6 +274,9 @@ impl Desktop {
             audio_request: None,
             audio_downloads: Default::default(),
             radio_refill: None,
+            autoplay_prefetch: None,
+            prefetch_due: None,
+            prefetch_attempted: None,
             vibe_profile: None,
             history: Default::default(),
         })
@@ -294,6 +335,9 @@ impl Desktop {
     pub fn restore_account_player(&mut self, owner: String) -> Result<bool, Box<dyn Error>> {
         if self.player_owner.as_deref() == Some(&owner) { return Ok(false); }
         self.vibe_profile = None;
+        self.autoplay_prefetch = None;
+        self.prefetch_due = None;
+        self.prefetch_attempted = None;
         let directory = profile_dir()?;
         std::fs::create_dir_all(&directory)?;
         let storage = SqliteStorage::open(directory.join("snapshots.sqlite3"))?;
@@ -337,6 +381,9 @@ impl Desktop {
     pub fn clear_playback(&mut self) {
         self.output_monitor.reset();
         self.vibe_profile = None;
+        self.autoplay_prefetch = None;
+        self.prefetch_due = None;
+        self.prefetch_attempted = None;
         let effect = self.player.stop_and_clear();
         self.apply(effect);
     }
@@ -398,7 +445,15 @@ impl Desktop {
                 && let Some(request) = self.player.queue().refill_request(self.player.preferences.autoplay_similar)
             {
                 self.finish_vibe_departure(self.vibe_departure(), auto_end, true);
-                self.begin_refill(request);
+                // Reuse a request already running for the last selected track.
+                if !self.player.queue().is_radio()
+                    && self.autoplay_prefetch.as_ref().is_some_and(|pending| pending.session == self.player.queue().session())
+                {
+                    self.radio_refill = self.autoplay_prefetch.take();
+                    self.wait_for_refill();
+                } else {
+                    self.begin_refill(request);
+                }
                 return;
             }
         }
@@ -592,7 +647,9 @@ impl Desktop {
             self.reopen_output = true;
         }
         self.poll_audio_download();
+        self.poll_autoplay_prefetch();
         self.poll_radio_refill();
+        self.maybe_prefetch_autoplay();
         self.history.retry_pending();
         self.checkpoint_history(false, false, false);
         if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
@@ -649,7 +706,7 @@ impl Desktop {
     }
 
     pub fn needs_tick(&self) -> bool {
-        self.audio.is_some() || self.audio_request.is_some() || self.audio_downloads.busy() || self.radio_refill.is_some() || self.history.has_pending()
+        self.audio.is_some() || self.audio_request.is_some() || self.audio_downloads.busy() || self.radio_refill.is_some() || self.autoplay_prefetch.is_some() || self.history.has_pending()
     }
 
     pub fn checkpoint_history(&mut self, force: bool, final_track: bool, completed: bool) {
@@ -664,6 +721,8 @@ impl Desktop {
                 self.reopen_output = false;
                 self.checkpoint_history(true, true, false);
                 self.radio_refill = None;
+                self.prefetch_due = None;
+                self.prefetch_attempted = None;
                 self.cancel_audio_request();
                 self.audio = None;
                 self.remote_file = None;
@@ -738,6 +797,79 @@ impl Desktop {
         }
     }
 
+    // Preload recommendations after the last normal track starts playing.
+    // The background worker never changes transport state. At most one
+    // speculative request is retained; stale results are discarded.
+    fn maybe_prefetch_autoplay(&mut self) {
+        let queue = self.player.queue();
+        let session = queue.session();
+        if self.catalog.is_none() || self.player.status != Status::Playing
+            || !self.player.preferences.autoplay_similar || queue.is_radio()
+            || crate::vibe_taste::Character::from_context(queue.context()).is_some()
+            || queue.repeat() != RepeatMode::Off || queue.next_index(false).is_some()
+            || queue.current().is_none_or(|track| track.id.starts_with("local:"))
+        {
+            self.prefetch_due = None;
+            return;
+        }
+        if self.autoplay_prefetch.is_some() || self.radio_refill.is_some()
+            || self.prefetch_attempted == Some(session) { return; }
+        let now = Instant::now();
+        let due = match self.prefetch_due {
+            Some((pending_session, due)) if pending_session == session => due,
+            _ => {
+                self.prefetch_due = Some((session, now + Duration::from_millis(400)));
+                return;
+            }
+        };
+        if now < due { return; }
+        self.prefetch_due = None;
+        self.prefetch_attempted = Some(session);
+        let Some(request) = queue.refill_request(true) else { return };
+        let Some(catalog) = self.catalog.clone() else { return };
+        let seed = request.seed_id.clone();
+        let history: Vec<_> = queue.entries().iter().rev().take(100).map(|track| track.id.clone()).collect();
+        let (sender, result) = mpsc::sync_channel(1);
+        if std::thread::Builder::new().name("lane-autoplay-prefetch".into()).spawn(move || {
+            let _ = sender.send(catalog.radio(&seed, &history));
+        }).is_ok() {
+            self.autoplay_prefetch = Some(RadioRefill { request, session, result });
+        }
+    }
+
+    fn poll_autoplay_prefetch(&mut self) {
+        let Some(pending) = &self.autoplay_prefetch else { return };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("Autoplay prefetch stopped".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        let Some(pending) = self.autoplay_prefetch.take() else { return };
+        if self.player.queue().session() != pending.session
+            || self.player.queue().current().is_none()
+            || self.player.queue().repeat() != RepeatMode::Off
+            || self.player.queue().is_radio()
+            || !self.player.preferences.autoplay_similar
+        { return; }
+        // A failed prefetch must not interrupt the playing track; the
+        // existing on-demand refill path remains available at queue end.
+        if let Ok(mut tracks) = result {
+            tracks.retain(|track| self.player.preferences.can_recommend(track));
+            let _ = self.player.edit_queue(0.0, |queue| {
+                queue.finish_refill(pending.request, tracks, true, |track| track.catalog_unavailable != Some(true));
+                PlaybackAction::Unchanged
+            });
+        }
+    }
+
+    fn wait_for_refill(&mut self) {
+        self.checkpoint_history(true, true, false);
+        self.cancel_audio_request();
+        self.audio = None;
+        self.remote_file = None;
+        self.player.set_status(Status::Loading, None);
+    }
+
     fn begin_refill(&mut self, request: RefillRequest) {
         if request.seed_id.starts_with("local:") { self.skip_without_refill(true, false); return; }
         let Some(catalog) = self.catalog.clone() else {
@@ -754,11 +886,7 @@ impl Desktop {
         let profile = self.vibe_profile.clone().filter(|profile| Some(profile.character) == vibe_character && profile.mood == vibe_mood && profile.language == vibe_language);
         let exclude = self.player.queue().entries().iter().map(|track| track.id.clone()).collect::<std::collections::HashSet<_>>();
         let (sender, result) = mpsc::sync_channel(1);
-        self.checkpoint_history(true, true, false);
-        self.cancel_audio_request();
-        self.audio = None;
-        self.remote_file = None;
-        self.player.set_status(Status::Loading, None);
+        self.wait_for_refill();
         match std::thread::Builder::new().name("lane-radio-fetch".into()).spawn(move || {
             let batch = if let Some(profile) = profile {
                 let tracks = profile.batch(&catalog, &exclude, false);
