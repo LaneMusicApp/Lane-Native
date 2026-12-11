@@ -1,7 +1,6 @@
 //! Sends Slint account intents to the platform worker and publishes typed results.
 use std::{
     cell::RefCell,
-    fs::{self, File, OpenOptions},
     rc::Rc,
     sync::{
         Arc,
@@ -16,7 +15,7 @@ use lane_core::{
     client_track::{Track, TrackDate},
     library::LikedLibrary,
 };
-use lane_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX, LOCAL_LIKES_TITLE, read_local_entries, playlist_cover, playlist_description};
+use lane_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX, LOCAL_LIKES_TITLE, account_lock, read_local_entries, playlist_cover, playlist_description};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
@@ -98,31 +97,6 @@ impl Events {
 
 fn collection_now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
-}
-
-fn account_lock() -> Option<File> {
-    // The OS credential is per desktop user, so all native instances use the
-    // same lock even if one of them uses a custom fixture/profile directory.
-    let dir = dirs_for_lock()?;
-    fs::create_dir_all(&dir).ok()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("native-account.lock"))
-        .ok()?;
-    lock.try_lock().ok()?;
-    Some(lock)
-}
-
-fn dirs_for_lock() -> Option<std::path::PathBuf> {
-    if cfg!(target_os = "windows") {
-        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-    } else {
-        std::env::var_os("HOME").map(std::path::PathBuf::from)
-    }
-    .map(|home| home.join(".lane-native"))
 }
 
 fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Option<String>) -> Result<(), Error> {

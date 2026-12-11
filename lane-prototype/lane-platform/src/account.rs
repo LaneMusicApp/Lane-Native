@@ -1,6 +1,10 @@
 //! Blocking account transport. Own it on one worker: refresh-token rotation,
 //! keyring updates and logout are serialized with authenticated requests.
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    fs::{self, File, OpenOptions},
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use base64::{Engine, engine::general_purpose};
 use lane_core::{
@@ -12,7 +16,7 @@ use lane_core::{
     client_track::{Track, TrackDate},
     library::{LikedLibrary, PageResult},
 };
-use reqwest::{Method, Url, blocking::Client, redirect::Policy};
+use reqwest::{Method, StatusCode, Url, blocking::Client, header::HeaderMap, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -23,6 +27,27 @@ const ACCOUNT_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
 const LEGACY_API: &str = "https://lane-app.site";
 const VAULT_SERVICE: &str = "site.lane-app.native";
 const VAULT_ENTRY: &str = "account-session-v1";
+
+/// Hold this for the worker lifetime. Native frontends share one OS credential
+/// entry and must serialize restoration, refresh-token rotation and sign-out.
+pub fn account_lock() -> Option<File> {
+    let home = if cfg!(target_os = "windows") {
+        "LOCALAPPDATA"
+    } else {
+        "HOME"
+    };
+    let dir = PathBuf::from(std::env::var_os(home)?).join(".lane-native");
+    fs::create_dir_all(&dir).ok()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("native-account.lock"))
+        .ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -109,6 +134,8 @@ pub enum Error {
         code: Option<ErrorCode>,
         retry_after: Option<Duration>,
     },
+    CloudflareChallenge,
+    LegacyChallengeAfterCredentialRejection,
     HumanCheck,
     Proof,
     Expired,
@@ -129,6 +156,20 @@ pub enum ErrorCode {
 }
 
 impl Error {
+    fn after_primary_login_error(self, primary: &Self) -> Self {
+        match (self, primary) {
+            (
+                Self::CloudflareChallenge,
+                Self::Http {
+                    status: 401,
+                    code: Some(ErrorCode::InvalidCredentials | ErrorCode::AccountNotFound),
+                    ..
+                },
+            ) => Self::LegacyChallengeAfterCredentialRejection,
+            (error, _) => error,
+        }
+    }
+
     pub fn message(&self) -> &'static str {
         match self {
             Self::Network => {
@@ -139,6 +180,12 @@ impl Error {
             Self::PlaylistDescriptionTooLong => "The description and its playlist metadata exceed 2,000 characters.",
             Self::HumanCheck => {
                 "This server requires a browser verification. Use Lane Electron to sign in."
+            }
+            Self::CloudflareChallenge => {
+                "Cloudflare requires browser verification for this Lane account service."
+            }
+            Self::LegacyChallengeAfterCredentialRejection => {
+                "The primary Lane service did not accept this sign-in. Cloudflare browser verification blocked the legacy account check."
             }
             Self::Proof => "The sign-in check could not be completed. Try again.",
             Self::Expired => "Your session has expired. Sign in again.",
@@ -225,7 +272,7 @@ impl AccountClient {
         let (backend, response) = match self.login_at(Backend::Hyprr, email, password) {
             Ok(response) => (Backend::Hyprr, response),
             Err(
-                Error::Network
+                primary @ (Error::Network
                 | Error::Http {
                     status: 500..=599, ..
                 }
@@ -233,10 +280,11 @@ impl AccountClient {
                     status: 401,
                     code: Some(ErrorCode::InvalidCredentials | ErrorCode::AccountNotFound),
                     ..
-                },
+                }),
             ) => (
                 Backend::Liner,
-                self.login_at(Backend::Liner, email, password)?,
+                self.login_at(Backend::Liner, email, password)
+                    .map_err(|error| error.after_primary_login_error(&primary))?,
             ),
             Err(error) => return Err(error),
         };
@@ -1104,6 +1152,13 @@ fn endpoint(origin: &str, path: &[&str]) -> Url {
     url
 }
 
+fn cloudflare_challenge(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::FORBIDDEN
+        && headers
+            .get("cf-mitigated")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"challenge"))
+}
+
 fn send<T: DeserializeOwned>(
     client: &Client,
     method: Method,
@@ -1129,6 +1184,9 @@ fn send<T: DeserializeOwned>(
         }
     })?;
     let status = response.status();
+    if cloudflare_challenge(status, response.headers()) {
+        return Err(Error::CloudflareChallenge);
+    }
     if !status.is_success() {
         #[derive(Deserialize)]
         struct Rejection {
@@ -1285,6 +1343,38 @@ fn solve(challenge: Challenge) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_explicit_mitigation_header_marks_an_http_403_as_a_challenge() {
+        let mut headers = HeaderMap::new();
+        headers.insert("server", "cloudflare".parse().unwrap());
+        assert!(!cloudflare_challenge(StatusCode::FORBIDDEN, &headers));
+
+        headers.insert("cf-mitigated", "challenge".parse().unwrap());
+        assert!(cloudflare_challenge(StatusCode::FORBIDDEN, &headers));
+        assert!(!cloudflare_challenge(StatusCode::UNAUTHORIZED, &headers));
+    }
+
+    #[test]
+    fn legacy_challenge_reports_explicit_primary_credential_rejection() {
+        let rejected = Error::Http {
+            status: 401,
+            code: Some(ErrorCode::InvalidCredentials),
+            retry_after: None,
+        };
+        assert!(matches!(
+            Error::CloudflareChallenge.after_primary_login_error(&rejected),
+            Error::LegacyChallengeAfterCredentialRejection
+        ));
+        assert!(matches!(
+            Error::CloudflareChallenge.after_primary_login_error(&Error::Network),
+            Error::CloudflareChallenge
+        ));
+        assert!(matches!(
+            Error::Timeout.after_primary_login_error(&rejected),
+            Error::Timeout
+        ));
+    }
 
     #[test]
     fn saved_collections_accept_current_and_legacy_snapshots() {

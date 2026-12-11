@@ -84,6 +84,9 @@ Lane, уменьшив потребление ресурсов, не измен�
 - [ ] A1 (1–6,13): login/register/email/challenge/Turnstile/signing/security,
   vault/refresh/logout, account isolation. Login + privacy уже существуют,
   registration/verification/signing end-to-end требуют переноса/тестов.
+  При входе Windows нативный клиент отдельно сообщает об отклонении входа
+  основным сервисом и блокировке проверки старого аккаунта Cloudflare.
+  Успешный вход со старым аккаунтом через защищённый маршрут ещё не подтверждён.
 - [ ] A2 (7–11): own/public profile, корректные statistics/links preview,
   followers/following, editor/avatar/bio, privacy. Сверить original UI и API.
 - [ ] A3 (12): история, статистика, rating/leaderboard, pagination, real events;
