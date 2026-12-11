@@ -556,6 +556,7 @@ impl Desktop {
         if let Some(audio) = &self.audio {
             let prefs = &self.player.preferences;
             audio.set_effects(prefs.is_eq_enabled, &prefs.eq_gains, prefs.is_reverb_enabled, prefs.reverb_level as f32);
+            audio.set_rate(prefs.playback_rate as f32, prefs.pitch_semitones as f32, prefs.is_pitch_linked);
         }
     }
 
@@ -612,6 +613,7 @@ impl Desktop {
                             audio.set_volume(self.player.preferences.volume as f32);
                             audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
                                 self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
+                            audio.set_rate(self.player.preferences.playback_rate as f32, self.player.preferences.pitch_semitones as f32, self.player.preferences.is_pitch_linked);
                             audio.play_file(&path)?;
                             Ok(audio)
                         });
@@ -802,6 +804,7 @@ impl Desktop {
             audio.set_volume(self.player.preferences.volume as f32);
             audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
                 self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
+            audio.set_rate(self.player.preferences.playback_rate as f32, self.player.preferences.pitch_semitones as f32, self.player.preferences.is_pitch_linked);
             audio.play_file_at(file, position_ms.max(0.0) as u64)?;
             let duration = audio.duration().as_millis() as f64;
             if duration > 0.0 {

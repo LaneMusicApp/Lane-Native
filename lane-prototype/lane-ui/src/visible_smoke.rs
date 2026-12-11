@@ -1333,6 +1333,10 @@ mod menu_tests {
         click(ui.window(), main_left + 80.0, player_y + 12.0);
         assert_eq!(artist.get(), 0, "mini artist link");
         artist.set(-1);
+        click(ui.window(), 1020.0, player_y);
+        assert!(app.get_speed_open(), "mini speed button");
+        click(ui.window(), 100.0, 100.0);
+        assert!(!app.get_speed_open(), "click outside speed panel");
         // Hover the mini volume tool and then click the vertical slider.
         ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(1053.0, player_y) });
         slint::platform::update_timers_and_animations();
@@ -1358,6 +1362,10 @@ mod menu_tests {
         assert_eq!(calls.get(), 1, "fullscreen mute must be interactive");
         click(ui.window(), controls_x + 272.0, top + 66.0);
         assert!((seek.get() - 0.5).abs() < 0.02, "fullscreen seek");
+        click(ui.window(), controls_x + 17.0, top + 186.0);
+        assert!(app.get_speed_open(), "fullscreen speed button");
+        click(ui.window(), 100.0, 100.0);
+        assert!(!app.get_speed_open());
         click(ui.window(), controls_x + 452.0, top + 186.0);
         assert!(app.get_fullscreen_queue_open(), "fullscreen queue button");
         assert!(app.get_fullscreen_player(), "opening queue must not close fullscreen");

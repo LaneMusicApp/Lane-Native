@@ -292,6 +292,7 @@ impl State {
         ui.global::<App>().set_search_filter(0);
         ui.global::<App>().set_search_active_filter(0);
         ui.global::<App>().set_effects_open(false);
+        ui.global::<App>().set_speed_open(false);
         if let Err(error) = self.desktop.detach_account_player(ui.global::<Shell>().get_expanded()) {
             eprintln!("Save account playback state: {error}");
         }

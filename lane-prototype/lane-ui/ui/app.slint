@@ -163,6 +163,11 @@ export global App {
     in-out property <string> player-error;
     in-out property <float> volume: 1;
     in-out property <bool> effects-open: false;
+    in-out property <bool> speed-open: false;
+    in property <float> playback-rate: 1;
+    in property <float> pitch-semitones: 0;
+    in property <bool> pitch-linked: false;
+    in property <bool> keep-speed: true;
     in-out property <int> eq-category: 0;
     in property <bool> eq-enabled: false;
     in property <bool> eq-active: false;
@@ -301,6 +306,11 @@ export global App {
     callback reset-eq();
     callback set-reverb-enabled(bool);
     callback set-reverb-level(float);
+    callback set-playback-rate(float);
+    callback set-pitch(float);
+    callback set-pitch-linked(bool);
+    callback set-keep-speed(bool);
+    callback reset-speed();
     callback request-lyrics();
     callback adjust-lyrics-offset(float);
     callback record-search-query(string);
@@ -1422,7 +1432,13 @@ component FullscreenPlayer inherits Rectangle {
                 x: parent.width - 35px; y: 170px; width: 35px; height: 32px;
                 label: "Audio effects"; icon: @image-url("icons/eq.svg");
                 selected: App.eq-active || App.reverb-enabled || App.effects-open;
-                clicked => { App.effects-open = true; }
+                clicked => { App.speed-open = false; App.effects-open = true; }
+            }
+            ChromeButton {
+                x: 0px; y: 170px; width: 35px; height: 32px;
+                label: "Speed and pitch"; icon: @image-url("icons/speed.svg");
+                selected: App.speed-open || App.playback-rate != 1 || App.pitch-semitones != 0;
+                clicked => { App.effects-open = false; App.speed-open = true; }
             }
             Rectangle {
                 width: min(parent.width * 0.6, max(0px, parent.width - 109px));
@@ -3171,8 +3187,8 @@ component LaneMiniPlayer inherits Rectangle {
                 icon: App.repeat == 2 ? @image-url("icons/repeat-one.svg") : @image-url("icons/repeat.svg");
                 selected: App.repeat != 0; clicked => { App.cycle-repeat(); }
             }
-            ChromeButton { label: "Equalizer"; icon: @image-url("icons/eq.svg"); selected: App.eq-active || App.effects-open; clicked => { App.effects-open = !App.effects-open; } }
-            ChromeButton { label: "Speed and pitch"; icon: @image-url("icons/speed.svg"); enabled: false; disabled-opacity: 0.55; }
+            ChromeButton { label: "Equalizer"; icon: @image-url("icons/eq.svg"); selected: App.eq-active || App.effects-open; clicked => { App.speed-open = false; App.effects-open = !App.effects-open; } }
+            ChromeButton { label: "Speed and pitch"; icon: @image-url("icons/speed.svg"); selected: App.speed-open || App.playback-rate != 1 || App.pitch-semitones != 0; clicked => { App.effects-open = false; App.speed-open = !App.speed-open; } }
             volume-button := ChromeButton {
                 label: "Volume";
                 icon: App.volume == 0 ? @image-url("icons/mute.svg") : root.volume-level < 0.5 ? @image-url("icons/volume-low.svg") : @image-url("icons/volume.svg");
@@ -3225,6 +3241,36 @@ component LaneMiniPlayer inherits Rectangle {
         x: (parent.width - self.width) / 2; y: -35px;
         width: 232px; height: 30px; border-radius: 8px; background: Theme.panel;
         Text { text: App.player-error; overflow: elide; font-size: 12px; color: Theme.secondary; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+component PlaybackRatePanel inherits Rectangle {
+    VerticalLayout {
+        spacing: 12px;
+        HorizontalLayout {
+            height: 34px;
+            Text { text: "Speed and pitch"; color: Theme.foreground; font-size: 19px; font-weight: 650; vertical-alignment: center; }
+            ChromeButton { width: 30px; height: 30px; label: "Close speed and pitch"; icon: @image-url("icons/close.svg"); clicked => { App.speed-open = false; } }
+        }
+        HorizontalLayout {
+            Text { text: "Playback speed"; color: Theme.foreground; font-size: 14px; }
+            Text { text: round(App.playback-rate * 100) / 100 + "×"; color: Theme.secondary; horizontal-alignment: right; }
+        }
+        Slider { minimum: 0.5; maximum: 2; step: 0.05; value: App.playback-rate; changed(value) => { App.set-playback-rate(value); } }
+        HorizontalLayout {
+            Text { text: "Pitch"; color: Theme.foreground; font-size: 14px; }
+            Text { text: App.pitch-linked ? "Linked" : (round(App.pitch-semitones) + " st"); color: Theme.secondary; horizontal-alignment: right; }
+        }
+        Slider { minimum: -12; maximum: 12; step: 1; value: App.pitch-semitones; enabled: !App.pitch-linked; changed(value) => { App.set-pitch(value); } }
+        HorizontalLayout {
+            Text { text: "Link pitch to speed"; color: Theme.foreground; vertical-alignment: center; }
+            SettingSwitch { label: "Link pitch to speed"; checked: App.pitch-linked; toggled(value) => { App.set-pitch-linked(value); } }
+        }
+        HorizontalLayout {
+            Text { text: "Keep speed across tracks"; color: Theme.foreground; vertical-alignment: center; }
+            SettingSwitch { label: "Keep speed across tracks"; checked: App.keep-speed; toggled(value) => { App.set-keep-speed(value); } }
+        }
+        AccountButton { height: 30px; label: "Reset"; clicked => { App.reset-speed(); } }
     }
 }
 
@@ -3422,6 +3468,7 @@ export component MainWindow inherits Window {
                 else if App.vibe-settings-open && App.vibe-language-picker-open { App.vibe-language-picker-open = false; }
                 else if App.vibe-settings-open { App.vibe-settings-open = false; }
                 else if App.lyrics-open { App.lyrics-open = false; }
+                else if App.speed-open { App.speed-open = false; }
                 else if App.effects-open { App.effects-open = false; }
                 else if App.fullscreen-player && App.fullscreen-queue-open { App.fullscreen-queue-open = false; }
                 else if App.fullscreen-player { App.close-fullscreen(); }
@@ -3437,7 +3484,7 @@ export component MainWindow inherits Window {
             if !event.repeat && App.lyrics-open && action == ShortcutAction.Lyrics {
                 App.lyrics-open = false; return accept;
             }
-            if !Shell.settings-open && !Shell.search-open && !App.effects-open && !App.lyrics-open
+            if !Shell.settings-open && !Shell.search-open && !App.effects-open && !App.speed-open && !App.lyrics-open
                 && !App.vibe-settings-open && App.playlist-picker-track < 0
                 && !App.home-download-open {
                 if action == ShortcutAction.VolumeUp || action == ShortcutAction.VolumeDown {
@@ -4032,6 +4079,16 @@ export component MainWindow inherits Window {
                     icon: @image-url("icons/close.svg"); label: "Close lyrics"; clicked => { App.lyrics-open = false; }
                 }
                 LyricsPanel { x: 15px; y: 52px; width: parent.width - 30px; height: parent.height - 65px; }
+            }
+        }
+        if App.speed-open && !Auth.locked: Rectangle {
+            z: 3; background: #0008;
+            TouchArea { clicked => { App.speed-open = false; } }
+            Rectangle {
+                width: 380px; height: 310px; border-radius: 18px;
+                background: Theme.panel; border-width: 1px; border-color: #ffffff19;
+                TouchArea {}
+                PlaybackRatePanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
             }
         }
         if App.effects-open && !Auth.locked: Rectangle {

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lane_audio::{Equalizer, Limiter, Reverb, normalize_eq_gains};
+use lane_audio::{Equalizer, Limiter, Reverb, normalize_eq_gains, RateConfig, RateProcessor};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -38,6 +38,7 @@ struct Shared {
     volume: AtomicU32,
     bass: AtomicU32,
     effects: Mutex<PcmEffectsConfig>,
+    rate: Mutex<RateConfig>,
     seek_ms: AtomicU64,
     position_ms: AtomicU64,
     submitted_ms: AtomicU64,
@@ -52,6 +53,7 @@ impl Shared {
             volume: AtomicU32::new(0.8f32.to_bits()),
             bass: AtomicU32::new(0.0f32.to_bits()),
             effects: Mutex::new(PcmEffectsConfig::default()),
+            rate: Mutex::new(RateConfig::default()),
             seek_ms: AtomicU64::new(SEEK_NONE),
             position_ms: AtomicU64::new(0),
             submitted_ms: AtomicU64::new(0),
@@ -155,6 +157,7 @@ impl StreamingPlayer {
         if let (Ok(config), Ok(mut target)) = (previous.effects.lock(), fresh.effects.lock()) {
             *target = *config;
         }
+        if let (Ok(config), Ok(mut target)) = (previous.rate.lock(), fresh.rate.lock()) { *target = *config; }
         self.shared = fresh;
         let shared = self.shared.clone();
         shared.stop.store(false, Ordering::SeqCst);
@@ -292,8 +295,12 @@ impl StreamingPlayer {
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::SeqCst);
     }
 
-    /// Apply EQ/reverb at the next decoded packet boundary. The native
-    /// speed/pitch resampler is intentionally not exposed until qualified.
+    /// Apply rate/pitch at the next decoded packet boundary.
+    pub fn set_rate(&self, rate: f32, pitch: f32, linked: bool) {
+        if let Ok(mut config) = self.shared.rate.lock() { *config = RateConfig::new(rate, pitch, linked); }
+    }
+
+    /// Apply EQ/reverb at the next decoded packet boundary.
     pub fn set_effects(&self, eq_enabled: bool, gains: &[f32], reverb_enabled: bool, reverb_level: f32) {
         if let Ok(mut config) = self.shared.effects.lock() {
             *config = PcmEffectsConfig {
@@ -539,7 +546,10 @@ fn decode_loop(
     let mut seek_target_ts = None;
     let mut buffer: Option<(SampleBuffer<i16>, symphonia::core::audio::SignalSpec)> = None;
     let mut started = std::time::Instant::now();
-    let mut base_ms: u64 = 0;
+    let mut pace_frames: u64 = 0;
+    let mut rate_processor: Option<(usize, RateProcessor)> = None;
+    let mut rate = RateConfig::default();
+    let mut stretched = Vec::new();
     let mut pause_started: Option<std::time::Instant> = None;
     let mut lowpass = 0.0_f32;
     let mut effects = PcmEffects::new(sample_rate.max(1) as f32);
@@ -565,7 +575,8 @@ fn decode_loop(
                 shared.bass.store(0.0f32.to_bits(), Ordering::Relaxed);
                 written_frames = seek * sample_rate / 1000;
                 shared.position_ms.store(seek, Ordering::SeqCst);
-                base_ms = seek;
+                pace_frames = 0;
+                rate_processor = None;
                 started = std::time::Instant::now();
                 pause_started = None;
             } else if let Err(error) = result {
@@ -589,6 +600,21 @@ fn decode_loop(
             Err(SymphoniaError::IoError(error))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if let Some((channels, processor)) = rate_processor.as_mut() {
+                    stretched.clear();
+                    processor.flush(&mut stretched);
+                    effects.process(&mut stretched, *channels);
+                    for sample in &mut stretched { *sample = (*sample as f32 * volume) as i16; }
+                    if !stretched.is_empty() {
+                        output_started = true;
+                        if !output.write(&stretched, shared)? { continue; }
+                        submitted_frames += (stretched.len() / *channels) as u64;
+                        shared.submitted_ms.store(submitted_frames * 1000 / sample_rate.max(1), Ordering::Relaxed);
+                    }
+                }
+                if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                    shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
+                }
                 if output.drain(shared)? { break; }
                 continue;
             }
@@ -624,6 +650,19 @@ fn decode_loop(
                 seek_target_ts = None;
                 let frames = total_frames - skip;
                 let samples = &mut buffer.samples_mut()[skip * channels..];
+                if let Ok(config) = shared.rate.try_lock() { rate = *config; }
+                let samples = if !rate.is_dry() || rate_processor.as_ref().is_some_and(|(_, p)| !p.is_idle()) {
+                    if rate_processor.as_ref().is_none_or(|(c, _)| *c != channels) {
+                        rate_processor = Some((channels, RateProcessor::new(sample_rate as f32, channels)));
+                    }
+                    rate_processor.as_mut().unwrap().1.process(samples, rate, &mut stretched);
+                    stretched.as_mut_slice()
+                } else { samples };
+                let output_frames = samples.len() / channels;
+                if output_frames == 0 {
+                    written_frames += frames as u64;
+                    continue;
+                }
                 effects.process(samples, channels);
                 let mut energy = 0.0_f32;
                 for frame in samples.chunks_exact(channels) {
@@ -631,7 +670,7 @@ fn decode_loop(
                     lowpass += alpha * (mono - lowpass);
                     energy += lowpass * lowpass;
                 }
-                let bass = ((energy / frames.max(1) as f32).sqrt() * 3.0).clamp(0.0, 1.0);
+                let bass = ((energy / output_frames.max(1) as f32).sqrt() * 3.0).clamp(0.0, 1.0);
                 shared.bass.store(bass.to_bits(), Ordering::Relaxed);
                 if (volume - 1.0).abs() > f32::EPSILON {
                     for sample in samples.iter_mut() {
@@ -642,7 +681,8 @@ fn decode_loop(
                 output_started = true;
                 if !output.write(samples, shared)? { continue; }
                 written_frames += frames as u64;
-                submitted_frames += frames as u64;
+                submitted_frames += output_frames as u64;
+                pace_frames += output_frames as u64;
                 shared.submitted_ms.store(submitted_frames * 1000 / sample_rate.max(1), Ordering::Relaxed);
                 let played_ms = written_frames * 1000 / sample_rate.max(1);
                 if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
@@ -650,7 +690,7 @@ fn decode_loop(
                 }
                 // Keep the submission close to real time so the pipe cannot
                 // swallow a whole track ahead of playback.
-                let target = played_ms.saturating_sub(base_ms);
+                let target = pace_frames * 1000 / sample_rate.max(1);
                 let elapsed = started.elapsed().as_millis() as u64;
                 if target > elapsed + 150 {
                     std::thread::sleep(Duration::from_millis(target - elapsed - 150));
@@ -660,6 +700,21 @@ fn decode_loop(
             Err(SymphoniaError::IoError(error))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if let Some((channels, processor)) = rate_processor.as_mut() {
+                    stretched.clear();
+                    processor.flush(&mut stretched);
+                    effects.process(&mut stretched, *channels);
+                    for sample in &mut stretched { *sample = (*sample as f32 * volume) as i16; }
+                    if !stretched.is_empty() {
+                        output_started = true;
+                        if !output.write(&stretched, shared)? { continue; }
+                        submitted_frames += (stretched.len() / *channels) as u64;
+                        shared.submitted_ms.store(submitted_frames * 1000 / sample_rate.max(1), Ordering::Relaxed);
+                    }
+                }
+                if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                    shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
+                }
                 if output.drain(shared)? { break; }
                 continue;
             }
@@ -753,6 +808,22 @@ mod tests {
         assert_eq!(shared.submitted_ms.load(Ordering::SeqCst), 100);
     }
 
+    #[test]
+    fn decoder_rate_changes_pcm_duration_not_track_timeline() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = open_source(&file).unwrap();
+        let shared = Shared::new();
+        *shared.rate.lock().unwrap() = RateConfig::new(2.0, 0.0, false);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        decode_loop(format, decoder, track_id, sample_rate.into(), &mut OutputSink::Test(samples.clone()), &shared).unwrap();
+        let samples = samples.lock().unwrap();
+        let expected = duration.as_millis() as u64;
+        assert!(shared.position_ms.load(Ordering::SeqCst).abs_diff(expected) <= 1);
+        assert!(shared.submitted_ms.load(Ordering::SeqCst).abs_diff(expected / 2) <= 1);
+        assert!(samples.iter().any(|sample| sample.abs_diff(0) > 100));
+        assert_eq!(samples.len() % channels, 0);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
     #[ignore = "requires a configured output device (CI uses ALSA null)"]
@@ -784,6 +855,10 @@ mod tests {
         player.play_file(&file).expect("switch source on actual audio output");
         wait_for(&player, || player.submitted_ms() >= 400);
         assert!(player.position() < Duration::from_secs(3), "old playback session leaked into next track");
+        player.set_rate(1.5, 3.0, false);
+        player.play_file(&file).expect("start rate-processed audio");
+        wait_for(&player, || player.submitted_ms() >= 400);
+        assert!(player.position().as_millis() as u64 > player.submitted_ms());
         player.seek(0.98).unwrap();
         wait_for(&player, || player.finished());
         assert!(!player.failed());

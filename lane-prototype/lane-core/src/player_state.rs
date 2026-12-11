@@ -331,6 +331,7 @@ impl PlayerState {
         position_ms: f64,
         operation: impl FnOnce(&mut PlaybackQueue) -> PlaybackAction,
     ) -> PlayerEffect {
+        let previous_session = self.queue.session();
         match operation(&mut self.queue) {
             PlaybackAction::Unchanged => PlayerEffect::None,
             PlaybackAction::Restart => self.seek(0.0),
@@ -347,6 +348,10 @@ impl PlayerState {
                 let Some(track) = self.queue.current() else {
                     return PlayerEffect::None;
                 };
+                if self.queue.session() != previous_session && !self.preferences.keep_speed_across_tracks {
+                    self.preferences.playback_rate = 1.0;
+                    self.preferences.pitch_semitones = 0.0;
+                }
                 self.position_ms = position_ms;
                 self.duration_ms = track.duration_ms;
                 self.set_status(Status::Loading, None);
@@ -470,6 +475,23 @@ mod transport_tests {
         assert!(player.update_from_audio(session, Status::Playing, None));
         assert_eq!(player.status, Status::Playing);
         assert!(matches!(player.resume(true), PlayerEffect::Resume));
+    }
+
+    #[test]
+    fn track_change_resets_speed_only_when_requested() {
+        let tracks = (0..3).map(|i| Track { id: format!("track-{i}"), ..Track::default() }).collect();
+        let mut player = PlayerState {
+            queue: PlaybackQueue::from_selection(tracks, 0).unwrap(),
+            ..PlayerState::default()
+        };
+        player.preferences.playback_rate = 1.5;
+        player.preferences.pitch_semitones = 4.0;
+        player.edit_queue(0.0, |q| q.skip_next(false, false));
+        assert_eq!(player.preferences.playback_rate, 1.5);
+        player.preferences.keep_speed_across_tracks = false;
+        player.edit_queue(0.0, |q| q.skip_next(false, false));
+        assert_eq!(player.preferences.playback_rate, 1.0);
+        assert_eq!(player.preferences.pitch_semitones, 0.0);
     }
 
     #[test]
