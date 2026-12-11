@@ -21,7 +21,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 use crate::{
-    App, Auth, MainWindow, PrivacyOption, Shell, State, home::MixCard,
+    App, Auth, MainWindow, PlaylistTextMatch, PlaylistTrackMatches, PrivacyOption, Shell, State, home::MixCard,
     collections, liked_thumbs, publish_player, refresh_likes, track_search,
 };
 
@@ -590,7 +590,22 @@ fn refresh_playlist_search(ui: &MainWindow, state: &State) {
         state.track(state.playlist_items[position as usize].track_index)
             .is_some_and(|track| track.only_on_device.is_none())
     });
+    let marks = |text: &str| model(query.highlight_ranges(text).into_iter().map(|range| PlaylistTextMatch {
+        leading: text[..range.start].into(),
+        through_match: text[..range.end].into(),
+    }).collect());
+    let highlights = matches.iter().map(|&position| {
+        let Some(track) = state.track(state.playlist_items[position as usize].track_index) else {
+            return PlaylistTrackMatches::default();
+        };
+        PlaylistTrackMatches {
+            title: marks(&track.title),
+            artists: marks(&track.artists),
+            album: marks(track.album.as_ref().map_or("", |album| album.title.as_str())),
+        }
+    }).collect();
     ui.set_playlist_first_match(first.unwrap_or(-1));
+    ui.set_playlist_track_matches(model(highlights));
     ui.set_playlist_matches(model(matches));
     ui.set_playlist_filter_active(active);
 }
@@ -612,6 +627,25 @@ pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) 
         }
     });
     let weak = ui.as_weak();
+    let shuffle_state = state.clone();
+    ui.on_shuffle_playlist(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = shuffle_state.borrow_mut();
+        let tracks = playable_playlist(&state.playlist_items, |index| state.track(index)).map(|(_, track)| track).collect();
+        let context = state.playlist_context.clone();
+        state.desktop.shuffle_tracks(tracks, &context);
+        publish_player(&ui, &mut state);
+    });
+    let weak = ui.as_weak();
+    let queue_state = state.clone();
+    ui.on_enqueue_playlist(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = queue_state.borrow_mut();
+        let tracks = playable_playlist(&state.playlist_items, |index| state.track(index)).map(|(_, track)| track).collect();
+        state.desktop.enqueue_tracks(tracks, false);
+        publish_player(&ui, &mut state);
+    });
+    let weak = ui.as_weak();
     ui.on_play_playlist_position(move |position| {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(position) = usize::try_from(position) else { return };
@@ -629,12 +663,21 @@ pub(super) fn clear_playlist_tracks(ui: &MainWindow) {
     ui.set_playlist_query("".into());
     ui.set_playlist_filter_active(false);
     ui.set_playlist_matches(ModelRc::default());
+    ui.set_playlist_track_matches(ModelRc::default());
     ui.set_playlist_first_match(-1);
     ui.set_playlist_first_playable(-1);
     ui.set_playlist_tracks(ModelRc::default());
+    ui.set_playlist_duration("".into());
 }
 
 pub(super) fn publish_playlist_tracks(ui: &MainWindow, state: &mut State, tracks: Vec<(String, Track)>) {
+    let duration = (tracks.iter().map(|(_, track)| track.duration_ms).sum::<f64>() / 1000.0) as u64;
+    let duration = if duration >= 3600 {
+        format!("{} hr {} min", duration / 3600, duration / 60 % 60)
+    } else {
+        format!("{} min {} sec", duration / 60, duration % 60)
+    };
+    ui.set_playlist_duration(duration.into());
     let (metadata, tracks): (Vec<_>, Vec<_>) = tracks.into_iter().map(|(id, track)| {
         ((id, track_search::matching_text(&track)), track)
     }).unzip();
@@ -652,16 +695,24 @@ fn playlist_playback<'a>(
 ) -> Option<(Vec<Track>, usize)> {
     let mut tracks = Vec::with_capacity(items.len());
     let mut start = None;
-    for (original_position, item) in items.iter().enumerate() {
-        let Some(track) = track_at(item.track_index).filter(|track| track.only_on_device.is_none()) else { continue };
+    for (original_position, track) in playable_playlist(items, track_at) {
         if original_position == position {
             start = Some(tracks.len());
         }
-        let mut track = track.clone();
-        track.playlist_item_id = Some(item.id.clone());
         tracks.push(track);
     }
     Some((tracks, start?))
+}
+
+fn playable_playlist<'a, 'b>(
+    items: &'b [OwnedPlaylistItem],
+    track_at: impl Fn(usize) -> Option<&'a Track> + 'b,
+) -> impl Iterator<Item = (usize, Track)> + 'b {
+    items.iter().enumerate().filter_map(move |(position, item)| {
+        let mut track = track_at(item.track_index).filter(|track| track.only_on_device.is_none())?.clone();
+        track.playlist_item_id = Some(item.id.clone());
+        Some((position, track))
+    })
 }
 
 fn encode_artwork(path: &std::path::Path) -> Result<Vec<u8>, &'static str> {

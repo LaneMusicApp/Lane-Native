@@ -934,9 +934,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.set_page(8);
             }
             16 => {
-                click(ui.window(), 310.0, 197.0);
-                assert_eq!(playlist_position.get(), 0, "Play must be in the toolbar below the hero");
-                click(ui.window(), 250.0, 344.0);
+                click(ui.window(), 310.0, 138.0);
+                assert_eq!(playlist_position.get(), 0, "Play must be in the hero toolbar");
+                click(ui.window(), 250.0, 290.0);
             }
             17 => {
                 assert_eq!(playlist_position.get(), 1, "toolbar must not cover the playlist rows");
@@ -1158,6 +1158,7 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
             0 => {
                 assert!(ui.get_playlist_query().is_empty());
                 assert_eq!(ui.get_playlist_tracks().row_count(), 5);
+                assert_eq!(ui.get_playlist_track_matches().row_count(), 0);
                 key("beacon".into());
                 assert!(ui.get_playlist_query().is_empty(), "a new playlist must leave the search unfocused");
                 ui.global::<App>().set_home_download_open(true);
@@ -1172,6 +1173,9 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
             2 => {
                 key("beacon".into());
                 assert_eq!(ui.get_playlist_matches().iter().collect::<Vec<_>>(), [1, 2, 4]);
+                let marked = ui.get_playlist_track_matches().row_data(1).unwrap().title.row_data(0).unwrap();
+                assert_eq!(marked.leading.as_str(), "");
+                assert_eq!(marked.through_match.as_str(), "Béacon");
                 assert_eq!(ui.get_playlist_first_match(), 2, "Enter skips the unavailable local match");
                 key(Key::Return.into());
                 let state = state.borrow();
@@ -1334,6 +1338,8 @@ pub fn start_local_screenshot(
 ) -> Result<Timer, Box<dyn std::error::Error>> {
     let root = isolated_local_root()?;
     let app = ui.global::<App>();
+    ui.global::<crate::Theme>().set_preset(1); // Dark is the reference capture theme.
+    ui.set_sidebar_pins(slint::ModelRc::default());
     app.invoke_nav(10);
     let timer = Timer::default();
     if !import { return Ok(timer); }

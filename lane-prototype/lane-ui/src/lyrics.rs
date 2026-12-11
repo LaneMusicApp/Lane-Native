@@ -162,8 +162,7 @@ impl View {
                     }
                 }
                 Err(error) => {
-                    app.set_lyrics_status(error.into());
-                    return false;
+                    app.set_lyrics_timing_error(error.into());
                 }
             }
         }
@@ -315,6 +314,10 @@ fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool
 
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
+    let font = if cfg!(target_os = "windows") { "Consolas" }
+        else if cfg!(target_os = "macos") { "Menlo" }
+        else { "monospace" };
+    app.set_lyrics_editor_font(font.into());
     let weak = ui.as_weak();
     let with_state = move |action: &dyn Fn(&MainWindow, &mut State)| {
         if let Some(ui) = weak.upgrade() && let Ok(mut state) = state.try_borrow_mut() {
@@ -394,4 +397,45 @@ fn pick_lyrics_file() -> Option<Result<String, &'static str>> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     Some(Err("The lyrics file picker is unavailable on this platform"))
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use lane_core::storage::{SnapshotKey, SnapshotStorage};
+    use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn unreadable_custom_lyrics_leave_cached_and_provider_fallback_available() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let app = ui.global::<App>();
+        let track = Track { id: "synthetic-remote".into(), ..Track::default() };
+        let owner = "fixture:listener";
+        let mut store = SqliteStorage::open(":memory:").unwrap();
+        store.save(SnapshotKey::TrackLyrics { owner, track_id: &track.id }, None, b"invalid JSON").unwrap();
+        let mut view = View {
+            owner: Some(owner.into()),
+            storage: Some(store),
+            cache: VecDeque::from([(track.id.clone(), Lyrics::from_text("[00:01] cached fixture"))]),
+            ..View::default()
+        };
+
+        assert!(!view.show_immediate(&ui, &track, true));
+        assert_eq!(app.get_lyrics_source(), "LRCLIB · Synced lyrics");
+        assert_eq!(app.get_lyrics_timing_error(), "Could not read your lyrics");
+
+        view.clear(&ui, Some(track.id.clone()));
+        view.cache.clear();
+        assert!(view.show_immediate(&ui, &track, true));
+        assert_eq!(app.get_lyrics_timing_error(), "Could not read your lyrics");
+    }
 }
