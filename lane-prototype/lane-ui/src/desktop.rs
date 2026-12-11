@@ -108,6 +108,16 @@ mod synthetic_fixture_tests {
         desktop.player.preferences.autoplay_similar = false;
         desktop.poll_radio_refill();
         assert_eq!(desktop.player.queue().entries().len(), 1);
+
+        desktop.player.preferences.autoplay_similar = true;
+        let mut waiting = pending(&desktop);
+        waiting.waiting = true;
+        desktop.radio_refill = Some(waiting);
+        desktop.player.set_status(Status::Loading, None);
+        desktop.player.preferences.autoplay_similar = false;
+        desktop.poll_radio_refill();
+        assert_ne!(desktop.player.status, Status::Loading);
+        assert!(desktop.player.queue().current().is_none());
     }
 
     #[test]
@@ -981,8 +991,17 @@ impl Desktop {
         let queue = self.player.queue();
         let same_session = queue.session() == refill.session;
         let same_radio = queue.is_radio() && queue.context() == refill.context.as_deref();
-        if !(same_session || same_radio) || (refill.waiting && self.player.status != Status::Loading)
-            || (!queue.is_radio() && (queue.repeat() != RepeatMode::Off || !self.player.preferences.autoplay_similar)) {
+        if !(same_session || same_radio) || (refill.waiting && self.player.status != Status::Loading) {
+            return;
+        }
+        // Preferences can change while a recommendation is in flight. If
+        // transport already stopped to await the response, settle it instead
+        // of dropping the reply and leaving the player stuck in Loading.
+        if !queue.is_radio() && (queue.repeat() != RepeatMode::Off || !self.player.preferences.autoplay_similar) {
+            if refill.waiting {
+                let effect = self.player.edit_queue(0.0, |queue| queue.skip_next(true, false));
+                self.apply(effect);
+            }
             return;
         }
         match result {
