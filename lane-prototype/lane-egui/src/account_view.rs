@@ -423,10 +423,11 @@ impl AccountView {
         );
         if self.phase == Phase::Recoverable {
             ui.horizontal(|ui| {
-                if ui.button("Retry session").clicked() {
+                let size = Vec2::new((width - ui.spacing().item_spacing.x) / 2.0, 40.0);
+                if account_button(ui, "Retry session", size, true, true).clicked() {
                     self.send(Command::Restore, "Restoring session…");
                 }
-                if ui.button("Forget session").clicked() {
+                if account_button(ui, "Forget session", size, false, true).clicked() {
                     self.logout();
                 }
             });
@@ -436,20 +437,41 @@ impl AccountView {
             } else {
                 "Sign in"
             };
-            let button = egui::Button::new(
-                RichText::new(label)
-                    .size(13.0)
-                    .strong()
-                    .color(rgb(17, 17, 17)),
-            )
-            .fill(rgb(217, 217, 221))
-            .corner_radius(10)
-            .min_size(Vec2::new(width, 44.0));
-            if ui.add_enabled(ready, button).clicked() || enter {
+            if account_button(ui, label, Vec2::new(width, 44.0), true, ready).clicked() || enter {
                 self.submit();
             }
         }
     }
+}
+
+fn account_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: Vec2,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (fill, text) = if primary {
+        (rgb(217, 217, 221), rgb(17, 17, 17))
+    } else {
+        (rgb(41, 41, 43), rgb(217, 217, 221))
+    };
+    let label = RichText::new(label).size(13.0).strong().color(text);
+    let button = egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow()))
+        .gap(0.0)
+        .fill(fill)
+        .corner_radius(10)
+        .min_size(size);
+    let response = ui.add_enabled(enabled, button);
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            12,
+            egui::Stroke::new(1.0, Color32::from_white_alpha(145)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
 }
 
 #[cfg(test)]
@@ -602,6 +624,53 @@ mod tests {
         assert!(view.user().is_none());
         view.poll();
         assert_eq!(view.phase, Phase::Ready);
+    }
+
+    #[test]
+    fn account_button_labels_are_centered_with_or_without_focus() {
+        for (label, width, primary, enabled) in [
+            ("Sign in", 392.0, true, true),
+            ("Please wait…", 392.0, true, false),
+            ("Retry session", 192.0, true, true),
+            ("Forget session", 192.0, false, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut rect = Rect::NOTHING;
+            let mut size = None;
+            let render = |ui: &mut egui::Ui| {
+                let response = account_button(ui, label, Vec2::new(width, 44.0), primary, enabled);
+                rect = response.rect;
+                size = Some(response.id);
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), render);
+            output.textures_delta.clear();
+            let center = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                });
+            let center = center.expect("button label was painted");
+            assert!(
+                center.distance(rect.center()) <= 1.0,
+                "{label} at {center:?} in {rect:?}"
+            );
+
+            if enabled {
+                ctx.memory_mut(|memory| memory.request_focus(size.unwrap()));
+                let mut focused = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    account_button(ui, label, Vec2::new(width, 44.0), primary, enabled);
+                });
+                focused.textures_delta.clear();
+                assert!(focused.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Rect(ring) => ring.stroke.color == Color32::from_white_alpha(145),
+                    _ => false,
+                }));
+            }
+        }
     }
 }
 
