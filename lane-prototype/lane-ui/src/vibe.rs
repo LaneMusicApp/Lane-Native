@@ -251,6 +251,7 @@ pub struct VibeRenderer {
     height: u32,
     logical_width: f32,
     logical_height: f32,
+    quality: f32,
     time: f32,
     seconds: f32,
     bass: f32,
@@ -284,6 +285,7 @@ impl VibeRenderer {
             height: 4,
             logical_width: 916.0,
             logical_height: 470.0,
+            quality: 1.0,
             time: 0.0,
             seconds: 0.0,
             bass: 0.0,
@@ -330,23 +332,28 @@ impl VibeRenderer {
 
     /// Size of the stage in logical pixels.
     pub fn resize(&mut self, logical_width: f32, logical_height: f32) -> bool {
+        self.resize_with_quality(logical_width, logical_height, 1.0)
+    }
+
+    fn resize_with_quality(&mut self, logical_width: f32, logical_height: f32, quality: f32) -> bool {
         let logical_width = logical_width.round().max(1.0);
         let logical_height = logical_height.round().max(1.0);
-        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height {
+        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height && self.quality == quality {
             return false;
         }
         self.logical_width = logical_width;
         self.logical_height = logical_height;
+        self.quality = quality;
         // The silk layer carries the fine neon tubes, so it keeps most of the
         // resolution; the blurred layers are cheap at a third of it.
         // The normal hero is already cropped to a centered 1200px stage by
         // the UI. Keep silk at 1 logical pixel per texel at desktop widths.
         // Expanded hero can be larger: retain the existing bounded texture.
         let max_width = if logical_height > HERO_HEIGHT + BLEED + 50.0 { 900.0 } else { 1200.0 };
-        let scale = (max_width / logical_width).min(1.0);
+        let scale = (max_width / logical_width).min(1.0) * quality;
         self.width = (self.logical_width * scale).round().max(1.0) as u32;
         self.height = (self.logical_height * scale).round().max(1.0) as u32;
-        let soft_scale = 0.4_f32.min(scale);
+        let soft_scale = (0.4_f32 * quality).min(scale);
         let soft_width = (self.logical_width * soft_scale).round().max(1.0) as u32;
         let soft_height = (self.logical_height * soft_scale).round().max(1.0) as u32;
         self.pixmap = Pixmap::new(self.width, self.height).unwrap();
@@ -842,6 +849,41 @@ fn midpoint(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
 /// UI-side handle. The renderer and all resize/raster/blur work live off
 /// the event loop. There is at most one frame in flight, not an animation
 /// backlog; a slow renderer can never delay navigation or mouse input.
+#[derive(Default)]
+struct FrameQuality {
+    tier: usize,
+    slow: u16,
+    fast: u16,
+    average_ms: Option<f32>,
+}
+
+impl FrameQuality {
+    fn scale(&self) -> f32 { [1.0, 0.85, 0.72, 0.62][self.tier] }
+
+    fn observe(&mut self, ms: f32) {
+        let average = self.average_ms.map_or(ms, |previous| previous * 0.85 + ms * 0.15);
+        self.average_ms = Some(average);
+        if average > 15.0 {
+            self.slow = self.slow.saturating_add(1);
+            self.fast = 0;
+            if self.slow >= 24 && self.tier < 3 {
+                self.tier += 1;
+                self.slow = 0;
+            }
+        } else if average < 8.0 {
+            self.fast = self.fast.saturating_add(1);
+            self.slow = 0;
+            if self.fast >= 180 && self.tier > 0 {
+                self.tier -= 1;
+                self.fast = 0;
+            }
+        } else {
+            self.slow = self.slow.saturating_sub(1);
+            self.fast = 0;
+        }
+    }
+}
+
 pub struct VibeView {
     request: std::sync::mpsc::SyncSender<FrameRequest>,
     frames: std::sync::mpsc::Receiver<FrameResult>,
@@ -870,6 +912,7 @@ impl VibeView {
         let (out, frames) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("lane-vibe-render".into()).spawn(move || {
             let mut renderer = VibeRenderer::new();
+            let mut quality = FrameQuality::default();
             let mut last: Option<(u64, Instant)> = None;
             let mut pulse = 0;
             let timing = std::env::var("LANE_UI_VIBE_TIMING").is_ok();
@@ -887,11 +930,15 @@ impl VibeView {
                 } else { renderer.has_track = false; }
                 if resumed { renderer.pulse = 0.0; }
                 if pulse != req.pulse { pulse = req.pulse; renderer.trigger_like(); }
-                let resized = renderer.resize(req.width, req.height);
+                let scale = if req.mode == VibeRenderMode::Retimed { quality.scale() } else { 1.0 };
+                let resized = renderer.resize_with_quality(req.width, req.height, scale);
                 let updated = renderer.tick(dt, req.playing, req.bass);
                 let image = (updated || resized || resumed).then(|| (renderer.render_pixels(), renderer.phase()));
+                if image.is_some() && !resized && req.mode == VibeRenderMode::Retimed {
+                    quality.observe(started.elapsed().as_secs_f32() * 1000.0);
+                }
                 if timing && image.is_some() {
-                    println!("VIBE_FRAME render_us={}", started.elapsed().as_micros());
+                    println!("VIBE_FRAME render_us={} scale={scale:.2}", started.elapsed().as_micros());
                 }
                 if out.send(FrameResult { generation: req.generation, image }).is_err() { break; }
             }
@@ -920,6 +967,7 @@ impl VibeView {
             VibeRenderMode::Retimed => VibeRenderMode::Procedural,
             VibeRenderMode::Procedural => VibeRenderMode::Native,
         };
+        self.generation = self.generation.wrapping_add(1);
         self.mode
     }
     pub fn frame(&mut self, width: f32, height: f32, playing: bool, bass: Option<f32>, mood: crate::vibe_taste::Mood) -> Option<(Image, f32)> {
@@ -986,6 +1034,35 @@ mod tests {
             assert!(mean < 3.0, "mean channel error {mean}");
             assert!(fast.pixmap.data().chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
         }
+    }
+
+    #[test]
+    fn quality_changes_only_after_sustained_load_and_recovers_slowly() {
+        let mut quality = FrameQuality::default();
+        for _ in 0..23 { quality.observe(25.0); }
+        assert_eq!(quality.scale(), 1.0);
+        quality.observe(25.0);
+        assert_eq!(quality.scale(), 0.85);
+        for _ in 0..179 { quality.observe(5.0); }
+        assert_eq!(quality.scale(), 0.85);
+        for _ in 0..30 { quality.observe(5.0); }
+        assert_eq!(quality.scale(), 1.0);
+    }
+
+    #[test]
+    fn dirty_scratch_does_not_change_stroke_output() {
+        let mut clean = Pixmap::new(120, 120).unwrap();
+        let mut dirty = clean.clone();
+        let mut mask = clean.clone();
+        let mut old_mask = clean.clone();
+        old_mask.fill(Color::WHITE);
+        let angles = conic_angles(120, 120, 1.0, 60.0, 60.0);
+        let points = VibeRenderer::strand(60.0, 60.0, 25.0, 0.0, 0.0);
+        for (target, scratch) in [(&mut clean, &mut mask), (&mut dirty, &mut old_mask)] {
+            VibeRenderer::stroke_lit(target, scratch, &angles, &points, 12.0,
+                0.0, WHITE, WHITE, 1.0, 0.5, Transform::identity());
+        }
+        assert_eq!(clean.data(), dirty.data());
     }
 
     #[test]

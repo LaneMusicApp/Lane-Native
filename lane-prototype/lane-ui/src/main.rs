@@ -2,7 +2,7 @@
 //! renderer and streaming audio.
 //!
 //! Profiling hooks (all optional, via environment):
-//!   LANE_UI_SCENARIO=idle|home-offscreen|library|scroll|cycles|fullscreen|playback|resize|hide
+//!   LANE_UI_SCENARIO=idle|home-offscreen|library|scroll|cycles|nav-cycles|fullscreen|playback|resize|hide
 //!   LANE_UI_DURATION_MS=...     stop and print final metrics after this time
 //!   LANE_UI_ASSETS=...         asset directory (defaults to ./assets next to the binary)
 //!   LANE_UI_EMPTY=1            show only an empty window
@@ -192,6 +192,7 @@ struct State {
     library: Library,
     covers: CoverCache,
     vibe: vibe::VibeView,
+    vibe_timer: Option<Rc<Timer>>,
     vibe_launch: Option<VibeLaunch>,
     charts: trends::Controller,
     releases: new_releases::Controller,
@@ -879,6 +880,7 @@ struct FrameStats {
     intervals_ms: Vec<f64>,
     window_start: usize,
     first_frame_printed: bool,
+    navigation: Option<(i32, Instant, Option<Instant>, Vec<f64>)>,
 }
 
 impl FrameStats {
@@ -889,11 +891,22 @@ impl FrameStats {
             intervals_ms: Vec::new(),
             window_start: 0,
             first_frame_printed: false,
+            navigation: None,
         }
     }
 
     fn record(&mut self) {
         let now = Instant::now();
+        if let Some((page, started, previous, intervals)) = &mut self.navigation {
+            if previous.is_none() {
+                println!("NAV_FIRST_FRAME page={page} ms={:.2}", now.duration_since(*started).as_secs_f64() * 1000.0);
+                *previous = Some(now);
+            } else if now.duration_since(*started) <= Duration::from_millis(300) {
+                if let Some(last) = previous.replace(now) {
+                    intervals.push(now.duration_since(last).as_secs_f64() * 1000.0);
+                }
+            }
+        }
         if !self.first_frame_printed {
             self.first_frame_printed = true;
             println!("FIRST_FRAME_MS={:.3}", now.duration_since(self.started).as_secs_f64() * 1000.0);
@@ -908,6 +921,21 @@ impl FrameStats {
             }
         }
         self.last_frame = Some(now);
+    }
+
+    fn finish_navigation(&mut self) {
+        if let Some((page, _, _, mut intervals)) = self.navigation.take() {
+            intervals.sort_by(f64::total_cmp);
+            if let Some(max) = intervals.last() {
+                let p95 = intervals[((intervals.len() - 1) as f64 * 0.95).round() as usize];
+                println!("NAV_ANIMATION page={page} intervals={} p95_ms={p95:.2} max_ms={max:.2}", intervals.len());
+            }
+        }
+    }
+
+    fn start_navigation(&mut self, page: i32) {
+        self.finish_navigation();
+        self.navigation = Some((page, Instant::now(), None, Vec::new()));
     }
 
     fn print_window(&mut self, label: &str) {
@@ -1164,6 +1192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         library,
         covers,
         vibe: vibe::VibeView::new(),
+        vibe_timer: None,
         vibe_launch: None,
         charts: trends::Controller::default(),
         releases: new_releases::Controller::default(),
@@ -1555,7 +1584,14 @@ fn update_player_colors(ui: &MainWindow, state: &mut State, ready: Option<CoverK
         .and_then(|key| state.covers.pixels(key));
     if let Some(pixels) = pixels {
         state.vibe.palette_from_cover(pixels.as_bytes(), pixels.width(), pixels.height());
-        app.set_progress_tint(progress_tint(pixels.as_slice().iter()
+        // Sample a bounded two-dimensional grid instead of scanning large
+        // fullscreen cover textures on the UI thread.
+        let width = pixels.width() as usize;
+        let height = pixels.height() as usize;
+        let step_x = (width / 32).max(1);
+        let step_y = (height / 32).max(1);
+        app.set_progress_tint(progress_tint(pixels.as_slice().chunks_exact(width.max(1))
+            .step_by(step_y).flat_map(|row| row.iter().step_by(step_x))
             .filter(|pixel| pixel.a >= 128)
             .map(|pixel| [pixel.r, pixel.g, pixel.b])));
     }
@@ -2732,14 +2768,14 @@ fn install_timers(
     let mut timers = Vec::new();
     let weak = ui.as_weak();
 
-    // My Vibe: frame cadence follows the experimental render mode, paused when
-    // off screen.
+    // My Vibe: one background raster job, never wait on the UI thread.
     {
         let weak = weak.clone();
-        let state = state.clone();
-        let timer = Timer::default();
-        timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-            let Some(ui) = weak.upgrade() else { return };
+        let weak_state = Rc::downgrade(&state);
+        let timer = Rc::new(Timer::default());
+        let weak_timer = Rc::downgrade(&timer);
+        timer.start(TimerMode::Repeated, Duration::from_millis(8), move || {
+            let (Some(ui), Some(state), Some(timer)) = (weak.upgrade(), weak_state.upgrade(), weak_timer.upgrade()) else { return };
             let app = ui.global::<App>();
             let shell = ui.global::<Shell>();
             let visible = !ui.global::<Auth>().get_locked()
@@ -2747,6 +2783,8 @@ fn install_timers(
                 && !shell.get_settings_open() && !shell.get_search_open()
                 && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
                 && !ui.window().is_minimized();
+            let interval = Duration::from_millis(if visible { 8 } else { 80 });
+            if timer.interval() != interval { timer.set_interval(interval); }
             let mut state = state.borrow_mut();
             state.vibe.set_visible(visible);
             let (width, height) = if visible { (ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0) } else { (1.0, 1.0) };
@@ -2759,7 +2797,7 @@ fn install_timers(
                 app.set_vibe_phase(phase);
             }
         });
-        timers.push(timer);
+        state.borrow_mut().vibe_timer = Some(timer);
     }
 
     // UI state: playback position, window resize, periodic metrics.
@@ -3015,6 +3053,18 @@ fn install_timers(
                         }
                     }
                 }
+                "nav-cycles" => {
+                    // Exercise the real navigation callback, not just page bindings.
+                    if phase_time >= 1.0 {
+                        phase_time = 0.0;
+                        let page = [1, 3, 5, 0][cycle as usize % 4];
+                        if profile { stats.borrow_mut().start_navigation(page); }
+                        let started = Instant::now();
+                        app.invoke_nav(page);
+                        println!("NAV_SWITCH page={page} dispatch_us={}", started.elapsed().as_micros());
+                        cycle += 1;
+                    }
+                }
                 "resize" => {
                     if phase_time > 2.0 {
                         phase_time = 0.0;
@@ -3047,7 +3097,9 @@ fn install_timers(
                     println!("SCENARIO_DEADLINE scenario={scenario} elapsed_ms={}", scenario_started.elapsed().as_millis());
                     print_metrics("final", &state.borrow());
                     if profile {
-                        stats.borrow_mut().print_window("scenario-final");
+                        let mut stats = stats.borrow_mut();
+                        stats.finish_navigation();
+                        stats.print_window("scenario-final");
                     }
                     slint::quit_event_loop().ok();
                 }

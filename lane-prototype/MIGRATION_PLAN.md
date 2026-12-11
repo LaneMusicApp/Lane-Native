@@ -383,3 +383,13 @@ The public repository contains a clean source snapshot of the latest stacked des
   growing network spool require independent acceptance.
 - Settings were not changed. Exact-head desktop CI and physical/audio-provider
   acceptance remain separate gates.
+
+### Combined runtime and settings integration (11 Dec 2026)
+
+- Integrate PR #5 and #6 on one head. Keep the unified runtime refill/audio
+  lifecycle, the retimed compositor and its pixel regression test; retain
+  shortcut persistence, delayed double-click coverage, bounded palette
+  sampling, adaptive Vibe raster quality, and navigation profiling.
+- The combined head must pass fresh desktop CI before promotion. Provider
+  timeouts, authenticated account writes, actual-device audio and measured
+  60 FPS remain open. No production release or backend changes.

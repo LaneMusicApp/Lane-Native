@@ -1,5 +1,6 @@
 //! Desktop boundary: the fixture is loaded into Core, and Slint sends transport intents.
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}};
+use std::time::{Duration, Instant};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}};
 
 use lane_core::{
@@ -76,6 +77,40 @@ mod synthetic_fixture_tests {
         assert!(snapshot.tracks().iter().all(|track| track.cover_url.starts_with("https://example.invalid/")));
     }
     #[test]
+    fn autoplay_prefetch_appends_without_restarting_playback_and_discards_stale_results() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let seed = Track { id: "seed".into(), ..Track::default() };
+        let suggested = Track { id: "suggested".into(), ..Track::default() };
+        desktop.play_tracks(vec![seed.clone()], 0, "test");
+        desktop.player.preferences.autoplay_similar = true;
+        desktop.player.set_status(Status::Playing, None);
+        let session = desktop.player.queue().session();
+        let pending = |desktop: &Desktop| {
+            let request = desktop.player.queue().refill_request(true).unwrap();
+            let (send, result) = mpsc::sync_channel(1);
+            send.send(Ok(vec![suggested.clone()])).unwrap();
+            RadioRefill { request, session: desktop.player.queue().session(), context: desktop.player.queue().context().map(str::to_owned), waiting: false, result }
+        };
+        desktop.radio_refill = Some(pending(&desktop));
+        desktop.poll_radio_refill();
+        assert_eq!(desktop.player.queue().entries().len(), 2);
+        assert_eq!(desktop.player.queue().session(), session);
+        assert_eq!(desktop.player.status, Status::Playing);
+        assert_eq!(desktop.player.queue().current().unwrap().id, "seed");
+
+        desktop.radio_refill = Some(pending(&desktop));
+        desktop.play_tracks(vec![Track { id: "new".into(), ..Track::default() }], 0, "test");
+        desktop.poll_radio_refill();
+        assert_eq!(desktop.player.queue().entries().len(), 1);
+        assert_eq!(desktop.player.queue().current().unwrap().id, "new");
+
+        desktop.radio_refill = Some(pending(&desktop));
+        desktop.player.preferences.autoplay_similar = false;
+        desktop.poll_radio_refill();
+        assert_eq!(desktop.player.queue().entries().len(), 1);
+    }
+
+    #[test]
     fn bundled_home_fixture_matches_synthetic_library() {
         use slint::Model;
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
@@ -139,6 +174,7 @@ pub struct Desktop {
     adopted_prefetch: Option<u64>,
     radio_refill: Option<RadioRefill>,
     last_refill_session: Option<u64>,
+    refill_due: Option<(u64, Instant)>,
     vibe_profile: Option<crate::vibe_session::Profile>,
     history: crate::playback_history::Recorder,
 }
@@ -291,7 +327,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, consecutive_source_errors: 0, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, radio_refill: None, last_refill_session: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, consecutive_source_errors: 0, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -351,6 +387,7 @@ impl Desktop {
             adopted_prefetch: None,
             radio_refill: None,
             last_refill_session: None,
+            refill_due: None,
             vibe_profile: None,
             history: Default::default(),
         })
@@ -451,7 +488,7 @@ impl Desktop {
 
     pub fn select(&mut self, index: usize, shuffle: bool, play: bool) {
         self.radio_refill = None;
-        self.last_refill_session = None;
+        self.last_refill_session = None; self.refill_due = None;
         self.consecutive_source_errors = 0;
         let tracks = self.library.visible();
         let Some(track) = tracks.get(index) else { return };
@@ -590,7 +627,7 @@ impl Desktop {
 
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: usize, context: &str) {
         self.radio_refill = None;
-        self.last_refill_session = None;
+        self.last_refill_session = None; self.refill_due = None;
         self.consecutive_source_errors = 0;
         if start >= tracks.len() { return; }
         let position = tracks.iter().skip(start).position(|track| track.only_on_device.is_none()).map(|offset| start + offset)
@@ -615,7 +652,7 @@ impl Desktop {
 
     pub fn shuffle_tracks(&mut self, tracks: Vec<Track>, context: &str) {
         self.radio_refill = None;
-        self.last_refill_session = None;
+        self.last_refill_session = None; self.refill_due = None;
         self.consecutive_source_errors = 0;
         let tracks = tracks.into_iter().filter(|track| track.only_on_device.is_none()).collect();
         let effect = self.player.edit_queue(0.0, |queue| {
@@ -818,7 +855,7 @@ impl Desktop {
             }
             PlayerEffect::Pause | PlayerEffect::CancelLoad => {
                 self.checkpoint_history(true, self.player.queue().current().is_none(), false);
-                if self.radio_refill.take().is_some() { self.last_refill_session = None; }
+                if self.radio_refill.take().is_some() { self.last_refill_session = None; self.refill_due = None; }
                 self.cancel_audio_request();
                 if let Some(audio) = &self.audio { audio.pause(); }
                 if self.player.queue().current().is_none() {
@@ -868,13 +905,23 @@ impl Desktop {
         let queue = self.player.queue();
         if self.player.status != Status::Playing || self.radio_refill.is_some() ||
             self.last_refill_session == Some(queue.session()) || self.catalog.is_none() ||
-            queue.cursor() < 0 { return; }
+            queue.cursor() < 0 { self.refill_due = None; return; }
         let remaining = queue.entries().len().saturating_sub(queue.cursor() as usize + 1);
         if (queue.is_radio() && remaining <= 1)
             || (!queue.is_radio() && remaining == 0 && queue.next_index(true).is_none()
                 && self.player.preferences.autoplay_similar) {
             if let Some(request) = queue.refill_request(self.player.preferences.autoplay_similar) {
                 if !request.seed_id.starts_with("local:") {
+                    if !queue.is_radio() {
+                        let session = queue.session();
+                        let now = Instant::now();
+                        let due = match self.refill_due {
+                            Some((s, due)) if s == session => due,
+                            _ => { self.refill_due = Some((session, now + Duration::from_millis(400))); return; }
+                        };
+                        if now < due { return; }
+                    }
+                    self.refill_due = None;
                     self.begin_refill(request, false);
                 }
             }
@@ -934,7 +981,8 @@ impl Desktop {
         let queue = self.player.queue();
         let same_session = queue.session() == refill.session;
         let same_radio = queue.is_radio() && queue.context() == refill.context.as_deref();
-        if !(same_session || same_radio) || (refill.waiting && self.player.status != Status::Loading) {
+        if !(same_session || same_radio) || (refill.waiting && self.player.status != Status::Loading)
+            || (!queue.is_radio() && (queue.repeat() != RepeatMode::Off || !self.player.preferences.autoplay_similar)) {
             return;
         }
         match result {
