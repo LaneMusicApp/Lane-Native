@@ -137,6 +137,14 @@ Lane, уменьшив потребление ресурсов, не измен�
   в Lane; YouTube music через Lane и видео через оригинальный Invidious fallback;
   SoundCloud public search full progressive only, без Go+ preview/blocked.
   Остаются прямой Innertube desktop transport, полный визуальный профиль и bio links.
+  Desktop global search publishes primary public Lane music as soon as it
+  arrives and merges supplemental providers and profiles for the current
+  query. Typing is debounced, Enter submits immediately, and focused results
+  support Enter or Space. Playing a song keeps search open, and Escape closes
+  it. The offline desktop CI scenario `global-search-smoke` uses
+  `lane-ui/assets/home-fixture` to exercise input focus, submission, result
+  activation and stale-row removal. Live catalog ranking and metadata parity
+  and playback on physical audio devices remain separate checks.
 - [ ] B3 (26–33): likes list/grid, paging/mutations, saved albums/artists,
   own/public/saved playlists, cover/description, item IDs, revision/order,
   share and pins; verify real account and offline reconnect.

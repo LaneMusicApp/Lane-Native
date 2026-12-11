@@ -241,6 +241,24 @@ jobs:
             ./target/release/lane-ui | tee home-smoke.log
           fi
           grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
+      - name: Exercise global music search (offline smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: global-search-smoke
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-search.XXXXXX")"
+          case "$RUNNER_OS" in
+            Linux) xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui ;;
+            Windows) ./target/release/lane-ui.exe ;;
+            *) ./target/release/lane-ui ;;
+          esac | tee global-search-smoke.log
+          grep -F 'GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false' global-search-smoke.log
       - if: runner.os == 'Linux'
         name: Exercise Daily Mix with real X11 pointer events (fresh process)
         working-directory: lane-prototype

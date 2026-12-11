@@ -1,5 +1,8 @@
 //! Public catalog and media transports already used by the original Lane client.
 
+#[path = "music_search.rs"]
+mod music_search;
+
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -280,27 +283,16 @@ impl Catalog {
         self.audius_tracks("trending", &[("limit", "12")], 12)
     }
 
-    pub fn search(&self, query: &str) -> Result<Vec<Track>, String> {
+    fn country_fallback_tracks(&self, query: &str) -> Result<Vec<Track>, String> {
         let lane = self.search_lane(query, "track").map(|items| {
-            items
-                .into_iter()
-                .filter_map(|item| match item {
-                    catalog::SearchResult::Track { track, .. }
-                        if track.catalog_unavailable != Some(true) =>
-                    {
-                        Some(self.lane_track(track))
-                    }
-                    _ => None,
-                })
-                .take(20)
-                .collect::<Vec<_>>()
+            items.into_iter().filter_map(|item| match item {
+                catalog::SearchResult::Track { track, .. } if track.catalog_unavailable != Some(true) => Some(self.lane_track(track)),
+                _ => None,
+            }).take(20).collect::<Vec<_>>()
         });
         let audius = self.audius_tracks("search", &[("query", query), ("limit", "12")], 12);
         let mut tracks = match (lane, audius) {
-            (Ok(mut lane), Ok(audius)) => {
-                lane.extend(audius);
-                lane
-            }
+            (Ok(mut lane), Ok(audius)) => { lane.extend(audius); lane }
             (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) if !tracks.is_empty() => tracks,
             (Ok(_), Err(error)) | (Err(error), Ok(_)) => return Err(error),
             (Err(lane), Err(audius)) => return Err(format!("{lane}; {audius}")),
@@ -308,6 +300,22 @@ impl Catalog {
         let mut seen = HashSet::new();
         tracks.retain(|track| seen.insert(track.id.clone()));
         Ok(tracks)
+    }
+
+    pub fn search_music(&self, query: &str, mixed: bool) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
+        let (songs, general) = std::thread::scope(|scope| {
+            let songs = scope.spawn(|| self.search_catalog(query, "track"));
+            let general = if mixed { self.search_catalog(query, "all") } else { Ok(Vec::new()) };
+            (songs.join().unwrap_or_else(|_| Err("Music search stopped".into())), general)
+        });
+        let (songs, general) = match (songs, general) {
+            (Ok(songs), Ok(general)) => (songs, general),
+            (Ok(songs), Err(_)) => (songs, Vec::new()),
+            (Err(_), Ok(general)) if mixed => (Vec::new(), general),
+            (Err(error), _) => return Err(error),
+        };
+        let (songs, collections) = music_search::ordered_music(query, songs, general);
+        Ok((songs.into_iter().map(|track| self.lane_track(track)).collect(), collections))
     }
 
     /// The original My Vibe pool searches Lane's catalog (not arbitrary
@@ -344,6 +352,17 @@ impl Catalog {
         let request = self.client.get(self.lane.join("/v1/search").expect("valid endpoint"))
             .query(&[("q", query), ("type", kind)]);
         Ok(json::<Results>(request, "Lane search")?.items)
+    }
+
+    fn search_catalog(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+        // Custom catalog origins retain their configured /v1/search contract.
+        if self.lane.as_str().trim_end_matches('/') != LANE_API {
+            return self.search_lane(query, kind);
+        }
+        music_search::search(&self.client, &self.lane, query, kind)
+            .or_else(|error| self.search_lane(query, kind).and_then(|items| {
+                if items.is_empty() { Err(error) } else { Ok(items) }
+            }))
     }
 
     /// Resolve name-only artist credits without selecting an unrelated artist.
@@ -383,9 +402,13 @@ impl Catalog {
         self.soundcloud.search(query)
     }
 
+    pub fn search_audius(&self, query: &str) -> Result<Vec<Track>, String> {
+        self.audius_tracks("search", &[("query", query), ("limit", "8")], 8)
+    }
+
     pub fn search_typed_collections(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
         if !matches!(kind, "artist" | "album" | "playlist") { return Err("Invalid search type".into()); }
-        Ok(self.search_lane(query, kind)?.into_iter().filter(|item| matches!((kind, item),
+        Ok(self.search_catalog(query, kind)?.into_iter().filter(|item| matches!((kind, item),
             ("artist", catalog::SearchResult::Artist(_)) | ("album", catalog::SearchResult::Album(_)) |
             ("playlist", catalog::SearchResult::Playlist(_)))).take(30).collect())
     }
@@ -422,7 +445,7 @@ impl Catalog {
 
     pub fn search_youtube(&self, query: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
         let (music, videos) = std::thread::scope(|scope| {
-            let music = scope.spawn(|| self.search_lane(query, "all"));
+            let music = scope.spawn(|| self.search_catalog(query, "all"));
             let videos = self.youtube_videos(query);
             (music.join().unwrap_or_else(|_| Err("Music catalog search stopped".into())), videos)
         });
@@ -461,10 +484,9 @@ impl Catalog {
         Ok([first, second].into_iter().filter_map(Result::ok).flatten().collect())
     }
 
-    pub fn search_collections(&self, query: &str) -> Vec<catalog::SearchResult> {
+    pub fn search_audius_collections(&self, query: &str) -> Vec<catalog::SearchResult> {
         use catalog::SearchResult;
-        let mut results = self.search_lane(query, "all").unwrap_or_default();
-        results.retain(|item| !matches!(item, SearchResult::Track { .. }));
+        let mut results = Vec::new();
         let (artists, playlists) = std::thread::scope(|scope| {
             let artists = scope.spawn(|| self.audius::<Vec<AudiusUser>>("users/search", &[("query", query)]));
             let playlists = self.audius::<Vec<AudiusPlaylist>>("playlists/search", &[("query", query)]);
@@ -619,7 +641,7 @@ impl Catalog {
         }
         if tracks.len() < 25 {
             let query = if code == "ru" { "популярные русские песни".into() } else { format!("popular songs {name}") };
-            if let Ok(results) = self.search(&query) { add(&mut tracks, results); }
+            if let Ok(results) = self.country_fallback_tracks(&query) { add(&mut tracks, results); }
             if tracks.len() < 25
                 && let Ok(results) = self.search_lane(&query, "playlist") {
                 for item in results.into_iter().take(2) {
@@ -1240,4 +1262,22 @@ fn live_home_catalog_smoke() {
     let apple = catalog.apple_chart("ru", 50).expect("public Apple chart");
     assert!(!apple.is_empty());
     println!("LIVE_HOME_APPLE count={}", apple.len());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "public catalog metadata only; requires network access"]
+fn live_music_search_smoke() {
+    let catalog = Catalog::new().expect("public catalog client");
+    for (query, expected_title, expected_artist) in [
+        ("Daft Punk One More Time", "one more time", "daft punk"),
+        ("Кино Группа крови", "группа крови", "кино"),
+    ] {
+        let (tracks, collections) = catalog.search_music(query, true).expect("public Music results");
+        assert!(tracks.iter().take(10).any(|track| {
+            track.title.to_lowercase().contains(expected_title)
+                && track.artists.to_lowercase().contains(expected_artist)
+        }), "no matching song near the top for {query}");
+        println!("LIVE_MUSIC_SEARCH query={query:?} songs={} collections={}", tracks.len(), collections.len());
+    }
 }

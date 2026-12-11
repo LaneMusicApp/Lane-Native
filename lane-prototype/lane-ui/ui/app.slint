@@ -2,7 +2,7 @@
 // Recreates the main Lane layout: sidebar, header, Home/My Vibe, Library
 // (virtualized grid + list), bottom player and fullscreen player.
 
-import { Button, CheckBox, Slider, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, Slider, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 import { ChromeButton, LaneSidebar, ResizeEdges, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
 import { LaneMenu, MenuItem } from "menu.slint";
 import { Auth, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
@@ -314,6 +314,7 @@ export global App {
     callback request-lyrics();
     callback adjust-lyrics-offset(float);
     callback record-search-query(string);
+    callback select-search-filter(int);
     callback remove-search-query(string);
     callback clear-search-history();
     callback open-search-item(string);
@@ -540,6 +541,7 @@ component TrackListRow inherits Rectangle {
     in property <bool> liked-actions;
     in property <bool> track-actions: root.liked-actions;
     in property <bool> history-row: false;
+    in property <bool> search-row: false;
     in property <bool> song-card: root.liked-actions || root.history-row;
     property <bool> liked: root.history-row && track.liked;
     in property <int> number: track.index + 1;
@@ -547,8 +549,15 @@ component TrackListRow inherits Rectangle {
     activate => { App.play-index(root.track.index); }
     height: 64px;
     border-radius: 8px;
-    background: root.history-row && (row-hit.has-hover || options.hovering || heart.hovered) ? #ffffff09
+    background: root.search-row && (row-keys.has-focus || row-hit.has-hover) ? Theme.hover
+        : root.history-row && (row-hit.has-hover || options.hovering || heart.hovered) ? #ffffff09
         : current ? rgba(255,77,77,0.10) : transparent;
+    if root.search-row: Rectangle {
+        accessible-role: button;
+        accessible-label: root.track.title + (root.track.artists == "" ? "" : " · " + root.track.artists);
+        accessible-enabled: root.track.only-on-device == "";
+        accessible-action-default => { if root.track.only-on-device == "" { root.activate(); } }
+    }
     HorizontalLayout {
         padding-left: root.history-row ? 8px : 10px;
         padding-right: root.history-row ? 90px : root.like-label == "" && !root.track-actions ? 14px : 52px;
@@ -596,10 +605,11 @@ component TrackListRow inherits Rectangle {
         }
     }
     row-keys := FocusScope {
-        enabled: root.history-row && root.track.only-on-device == "";
+        enabled: (root.history-row || root.search-row) && root.track.only-on-device == "";
         key-pressed(event) => {
+            if root.search-row && event.text == Key.Escape { Shell.search-open = false; return accept; }
             if event.text == " " || event.text == Key.Return {
-                root.activate();
+                if !root.search-row || !event.repeat { play-single-click.stop(); root.activate(); }
                 return accept;
             }
             return reject;
@@ -608,10 +618,10 @@ component TrackListRow inherits Rectangle {
     row-hit := TouchArea {
         property <int> track-index: root.track.index;
         changed track-index => { play-single-click.stop(); }
-        mouse-cursor: root.history-row && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
+        mouse-cursor: (root.history-row || root.search-row) && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
             if root.track.only-on-device == "" {
-                if root.history-row { row-keys.focus(); }
+                if root.history-row || root.search-row { row-keys.focus(); }
                 if root.song-card { play-single-click.stop(); play-single-click.start(); }
                 else { root.activate(); }
             }
@@ -2464,16 +2474,21 @@ component HomeShelf inherits Rectangle {
 component HomeTextButton inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
+    in property <bool> search-filter;
     callback clicked;
     width: caption.preferred-width + 24px;
     height: 32px;
     accessible-role: button;
     accessible-label: text;
+    accessible-checkable: root.search-filter;
+    accessible-checked: root.selected;
     accessible-action-default => { root.clicked(); }
     Rectangle {
         width: parent.width * (press.pressed ? 0.97 : 1);
         height: parent.height * (press.pressed ? 0.97 : 1);
         border-radius: 10px;
+        border-width: filter-keys.has-focus ? 1px : 0px;
+        border-color: Theme.foreground;
         background: root.selected ? #f4f4f4 : press.has-hover ? #1c1c1c : Theme.panel;
         animate width, height, background { duration: 150ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
         caption := Text {
@@ -2481,6 +2496,17 @@ component HomeTextButton inherits Rectangle {
             font-size: 13px; font-weight: 500;
             color: root.selected ? #000 : Theme.foreground;
             horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    filter-keys := FocusScope {
+        enabled: root.search-filter;
+        key-pressed(event) => {
+            if event.text == Key.Escape { Shell.search-open = false; return accept; }
+            if event.text == " " || event.text == Key.Return {
+                if !event.repeat { root.clicked(); }
+                return accept;
+            }
+            return reject;
         }
     }
     press := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
@@ -2848,13 +2874,14 @@ component CollectionTile inherits Rectangle {
     in property <CollectionRow> entry;
     in property <bool> list-layout;
     in property <bool> library-actions;
+    in property <bool> search-row;
     property <bool> can-pin: root.library-actions && root.entry.id != "" && root.entry.kind >= 1 && root.entry.kind <= 5;
     property <length> menu-x;
     property <length> menu-y;
     property <length> tile-size: list-layout ? 48px : self.width;
     height: list-layout ? 64px : tile-size + 54px;
     border-radius: 6px;
-    background: list-layout && hit.has-hover ? Theme.hover : transparent;
+    background: list-layout && (hit.has-hover || search-keys.has-focus) ? Theme.hover : transparent;
     animate background { duration: 150ms; }
     if entry.kind == 0: LikedTile {
         x: root.list-layout ? 8px : 0px; y: self.x;
@@ -2886,6 +2913,17 @@ component CollectionTile inherits Rectangle {
     accessible-role: button;
     accessible-label: entry.title;
     accessible-action-default => { App.open-collection(root.entry); }
+    search-keys := FocusScope {
+        enabled: root.search-row;
+        key-pressed(event) => {
+            if event.text == Key.Escape { Shell.search-open = false; return accept; }
+            if event.text == " " || event.text == Key.Return {
+                if !event.repeat { App.open-collection(root.entry); }
+                return accept;
+            }
+            return reject;
+        }
+    }
     hit := TouchArea {
         mouse-cursor: pointer;
         clicked => { App.open-collection(root.entry); }
@@ -2926,6 +2964,7 @@ component SearchResults inherits ListView {
         if result < root.collections.length: CollectionTile {
             entry: root.collections[result];
             list-layout: true;
+            search-row: true;
         }
         if result >= root.collections.length: TrackListRow {
             property <int> track-position: result - root.collections.length;
@@ -2934,6 +2973,7 @@ component SearchResults inherits ListView {
             number: App.catalog-enabled ? self.track-position + 1 : self.track.index + 1;
             track-actions: true;
             song-card: true;
+            search-row: true;
         }
     }
 }
@@ -4063,11 +4103,17 @@ export component MainWindow inherits Window {
             width: min(660px, surface.width - 24px); height: 54px;
             opacity: Shell.search-open ? 1 : 0;
             property <length> space-below: surface.y + surface.height - self.y - 8px;
+            property <bool> loading: root.search-status == "Searching catalog…" || root.search-status == "Searching people…";
             animate opacity, y { duration: 180ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
             visible: Shell.search-open || self.opacity > 0;
             border-radius: 12px; background: #1a1a1af5;
             border-width: 1px; border-color: #ffffff10;
-            Image { x: 18px; width: 19px; height: 19px; source: @image-url("icons/search.svg"); opacity: 0.45; }
+            if !search-box.loading: Image { x: 18px; width: 19px; height: 19px; source: @image-url("icons/search.svg"); opacity: 0.45; }
+            if search-box.loading: Spinner {
+                x: 18px; width: 19px; height: 19px;
+                indeterminate: true;
+                accessible-label: root.search-status;
+            }
             Text {
                 x: 51px; width: parent.width - 100px; text: "Search"; color: Theme.tertiary;
                 font-size: 16px; vertical-alignment: center; visible: search-input.text == "";
@@ -4075,10 +4121,10 @@ export component MainWindow inherits Window {
             search-input := TextInput {
                 x: 51px; width: parent.width - 102px; height: parent.height;
                 font-size: 16px; color: Theme.foreground; vertical-alignment: center;
-                single-line: true; enabled: Shell.search-open;
+                single-line: true; enabled: Shell.search-open; accessible-label: "Search";
                 text <=> App.search-text;
-                edited => { Shell.search(self.text); }
-                accepted => { App.record-search-query(self.text); Shell.search(self.text); }
+                edited => { Shell.search(self.text, false); }
+                accepted => { App.record-search-query(self.text); Shell.search(self.text, true); }
                 key-pressed(event) => {
                     if event.text == Key.Escape { Shell.search-open = false; shortcuts.focus(); return accept; }
                     return reject;
@@ -4086,7 +4132,7 @@ export component MainWindow inherits Window {
             }
             if search-input.text != "": ChromeButton {
                 x: parent.width - 40px; y: 12px; icon: @image-url("icons/clear.svg"); label: "Clear search";
-                clicked => { search-input.text = ""; Shell.search(""); search-input.focus(); }
+                clicked => { search-input.text = ""; Shell.search("", false); search-input.focus(); }
             }
             if search-input.text != "": Rectangle {
                 x: 0; y: 62px; width: parent.width; height: 38px; border-radius: 10px;
@@ -4094,10 +4140,11 @@ export component MainWindow inherits Window {
                 Flickable {
                     width: parent.width; height: parent.height;
                     content-width: 9 * 96px + 8px; content-height: self.height;
-                    for label[index] in ["All", "Users", "Library", "Songs", "YouTube", "SoundCloud", "Artists", "Albums", "Playlists"]: HomeTextButton {
+                    for label[index] in ["All", "People", "Library", "Songs", "YouTube", "SoundCloud", "Artists", "Albums", "Playlists"]: HomeTextButton {
                         x: 4px + index * 96px; y: 3px; width: 92px; height: 32px;
                         text: label; selected: App.search-active-filter == index;
-                        clicked => { App.search-filter = index; Shell.search(search-input.text); }
+                        search-filter: true;
+                        clicked => { App.select-search-filter(index); }
                     }
                 }
             }
@@ -4142,10 +4189,17 @@ export component MainWindow inherits Window {
                 x: 0; y: 106px; width: parent.width;
                 height: min(search-box.space-below - self.y, 440px, max(64px, (root.search-model.length + App.search-collections.length) * 64px));
                 border-radius: 12px; background: Theme.panel; clip: true;
-                if root.search-model.length == 0 && App.search-collections.length == 0: Text {
-                    text: root.search-status; font-size: 14px; color: Theme.secondary;
-                    overflow: elide;
-                    horizontal-alignment: center; vertical-alignment: center;
+                if root.search-model.length == 0 && App.search-collections.length == 0 && root.search-status != "": VerticalLayout {
+                    alignment: center; spacing: 4px;
+                    Text {
+                        text: root.search-status; font-size: 14px; color: Theme.secondary;
+                        overflow: elide; horizontal-alignment: center;
+                        accessible-live-region: polite;
+                    }
+                    if root.search-status == "No results" || root.search-status == "No library results": Text {
+                        text: "Try another search term."; font-size: 12px; color: Theme.tertiary;
+                        horizontal-alignment: center;
+                    }
                 }
                 if App.search-collections.length + root.search-model.length > 0: SearchResults {
                     collections: App.search-collections;
@@ -4348,7 +4402,10 @@ export component MainWindow inherits Window {
         if !Shell.maximized: ResizeEdges { z: 5; }
     }
     property <bool> search-open: Shell.search-open;
-    changed search-open => { if self.search-open { search-input.focus(); } }
+    changed search-open => {
+        if self.search-open { search-input.focus(); }
+        else { shortcuts.focus(); }
+    }
 }
 
 // Baseline "empty window" used to measure the cost of the shell alone.

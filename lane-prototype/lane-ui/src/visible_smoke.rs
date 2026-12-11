@@ -391,7 +391,7 @@ pub fn start_catalog(ui: &MainWindow) -> Timer {
         match step {
             0 => {
                 shell.invoke_open_search();
-                shell.invoke_search("Daft Punk".into());
+                shell.invoke_search("Daft Punk".into(), false);
                 step += 1;
             }
             1 if app.get_popular_model().row_count() > 0 && app.get_trending_model().row_count() > 0 => {
@@ -781,6 +781,63 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
     timer
 }
 
+pub fn start_global_search(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let query = ui.get_list_model().row_data(0).expect("fixture search track").title;
+    let mut step = 0;
+    let mut expected_index = -1;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        let window = ui.window();
+        let press = |text: slint::SharedString| window.dispatch_event(WindowEvent::KeyPressed { text });
+        match step {
+            0 => app.invoke_nav(2),
+            1 => {
+                assert!(shell.get_search_open());
+                press(query.clone());
+                press(Key::Return.into());
+            }
+            2 => {
+                assert_eq!(app.get_search_text(), query);
+                let result = ui.get_search_model().row_data(0).expect("offline music result");
+                assert!(result.title.to_lowercase().contains(&query.to_lowercase()));
+                expected_index = result.index;
+                assert_eq!(app.get_search_collections().row_count(), 0);
+                click(window, 450.0, 205.0);
+                press(Key::Return.into());
+                assert_eq!(app.get_now_index(), expected_index, "Return on a result must play immediately");
+            }
+            3 => {
+                assert!(shell.get_search_open(), "playing keeps the search results open");
+                assert_eq!(app.get_now_index(), expected_index);
+                press(Key::Escape.into());
+                assert!(!shell.get_search_open());
+                app.invoke_nav(2);
+            }
+            4 => {
+                let select_modifier = if cfg!(target_os = "macos") { Key::Meta } else { Key::Control };
+                press(select_modifier.into());
+                press("a".into());
+                window.dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
+                window.dispatch_event(WindowEvent::KeyReleased { text: select_modifier.into() });
+                press("zzz-synthetic-no-match".into());
+                assert_eq!(app.get_search_text(), "zzz-synthetic-no-match");
+                assert_eq!(ui.get_search_model().row_count(), 0, "editing must immediately discard old rows");
+                assert_eq!(app.get_search_collections().row_count(), 0);
+                assert_eq!(app.get_now_index(), expected_index);
+                println!("GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false");
+                slint::quit_event_loop().expect("quit global search smoke");
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_home(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
@@ -1020,7 +1077,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert!(opened_collection.get(), "search collections must have their own vertical rows");
                 click(ui.window(), 385.0, 331.0);
                 let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(300), move || {
+                // Winit follows the platform's double-click interval, which can be below 300 ms.
+                Timer::single_shot(Duration::from_millis(50), move || {
                     if let Some(ui) = second.upgrade() { click(ui.window(), 385.0, 331.0); }
                 });
             }
@@ -1032,7 +1090,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             26 => {
                 click(ui.window(), 430.0, 331.0);
                 let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(300), move || {
+                Timer::single_shot(Duration::from_millis(50), move || {
                     if let Some(ui) = second.upgrade() { click(ui.window(), 430.0, 331.0); }
                 });
             }
@@ -1079,7 +1137,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 let x = ui.window().size().width as f32 / ui.window().scale_factor() - ui.get_content_width() - 6.0 + 75.0;
                 click(ui.window(), x, 250.0);
                 let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(300), move || {
+                Timer::single_shot(Duration::from_millis(50), move || {
                     if let Some(ui) = second.upgrade() { click(ui.window(), x, 250.0); }
                 });
             }
