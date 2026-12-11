@@ -22,6 +22,7 @@ mod home;
 mod history;
 mod home_snapshot;
 mod trends;
+mod track_search;
 mod track_tags;
 mod local_media;
 mod new_releases;
@@ -242,8 +243,7 @@ struct State {
     saved_collection_dates: HashMap<(i32, String), i64>,
     pins: Vec<lane_core::account::Pin>,
     account_commands: Option<std::sync::mpsc::Sender<account::Command>>,
-    playlist_tracks: Vec<usize>,
-    playlist_item_ids: Vec<String>,
+    playlist_items: Vec<account::OwnedPlaylistItem>,
     playlist_id: String,
     playlist_revision: f64,
     playlist_context: String,
@@ -284,6 +284,11 @@ impl State {
         self.tags.cancel();
         self.local_media.invalidate();
         ui.global::<App>().set_local_tracks(ModelRc::default());
+        ui.global::<App>().set_local_count(0);
+        ui.global::<App>().set_local_dragging(false);
+        ui.global::<App>().set_local_query("".into());
+        ui.global::<App>().set_local_search_open(false);
+        ui.global::<App>().set_local_remove_index(-1);
         ui.global::<App>().set_local_busy(false);
         ui.global::<App>().set_local_status("".into());
         ui.global::<App>().set_tags_enabled(false);
@@ -322,8 +327,7 @@ impl State {
         self.saved_artists.clear();
         self.saved_collection_dates.clear();
         self.pins.clear();
-        self.playlist_tracks.clear();
-        self.playlist_item_ids.clear();
+        self.playlist_items.clear();
         self.playlist_id.clear();
         self.playlist_revision = 0.0;
         self.playlist_context.clear();
@@ -414,7 +418,7 @@ impl State {
         ui.set_sidebar_pins(ModelRc::default());
         ui.set_liked_thumbs(ModelRc::default());
         ui.set_playlists(ModelRc::default());
-        ui.set_playlist_tracks(ModelRc::default());
+        account::clear_playlist_tracks(ui);
         ui.set_playlist_title("".into());
         ui.set_playlist_identity("".into());
         ui.set_playlist_description("".into());
@@ -437,6 +441,7 @@ impl State {
                 index: index as i32,
                 title: track.title.clone(),
                 artists: track.artists.clone(),
+                album: SharedString::default(),
                 duration: track.duration.clone(),
                 only_on_device: SharedString::default(),
             },
@@ -447,6 +452,7 @@ impl State {
                     index: index as i32,
                     title: track.title.as_str().into(),
                     artists: track.artists.as_str().into(),
+                    album: track.album.as_ref().map_or("", |album| album.title.as_str()).into(),
                     duration: time_text(track.duration_ms).into(),
                     only_on_device: track.only_on_device.as_deref().unwrap_or_default().into(),
                 }
@@ -456,6 +462,7 @@ impl State {
                 index: -1,
                 title: SharedString::default(),
                 artists: SharedString::default(),
+                album: SharedString::default(),
                 duration: SharedString::default(),
                 only_on_device: SharedString::default(),
             },
@@ -508,10 +515,11 @@ impl State {
         if self.remote_tracks.len() <= HIGH_WATER { return; }
         let app = ui.global::<App>();
         let mut keep = HashSet::new();
-        for list in [&self.popular, &self.trending, &self.search_results, &self.playlist_tracks,
+        for list in [&self.popular, &self.trending, &self.search_results,
                      &self.visible_likes, &self.playable_likes, &self.local_media.indices] {
             keep.extend(list.iter().copied());
         }
+        keep.extend(self.playlist_items.iter().map(|item| item.track_index));
         keep.extend(self.liked_rows());
         keep.extend(self.offline_likes.iter().flatten().copied());
         keep.extend(self.list_model.iter().filter_map(|row| usize::try_from(row.index).ok()));
@@ -1242,8 +1250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         saved_collection_dates: HashMap::new(),
         pins: Vec::new(),
         account_commands: None,
-        playlist_tracks: Vec::new(),
-        playlist_item_ids: Vec::new(),
+        playlist_items: Vec::new(),
         playlist_id: String::new(),
         playlist_revision: 0.0,
         playlist_context: String::new(),
@@ -1317,7 +1324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings::restore_library(&ui, &state);
     }
     lyrics::install(&ui, state.clone());
-    install_window_callbacks(&ui);
+    install_window_callbacks(&ui, &state);
     if parity {
         prepare_parity(&ui, &state);
     }
@@ -1353,6 +1360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.set_track_count(likes.len() as i32);
             app.set_now_liked(likes.iter().any(|&liked| liked as i32 == app.get_now_index()));
             state.offline_likes = Some(likes);
+            local_media::refresh_rows(&ui, &state);
             history::refresh_likes(&ui, &state);
             state.sync_vibe_likes();
             refresh_likes(&ui, &mut state);
@@ -1388,6 +1396,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
     }
+    if matches!(options.scenario.as_str(), "playlist-search-smoke" | "playlist-search-screenshot") {
+        if let Some(timer) = visible_smoke::start_playlist(&ui, state.clone(), options.scenario == "playlist-search-smoke") {
+            timers.push(timer);
+        }
+    }
     if options.scenario == "home-native-pointer-smoke" {
         if !cfg!(target_os = "linux") || !seed_fixture_history {
             return Err("home-native-pointer-smoke requires the Linux synthetic Home fixture".into());
@@ -1402,6 +1415,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "local-smoke" {
         timers.push(visible_smoke::start_local(&ui, state.clone())?);
+    }
+    if matches!(options.scenario.as_str(), "local-empty-screenshot" | "local-imported-screenshot" | "local-lyrics-screenshot") {
+        timers.push(visible_smoke::start_local_screenshot(&ui, state.clone(),
+            options.scenario == "local-lyrics-screenshot", options.scenario != "local-empty-screenshot")?);
     }
     if options.scenario == "visible-smoke" {
         timers.push(visible_smoke::start(&ui));
@@ -1731,7 +1748,7 @@ struct ParityClick {
     y: f32,
 }
 
-fn install_window_callbacks(ui: &MainWindow) {
+fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
     let shell = ui.global::<Shell>();
     shell.set_minimize_disabled(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some());
     let weak = ui.as_weak();
@@ -1772,25 +1789,32 @@ fn install_window_callbacks(ui: &MainWindow) {
 
     #[cfg(not(target_os = "android"))]
     {
-        use slint::winit_030::{WinitWindowAccessor, winit::window::ResizeDirection};
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::{event::WindowEvent, window::ResizeDirection}};
         // Do not query zoom state inside macOS window events. Sampling the
         // stalled library smoke showed WindowDelegate::is_zoomed repeatedly
         // calling NSWindow::setStyleMask, which generates more window events
         // and starves both rendering and the event-loop timers. Keep macOS
         // maximize state in Shell (updated by the custom button/double-click).
-        #[cfg(not(target_os = "macos"))]
         {
-            use slint::winit_030::EventResult;
             let weak = ui.as_weak();
-            ui.window().on_winit_window_event(move |window, _| {
+            let state = _state.clone();
+            ui.window().on_winit_window_event(move |_window, event| {
                 if let Some(ui) = weak.upgrade() {
-                    let maximized = window.with_winit_window(|native| native.is_maximized()).unwrap_or_default();
-                    let shell = ui.global::<Shell>();
-                    if shell.get_maximized() != maximized {
-                        shell.set_maximized(maximized);
+                    if matches!(event, WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled | WindowEvent::DroppedFile(_))
+                        && let Ok(mut state) = state.try_borrow_mut()
+                        && local_media::drop_event(&ui, &mut state, event) {
+                        return EventResult::PreventDefault;
                     }
-                    if shell.get_edge_to_edge() != maximized {
-                        shell.set_edge_to_edge(maximized);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let maximized = _window.with_winit_window(|native| native.is_maximized()).unwrap_or_default();
+                        let shell = ui.global::<Shell>();
+                        if shell.get_maximized() != maximized {
+                            shell.set_maximized(maximized);
+                        }
+                        if shell.get_edge_to_edge() != maximized {
+                            shell.set_edge_to_edge(maximized);
+                        }
                     }
                 }
                 EventResult::Propagate
@@ -2033,6 +2057,15 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if let Some(ui) = weak.upgrade() {
                 let app = ui.global::<App>();
                 let shell = ui.global::<Shell>();
+                if app.get_page() == 10 && page != 10 && page != 2 {
+                    app.set_local_remove_index(-1);
+                    app.set_local_dragging(false);
+                    app.set_local_search_open(false);
+                    if !app.get_local_query().is_empty() {
+                        app.set_local_query("".into());
+                        if let Ok(state) = state.try_borrow() { local_media::refresh_rows(&ui, &state); }
+                    }
+                }
                 if page != 0 && page != 2 && page != 4 {
                     app.set_vibe_settings_open(false);
                     app.set_vibe_language_picker_open(false);

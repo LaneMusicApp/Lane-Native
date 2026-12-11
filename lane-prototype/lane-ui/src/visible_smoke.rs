@@ -930,6 +930,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 ui.set_playlist_tracks(slint::ModelRc::new(slint::VecModel::from(
                     ui.get_list_model().iter().take(2).collect::<Vec<_>>(),
                 )));
+                ui.set_playlist_first_playable(0);
                 app.set_page(8);
             }
             16 => {
@@ -1097,6 +1098,124 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     timer
 }
 
+/// Synthetic owned playlist using the same model and callbacks as an account playlist.
+pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -> Option<Timer> {
+    use lane_core::{catalog::AlbumCredit, client_track::Track};
+
+    let repeated = Track {
+        id: "playlist-fixture-beacon".into(),
+        title: "Béacon — reprise".into(),
+        artists: "Juniper".into(),
+        album: Some(AlbumCredit { id: "fixture-album".into(), title: "Blue Hour".into() }),
+        duration_ms: 214_000.0,
+        ..Track::default()
+    };
+    let tracks = [
+        ("fixture-0", Track { id: "local:playlist-fixture-daybreak".into(), title: "Daybreak".into(), artists: "Copper Harbor".into(), duration_ms: 180_000.0, ..Track::default() }),
+        ("fixture-1", Track { id: "local:playlist-fixture-demo".into(), title: "Beacon demo".into(), artists: "Room Tape".into(), only_on_device: Some("Studio laptop".into()), ..Track::default() }),
+        ("fixture-2", repeated.clone()),
+        ("fixture-3", Track { id: "playlist-fixture-crossing".into(), title: "Crossing".into(), artists: "Mallow".into(), duration_ms: 245_000.0, ..Track::default() }),
+        ("fixture-4", repeated),
+    ];
+    let tracks = tracks.into_iter().map(|(id, track)| (id.to_owned(), track)).collect();
+    crate::account::install_playlist_page(ui, state.clone());
+    ui.set_playlist_identity("playlist-fixture".into());
+    ui.set_playlist_title("Late Night Routes".into());
+    ui.set_playlist_description("A synthetic playlist for desktop testing.".into());
+    ui.set_playlist_editable(true);
+    {
+        let mut state = state.borrow_mut();
+        state.playlist_id = "playlist-fixture".into();
+        state.playlist_context = "playlist:playlist-fixture".into();
+        crate::account::publish_playlist_tracks(ui, &mut state, tracks);
+    }
+    ui.global::<App>().invoke_nav(8);
+    if !smoke {
+        if let Ok(query) = std::env::var("LANE_UI_PLAYLIST_FIXTURE_QUERY") {
+            ui.set_playlist_query(query.into());
+            ui.invoke_filter_playlist();
+        }
+        return None;
+    }
+
+    let weak = ui.as_weak();
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(650), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let window = ui.window();
+        let key = |text: slint::SharedString| {
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        let control = |text: &str| {
+            // Slint presents Command as Control on macOS.
+            window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+            key(text.into());
+            window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        };
+        match step {
+            0 => {
+                assert!(ui.get_playlist_query().is_empty());
+                assert_eq!(ui.get_playlist_tracks().row_count(), 5);
+                key("beacon".into());
+                assert!(ui.get_playlist_query().is_empty(), "a new playlist must leave the search unfocused");
+                ui.global::<App>().set_home_download_open(true);
+            }
+            1 => {
+                control("f");
+                key("beacon".into());
+                assert!(ui.get_playlist_query().is_empty(), "the download dialog must block in-page Find");
+                ui.global::<App>().set_home_download_open(false);
+                control("f");
+            }
+            2 => {
+                key("beacon".into());
+                assert_eq!(ui.get_playlist_matches().iter().collect::<Vec<_>>(), [1, 2, 4]);
+                assert_eq!(ui.get_playlist_first_match(), 2, "Enter skips the unavailable local match");
+                key(Key::Return.into());
+                let state = state.borrow();
+                let queue = state.desktop.player.queue();
+                assert_eq!(queue.context(), Some("playlist:playlist-fixture"));
+                assert_eq!(queue.current().unwrap().playlist_item_id.as_deref(), Some("fixture-2"));
+                let items: Vec<_> = queue.entries().iter().map(|track| track.playlist_item_id.as_deref().unwrap()).collect();
+                assert_eq!(items, ["fixture-0", "fixture-2", "fixture-3", "fixture-4"]);
+            }
+            3 => {
+                control("a");
+                key("daybreak".into());
+                assert_eq!(ui.get_playlist_query().as_str(), "daybreak", "the normal select-all shortcut must still work");
+                assert_eq!(ui.get_playlist_first_match(), 0);
+                assert_eq!(ui.get_playlist_first_playable(), 0);
+                let mut state = state.borrow_mut();
+                let local = state.index_of("local:playlist-fixture-daybreak").unwrap();
+                state.remote_tracks.get_mut(&local).unwrap().only_on_device = Some("the original device".into());
+                crate::account::refresh_playlist_availability(&ui, &state);
+                assert_eq!(ui.get_playlist_matches().iter().collect::<Vec<_>>(), [0]);
+                assert_eq!(ui.get_playlist_first_match(), -1, "a removed local result must stay visible without being playable");
+                assert_eq!(ui.get_playlist_first_playable(), 2, "Play must fall through to the first remaining playable row");
+            }
+            4 => {
+                control("a");
+                key("absent".into());
+                assert_eq!(ui.get_playlist_query().as_str(), "absent");
+                assert!(ui.get_playlist_filter_active());
+                assert_eq!(ui.get_playlist_matches().row_count(), 0);
+                assert_eq!(ui.get_playlist_first_match(), -1);
+                key(Key::Escape.into());
+                assert!(!ui.get_playlist_filter_active());
+                key(Key::Escape.into());
+                assert_eq!(ui.global::<App>().get_page(), 8, "Escape in the empty field blurs without leaving the playlist");
+                println!("PLAYLIST_SEARCH_SMOKE_OK matches=3 queue=4 keyboard=true");
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    Some(timer)
+}
+
 // Dedicated fixed-size offline lower-Home interaction test. Synthetic release
 // IDs exist only in this test, and action callbacks never touch the account.
 pub fn start_home_lower(ui: &MainWindow) -> Timer {
@@ -1188,31 +1307,94 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
     timer
 }
 
-pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, Box<dyn std::error::Error>> {
+fn isolated_local_root() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     // Never write test media into someone's normal library.
     if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
-        return Err("local-smoke requires an isolated LANE_SLINT_DATA_DIR".into());
+        return Err("The local media fixture requires an isolated LANE_SLINT_DATA_DIR".into());
     }
     let root = crate::local_media::root().ok_or("local media root unavailable")?;
-    if root.exists() { return Err("local-smoke requires a new media directory".into()); }
-    let profile = root.parent().ok_or("invalid profile directory")?;
-    std::fs::create_dir_all(profile)?;
-    let source = profile.join("Smoke Artist - Smoke Track.wav");
+    if root.exists() { return Err("The local media fixture requires a new media directory".into()); }
+    std::fs::create_dir_all(root.parent().ok_or("invalid profile directory")?)?;
+    Ok(root)
+}
+
+fn write_local_wav(path: &std::path::Path) -> std::io::Result<()> {
     let mut wav = Vec::new();
-    wav.extend(b"RIFF"); wav.extend(1636u32.to_le_bytes()); wav.extend(b"WAVEfmt ");
+    let data_size = 16_000u32;
+    wav.extend(b"RIFF"); wav.extend((36 + data_size).to_le_bytes()); wav.extend(b"WAVEfmt ");
     wav.extend(16u32.to_le_bytes()); wav.extend(1u16.to_le_bytes()); wav.extend(1u16.to_le_bytes());
     wav.extend(8000u32.to_le_bytes()); wav.extend(16000u32.to_le_bytes()); wav.extend(2u16.to_le_bytes());
-    wav.extend(16u16.to_le_bytes()); wav.extend(b"data"); wav.extend(1600u32.to_le_bytes()); wav.extend([0u8;1600]);
-    std::fs::write(&source, &wav)?;
+    wav.extend(16u16.to_le_bytes()); wav.extend(b"data"); wav.extend(data_size.to_le_bytes());
+    wav.resize(wav.len() + data_size as usize, 0);
+    std::fs::write(path, wav)
+}
+
+pub fn start_local_screenshot(
+    ui: &MainWindow, state: Rc<RefCell<State>>, lyrics_editor: bool, import: bool,
+) -> Result<Timer, Box<dyn std::error::Error>> {
+    let root = isolated_local_root()?;
+    let app = ui.global::<App>();
+    app.invoke_nav(10);
+    let timer = Timer::default();
+    if !import { return Ok(timer); }
+
+    let source = root.with_file_name("Fixture Artist - Fixture Song.wav");
+    let other = root.with_file_name("Second Artist - Second Song.wav");
+    write_local_wav(&source)?;
+    write_local_wav(&other)?;
+    {
+        let mut state = state.borrow_mut();
+        if lyrics_editor { state.desktop.restore_account_player("fixture:my-tracks".into())?; }
+        state.local_media.start(root, vec![source, other]);
+    }
+    let weak = ui.as_weak();
+    let mut prepared = false;
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        if prepared || app.get_local_busy() || app.get_local_count() != 2 { return; }
+        let row = app.get_local_tracks().iter().find(|row| row.title.as_str() == "Fixture Song").expect("fixture title");
+        app.set_local_status("".into());
+        if lyrics_editor {
+            app.invoke_edit_track_lyrics(row.index);
+            assert!(app.get_lyrics_editor_open() && app.get_lyrics_editor_ready());
+            assert!(app.get_lyrics_editor_text().is_empty());
+        }
+        prepared = true;
+    });
+    Ok(timer)
+}
+
+pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, Box<dyn std::error::Error>> {
+    let root = isolated_local_root()?;
+    let source = root.with_file_name("Smoke Artist - Smoke Track.wav");
+    let other = root.with_file_name("Second Artist - Other Track.wav");
+    write_local_wav(&source)?;
+    write_local_wav(&other)?;
     let app = ui.global::<App>();
     app.invoke_nav(3);
     let tile = app.get_library_rows().iter().find(|row| row.id.as_str() == "local").ok_or("My tracks tile missing")?;
     app.invoke_open_collection(tile);
-    state.borrow_mut().local_media.start(root.clone(), vec![source.clone()]);
+    #[cfg(not(target_os = "android"))]
+    {
+        use slint::winit_030::winit::event::WindowEvent;
+        let mut state = state.borrow_mut();
+        let mut event = |event| crate::local_media::drop_event(ui, &mut state, &event);
+        assert!(event(WindowEvent::HoveredFile(source.clone())));
+        assert!(app.get_local_dragging());
+        assert!(event(WindowEvent::HoveredFileCancelled));
+        assert!(!app.get_local_dragging());
+        assert!(event(WindowEvent::DroppedFile(source.clone())));
+        assert!(event(WindowEvent::DroppedFile(source.clone())));
+        assert!(event(WindowEvent::DroppedFile(other.clone())));
+    }
+    #[cfg(target_os = "android")]
+    state.borrow_mut().local_media.start(root.clone(), vec![source.clone(), other.clone()]);
     let weak = ui.as_weak();
     let started = Instant::now();
     let timer = Timer::default();
     let mut step = 0;
+    let mut removed_id = String::new();
     timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
@@ -1221,16 +1403,14 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             std::process::exit(1);
         }
         if app.get_page() != 10 || app.get_local_busy() { return; }
-        let rows = app.get_local_tracks();
-        if rows.row_count() != 1 { return; }
-        let row = rows.row_data(0).expect("local row");
-        assert_eq!(row.title.as_str(), "Smoke Track");
-        assert_eq!(row.artists.as_str(), "Smoke Artist");
-        let records = lane_platform::local_media::records(&root);
-        assert_eq!(records.len(), 1);
-        assert!(lane_platform::local_media::audio_path(&root, &records[0].track.id).is_some());
-        assert!(source.is_file());
         if step == 0 {
+            if app.get_local_count() != 2 { return; }
+            let row = app.get_local_tracks().iter().find(|row| row.title.as_str() == "Smoke Track").expect("local row");
+            assert_eq!(row.artists.as_str(), "Smoke Artist");
+            let records = lane_platform::local_media::records(&root);
+            assert_eq!(records.len(), 2);
+            removed_id = records.iter().find(|record| record.track.title == "Smoke Track").unwrap().track.id.clone();
+            assert!(lane_platform::local_media::audio_path(&root, &removed_id).is_some());
             app.invoke_nav(3);
             let tile = app.get_library_rows().iter().find(|row| row.id.as_str() == "local").expect("My tracks tile");
             app.invoke_open_collection(tile);
@@ -1238,14 +1418,40 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             // reopen, without a redundant scan or a loading spinner.
             assert!(!app.get_local_busy());
             let reopened = app.get_local_tracks();
-            assert_eq!(reopened.row_count(), 1);
-            let reopened_row = reopened.row_data(0).expect("cached local row");
+            assert_eq!(reopened.row_count(), 2);
+            let reopened_row = reopened.iter().find(|row| row.title.as_str() == "Smoke Track").expect("cached local row");
             assert_eq!(reopened_row.index, row.index);
             assert_eq!(reopened_row.title, row.title);
             assert_eq!(reopened_row.artists, row.artists);
+            app.set_local_query("smoke artist smoke track".into());
+            app.invoke_filter_local();
+            assert_eq!(app.get_local_tracks().row_count(), 1);
+            assert_eq!(app.get_local_count(), 2);
+            app.invoke_queue_local();
+            assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
+            app.invoke_shuffle_local();
+            assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
+            app.invoke_play_index(row.index);
+            assert_eq!(state.borrow().desktop.player.queue().current().unwrap().id, removed_id);
+            assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
+            app.invoke_confirm_local_removal(row.index);
+            assert_eq!(app.get_local_remove_index(), row.index);
+            app.set_local_remove_index(-1);
+            app.invoke_remove_local(row.index);
+            assert!(!app.get_local_busy());
+            assert!(lane_platform::local_media::audio_path(&root, &removed_id).is_some());
+            app.invoke_confirm_local_removal(row.index);
+            app.invoke_remove_local(row.index);
             step = 1;
-        } else {
-            println!("LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true");
+        } else if step == 1 {
+            assert_eq!(app.get_local_count(), 1);
+            assert_eq!(app.get_local_tracks().row_count(), 0);
+            assert!(lane_platform::local_media::audio_path(&root, &removed_id).is_none());
+            assert!(source.is_file() && other.is_file());
+            assert!(state.borrow().desktop.player.queue().entries().iter().all(|track| track.id != removed_id));
+            assert!(state.borrow().desktop.player.queue().current().is_none_or(|track| track.id != removed_id));
+            assert_eq!(lane_platform::local_media::records(&root).len(), 1);
+            println!("LOCAL_MEDIA_SMOKE_OK imported=2 metadata=true reopen=true search=true queue=true remove=true");
             let _ = slint::quit_event_loop();
             step = 2;
         }

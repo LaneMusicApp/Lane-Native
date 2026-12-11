@@ -153,16 +153,24 @@ Lane, уменьшив потребление ресурсов, не измен�
   toggle, counts, visible-list playback, capped account-local metadata cache,
   one cancellable worker, bounded response/deadlines/backoff. Tests cover tempo,
   multi-genre and title normalization. Pending CI/real provider verification;
-  local files: native My tracks view, device-owned copied audio (2 GiB cap),
-  atomic publish, metadata, embedded cover/lyrics, UUID paths, local-only
-  decode/playback. Local IDs never hit remote catalog/lyrics/history routes.
+  My tracks: desktop picker and file drop, device-owned audio copies (2 GiB
+  per file), atomic import, tag metadata, embedded cover/lyrics and local
+  decoding. Search matches title, artist and album while Play all, Shuffle
+  and Add to queue use the full list. Rows offer likes, playlist addition
+  and custom lyrics. Confirmed removal clears the managed copy, current
+  account’s like/custom lyrics and queued occurrences. Playlist references
+  stay in place and display as unavailable. Local IDs bypass the remote
+  catalog, lyrics-provider and history routes.
   Decoder-supported formats only; PCM/Ogg/ALAC enabled, Cargo regenerated
   exact lock blob 658729841ff716a1046d4f1c37fa121997ef25df. Compatible local playlist/hidden likes marker
   reader/writer, original UTF-16 description limit, preserve user text and other
   metadata, use stable device identity, refresh server-confirmed mutations;
   unavailable other-device rows marked and excluded from playback/queue. Audio
-  and local cover/lyrics remain private. Pending CI and real-account A/B;
-  file edit/remove, local-row reorder, offline cache/import migration and provider import remain open.
+  and local cover/lyrics remain private. Synthetic coverage checks import,
+  search, full-list queue and removal without changing the source WAV or
+  playlist metadata. Desktop OS file-drop, live account synchronization,
+  A/B screenshots, offline/cache migration and provider import remain
+  separate acceptance work.
   Existing core library/cover logic is not full original workflow.
 
 ### C. Player/audio (38–66)

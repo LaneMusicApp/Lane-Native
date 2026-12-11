@@ -17,6 +17,18 @@ pub struct LyricLine { pub at_ms: Option<u64>, pub text: String }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lyrics { pub lines: Vec<LyricLine>, pub synced: bool }
 
+impl Lyrics {
+    /// Parse custom or embedded text without contacting a provider.
+    pub fn from_text(content: &str) -> Self {
+        let lines = parse_lrc(content);
+        if lines.is_empty() {
+            Self { lines: plain(content), synced: false }
+        } else {
+            Self { lines, synced: true }
+        }
+    }
+}
+
 /// The language filter keeps only the verdict, not this temporary text.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LanguageSample { Instrumental, Text(String) }
@@ -36,46 +48,94 @@ fn clip(text: &str) -> String { text.trim().chars().take(MAX_LINE_CHARS).collect
 
 fn cue_ms(value: &str) -> Option<u64> {
     let (minutes, rest) = value.split_once(':')?;
+    if !(1..=3).contains(&minutes.len()) || !minutes.bytes().all(|b| b.is_ascii_digit()) { return None; }
     let minutes = minutes.parse::<u64>().ok()?;
-    let (seconds, fraction) = rest.split_once('.').unwrap_or((rest, ""));
+    let fractional = rest.split_once(['.', ',', ':']);
+    let (seconds, fraction) = fractional.unwrap_or((rest, ""));
+    if !(1..=2).contains(&seconds.len()) || !seconds.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    if fractional.is_some() && (fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit())) { return None; }
     let seconds = seconds.parse::<u64>().ok()?;
-    if seconds >= 60 || minutes > 999 || fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    let fraction_ms = if fraction.is_empty() { 0 } else {
-        fraction.parse::<u64>().ok()? * 10u64.pow(3 - fraction.len() as u32)
-    };
+    if seconds >= 60 { return None; }
+    let fraction_ms: u64 = fraction.bytes().take(3).zip([100, 10, 1])
+        .map(|(digit, place)| u64::from(digit - b'0') * place).sum();
     Some(minutes * 60_000 + seconds * 1000 + fraction_ms)
 }
 
+fn line_cue(line: &str) -> Option<(u64, &str)> {
+    let (tag, tail) = line.strip_prefix('[')?.split_once(']')?;
+    Some((cue_ms(tag)?, tail.trim_start()))
+}
+
+/// Format indicator used by the editor. Metadata is counted like other untimed lines.
+pub fn looks_like_lrc(content: &str) -> bool {
+    let (mut timed, mut untimed) = (0, 0);
+    for line in content.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line_cue(line).is_some() { timed += 1; } else { untimed += 1; }
+    }
+    timed >= untimed.max(1)
+}
+
 pub fn parse_lrc(content: &str) -> Vec<LyricLine> {
-    let offset = content.lines().find_map(|line| {
-        line.trim().strip_prefix("[offset:")?.strip_suffix(']')?.trim().parse::<i64>().ok()
+    parse_lrc_cues(content).lines
+}
+
+#[derive(Default)]
+struct LrcCues {
+    lines: Vec<LyricLine>,
+    last_cue_ms: u64,
+    vocal_lines: usize,
+}
+
+fn parse_lrc_cues(content: &str) -> LrcCues {
+    let content = content.trim_start_matches('\u{feff}');
+    let offset = content.lines().rev().find_map(|line| {
+        let (tag, value) = line.trim().strip_prefix('[')?.strip_suffix(']')?.split_once(':')?;
+        if !tag.eq_ignore_ascii_case("offset") { return None; }
+        value.trim().parse::<i64>().ok()
     }).unwrap_or(0).clamp(-60_000, 60_000);
-    let mut result = Vec::new();
+    let apply_offset = |time: u64| time.saturating_add_signed(offset);
+    let mut result = LrcCues::default();
     for line in content.lines() {
         let mut rest = line.trim();
         let mut times = Vec::new();
-        while let Some(after) = rest.strip_prefix('[') {
-            let Some((tag, tail)) = after.split_once(']') else { break };
-            let Some(time) = cue_ms(tag) else { break };
-            times.push(time);
+        while let Some((time, tail)) = line_cue(rest) {
+            if times.len() < 16 && !times.contains(&time) { times.push(time); }
             rest = tail;
-            if times.len() >= 16 { break; }
         }
-        let text = clip(rest);
-        if text.is_empty() { continue; }
+        let Some(&first) = times.first() else { continue };
+        let (text, last_word) = strip_word_cues(rest);
+        if text.chars().any(char::is_alphanumeric) { result.vocal_lines += 1; }
         for time in times {
-            result.push(LyricLine { at_ms: Some((time as i64 + offset).max(0) as u64), text: text.clone() });
-            if result.len() >= MAX_LINES { break; }
+            let end = last_word.map_or(time, |word| time + word.saturating_sub(first));
+            result.last_cue_ms = result.last_cue_ms.max(end);
+            if !text.is_empty() && result.lines.len() < MAX_LINES {
+                result.lines.push(LyricLine { at_ms: Some(apply_offset(time)), text: text.clone() });
+            }
         }
-        if result.len() >= MAX_LINES { break; }
     }
-    result.sort_by_key(|line| line.at_ms);
-    result.dedup();
+    result.lines.sort_by_key(|line| line.at_ms);
+    result.lines.dedup();
     result
 }
 
+fn strip_word_cues(text: &str) -> (String, Option<u64>) {
+    let mut display = String::new();
+    let mut last = None;
+    for segment in text.split_inclusive('>') {
+        if let Some((before, tag)) = segment.strip_suffix('>').and_then(|part| part.rsplit_once('<'))
+            && let Some(time) = cue_ms(tag)
+        {
+            display.push_str(before);
+            last = Some(last.map_or(time, |previous: u64| previous.max(time)));
+        } else {
+            display.push_str(segment);
+        }
+    }
+    (clip(&display), last)
+}
+
 fn plain(content: &str) -> Vec<LyricLine> {
-    content.lines().map(clip).filter(|text| !text.is_empty()).take(MAX_LINES)
+    content.trim_start_matches('\u{feff}').lines().map(clip).filter(|text| !text.is_empty()).take(MAX_LINES)
         .map(|text| LyricLine { at_ms: None, text }).collect()
 }
 
@@ -104,14 +164,13 @@ fn candidate(record: &Record, track: &Track) -> Option<(f64, Lyrics)> {
     if title < if track.artists.trim().is_empty() { 1.0 } else { 0.66 } { return None; }
     if if track.artists.trim().is_empty() { !diff.is_some_and(|d| d <= 2.0) } else { artist < 0.5 } { return None; }
     let timed = if diff.is_none_or(|d| d <= 8.0) {
-        record.synced_lyrics.as_deref().map(parse_lrc).unwrap_or_default()
-    } else { Vec::new() };
+        record.synced_lyrics.as_deref().map(parse_lrc_cues).unwrap_or_default()
+    } else { LrcCues::default() };
     let plain = record.plain_lyrics.as_deref().map(plain).unwrap_or_default();
-    let last = timed.last().and_then(|line| line.at_ms).unwrap_or(0) as f64;
-    let suspicious = timed.len() >= 8 && track.duration_ms > 0.0 &&
-        track.duration_ms - last >= 30_000f64.max(track.duration_ms * 0.2);
-    let synced = !timed.is_empty() && (!suspicious || plain.is_empty());
-    let lines = if synced { timed } else { plain };
+    let suspicious = timed.vocal_lines >= 8 && track.duration_ms > 0.0 &&
+        track.duration_ms - timed.last_cue_ms as f64 >= 30_000f64.max(track.duration_ms * 0.2);
+    let synced = !timed.lines.is_empty() && (!suspicious || plain.is_empty());
+    let lines = if synced { timed.lines } else { plain };
     if lines.is_empty() { return None; }
     let duration_score = match diff { Some(d) if d <= 2.0 => 1.0, Some(d) if d <= 5.0 => 0.8,
         Some(d) if d <= 10.0 => 0.4, Some(_) => 0.0, None => 0.5 };
@@ -238,6 +297,35 @@ mod tests {
         let lines = parse_lrc("[ar:Artist]\n[offset:-250]\n[00:02.5][00:01.50] line\n[00:99.1]bad\n[00:00.01] first");
         assert_eq!(lines.iter().map(|l| l.at_ms).collect::<Vec<_>>(), [Some(0),Some(1250),Some(2250)]);
         assert_eq!(lines[0].text, "first");
+    }
+
+    #[test]
+    fn custom_lrc_accepts_bom_spaced_tags_offsets_and_fraction_formats() {
+        let raw = "\u{feff}[ti:Synthetic]\r\n[offset:100]\r\n[01:02:30] [0:03,0408][0:03,0408] <01:02.30>First <01:02.90>line [echo]\r\n[OFFSET: -50]\r\n[0:01] intro";
+        let lyrics = Lyrics::from_text(raw);
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines.iter().map(|line| line.at_ms).collect::<Vec<_>>(), [Some(950), Some(2_990), Some(62_250)]);
+        assert_eq!(lyrics.lines[1].text, "First line [echo]");
+        assert_eq!(lyrics.lines[2].text, lyrics.lines[1].text);
+        assert!(looks_like_lrc("[ti:Test]\n[00:01] synthetic"));
+
+        let plain = Lyrics::from_text("\u{feff}one\n\ntwo <still literal>");
+        assert!(!plain.synced);
+        assert_eq!(plain.lines[1].text, "two <still literal>");
+        assert!(!looks_like_lrc("one\n[00:01] synthetic\ntwo"));
+    }
+
+    #[test]
+    fn empty_outro_and_word_cues_prevent_false_timing_downgrades() {
+        let track = Track { title: "Test song".into(), artists: "Artist".into(), duration_ms: 95_000.0, ..Default::default() };
+        let raw = (1..=8).map(|n| format!("[00:{n:02}] line {n}\n")).collect::<String>();
+        let mut record = Record { track_name: "Test song".into(), artist_name: "Artist".into(), duration: Some(95.0),
+            instrumental: false, plain_lyrics: Some("plain".into()), synced_lyrics: Some(raw.clone()) };
+        assert!(!candidate(&record, &track).unwrap().1.synced);
+        for end in ["[01:32]", "[00:59] lyric <01:32>"] {
+            record.synced_lyrics = Some(format!("{raw}{end}"));
+            assert!(candidate(&record, &track).unwrap().1.synced);
+        }
     }
     #[test]
     fn language_sample_preserves_instrumental_and_rejects_mismatches() {
