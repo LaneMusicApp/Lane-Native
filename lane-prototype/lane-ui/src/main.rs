@@ -1871,6 +1871,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         app.set_search_title_weight(500);
         app.set_search_artist_weight(425);
         app.set_search_empty_weight(550);
+        // Calibrate the input's Windows rasterization against Lane's Electron frontend.
+        app.set_search_query_weight(600);
     }
     ui.global::<App>().on_mix_tile_color(mix_tile_color);
     ui.global::<App>().on_country_group(home::country_group);
