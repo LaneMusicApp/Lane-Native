@@ -8,6 +8,13 @@ use crate::{App, Auth, MainWindow, Settings, ShortcutAction, State};
 
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Option<Timer> {
     let settings = ui.global::<Settings>();
+    settings.on_supported_global_key(|key, modifiers| {
+        hotkey(&ShortcutBinding {
+            key: key.to_string(),
+            modifiers,
+        })
+        .is_some()
+    });
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
@@ -19,13 +26,6 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Option<Time
     let manager = GlobalHotKeyManager::new().ok()?;
     settings.set_global_available(true);
     settings.set_global_status("Enable to register shortcuts with your operating system.".into());
-    settings.on_supported_global_key(|key, modifiers| {
-        hotkey(&ShortcutBinding {
-            key: key.to_string(),
-            modifiers,
-        })
-        .is_some()
-    });
 
     let weak = ui.as_weak();
     let mut desired = Vec::new();
@@ -105,14 +105,15 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Option<Time
 }
 
 fn hotkey(binding: &ShortcutBinding) -> Option<HotKey> {
-    if !(1..=15).contains(&binding.modifiers) {
-        return None;
-    }
     let key = binding
         .key
         .chars()
         .next()
         .filter(|_| binding.key.chars().count() == 1)?;
+    let function_key = (char::from(Key::F1)..=char::from(Key::F12)).contains(&key);
+    if !(0..=15).contains(&binding.modifiers) || binding.modifiers == 0 && !function_key {
+        return None;
+    }
     let mut parts = Vec::new();
     for (flag, label) in [(1, "Control"), (2, "Alt"), (4, "Shift"), (8, "Super")] {
         if binding.modifiers & flag != 0 {
@@ -126,7 +127,7 @@ fn hotkey(binding: &ShortcutBinding) -> Option<HotKey> {
         key if key == char::from(Key::RightArrow) => "ArrowRight".into(),
         key if key == char::from(Key::UpArrow) => "ArrowUp".into(),
         key if key == char::from(Key::DownArrow) => "ArrowDown".into(),
-        key if (char::from(Key::F1)..=char::from(Key::F12)).contains(&key) => {
+        key if function_key => {
             format!("F{}", u32::from(key) - u32::from(char::from(Key::F1)) + 1)
         }
         _ => return None,
@@ -140,11 +141,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_default_modifiers_and_rejects_unmodified_global_keys() {
+    fn validates_global_modifiers_and_allows_unmodified_function_keys() {
         let prefs = lane_core::player_state::Preferences::default();
         let keys = crate::settings::system_shortcuts(&prefs);
         assert_eq!(hotkey(&keys[0].1), "Alt+Shift+O".parse().ok());
         assert_eq!(hotkey(&keys[1].1), "Alt+Shift+L".parse().ok());
+        assert_eq!(
+            hotkey(&ShortcutBinding { key: char::from(Key::F8).to_string(), modifiers: 0 }),
+            Some("F8".parse().expect("supported function key"))
+        );
         assert!(
             hotkey(&ShortcutBinding {
                 key: "l".into(),

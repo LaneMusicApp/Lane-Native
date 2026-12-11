@@ -33,14 +33,16 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             1 => {
                 assert!(shell.get_settings_open());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
+                drag(window, right + 20.0, top + 110.0, top + 140.0);
+                assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
                 assert!(settings.get_autoplay());
                 click(window, right - 64.0, top + 124.0);
                 assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
             }
             2 => {
-                click(window, right - 85.0, top + 191.0);
+                click(window, right - 85.0, top + 183.0);
                 assert!(app.get_double_click_queues(), "track click mode did not change");
-                click(window, right - 85.0, top + 258.0);
+                click(window, right - 85.0, top + 241.0);
                 assert!(!settings.get_resume(), "startup mode did not change");
             }
             3 => {
@@ -73,17 +75,18 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, right - 182.0, top + 119.0);
                 assert!(app.get_eq_enabled(), "equalizer switch did not change");
                 click(window, left + 222.0, top + 34.0);
-                window.dispatch_event(WindowEvent::KeyPressed { text: "Volume step".into() });
+                click(window, left + 102.0, top + 183.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
-                assert_eq!(settings.get_shortcut_entries().row_count(), 0);
-                assert!(settings.get_show_volume_keys());
+                assert_eq!(settings.get_shortcut_counts().iter().collect::<Vec<_>>(), [12, 9, 2]);
+                click(window, left + 585.0, top + 117.0);
+                assert_eq!(settings.get_shortcut_scope(), ShortcutScope::Overlay);
+                assert_eq!(settings.get_shortcut_rows().iter().map(|row| row.entries.row_count()).sum::<usize>(), 9);
             }
             7 => {
-                click(window, right - 85.0, top + 147.0);
-                click(window, right - 66.0, top + 199.0);
+                click(window, right - 80.0, top + 532.0);
+                click(window, right - 65.0, top + 582.0);
                 assert!(!settings.get_volume_repeats(), "repeat mode did not change");
                 assert_eq!(settings.get_volume_step(), 10, "volume step did not change");
-                click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::PointerScrolled {
                     position: LogicalPosition::new(left + 100.0, top + 400.0),
                     delta_x: 0.0, delta_y: -360.0,
@@ -120,17 +123,30 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(!settings.get_pause_on_device_change());
             }
             10 => {
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true)
+                    .expect("reopen fixture before a playback checkpoint");
+                let prefs = &restored.player.preferences;
+                assert!(!prefs.autoplay_similar);
+                assert_eq!(prefs.track_double_click_behavior, "queue");
+                assert_eq!(prefs.default_playback_context, lane_core::player_state::DefaultPlaybackContext::Empty);
+                assert!(!prefs.pause_on_device_change);
                 click(window, left + 222.0, top + 34.0);
-                window.dispatch_event(WindowEvent::KeyPressed { text: "Toggle audio mute".into() });
+                click(window, left + 102.0, top + 183.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
-                assert_eq!(settings.get_shortcut_entries().row_count(), 1);
-                click(window, left + 545.0, top + 170.0);
+                click(window, left + 420.0, top + 161.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Toggle audio mute".into() });
+                assert_eq!(settings.get_shortcut_rows().row_count(), 1);
+                click(window, left + 350.0, top + 215.0);
                 assert_eq!(settings.get_recording(), crate::ShortcutAction::Mute);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "q".into() });
-                assert!(settings.get_shortcut_message().contains("Already assigned"));
+                assert!(settings.get_shortcut_message().contains("Already used"));
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(shell.get_settings_open());
+                assert_eq!(settings.get_recording(), ShortcutAction::None);
+                click(window, left + 350.0, top + 215.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
                 assert_eq!(settings.get_recording(), crate::ShortcutAction::None);
-                assert_eq!(settings.get_shortcut_entries().row_data(0).unwrap().keys, "U");
+                assert_eq!(settings.get_shortcut_rows().row_data(0).unwrap().entries.row_data(0).unwrap().keys.row_data(0).unwrap(), "U");
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!shell.get_settings_open());
                 window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
@@ -142,18 +158,17 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             11 => {
                 click(window, 35.0, height - 40.0);
                 click(window, left + 106.0, top + 34.0);
-                window.dispatch_event(WindowEvent::KeyPressed { text: "Show main window".into() });
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Switch to main window".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
-                assert_eq!(settings.get_shortcut_entries().row_count(), 0);
-                assert_eq!(settings.get_overlay_keys().row_count(), 1);
-                click(window, left + 545.0, top + 170.0);
+                assert_eq!(settings.get_shortcut_rows().row_count(), 1);
+                click(window, left + 350.0, top + 215.0);
                 assert_eq!(settings.get_recording_scope(), ShortcutScope::Overlay);
                 assert_eq!(settings.get_recording(), ShortcutAction::FocusMain);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "l".into() });
-                assert!(settings.get_shortcut_message().contains("Already assigned"));
+                assert!(settings.get_shortcut_message().contains("Already used"));
                 window.dispatch_event(WindowEvent::KeyPressed { text: "q".into() });
                 assert_eq!(settings.get_recording(), ShortcutAction::None);
-                assert_eq!(settings.get_overlay_keys().row_data(0).unwrap().keys, "Q");
+                assert_eq!(settings.get_shortcut_rows().row_data(0).unwrap().entries.row_data(0).unwrap().keys.row_data(0).unwrap(), "Q");
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "q".into(), 0), ShortcutAction::Queue);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
             }
@@ -203,9 +218,17 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(prefs.volume_shortcut_step, 10);
                 assert!(!prefs.volume_shortcut_repeats);
                 drop(state);
-                settings.invoke_reset_shortcut_section(ShortcutScope::Overlay);
+                click(window, 35.0, height - 40.0);
+                click(window, right - 44.0, top + 162.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(shell.get_settings_open());
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Overlay, "q".into(), 0), ShortcutAction::FocusMain);
+                click(window, right - 44.0, top + 162.0);
+                click(window, width / 2.0 + 65.0, height / 2.0 + 38.0);
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Overlay, "f".into(), 0), ShortcutAction::FocusMain);
-                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "u".into(), 0), ShortcutAction::Mute);
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "m".into(), 0), ShortcutAction::Mute);
+                assert_eq!(settings.get_volume_step(), 5);
+                assert!(settings.get_volume_repeats());
                 println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
@@ -727,7 +750,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     let unpinned = Rc::new(Cell::new(-1));
     let playlist_position = Rc::new(Cell::new(-1));
     let history_position = Rc::new(Cell::new(-1));
-    let search_track = Rc::new(Cell::new(-1));
+    let played_search_track = Rc::new(Cell::new(0));
+    let queued_search_track = Rc::new(Cell::new(0));
     let opened_collection = Rc::new(Cell::new(false));
     let pinned_collection = Rc::new(Cell::new(false));
     let timer = Timer::default();
@@ -872,9 +896,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 click(ui.window(), 310.0, 197.0);
                 assert_eq!(playlist_position.get(), 0, "Play must be in the toolbar below the hero");
                 click(ui.window(), 250.0, 344.0);
-                assert_eq!(playlist_position.get(), 1, "toolbar must not cover the playlist rows");
             }
             17 => {
+                assert_eq!(playlist_position.get(), 1, "toolbar must not cover the playlist rows");
                 // A history row must reflect likes immediately while the
                 // account/offline callback is mutating the shared State.
                 let first = app.get_history_days().row_data(0).unwrap().groups.row_data(0).unwrap().tracks;
@@ -900,6 +924,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             19 => {
                 click(ui.window(), 450.0, 260.0);
+            }
+            20 => {
                 assert_eq!(history_position.get(), 0, "expanded history header must stay above the first track");
                 ui.window().dispatch_event(WindowEvent::PointerScrolled {
                     position: slint::LogicalPosition::new(450.0, 260.0),
@@ -907,13 +933,15 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     delta_y: -192.0,
                 });
             }
-            20 => {
+            21 => {
                 click(ui.window(), 450.0, 260.0);
+            }
+            22 => {
                 assert_eq!(history_position.get(), 3, "wheel scrolling must move the tracks inside the history group");
                 click(ui.window(), 120.0, 192.0);
                 assert!(!app.get_history_days().row_data(0).unwrap().groups.row_data(0).unwrap().expanded);
             }
-            21 => {
+            23 => {
                 let track = ui.get_list_model().row_data(0).expect("fixture search track");
                 let expected_track = track.index;
                 let collection = |id: &str| crate::CollectionRow {
@@ -930,17 +958,47 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     move |entry| action.set(entry.id.as_str() == "second")
                 });
                 app.on_play_index({
-                    let action = search_track.clone();
-                    move |index| action.set(i32::from(index == expected_track))
+                    let played = played_search_track.clone();
+                    move |index| {
+                        assert_eq!(index, expected_track);
+                        played.set(played.get() + 1);
+                    }
+                });
+                app.on_enqueue_track({
+                    let queued = queued_search_track.clone();
+                    move |index, next| {
+                        assert_eq!(index, expected_track);
+                        assert!(!next);
+                        queued.set(queued.get() + 1);
+                    }
                 });
                 app.set_search_text("fixture".into());
                 ui.global::<Shell>().set_search_open(true);
             }
-            22 => {
+            24 => {
                 click(ui.window(), 385.0, 267.0);
                 assert!(opened_collection.get(), "search collections must have their own vertical rows");
                 click(ui.window(), 385.0, 331.0);
-                assert_eq!(search_track.get(), 1, "search tracks must follow the collection rows");
+                click(ui.window(), 385.0, 331.0);
+            }
+            25 => {
+                assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");
+                assert_eq!(queued_search_track.get(), 0);
+                app.invoke_set_double_click_queues(true);
+            }
+            26 => {
+                click(ui.window(), 430.0, 331.0);
+                click(ui.window(), 430.0, 331.0);
+            }
+            27 => {
+                assert_eq!(queued_search_track.get(), 1, "double-click must queue one occurrence");
+                assert_eq!(played_search_track.get(), 1, "double-click to queue must not start playback");
+                click(ui.window(), 475.0, 331.0);
+            }
+            28 => {
+                assert_eq!(played_search_track.get(), 2, "single click must still play in queue mode");
+                assert_eq!(queued_search_track.get(), 1, "single click must not enqueue");
+                app.invoke_set_double_click_queues(false);
                 ui.global::<Shell>().set_search_open(false);
                 app.set_page(3);
                 app.on_pin_collection({
@@ -948,10 +1006,10 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     move |entry| action.set(entry.id.as_str() == "first")
                 });
             }
-            23 => {
+            29 => {
                 right_click(ui.window(), 145.0, 150.0);
             }
-            24 => {
+            30 => {
                 click(ui.window(), 205.0, 204.0);
                 assert!(pinned_collection.get(), "Library context menu must pin the selected collection");
                 println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");

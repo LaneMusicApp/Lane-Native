@@ -9,7 +9,8 @@ export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Theme
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
-export struct ShortcutEntry { action: ShortcutAction, title: string, keys: string, customized: bool }
+export struct ShortcutEntry { action: ShortcutAction, scope: ShortcutScope, title: string, keys: [string], card-width: length }
+export struct ShortcutRow { entries: [ShortcutEntry] }
 export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 
@@ -20,20 +21,23 @@ export global Settings {
     in property <[SettingEntry]> library-entries;
     in property <[SettingEntry]> overlay-entries;
     in property <[SettingEntry]> storage-entries;
-    in property <[ShortcutEntry]> shortcut-entries;
-    in property <[ShortcutEntry]> overlay-keys;
-    in property <[ShortcutEntry]> global-entries;
-    in property <bool> show-global-keys;
+    in property <[ShortcutRow]> shortcut-rows;
+    in property <[int]> shortcut-counts;
+    in property <string> shortcut-font: "Inter";
+    in-out property <length> shortcut-width: 598px;
+    in-out property <ShortcutScope> shortcut-scope;
+    in-out property <string> shortcut-query;
+    in property <bool> searching-shortcuts;
     in property <bool> global-available;
     in property <bool> global-enabled;
     in property <string> global-status: "System-wide shortcuts are unavailable on this platform.";
     in property <string> query;
     in property <ShortcutAction> recording;
     in property <ShortcutScope> recording-scope;
+    in property <string> recording-modifiers;
+    out property <string> recording-hint: recording-modifiers == "" ? "Press keys..." : recording-modifiers + " + ...";
     in property <string> shortcut-message;
     in property <bool> macos;
-    in property <bool> searching;
-    in property <bool> show-volume-keys;
     in property <bool> show-quality;
     in property <bool> show-audio-volume;
     in property <bool> show-audio-effects;
@@ -79,6 +83,7 @@ export global Settings {
     in property <string> cache-usage;
     in property <string> local-usage;
     callback search(string);
+    callback refresh-shortcuts();
     callback select-page(SettingsPage);
     callback set-toggle(SettingsToggle, bool);
     callback set-volume-step(int);
@@ -96,7 +101,8 @@ export global Settings {
     callback find-shortcut(ShortcutScope, string, int) -> ShortcutAction;
     callback bind-shortcut(ShortcutScope, ShortcutAction, string, int);
     callback reset-shortcut(ShortcutScope, ShortcutAction);
-    callback reset-shortcut-section(ShortcutScope);
+    callback reset-all-shortcuts();
+    callback show-recording-modifiers(int);
     callback supported-global-key(string, int) -> bool;
 
     public pure function modifier-mask(event: KeyEvent) -> int {
@@ -112,16 +118,26 @@ component SettingButton inherits Rectangle {
     in property <bool> selected;
     in property <bool> enabled: true;
     in property <image> icon;
+    in property <length> icon-size: 18px;
     in property <bool> trailing-icon;
     in property <bool> left-aligned;
     in property <length> font-size: root.left-aligned ? 14.5px : 13px;
+    in property <string> font-family;
+    in property <int> font-weight: root.selected ? 500 : 400;
     in property <length> corner-radius: 8px;
+    in property <bool> draw-selection: true;
+    in property <bool> draw-hover: true;
+    in property <color> text-color: root.selected || hit.has-hover ? Theme.foreground : Theme.secondary;
+    private property <bool> mouse-focused;
+    out property <bool> focused: keys.has-focus;
+    out property <bool> hovered: hit.has-hover;
     callback clicked();
+    public function activate() { keys.focus(); }
     height: 34px;
     border-radius: root.corner-radius;
-    border-width: keys.has-focus ? 1px : 0px;
+    border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
     border-color: Theme.tertiary;
-    background: root.selected ? Theme.ink.transparentize(0.88) : hit.has-hover ? Theme.hover : transparent;
+    background: root.selected && root.draw-selection ? Theme.ink.transparentize(0.88) : hit.has-hover && root.draw-hover ? Theme.hover : transparent;
     opacity: root.enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: root.description;
@@ -131,20 +147,21 @@ component SettingButton inherits Rectangle {
 
     if root.icon.width > 0: Image {
         x: root.trailing-icon ? parent.width - 26px : 10px;
-        width: 18px; height: 18px;
+        width: root.icon-size; height: root.icon-size;
         source: root.icon; colorize: root.selected ? Theme.foreground : Theme.tertiary;
     }
     Text {
-        x: root.left-aligned ? (root.trailing-icon ? 12px : 38px) : 0px;
+        x: root.left-aligned ? (root.trailing-icon ? 12px : 20px + root.icon-size) : 0px;
         width: parent.width - self.x - (root.trailing-icon ? 27px : 0px);
-        text: root.label; font-size: root.font-size;
-        font-weight: root.selected ? 500 : 400;
-        color: root.selected || hit.has-hover ? Theme.foreground : Theme.secondary;
+        text: root.label; font-size: root.font-size; font-family: root.font-family;
+        font-weight: root.font-weight;
+        color: root.text-color;
         horizontal-alignment: root.left-aligned ? left : center;
         vertical-alignment: center; overflow: elide;
     }
     keys := FocusScope {
         enabled: root.enabled;
+        changed has-focus => { if !self.has-focus { root.mouse-focused = false; } }
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 root.clicked(); return accept;
@@ -155,7 +172,7 @@ component SettingButton inherits Rectangle {
     hit := TouchArea {
         enabled: root.enabled;
         mouse-cursor: MouseCursor.pointer;
-        clicked => { keys.focus(); root.clicked(); }
+        clicked => { keys.focus(); root.mouse-focused = true; root.clicked(); }
     }
 }
 
@@ -163,14 +180,16 @@ export component SettingSwitch inherits Rectangle {
     in property <string> label;
     in property <bool> checked;
     in property <bool> enabled: true;
+    private property <bool> mouse-focused;
     callback toggled(bool);
     width: 40px; height: 22px;
     border-radius: 12px;
-    border-width: keys.has-focus ? 1px : 0px;
+    border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
     border-color: Theme.foreground;
-    background: root.checked ? Theme.foreground : Theme.ink.transparentize(hit.has-hover ? 0.89 : 0.93);
+    background: root.checked ? Theme.foreground
+        : Theme.ink.transparentize(Theme.light ? (hit.has-hover ? 0.84 : 0.88) : (hit.has-hover ? 0.89 : 0.93));
     opacity: root.enabled ? 1 : 0.4;
-    animate background { duration: 130ms; }
+    animate background { duration: 200ms; }
     accessible-role: checkbox;
     accessible-label: root.label;
     accessible-checked: root.checked;
@@ -180,11 +199,12 @@ export component SettingSwitch inherits Rectangle {
 
     Rectangle {
         x: root.checked ? 21px : 3px; width: 16px; height: 16px;
-        border-radius: 8px; background: root.checked ? Theme.surface : Theme.foreground;
-        animate x { duration: 130ms; easing: ease-out; }
+        border-radius: 8px; background: root.checked ? Theme.surface : white;
+        animate x, background { duration: 200ms; easing: ease-out; }
     }
     keys := FocusScope {
         enabled: root.enabled;
+        changed has-focus => { if !self.has-focus { root.mouse-focused = false; } }
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 root.toggled(!root.checked); return accept;
@@ -195,7 +215,7 @@ export component SettingSwitch inherits Rectangle {
     hit := TouchArea {
         enabled: root.enabled;
         mouse-cursor: MouseCursor.pointer;
-        clicked => { keys.focus(); root.toggled(!root.checked); }
+        clicked => { keys.focus(); root.mouse-focused = true; root.toggled(!root.checked); }
     }
 }
 
@@ -206,18 +226,28 @@ component SettingSegments inherits Rectangle {
     in property <bool> checked;
     in property <length> left-width: 106px;
     in property <length> right-width: 106px;
+    in property <bool> compact;
     callback selected(bool);
-    width: left-width + right-width + 6px; height: 34px;
-    border-radius: 11px; background: Theme.ink.transparentize(0.93);
+    width: left-width + right-width + (compact ? 12px : 6px); height: 34px;
+    border-radius: compact ? 8px : 11px; background: Theme.ink.transparentize(!compact && Theme.light ? 0.95 : 0.93);
+    Rectangle {
+        x: root.checked ? root.left-width + (root.compact ? 8px : 3px) : (root.compact ? 4px : 3px);
+        width: root.checked ? root.right-width : root.left-width;
+        height: root.compact ? 26px : 28px;
+        border-radius: root.compact ? 6px : 8px;
+        background: Theme.ink.transparentize(!root.compact && Theme.light ? 0.93 : 0.88);
+        animate x, width { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    }
     HorizontalLayout {
-        padding: 3px;
-        SettingButton { width: root.left-width; height: 28px; label: root.left; description: root.label + ": " + self.label; selected: !root.checked; clicked => { root.selected(false); } }
-        SettingButton { width: root.right-width; height: 28px; label: root.right; description: root.label + ": " + self.label; selected: root.checked; clicked => { root.selected(true); } }
+        padding: root.compact ? 4px : 3px;
+        spacing: root.compact ? 4px : 0px;
+        SettingButton { width: root.left-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.left; description: root.label + ": " + self.label; selected: !root.checked; draw-selection: false; draw-hover: root.compact; clicked => { root.selected(false); } }
+        SettingButton { width: root.right-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.right; description: root.label + ": " + self.label; selected: root.checked; draw-selection: false; draw-hover: root.compact; clicked => { root.selected(true); } }
     }
 }
 
 component SettingCard inherits Rectangle {
-    border-radius: 14px; background: Theme.ink.transparentize(0.93);
+    border-radius: 14px; background: Theme.ink.transparentize(Theme.light ? 0.95 : 0.93);
     VerticalLayout {
         padding-top: 4px; padding-bottom: 4px;
         alignment: start;
@@ -228,6 +258,8 @@ component SettingCard inherits Rectangle {
 component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
+    in property <string> font-family;
+    in property <length> control-bottom-padding;
     min-height: root.description == "" ? 52px : 58px;
     padding-left: 16px; padding-right: 16px;
     padding-top: 10px; padding-bottom: 10px;
@@ -236,11 +268,12 @@ component SettingRow inherits HorizontalLayout {
         spacing: 3px;
         horizontal-stretch: 1;
         alignment: center;
-        Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-weight: 500; wrap: word-wrap; min-height: 18px; }
-        if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; wrap: word-wrap; min-height: 17px; }
+        Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-family: root.font-family; letter-spacing: root.font-family == "" ? 0px : -0.0675px; font-weight: 500; wrap: word-wrap; min-height: 18px; }
+        if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; font-family: root.font-family; wrap: word-wrap; min-height: 17px; }
     }
     VerticalLayout {
         alignment: center;
+        padding-bottom: root.control-bottom-padding;
         @children
     }
 }
@@ -380,105 +413,110 @@ component ProfileSettings inherits VerticalLayout {
     }
 }
 
-component ShortcutGrid inherits VerticalLayout {
-    in property <[ShortcutEntry]> entries;
-    in property <string> title;
-    in property <ShortcutScope> shortcut-scope;
+component ShortcutCard inherits Rectangle {
+    in property <ShortcutEntry> shortcut;
+    in property <image> icon;
     callback record();
-    spacing: 8px;
-    Rectangle {
-        height: 36px; border-radius: 12px; background: Theme.foreground;
+    private property <bool> recording: Settings.recording-scope == shortcut.scope && Settings.recording == shortcut.action;
+    private property <string> badge: shortcut.scope == ShortcutScope.Main ? "Main App" : shortcut.scope == ShortcutScope.Overlay ? "Overlay" : "Global";
+    width: shortcut.card-width;
+    height: 59px;
+    border-radius: 12px;
+    background: Theme.ink.transparentize(0.94);
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.tertiary;
+    accessible-role: button;
+    accessible-label: badge + ": Change shortcut: " + shortcut.title;
+    accessible-action-default => { root.record(); }
+    forward-focus: keys;
+
+    Image {
+        x: 13px; width: 18px; height: 18px; source: root.icon;
+        colorize: hit.has-hover ? Theme.foreground : Theme.tertiary;
+    }
+    VerticalLayout {
+        x: 44px; width: max(0px, chips.x - self.x - 2px);
+        alignment: center; spacing: 3px;
         Text {
-            text: root.title + " · " + root.entries.length;
-            color: Theme.surface; font-size: 13px; font-weight: 500;
-            vertical-alignment: center; horizontal-alignment: center;
+            text: root.shortcut.title; color: Theme.foreground;
+            height: 20px; font-size: 13.5px; font-weight: 500; font-family: Settings.shortcut-font;
+            vertical-alignment: center; overflow: elide;
         }
-    }
-    Rectangle {
-        property <int> columns: self.width >= 540px ? 2 : 1;
-        property <length> gap: 8px;
-        property <length> card-height: 60px;
-        height: ceil(root.entries.length / self.columns) * (self.card-height + self.gap) - self.gap;
-        for shortcut[index] in root.entries: card := Rectangle {
-            property <bool> recording: Settings.recording-scope == root.shortcut-scope
-                && Settings.recording == shortcut.action;
-            width: (parent.width + parent.gap) / parent.columns - parent.gap;
-            height: parent.card-height;
-            x: Math.mod(index, parent.columns) * (self.width + parent.gap);
-            y: floor(index / parent.columns) * (self.height + parent.gap);
-            border-radius: 12px; background: Theme.ink.transparentize(0.94);
-            VerticalLayout {
-                x: 12px; width: max(0px, keycap.x - self.x - 10px);
-                height: parent.height;
-                alignment: center; spacing: 3px;
-                Text {
-                    text: shortcut.title; color: Theme.foreground;
-                    font-size: 13.5px; font-weight: 500; overflow: elide;
-                }
-                Rectangle {
-                    width: scope-label.preferred-width + 16px; height: 17px;
-                    border-radius: 8px; background: Theme.ink.transparentize(0.93);
-                    scope-label := Text {
-                        text: root.title; color: Theme.secondary; font-size: 10.5px;
-                        horizontal-alignment: center; vertical-alignment: center;
-                    }
-                }
-            }
-            keycap := Rectangle {
-                x: parent.width - self.width - (shortcut.customized ? 41px : 12px);
-                width: keys-text.preferred-width + 16px; height: 26px;
-                border-radius: 8px; background: Theme.ink.transparentize(0.93);
-                keys-text := Text {
-                    text: card.recording ? "Press keys…" : shortcut.keys;
-                    visible: shortcut.action == ShortcutAction.Back;
-                    color: Theme.foreground; font-size: 11px;
-                    horizontal-alignment: center; vertical-alignment: center;
-                }
-            }
-            if shortcut.action != ShortcutAction.Back: SettingButton {
-                x: keycap.x; y: keycap.y; width: keycap.width; height: keycap.height;
-                label: keys-text.text;
-                description: (root.shortcut-scope == ShortcutScope.Overlay ? "Miniplayer: " : "") + "Change shortcut: " + shortcut.title;
-                selected: card.recording;
-                clicked => {
-                    Settings.recording-scope = root.shortcut-scope;
-                    Settings.recording = shortcut.action;
-                    Settings.shortcut-message = "Press a new shortcut, or Esc to cancel.";
-                    root.record();
-                }
-            }
-            if shortcut.customized: ChromeButton {
-                x: parent.width - 36px; width: 26px; height: 26px; icon-size: 13px;
-                icon: @image-url("icons/reset.svg");
-                label: (root.shortcut-scope == ShortcutScope.Overlay ? "Miniplayer: " : "") + "Reset shortcut: " + shortcut.title;
-                clicked => { Settings.reset-shortcut(root.shortcut-scope, shortcut.action); }
+        Rectangle {
+            width: badge-text.preferred-width + 16px; height: 20px; border-radius: 10px;
+            background: root.shortcut.scope == ShortcutScope.Main ? Theme.ink.transparentize(0.92) :
+                root.shortcut.scope == ShortcutScope.Overlay ? #c084fc1a : #fbbf241a;
+            badge-text := Text {
+                text: root.badge; font-size: 10.5px; font-weight: 500; font-family: Settings.shortcut-font; letter-spacing: 0.2625px;
+                color: root.shortcut.scope == ShortcutScope.Main ? Theme.secondary :
+                    root.shortcut.scope == ShortcutScope.Overlay ? #d8b4fe : #fcd34d;
+                horizontal-alignment: center; vertical-alignment: center;
             }
         }
     }
+    chips := HorizontalLayout {
+        x: parent.width - self.width - 12px;
+        width: self.preferred-width; height: 24px;
+        spacing: 4px;
+        for chip in root.recording ? [] : root.shortcut.keys: Rectangle {
+            width: max(22px, cap.preferred-width + 16px); height: 24px;
+            border-radius: 6px; background: Theme.ink.transparentize(hit.has-hover ? 0.88 : 0.92);
+            cap := Text {
+                text: chip; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; letter-spacing: -0.3px; color: Theme.foreground;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        if root.recording: Rectangle {
+            width: min(root.width - 62px, waiting.preferred-width + 20px); height: 24px; border-radius: 6px;
+            background: Settings.shortcut-message == "" ? Theme.ink.transparentize(0.80) : #f43f5e33;
+            waiting := Text {
+                text: Settings.recording-hint;
+                font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; color: Settings.shortcut-message == "" ? Theme.foreground : #fda4af;
+                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+            }
+        }
+    }
+    if root.recording && Settings.shortcut-message != "": Rectangle {
+        z: 1;
+        x: parent.width - self.width - 12px; y: 48px;
+        width: error-text.preferred-width + 20px; height: 25px; border-radius: 8px;
+        background: #18181b;
+        error-text := Text { text: Settings.shortcut-message; color: #fb7185; font-size: 11.5px; font-family: Settings.shortcut-font; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return { root.record(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.record(); } }
 }
 
-component ResetShortcutRow inherits SettingRow {
-    in property <ShortcutScope> shortcut-scope;
-    property <bool> confirming;
+component ShortcutScopeButton inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <bool> selected;
+    callback clicked();
+    height: 32px; border-radius: 12px;
+    background: root.selected ? transparent : Theme.ink.transparentize(hit.has-hover ? 0.86 : 0.92);
+    border-width: keys.has-focus ? 1px : 0px; border-color: Theme.tertiary;
+    accessible-role: tab;
+    accessible-label: root.label + " " + root.count;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
     HorizontalLayout {
-        spacing: 6px;
-        if root.confirming: AccountButton {
-            width: 68px; height: 32px; label: "Cancel";
-            clicked => { root.confirming = false; }
-        }
-        AccountButton {
-            width: 106px; height: 32px;
-            label: root.confirming ? "Confirm reset" : "Reset";
-            clicked => {
-                if root.confirming {
-                    root.confirming = false;
-                    Settings.reset-shortcut-section(root.shortcut-scope);
-                } else {
-                    root.confirming = true;
-                }
-            }
+        alignment: center; spacing: 6px;
+        Text { text: root.label; font-size: 13px; font-weight: 500; font-family: Settings.shortcut-font; color: root.selected ? Theme.surface : Theme.secondary; vertical-alignment: center; }
+        Text { text: root.count; font-size: 12px; font-family: Settings.shortcut-font; color: root.selected ? Theme.surface.transparentize(0.35) : Theme.tertiary.transparentize(0.40); vertical-alignment: center; }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return { root.clicked(); return accept; }
+            return reject;
         }
     }
+    hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
 }
 
 export component SettingsDialog inherits Rectangle {
@@ -486,20 +524,36 @@ export component SettingsDialog inherits Rectangle {
     callback changed-track-click(bool);
     callback dismiss();
     callback open-local-tracks();
+    private property <bool> confirm-shortcut-reset;
+    function cancel-recording() {
+        let was-recording = Settings.recording != ShortcutAction.None;
+        Settings.recording = ShortcutAction.None;
+        Settings.shortcut-message = "";
+        Settings.show-recording-modifiers(0);
+        if was-recording { Settings.refresh-shortcuts(); }
+    }
     public function activate() { scope.focus(); }
+    public function outside-click() {
+        if root.confirm-shortcut-reset { root.confirm-shortcut-reset = false; scope.focus(); }
+        else { root.dismiss(); }
+    }
     border-radius: 24px;
-    border-width: 1px; border-color: Theme.ink.transparentize(0.93);
-    background: Theme.surface.transparentize(0.08);
+    border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
+    background: Theme.surface.transparentize(0.50);
     backdrop-blur: 28px;
-    drop-shadow-color: #0008; drop-shadow-blur: 48px; drop-shadow-offset-y: 16px;
+    drop-shadow-color: #0000007a; drop-shadow-blur: 90px; drop-shadow-offset-y: 28px;
 
     scope := FocusScope {
         key-pressed(event) => {
+            if root.confirm-shortcut-reset {
+                if event.text == Key.Escape { root.confirm-shortcut-reset = false; scope.focus(); return accept; }
+                return reject;
+            }
             if Settings.recording != ShortcutAction.None {
                 if event.text == Key.Escape {
-                    Settings.recording = ShortcutAction.None;
-                    Settings.shortcut-message = "";
+                    root.cancel-recording();
                 } else if !event.repeat {
+                    Settings.show-recording-modifiers(Settings.modifier-mask(event));
                     Settings.bind-shortcut(Settings.recording-scope, Settings.recording, event.text, Settings.modifier-mask(event));
                 }
                 return accept;
@@ -509,22 +563,29 @@ export component SettingsDialog inherits Rectangle {
                 && (event.text == "k" || event.text == "K") { search.focus(); return accept; }
             return reject;
         }
-        TouchArea {}
+        key-released(event) => {
+            if Settings.recording != ShortcutAction.None {
+                Settings.show-recording-modifiers(Settings.modifier-mask(event));
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea { clicked => { root.cancel-recording(); } }
         Rectangle {
             x: 0px; y: 0px; width: 248px; height: parent.height;
             Rectangle {
-                x: 12px; y: 14px; width: parent.width - 24px; height: 40px;
-                border-radius: 8px; background: Theme.hover;
-                border-width: search.has-focus ? 1px : 0px; border-color: Theme.tertiary;
-                Image { x: 10px; width: 15px; height: 15px; source: @image-url("icons/search.svg"); colorize: Theme.tertiary; }
+                x: 13px; y: 15px; width: parent.width - 24px; height: 40px;
+                border-radius: 10px; background: Theme.foreground.transparentize(0.94);
+                Image { x: 10px; width: 15px; height: 15px; source: @image-url("icons/settings-search.svg"); colorize: Theme.tertiary; }
                 Text {
                     x: 30px; text: "Search settings..."; visible: search.text == "";
-                    color: Theme.tertiary; font-size: 13px; vertical-alignment: center;
+                    color: Theme.tertiary; font-size: 13px; font-family: Settings.shortcut-font; vertical-alignment: center;
                 }
-                                search := TextInput {
+                search := TextInput {
                     x: 30px; width: parent.width - 58px; height: parent.height;
-                    font-size: 13px; color: Theme.foreground; vertical-alignment: center;
+                    font-size: 13px; font-family: Settings.shortcut-font; color: Theme.foreground; vertical-alignment: center;
                     single-line: true; accessible-label: "Search settings";
+                    changed has-focus => { if self.has-focus { root.cancel-recording(); } }
                     edited => { Settings.search(self.text); nav.content-y = 0px; body.content-y = 0px; }
                     key-pressed(event) => { if event.text == Key.Escape { root.dismiss(); return accept; } return reject; }
                 }
@@ -535,32 +596,39 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
             nav := ScrollView {
-                x: 13px; y: 62px; width: parent.width - 24px; height: parent.height - 62px;
+                x: 13px; y: 63px; width: parent.width - 24px; height: parent.height - 64px;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
                 VerticalLayout {
                     spacing: 14px; alignment: start;
                     padding-bottom: 12px;
-                    if Settings.groups.length == 0: Text {
-                        height: 34px; text: "No settings found"; color: Theme.tertiary; font-size: 12px;
-                        vertical-alignment: center;
+                    if Settings.groups.length == 0: HorizontalLayout {
+                        padding-left: 10px;
+                        Text { height: 34px; text: "No results found"; color: Theme.tertiary; font-size: 12px; font-family: Settings.shortcut-font; vertical-alignment: center; }
                     }
                     for group in Settings.groups: VerticalLayout {
                         spacing: 2px;
                         HorizontalLayout {
                             padding-left: 10px;
-                            Text { height: 26px; text: group.title; color: Theme.tertiary; font-size: 12px; font-weight: 500; }
+                            padding-top: 2px; padding-bottom: 6px;
+                            Text { height: 18px; text: group.title; color: Theme.tertiary; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; vertical-alignment: center; }
                         }
                         Rectangle {
-                            border-radius: 14px; background: Theme.ink.transparentize(0.94);
+                            border-radius: 14px; background: Theme.foreground.transparentize(0.94);
                             VerticalLayout {
                                 padding: 4px; spacing: 2px;
                                 for tab in group.tabs: SettingButton {
                                     label: tab.title; selected: tab.page == Settings.page; left-aligned: true;
-                                    corner-radius: 10px;
+                                    corner-radius: 10px; font-family: Settings.shortcut-font;
+                                    height: self.icon-size + 16px;
+                                    icon-size: tab.page == SettingsPage.Yandex ? 16px : 18px;
+                                    draw-hover: false;
+                                    text-color: self.selected ? Theme.foreground : Theme.secondary;
+                                    accessible-role: AccessibleRole.tab;
+                                    accessible-item-selected: self.selected;
                                     icon: root.page-icon(tab.page);
-                                    clicked => { Settings.select-page(tab.page); }
+                                    clicked => { root.cancel-recording(); Settings.select-page(tab.page); }
                                 }
                             }
                         }
@@ -570,51 +638,80 @@ export component SettingsDialog inherits Rectangle {
         }
         Rectangle {
             x: 251px; y: 3px; width: parent.width - self.x - 3px; height: parent.height - 6px;
-            border-radius: 20px; background: Theme.light ? #f5f5f7 : #0004; clip: true;
+            border-radius: 20px; background: Theme.surface.transparentize(0.66); clip: true;
             VerticalLayout {
-                padding-left: 24px; padding-right: 24px; padding-top: 24px; padding-bottom: 16px;
+                padding-left: 24px; padding-right: 24px; padding-top: 24px;
                 spacing: 14px;
                 HorizontalLayout {
                     spacing: 16px;
                     VerticalLayout {
                         spacing: 3px;
-                        Text { text: Settings.title; color: Theme.foreground; font-size: 20px; font-weight: 650; height: 30px; vertical-alignment: center; }
-                        Text { text: Settings.description; color: Theme.tertiary; font-size: 13px; wrap: word-wrap; min-height: 18px; }
+                        Text { text: Settings.title; color: Theme.foreground; font-size: 20px; font-weight: 650; letter-spacing: -0.4px; height: 30px; vertical-alignment: center; font-family: Settings.shortcut-font; }
+                        Text { text: Settings.description; color: Theme.tertiary; font-size: 13px; wrap: word-wrap; min-height: 18px; font-family: Settings.shortcut-font; }
                     }
                     VerticalLayout {
                         alignment: start;
-                        ChromeButton { width: 28px; height: 28px; icon: @image-url("icons/close.svg"); label: "Close settings"; clicked => { root.dismiss(); } }
+                        ChromeButton {
+                            width: 28px; height: 28px;
+                            icon-size: 17px; icon: @image-url("icons/settings-close.svg"); label: "Close settings";
+                            tint: self.hovered ? Theme.foreground : Theme.tertiary.with-alpha(Theme.tertiary.alpha / 0.7);
+                            hover-background: transparent;
+                            clicked => { root.dismiss(); }
+                        }
                     }
                 }
                 body := ScrollView {
                     property <SettingsPage> page: Settings.page;
                     property <bool> confirm-cache-clear;
+                    property <bool> entering;
+                    states [
+                        entering when self.entering: { opacity: 0; rows.padding-top: 7px; }
+                        settled when !self.entering: {
+                            opacity: 1;
+                            rows.padding-top: 0px;
+                            in { animate opacity, rows.padding-top { duration: 120ms; easing: ease-out; } }
+                        }
+                    ]
+                    entry-animation := Timer {
+                        interval: 16ms;
+                        running: false;
+                        triggered => { body.entering = false; self.stop(); }
+                    }
                     changed page => {
                         self.content-y = 0px;
                         self.confirm-cache-clear = false;
+                        self.entering = true;
+                        entry-animation.start();
+                        if self.page != SettingsPage.Shortcuts {
+                            Settings.shortcut-query = "";
+                            Settings.shortcut-scope = ShortcutScope.Main;
+                            Settings.refresh-shortcuts();
+                        }
                     }
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: Settings.page == SettingsPage.Shortcuts ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
                     content-width: self.visible-width;
                     vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 16px; alignment: start;
+                    rows := VerticalLayout {
+                        spacing: 16px; alignment: start; padding-bottom: 16px;
                         if Settings.page == SettingsPage.Playback && Settings.playback-entries.length > 0: SettingCard {
                             for entry in Settings.playback-entries: SettingRow {
                                 title: entry.title; description: entry.description;
-                                min-height: entry.id == SettingId.TrackClick ? 75px : 58px;
+                                font-family: Settings.shortcut-font;
+                                control-bottom-padding: entry.id == SettingId.Autoplay || entry.id == SettingId.PauseOnDeviceChange ? 4px : 0px;
                                 if entry.id == SettingId.Autoplay: SettingSwitch {
                                     label: entry.title; checked: Settings.autoplay;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.Autoplay, value); }
                                 }
                                 if entry.id == SettingId.TrackClick: SettingSegments {
                                     label: entry.title; left: "Play instantly"; right: "Add to queue";
-                                    left-width: 107px; right-width: 107px;
+                                     left-width: 100.6px; right-width: 101.4px;
                                     checked: root.double-click-queues;
                                     selected(value) => { root.changed-track-click(value); }
                                 }
                                 if entry.id == SettingId.Resume: SettingSegments {
                                     label: entry.title; left: "Resume last queue"; right: "Start empty";
-                                    left-width: 142px; right-width: 97px;
+                                     left-width: 136px; right-width: 90.5px;
                                     checked: !Settings.resume; selected(value) => { Settings.set-toggle(SettingsToggle.Resume, !value); }
                                 }
                                 if entry.id == SettingId.PauseOnDeviceChange: SettingSwitch {
@@ -713,90 +810,143 @@ export component SettingsDialog inherits Rectangle {
                             }
                         }
                         if Settings.page == SettingsPage.Shortcuts: VerticalLayout {
-                            spacing: 8px;
-                            if Settings.shortcut-message != "": Text {
-                                text: Settings.shortcut-message; color: Theme.secondary;
-                                font-size: 13px; wrap: word-wrap;
-                            }
-                            if Settings.shortcut-entries.length > 0: ShortcutGrid {
-                                title: "Main App"; entries: Settings.shortcut-entries;
-                                record => { scope.focus(); }
-                            }
-                            if Settings.overlay-keys.length > 0: ShortcutGrid {
-                                title: "Miniplayer"; entries: Settings.overlay-keys;
-                                shortcut-scope: ShortcutScope.Overlay;
-                                record => { scope.focus(); }
-                            }
-                            if Settings.show-volume-keys: Text {
-                                text: "Volume keys"; color: Theme.foreground; font-size: 14px; font-weight: 600;
-                            }
-                            if Settings.show-volume-keys: SettingCard {
-                                SettingRow {
-                                    title: "When holding a key";
-                                    SettingSegments {
-                                        label: "When holding a key"; left: "Keep changing"; right: "One step";
-                                        checked: !Settings.volume-repeats;
-                                        selected(value) => { Settings.set-toggle(SettingsToggle.VolumeRepeats, !value); }
-                                    }
+                            padding-top: 8px; spacing: 8px;
+                            changed width => {
+                                if self.width > 0px {
+                                    Settings.shortcut-width = self.width;
+                                    Settings.refresh-shortcuts();
                                 }
-                                SettingRow {
-                                    title: "Volume step";
-                                    Rectangle {
-                                        width: 194px; height: 34px; border-radius: 11px; background: Theme.ink.transparentize(0.93);
-                                        HorizontalLayout {
-                                            padding: 3px; spacing: 4px;
-                                            for step in [1, 2, 5, 10]: SettingButton {
-                                                width: 44px; height: 28px;
-                                                label: step + "%"; description: "Volume step: " + self.label;
-                                                selected: Settings.volume-step == step;
-                                                clicked => { Settings.set-volume-step(step); }
-                                            }
+                            }
+                            scope-bar := Rectangle {
+                                height: 36px;
+                                accessible-role: tab-list; accessible-label: "Filter shortcut scopes";
+                                property <length> third: (self.width - 12px) / 3;
+                                property <int> active: Settings.shortcut-scope == ShortcutScope.Main ? 0 : Settings.shortcut-scope == ShortcutScope.Overlay ? 1 : 2;
+                                Rectangle {
+                                    x: scope-bar.active == 0 ? 2px : scope-bar.active == 1 ? scope-bar.third + 19px : scope-bar.third * 2 + 20px;
+                                    width: scope-bar.third + (scope-bar.active == 0 ? 13px : scope-bar.active == 1 ? -3px : -10px);
+                                    height: 32px; border-radius: 12px;
+                                    background: Theme.foreground; visible: !Settings.searching-shortcuts;
+                                    animate x, width { duration: 180ms; easing: ease-out; }
+                                }
+                                HorizontalLayout {
+                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                    padding: 2px; spacing: 4px;
+                                    for label[index] in ["Main App", "Overlay", "Global"]: ShortcutScopeButton {
+                                        width: scope-bar.third + (index == 0 ? 13px : index == 1 ? -3px : -10px);
+                                        label: label; count: Settings.shortcut-counts[index];
+                                        selected: !Settings.searching-shortcuts && scope-bar.active == index;
+                                        clicked => {
+                                            root.cancel-recording();
+                                            Settings.shortcut-query = "";
+                                            Settings.shortcut-scope = [ShortcutScope.Main, ShortcutScope.Overlay, ShortcutScope.System][index];
+                                            Settings.refresh-shortcuts();
                                         }
                                     }
                                 }
                             }
-                            if Settings.show-global-keys: SettingCard {
-                                SettingRow {
-                                    title: "Global shortcuts";
-                                    description: Settings.recording-scope == ShortcutScope.System && Settings.recording != ShortcutAction.None
-                                        ? Settings.shortcut-message : Settings.global-status;
-                                    SettingSwitch {
-                                        label: "Enable global shortcuts"; enabled: Settings.global-available;
-                                        checked: Settings.global-enabled && Settings.global-available;
-                                        toggled(value) => { Settings.set-toggle(SettingsToggle.GlobalShortcuts, value); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    height: 36px; border-radius: 12px;
+                                    background: Theme.ink.transparentize(shortcut-search.has-focus ? 0.90 : 0.94);
+                                    Image { x: 12px; width: 16px; height: 16px; source: @image-url("icons/search.svg"); colorize: Theme.tertiary; }
+                                    Text {
+                                        x: 38px; text: "Search shortcuts..."; font-size: 13px; font-family: Settings.shortcut-font;
+                                        color: Theme.tertiary; vertical-alignment: center; visible: Settings.shortcut-query == "";
+                                    }
+                                    shortcut-search := TextInput {
+                                        x: 38px; width: parent.width - self.x - 30px; height: parent.height;
+                                        text <=> Settings.shortcut-query; single-line: true;
+                                        color: Theme.foreground; font-size: 13px; font-family: Settings.shortcut-font; vertical-alignment: center;
+                                        accessible-label: "Search shortcuts";
+                                        changed has-focus => { if self.has-focus { root.cancel-recording(); } }
+                                        edited => { Settings.refresh-shortcuts(); }
+                                    }
+                                    if Settings.shortcut-query != "": ChromeButton {
+                                        x: parent.width - 32px; width: 32px; height: 32px; icon-size: 14px;
+                                        icon: @image-url("icons/close.svg"); label: "Clear shortcut search";
+                                        clicked => { Settings.shortcut-query = ""; Settings.refresh-shortcuts(); shortcut-search.focus(); }
                                     }
                                 }
-                                if Settings.global-available: VerticalLayout {
-                                    for shortcut in Settings.global-entries: SettingRow {
-                                        title: shortcut.title;
+                                ChromeButton {
+                                    width: 36px; height: 36px; radius: 12px; icon-size: 15px;
+                                    rest: Theme.ink.transparentize(0.94); icon: @image-url("icons/shortcut-reset.svg"); label: "Reset all shortcuts";
+                                    clicked => { root.cancel-recording(); root.confirm-shortcut-reset = true; }
+                                }
+                            }
+                            VerticalLayout {
+                                padding-top: 2px; spacing: 8px;
+                                if Settings.shortcut-rows.length == 0: Text {
+                                    height: 84px; text: "No results found"; font-size: 13px; font-family: Settings.shortcut-font;
+                                    color: Theme.tertiary; vertical-alignment: center;
+                                }
+                                for row in Settings.shortcut-rows: HorizontalLayout {
+                                    alignment: start; spacing: 8px;
+                                    for shortcut in row.entries: ShortcutCard {
+                                        shortcut: shortcut; icon: root.shortcut-icon(shortcut.action);
+                                        record => {
+                                            if Settings.recording == shortcut.action && Settings.recording-scope == shortcut.scope {
+                                                root.cancel-recording();
+                                            } else {
+                                                root.cancel-recording();
+                                                Settings.recording-scope = shortcut.scope;
+                                                Settings.recording = shortcut.action;
+                                                Settings.refresh-shortcuts();
+                                            }
+                                            scope.focus();
+                                        }
+                                    }
+                                }
+                            }
+                            if !Settings.searching-shortcuts: VerticalLayout {
+                                padding-top: 12px; spacing: 8px;
+                                Text { text: "Volume keys"; height: 20px; color: Theme.foreground; font-size: 14px; font-weight: 600; font-family: Settings.shortcut-font; vertical-alignment: center; }
+                                Rectangle {
+                                    height: 116px; border-radius: 12px; background: Theme.ink.transparentize(0.94);
+                                    VerticalLayout {
+                                        padding: 16px; spacing: 16px;
                                         HorizontalLayout {
-                                            width: 185px; spacing: 4px; alignment: end;
-                                            SettingButton {
-                                                width: 150px; height: 30px;
-                                                label: Settings.recording == shortcut.action ? "Press keys…" : shortcut.keys;
-                                                description: "Change global shortcut: " + shortcut.title;
-                                                selected: Settings.recording == shortcut.action;
-                                                clicked => {
-                                                    Settings.recording = shortcut.action;
-                                                    Settings.recording-scope = ShortcutScope.System;
-                                                    Settings.shortcut-message = "Press a new shortcut, or Esc to cancel.";
-                                                    scope.focus();
+                                            Text { text: "When holding a key"; color: Theme.foreground; font-size: 14px; font-family: Settings.shortcut-font; vertical-alignment: center; horizontal-stretch: 1; }
+                                            SettingSegments {
+                                                label: "When holding a key"; left: "Keep changing"; right: "One step";
+                                                left-width: 103px; right-width: 69px; compact: true;
+                                                checked: !Settings.volume-repeats;
+                                                selected(value) => { root.cancel-recording(); Settings.set-toggle(SettingsToggle.VolumeRepeats, !value); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            Text { text: "Volume step"; color: Theme.foreground; font-size: 14px; font-family: Settings.shortcut-font; vertical-alignment: center; horizontal-stretch: 1; }
+                                            Rectangle {
+                                                width: 166px; height: 34px; border-radius: 8px; background: Theme.ink.transparentize(0.93);
+                                                Rectangle {
+                                                    x: Settings.volume-step == 1 ? 4px : Settings.volume-step == 2 ? 42px : Settings.volume-step == 5 ? 81px : 120px;
+                                                    width: Settings.volume-step == 1 ? 34px : Settings.volume-step == 10 ? 42px : 35px;
+                                                    height: 26px; border-radius: 6px; background: Theme.ink.transparentize(0.88);
+                                                    animate x, width { duration: 180ms; easing: ease-out; }
+                                                }
+                                                HorizontalLayout {
+                                                    padding: 4px; spacing: 4px;
+                                                    for step in [1, 2, 5, 10]: SettingButton {
+                                                        width: step == 1 ? 34px : step == 10 ? 42px : 35px; height: 26px; font-family: Settings.shortcut-font;
+                                                        label: step + "%"; description: "Volume step: " + self.label;
+                                                        selected: Settings.volume-step == step; draw-selection: false;
+                                                        clicked => { root.cancel-recording(); Settings.set-volume-step(step); }
+                                                    }
                                                 }
                                             }
-                                            if shortcut.customized: ChromeButton {
-                                                width: 26px; height: 26px; icon-size: 13px;
-                                                icon: @image-url("icons/reset.svg"); label: "Reset shortcut: " + shortcut.title;
-                                                clicked => { Settings.reset-shortcut(ShortcutScope.System, shortcut.action); }
-                                            }
                                         }
                                     }
                                 }
-                            }
-                            if !Settings.searching: SettingCard {
-                                ResetShortcutRow { title: "Reset main window shortcuts"; }
-                                ResetShortcutRow {
-                                    title: "Reset miniplayer shortcuts";
-                                    shortcut-scope: ShortcutScope.Overlay;
+                                if Settings.shortcut-scope == ShortcutScope.System: SettingCard {
+                                    SettingRow {
+                                        title: "Global shortcuts"; description: Settings.global-status;
+                                        SettingSwitch {
+                                            label: "Enable global shortcuts"; enabled: Settings.global-available;
+                                            checked: Settings.global-enabled && Settings.global-available;
+                                            toggled(value) => { root.cancel-recording(); Settings.set-toggle(SettingsToggle.GlobalShortcuts, value); }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -875,7 +1025,11 @@ export component SettingsDialog inherits Rectangle {
                                 }
                                 if entry.id == SettingId.OverlayGlobal: AccountButton {
                                     width: 106px; height: 32px; label: "Shortcuts";
-                                    clicked => { Settings.select-page(SettingsPage.Shortcuts); }
+                                    clicked => {
+                                        Settings.shortcut-scope = ShortcutScope.System;
+                                        Settings.select-page(SettingsPage.Shortcuts);
+                                        Settings.refresh-shortcuts();
+                                    }
                                 }
                                 if entry.id == SettingId.OverlayAutoShow: SettingSwitch {
                                     label: entry.title; enabled: Settings.overlay-enabled; checked: Settings.overlay-auto-show;
@@ -919,22 +1073,90 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
         }
+        if root.confirm-shortcut-reset: Rectangle {
+            z: 2; background: #00000057; backdrop-blur: 12px;
+            x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+            width: Shell.window-width; height: Shell.window-height;
+            TouchArea { clicked => { root.outside-click(); } }
+            Rectangle {
+                width: 310px; height: 144px; border-radius: 12px;
+                border-width: 1px; border-color: Theme.ink.transparentize(0.90);
+                background: Theme.surface;
+                drop-shadow-color: #0008; drop-shadow-blur: 40px; drop-shadow-offset-y: 12px;
+                accessible-role: groupbox; accessible-label: "Reset all shortcuts";
+                TouchArea {}
+                reset-focus := FocusScope {
+                    init => { reset-cancel.activate(); }
+                    key-pressed(event) => {
+                        if event.text == Key.Tab || event.text == Key.Backtab {
+                            if reset-apply.focused { reset-cancel.activate(); }
+                            else { reset-apply.activate(); }
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    VerticalLayout {
+                        padding: 17px;
+                        Text { text: "Reset all shortcuts"; height: 26px; font-size: 15px; font-weight: 600; font-family: Settings.shortcut-font; color: Theme.foreground; }
+                        Text {
+                            text: "Restore the default keyboard shortcuts in every section.";
+                            font-size: 12.5px; font-family: Settings.shortcut-font; color: Theme.tertiary; wrap: word-wrap;
+                            vertical-stretch: 1;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            reset-cancel := SettingButton {
+                                label: "Cancel"; height: 34px; horizontal-stretch: 1; corner-radius: 10px;
+                                font-family: Settings.shortcut-font; font-size: 14px; text-color: Theme.foreground;
+                                background: Theme.ink.transparentize(self.hovered ? 0.90 : 0.95);
+                                clicked => { root.outside-click(); }
+                            }
+                            reset-apply := SettingButton {
+                                label: "Reset defaults"; height: 34px; horizontal-stretch: 1; corner-radius: 10px;
+                                font-family: Settings.shortcut-font; font-size: 14px; text-color: #000;
+                                background: self.hovered ? #e67b7c : #ff898a;
+                                clicked => { Settings.reset-all-shortcuts(); root.outside-click(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    function shortcut-icon(action: ShortcutAction) -> image {
+        if action == ShortcutAction.PlayPause { return @image-url("icons/transport-play.svg"); }
+        if action == ShortcutAction.Next { return @image-url("icons/next.svg"); }
+        if action == ShortcutAction.Previous { return @image-url("icons/previous.svg"); }
+        if action == ShortcutAction.SeekForward { return @image-url("icons/shortcut-forward.svg"); }
+        if action == ShortcutAction.SeekBackward { return @image-url("icons/shortcut-backward.svg"); }
+        if action == ShortcutAction.VolumeUp { return @image-url("icons/volume.svg"); }
+        if action == ShortcutAction.VolumeDown { return @image-url("icons/volume-low.svg"); }
+        if action == ShortcutAction.Mute { return @image-url("icons/mute.svg"); }
+        if action == ShortcutAction.Search { return @image-url("icons/search.svg"); }
+        if action == ShortcutAction.Queue { return @image-url("icons/queue.svg"); }
+        if action == ShortcutAction.Lyrics { return @image-url("icons/music.svg"); }
+        if action == ShortcutAction.Fullscreen { return @image-url("icons/fullscreen.svg"); }
+        if action == ShortcutAction.ToggleOverlay { return @image-url("icons/grid-fill.svg"); }
+        if action == ShortcutAction.FocusMain { return @image-url("icons/shortcut-window.svg"); }
+        if action == ShortcutAction.QuickLike { return @image-url("icons/liked.svg"); }
+        return @image-url("icons/heart.svg");
     }
 
     function page-icon(page: SettingsPage) -> image {
-        if page == SettingsPage.Playback { return @image-url("icons/play.svg"); }
+        if page == SettingsPage.Playback { return @image-url("icons/settings-play.svg"); }
         if page == SettingsPage.Audio { return @image-url("icons/headphones.svg"); }
         if page == SettingsPage.Shortcuts { return @image-url("icons/keyboard.svg"); }
-        if page == SettingsPage.Appearance { return @image-url("icons/sparkles.svg"); }
+        if page == SettingsPage.Appearance { return @image-url("icons/settings-palette.svg"); }
         if page == SettingsPage.Overlay { return @image-url("icons/grid-fill.svg"); }
         if page == SettingsPage.Youtube { return @image-url("icons/youtube.svg"); }
+        if page == SettingsPage.Yandex { return @image-url("icons/settings-yandex.svg"); }
         if page == SettingsPage.Spotify { return @image-url("icons/spotify.svg"); }
         if page == SettingsPage.Connect { return @image-url("icons/connect.svg"); }
         if page == SettingsPage.Discord { return @image-url("icons/discord.svg"); }
         if page == SettingsPage.Profile { return @image-url("icons/artists.svg"); }
-        if page == SettingsPage.Storage { return @image-url("icons/cached.svg"); }
-        if page == SettingsPage.About { return @image-url("icons/logo.svg"); }
-        return @image-url("icons/music.svg");
+        if page == SettingsPage.Storage { return @image-url("icons/settings-storage.svg"); }
+        return @image-url("icons/settings-info.svg");
     }
 }
 

@@ -519,6 +519,7 @@ component TrackListRow inherits Rectangle {
     in property <bool> liked-actions;
     in property <bool> track-actions: root.liked-actions;
     in property <bool> history-row: false;
+    in property <bool> song-card: root.liked-actions || root.history-row;
     property <bool> liked: root.history-row && track.liked;
     in property <int> number: track.index + 1;
     callback activate();
@@ -584,17 +585,36 @@ component TrackListRow inherits Rectangle {
         }
     }
     row-hit := TouchArea {
+        property <int> track-index: root.track.index;
+        changed track-index => { play-single-click.stop(); }
         mouse-cursor: root.history-row && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
             if root.track.only-on-device == "" {
                 if root.history-row { row-keys.focus(); }
-                root.activate();
+                if root.song-card { play-single-click.start(); }
+                else { root.activate(); }
+            }
+        }
+        double-clicked => {
+            if root.song-card && root.track.only-on-device == "" {
+                play-single-click.stop();
+                if App.double-click-queues { App.enqueue-track(root.track.index, false); }
+                else { root.activate(); }
             }
         }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down { play-single-click.stop(); }
             if root.track-actions && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                 options.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px);
             }
+        }
+    }
+    play-single-click := Timer {
+        interval: 200ms;
+        running: false;
+        triggered => {
+            self.stop();
+            if root.track.only-on-device == "" { root.activate(); }
         }
     }
     artist-hit := TouchArea {
@@ -2889,6 +2909,7 @@ component SearchResults inherits ListView {
             current: self.track.index == App.now-index;
             number: App.catalog-enabled ? self.track-position + 1 : self.track.index + 1;
             track-actions: true;
+            song-card: true;
         }
     }
 }
@@ -3074,7 +3095,7 @@ component CollectionDetail inherits Rectangle {
         ListView {
             for track[position] in App.detail-tracks: TrackListRow {
                 track: track; number: position + 1; current: track.index == App.now-index;
-                track-actions: true;
+                track-actions: true; song-card: true;
                 activate => { App.play-collection(position); }
             }
         }
@@ -3523,6 +3544,8 @@ export component MainWindow inherits Window {
     callback drag-window(bool);
     function close-settings() {
         Shell.settings-open = false;
+        Settings.shortcut-query = "";
+        Settings.shortcut-scope = ShortcutScope.Main;
         Settings.search("");
         shortcuts.focus();
     }
@@ -3869,7 +3892,7 @@ export component MainWindow inherits Window {
                             }
                              TrackListRow {
                                  horizontal-stretch: 1;
-                                track: row; number: position + 1; current: row.index == App.now-index;
+                                track: row; number: position + 1; current: row.index == App.now-index; song-card: true;
                                 activate => { root.play-playlist-position(position); }
                             }
                             if root.playlist-editable: AccountButton {
@@ -4097,41 +4120,6 @@ export component MainWindow inherits Window {
                 }
             }
         }
-        if Shell.settings-open: Rectangle {
-            z: 2;
-            backdrop-blur: 10px;
-            background: #00000038;
-            TouchArea { clicked => { root.close-settings(); } }
-            SettingsDialog {
-                width: min(900px, parent.width - 32px);
-                height: min(700px, parent.height * 0.92);
-                init => { self.activate(); }
-                dismiss => { root.close-settings(); }
-                double-click-queues: App.double-click-queues;
-                changed-track-click(value) => { App.set-double-click-queues(value); }
-                open-local-tracks => { root.close-settings(); App.nav(10); }
-                if Settings.page == SettingsPage.Audio: VerticalLayout {
-                    spacing: 16px;
-                    if Settings.show-audio-volume: Rectangle {
-                        height: 66px; border-radius: 14px; background: Theme.ink.transparentize(0.93);
-                        HorizontalLayout {
-                            padding: 16px; spacing: 14px;
-                            Text { text: "Volume"; font-size: 13.5px; font-weight: 500; color: Theme.foreground; vertical-alignment: center; }
-                            PlayerSlider { width: 200px; label: "Volume"; step: 0.05; live: true; value: sqrt(App.volume); change(value) => { App.set-volume(value * value); } }
-                        }
-                    }
-                    if Settings.show-audio-effects: Rectangle {
-                        height: settings-effects.preferred-height + 32px;
-                        border-radius: 14px; background: Theme.ink.transparentize(0.93);
-                        settings-effects := AudioEffectsPanel {
-                            x: (parent.width - self.width) / 2; y: 16px;
-                            width: min(328px, parent.width - 32px); height: parent.height - 32px;
-                            show-close: false;
-                        }
-                    }
-                }
-            }
-        }
         fullscreen-player := FullscreenPlayer {
             z: 2;
             width: parent.width - (App.fullscreen-queue-open ? min(440px, parent.width * 0.4) : 0px); height: parent.height;
@@ -4279,6 +4267,48 @@ export component MainWindow inherits Window {
             z: 5; fullscreen: App.fullscreen-player && !Auth.locked;
             x: parent.width - self.width - (self.fullscreen ? 6px : Auth.locked || Shell.edge-to-edge ? 13px : 18px);
             y: self.fullscreen ? 0px : Auth.locked || Shell.edge-to-edge ? 13px : 18px;
+        }
+        if Shell.settings-open && !Auth.locked: Rectangle {
+            z: 5;
+            border-radius: Shell.edge-to-edge ? 0px : 24px;
+            backdrop-blur: 10px;
+            background: #00000038;
+            TouchArea {
+                clicked => {
+                    let dx = (self.mouse-x - self.pressed-x) / 1px;
+                    let dy = (self.mouse-y - self.pressed-y) / 1px;
+                    if dx * dx + dy * dy <= 36 { settings-dialog.outside-click(); }
+                }
+            }
+            settings-dialog := SettingsDialog {
+                width: min(900px, parent.width - 32px);
+                height: min(700px, parent.height * 0.92);
+                init => { self.activate(); }
+                dismiss => { root.close-settings(); }
+                double-click-queues: App.double-click-queues;
+                changed-track-click(value) => { App.set-double-click-queues(value); }
+                open-local-tracks => { root.close-settings(); App.nav(10); }
+                if Settings.page == SettingsPage.Audio: VerticalLayout {
+                    spacing: 16px;
+                    if Settings.show-audio-volume: Rectangle {
+                        height: 66px; border-radius: 14px; background: Theme.ink.transparentize(0.93);
+                        HorizontalLayout {
+                            padding: 16px; spacing: 14px;
+                            Text { text: "Volume"; font-size: 13.5px; font-weight: 500; color: Theme.foreground; vertical-alignment: center; }
+                            PlayerSlider { width: 200px; label: "Volume"; step: 0.05; live: true; value: sqrt(App.volume); change(value) => { App.set-volume(value * value); } }
+                        }
+                    }
+                    if Settings.show-audio-effects: Rectangle {
+                        height: settings-effects.preferred-height + 32px;
+                        border-radius: 14px; background: Theme.ink.transparentize(0.93);
+                        settings-effects := AudioEffectsPanel {
+                            x: (parent.width - self.width) / 2; y: 16px;
+                            width: min(328px, parent.width - 32px); height: parent.height - 32px;
+                            show-close: false;
+                        }
+                    }
+                }
+            }
         }
         if !Shell.maximized: ResizeEdges { z: 5; }
     }

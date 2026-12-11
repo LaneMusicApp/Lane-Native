@@ -1,7 +1,10 @@
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        OnceLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -10,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, platfor
 
 use crate::{
     App, MainWindow, SettingEntry, SettingId, Settings, SettingsGroup, SettingsPage, SettingsTab,
-    ShortcutAction, ShortcutEntry, ShortcutScope, State, Theme,
+    ShortcutAction, ShortcutEntry, ShortcutRow, ShortcutScope, State, Theme,
 };
 
 const GROUPS: &[(&str, &[SettingsPage])] = &[
@@ -67,25 +70,25 @@ const PLAYBACK: &[Entry] = &[
         SettingId::Autoplay,
         "Autoplay similar tracks",
         "Automatically add similar songs when your queue ends.",
-        "автовоспроизведение похожие треки",
+        "",
     ),
     (
         SettingId::TrackClick,
         "Double-click on track",
         "Choose what happens when you double-click a song card.",
-        "двойной клик play instantly add to queue",
+        "",
     ),
     (
         SettingId::Resume,
         "Default playback context",
         "Restore your last queue on startup or start empty.",
-        "очередь resume last queue start empty",
+        "",
     ),
     (
         SettingId::PauseOnDeviceChange,
         "Pause on device change",
-        "Automatically pause playback when your default audio output changes.",
-        "пауза смена устройства",
+        "Automatically pause playback when the audio output device changes.",
+        "",
     ),
 ];
 
@@ -245,15 +248,15 @@ const SEEK_FORWARD: Shortcut = shortcut(
     Action::SeekForward,
     "seekForward",
     "Seek forward (+5s)",
-    "Move playback five seconds forward.",
+    "Fast forward playback position by 5 seconds.",
     Special(Key::RightArrow),
     0,
 );
 const SEEK_BACKWARD: Shortcut = shortcut(
     Action::SeekBackward,
     "seekBackward",
-    "Seek backward (−5s)",
-    "Move playback five seconds backward.",
+    "Seek backward (-5s)",
+    "Rewind playback position by 5 seconds.",
     Special(Key::LeftArrow),
     0,
 );
@@ -261,7 +264,7 @@ const VOLUME_UP: Shortcut = shortcut(
     Action::VolumeUp,
     "volumeUp",
     "Volume up",
-    "Increase playback volume.",
+    "Increase playback volume by 5%.",
     Special(Key::UpArrow),
     0,
 );
@@ -269,7 +272,7 @@ const VOLUME_DOWN: Shortcut = shortcut(
     Action::VolumeDown,
     "volumeDown",
     "Volume down",
-    "Decrease playback volume.",
+    "Decrease playback volume by 5%.",
     Special(Key::DownArrow),
     0,
 );
@@ -288,7 +291,7 @@ const SHORTCUTS: &[Shortcut] = &[
         Action::Previous,
         "prevTrack",
         "Previous track",
-        "Return to the previous track or the track start.",
+        "Return to previous track or track start.",
         Special(Key::LeftArrow),
         CONTROL,
     ),
@@ -300,7 +303,7 @@ const SHORTCUTS: &[Shortcut] = &[
         Action::Mute,
         "toggleMute",
         "Mute / Unmute",
-        "Toggle audio mute.",
+        "Toggle audio mute state.",
         Text('m'),
         0,
     ),
@@ -308,7 +311,7 @@ const SHORTCUTS: &[Shortcut] = &[
         Action::Search,
         "search",
         "Search music",
-        "Open music search.",
+        "Quickly open the search dialog.",
         Text('k'),
         SEARCH_MODIFIER,
     ),
@@ -316,7 +319,7 @@ const SHORTCUTS: &[Shortcut] = &[
         Action::Queue,
         "toggleQueue",
         "Queue",
-        "Open or close the playback queue.",
+        "Open or close the playback queue panel.",
         Text('q'),
         0,
     ),
@@ -324,7 +327,7 @@ const SHORTCUTS: &[Shortcut] = &[
         Action::Lyrics,
         "toggleLyrics",
         "Lyrics",
-        "Open or close synchronized lyrics.",
+        "Open or close synchronized lyrics panel.",
         Text('l'),
         0,
     ),
@@ -332,7 +335,7 @@ const SHORTCUTS: &[Shortcut] = &[
         Action::Fullscreen,
         "toggleFullscreen",
         "Fullscreen / Player view",
-        "Toggle the fullscreen player.",
+        "Toggle immersive fullscreen player view.",
         Text('f'),
         0,
     ),
@@ -359,7 +362,7 @@ const SYSTEM_SHORTCUTS: &[Shortcut] = &[
         Action::QuickLike,
         "quickLikeSong",
         "Quick like current song",
-        "Like or unlike the current track without focusing Lane.",
+        "Like or unlike current playing track system-wide without focusing the player.",
         Text('l'),
         ALT | SHIFT,
     ),
@@ -371,7 +374,7 @@ const OVERLAY_SHORTCUTS: &[Shortcut] = &[
         Action::Next,
         "nextTrack",
         "Next track",
-        "Skip to the next song.",
+        "Skip to the next song in the queue.",
         Text(']'),
         0,
     ),
@@ -379,7 +382,7 @@ const OVERLAY_SHORTCUTS: &[Shortcut] = &[
         Action::Previous,
         "prevTrack",
         "Previous track",
-        "Return to the previous song.",
+        "Return to previous track or track start.",
         Text('['),
         0,
     ),
@@ -387,7 +390,7 @@ const OVERLAY_SHORTCUTS: &[Shortcut] = &[
         Action::Like,
         "likeTrack",
         "Like / Unlike",
-        "Toggle the current track's like.",
+        "Add or remove track from favorite tracks.",
         Text('l'),
         0,
     ),
@@ -398,8 +401,8 @@ const OVERLAY_SHORTCUTS: &[Shortcut] = &[
     shortcut(
         Action::FocusMain,
         "focusMainWindow",
-        "Show main window",
-        "Return to the main Lane window.",
+        "Switch to main window",
+        "Focus and bring the main application window to front.",
         Text('f'),
         0,
     ),
@@ -427,6 +430,16 @@ impl Shortcut {
 }
 
 impl ShortcutScope {
+    const ALL: [Self; 3] = [Self::Main, Self::Overlay, Self::System];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Main => "Main App",
+            Self::Overlay => "Overlay",
+            Self::System => "Global",
+        }
+    }
+
     fn definitions(self) -> &'static [Shortcut] {
         match self {
             Self::Main => SHORTCUTS,
@@ -471,10 +484,10 @@ pub(super) fn system_shortcuts(prefs: &Preferences) -> Vec<(Action, ShortcutBind
 fn key_label(key: &str) -> String {
     match key.chars().next() {
         Some(' ') => "Space".into(),
-        Some(c) if c == char::from(Key::LeftArrow) => "←".into(),
-        Some(c) if c == char::from(Key::RightArrow) => "→".into(),
-        Some(c) if c == char::from(Key::UpArrow) => "↑".into(),
-        Some(c) if c == char::from(Key::DownArrow) => "↓".into(),
+        Some(c) if c == char::from(Key::LeftArrow) => "Left".into(),
+        Some(c) if c == char::from(Key::RightArrow) => "Right".into(),
+        Some(c) if c == char::from(Key::UpArrow) => "Up".into(),
+        Some(c) if c == char::from(Key::DownArrow) => "Down".into(),
         Some(c) if c == char::from(Key::Escape) => "Esc".into(),
         Some(c) if function_keys().contains(&c) => {
             format!("F{}", u32::from(c) - u32::from(char::from(Key::F1)) + 1)
@@ -487,26 +500,16 @@ fn function_keys() -> std::ops::RangeInclusive<char> {
     char::from(Key::F1)..=char::from(Key::F12)
 }
 
-fn format_binding(binding: &ShortcutBinding) -> String {
-    let mut keys = Vec::new();
-    let meta = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Super"
-    };
-    for (mask, name) in [
+fn modifiers(mask: i32) -> impl Iterator<Item = &'static str> {
+    let mac = cfg!(target_os = "macos");
+    [
         (CONTROL, "Ctrl"),
-        (ALT, "Alt"),
+        (ALT, if mac { "Opt" } else { "Alt" }),
         (SHIFT, "Shift"),
-        (META, meta),
-    ] {
-        if binding.modifiers & mask != 0 {
-            keys.push(name);
-        }
-    }
-    let key = key_label(&binding.key);
-    keys.push(&key);
-    keys.join(" + ")
+        (META, if mac { "Cmd" } else { "Win" }),
+    ]
+    .into_iter()
+    .filter_map(move |(flag, name)| (mask & flag != 0).then_some(name))
 }
 
 fn search_alias(binding: &ShortcutBinding, prefs: &Preferences) -> bool {
@@ -534,43 +537,124 @@ fn find_shortcut(scope: ShortcutScope, binding: &ShortcutBinding, prefs: &Prefer
         )
 }
 
-fn shortcut_entries(scope: ShortcutScope, prefs: &Preferences, query: &str) -> Vec<ShortcutEntry> {
-    let matches_overlay = scope == ShortcutScope::Overlay
-        && matches(query, &["Miniplayer", "Overlay shortcuts", "Мини-плеер"]);
+fn visible_shortcuts(scope: ShortcutScope) -> impl Iterator<Item = &'static Shortcut> {
+    // Escape is handled by the window; Electron's shortcut editor has no editable Escape row.
     scope
         .definitions()
         .iter()
-        .filter_map(|shortcut| {
-            let binding = shortcut.effective_binding(scope, prefs);
-            let mut keys = format_binding(&binding);
-            if shortcut.action == Action::Search {
-                let alias = ShortcutBinding {
-                    key: "l".into(),
-                    modifiers: SEARCH_MODIFIER,
-                };
-                if find_shortcut(scope, &alias, prefs) == Action::Search && binding != alias {
-                    keys.push_str(" / ");
-                    keys.push_str(&format_binding(&alias));
-                }
-            }
-            (matches_overlay || matches(query, &[shortcut.title, &keys, shortcut.description]))
-                .then(|| ShortcutEntry {
-                    action: shortcut.action,
-                    title: shortcut.title.into(),
-                    keys: keys.into(),
-                    customized: scope.bindings(prefs).contains_key(shortcut.id),
-                })
-        })
+        .filter(|row| row.action != Action::Back)
+}
+
+fn shortcut_caps(binding: &ShortcutBinding) -> Vec<String> {
+    modifiers(binding.modifiers)
+        .map(str::to_owned)
+        .chain(std::iter::once(key_label(&binding.key)))
         .collect()
 }
 
-const VOLUME_KEYS: &[&str] = &[
-    "Volume keys",
-    "Volume step",
-    "When holding a key",
-    "шаг громкости",
-    "при удержании",
-];
+fn shortcut_matches(scope: ShortcutScope, row: &Shortcut, keys: &[String], query: &str) -> bool {
+    matches(
+        query,
+        &[row.title, row.description, scope.label(), &keys.join("+"), &keys.join(" + ")],
+    ) || scope == ShortcutScope::Overlay && matches(query, &["Miniplayer", "Мини-плеер"])
+}
+
+struct ShortcutFont {
+    family: String,
+    data: fontique::Blob<u8>,
+    index: u32,
+}
+
+fn shortcut_font() -> Option<&'static ShortcutFont> {
+    static FONT: OnceLock<Option<ShortcutFont>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let mut collection = fontique::Collection::new(Default::default());
+        // The Chromium renderer's Linux sans-serif fallback is Liberation Sans.
+        ["SF Pro", "Inter", "Liberation Sans", "Arial"]
+            .into_iter()
+            .find_map(|name| {
+                let family = collection.family_by_name(name)?;
+                let font = family.default_font()?;
+                Some(ShortcutFont {
+                    family: name.into(),
+                    data: font.load(None)?,
+                    index: font.index(),
+                })
+            })
+    })
+    .as_ref()
+}
+
+fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
+    let local_query = settings.get_shortcut_query();
+    let global_query = settings.get_query();
+    let query = if local_query.is_empty() {
+        &global_query
+    } else {
+        &local_query
+    };
+    let query = query.trim().to_lowercase();
+    settings.set_searching_shortcuts(!query.is_empty());
+
+    // Measure the labels in the same face used by the cards before wrapping each row.
+    let bundled = include_bytes!("../assets/fonts/Inter-VariableFont.ttf");
+    let mut font = shortcut_font()
+        .and_then(|system| ttf_parser::Face::parse(system.data.as_ref(), system.index).ok())
+        .unwrap_or_else(|| ttf_parser::Face::parse(bundled, 0).expect("bundled Inter font"));
+    font.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 500.0);
+    let text_width = |text: &str, size: f32, tracking: f32| {
+        let advance: u32 = text
+            .chars()
+            .filter_map(|ch| font.glyph_index(ch).and_then(|glyph| font.glyph_hor_advance(glyph)))
+            .map(u32::from)
+            .sum();
+        advance as f32 * size / f32::from(font.units_per_em()) + tracking * text.chars().count() as f32
+    };
+    let width = settings.get_shortcut_width();
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut used = 0.0;
+    for scope in ShortcutScope::ALL {
+        if query.is_empty() && scope != settings.get_shortcut_scope() {
+            continue;
+        }
+        for shortcut in visible_shortcuts(scope) {
+            let keys = shortcut_caps(&shortcut.effective_binding(scope, prefs));
+            if !shortcut_matches(scope, shortcut, &keys, &query) {
+                continue;
+            }
+            let recording = settings.get_recording_scope() == scope
+                && settings.get_recording() == shortcut.action;
+            let key_width = if recording {
+                text_width(&settings.get_recording_hint(), 12.0, 0.0) + 20.0
+            } else {
+                keys.iter()
+                    .map(|key| (text_width(key, 12.0, -0.3) + 16.0).max(22.0))
+                    .sum::<f32>()
+                    + (keys.len() - 1) as f32 * 4.0
+            };
+            let label_width = text_width(shortcut.title, 13.5, 0.0)
+                .max(text_width(scope.label(), 10.5, 0.2625) + 16.0);
+            let card_width = (72.0 + label_width + key_width).min(width);
+            if !row.is_empty() && used + 8.0 + card_width > width {
+                rows.push(ShortcutRow { entries: model(std::mem::take(&mut row)) });
+                used = 0.0;
+            }
+            used += card_width + if row.is_empty() { 0.0 } else { 8.0 };
+            row.push(ShortcutEntry {
+                action: shortcut.action,
+                scope,
+                title: shortcut.title.into(),
+                keys: model(keys.into_iter().map(Into::into).collect()),
+                card_width,
+            });
+        }
+    }
+    if !row.is_empty() {
+        rows.push(ShortcutRow { entries: model(row) });
+    }
+    settings.set_shortcut_rows(model(rows));
+}
 
 const QUALITY_LABELS: &[(AudioQuality, &str)] = &[
     (AudioQuality::Low, "Low (Data Saver)"),
@@ -601,12 +685,33 @@ fn matches(query: &str, texts: &[&str]) -> bool {
     texts.iter().any(|text| text.to_lowercase().contains(query))
 }
 
+fn matches_playback_translation(pair: usize, query: &str) -> bool {
+    query.is_empty()
+        || include_str!("../assets/playback-search.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .any(|line| {
+                line.split('\t')
+                    .skip(1 + 2 * pair)
+                    .take(2)
+                    .any(|text| text.to_lowercase().contains(query))
+            })
+}
+
+fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bool {
+    match id {
+        SettingId::Autoplay => matches_playback_translation(1, query),
+        SettingId::TrackClick => matches_playback_translation(2, query),
+        SettingId::Resume => matches_playback_translation(3, query),
+        SettingId::PauseOnDeviceChange => matches_playback_translation(4, query),
+        _ => matches(query, &[title, description, keywords]),
+    }
+}
+
 fn matching_entries(entries: &[Entry], query: &str) -> Vec<SettingEntry> {
     entries
         .iter()
-        .filter(|&&(_, title, description, keywords)| {
-            matches(query, &[title, description, keywords])
-        })
+        .filter(|entry| entry_matches(entry, query))
         .map(|&(id, title, description, _)| SettingEntry {
             id,
             title: title.into(),
@@ -620,7 +725,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         SettingsPage::Playback => (
             "Playback",
             "Queue behavior, click actions and audio output.",
-            "воспроизведение",
+            "",
         ),
         SettingsPage::Audio => (
             "Audio",
@@ -629,7 +734,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Shortcuts => (
             "Shortcuts",
-            "Keyboard shortcuts for Lane and the miniplayer.",
+            "Customize global system-wide and player keyboard shortcuts.",
             "keyboard hotkeys search play pause escape горячие клавиши",
         ),
         SettingsPage::Appearance => (
@@ -702,12 +807,14 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                         SettingsPage::Storage => STORAGE,
                         _ => &[],
                     };
-                    (matches(&query, &[title, description, keywords])
-                        || entries.iter().any(|&(_, title, description, keywords)| {
-                            matches(&query, &[title, description, keywords])
-                        })
-                        || page == SettingsPage::Shortcuts
-                            && (matches(&query, VOLUME_KEYS) || has_shortcuts)
+                    let tab_matches = if page == SettingsPage::Playback {
+                        matches_playback_translation(0, &query)
+                    } else {
+                        matches(&query, &[title, description, keywords])
+                    };
+                    (tab_matches
+                        || entries.iter().any(|entry| entry_matches(entry, &query))
+                         || page == SettingsPage::Shortcuts && has_shortcuts
                         || page == SettingsPage::Audio
                             && [
                                 QUALITY_SEARCH,
@@ -737,17 +844,12 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
 
 fn search(settings: &Settings, prefs: &Preferences, text: &str) {
     let query = text.trim().to_lowercase();
-    let shortcuts = shortcut_entries(ShortcutScope::Main, prefs, &query);
-    let overlay = shortcut_entries(ShortcutScope::Overlay, prefs, &query);
-    let system = shortcut_entries(ShortcutScope::System, prefs, &query);
-    let show_system = matches(
-        &query,
-        &["Global shortcuts", "System-wide", "Глобальные клавиши"],
-    ) || !system.is_empty();
-    let groups = groups(
-        text,
-        !shortcuts.is_empty() || !overlay.is_empty() || show_system,
-    );
+    let has_shortcuts = ShortcutScope::ALL.into_iter().any(|scope| {
+        visible_shortcuts(scope).any(|row| {
+            shortcut_matches(scope, row, &shortcut_caps(&row.effective_binding(scope, prefs)), &query)
+        })
+    });
+    let groups = groups(text, has_shortcuts);
     settings.set_query(text.into());
     settings.set_playback_entries(model(matching_entries(PLAYBACK, &query)));
     settings.set_overlay_entries(model(matching_entries(OVERLAY, &query)));
@@ -776,17 +878,12 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
             })
             .collect(),
     ));
-    settings.set_shortcut_entries(model(shortcuts));
-    settings.set_overlay_keys(model(overlay));
-    settings.set_global_entries(model(system));
-    settings.set_show_global_keys(show_system);
-    settings.set_show_volume_keys(matches(&query, VOLUME_KEYS));
+    publish_shortcuts(settings, prefs);
     let all_audio = matches(&query, &["Audio", "Sound", "Звук"]);
     settings.set_show_quality(all_audio || matches(&query, QUALITY_SEARCH));
     settings.set_show_audio_volume(all_audio || matches(&query, AUDIO_VOLUME));
     settings.set_show_audio_effects(all_audio || matches(&query, AUDIO_EFFECTS));
     settings.set_show_diagnostics(all_audio || matches(&query, AUDIO_DIAGNOSTICS));
-    settings.set_searching(!query.is_empty());
     if let Some(first) = groups.first().and_then(|group| group.tabs.row_data(0)) {
         let selected = settings.get_page();
         if !groups
@@ -843,18 +940,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
     settings.set_global_enabled(prefs.global_shortcuts_enabled);
-    let query = settings.get_query().trim().to_lowercase();
-    settings.set_shortcut_entries(model(shortcut_entries(ShortcutScope::Main, prefs, &query)));
-    settings.set_overlay_keys(model(shortcut_entries(
-        ShortcutScope::Overlay,
-        prefs,
-        &query,
-    )));
-    settings.set_global_entries(model(shortcut_entries(
-        ShortcutScope::System,
-        prefs,
-        &query,
-    )));
+    publish_shortcuts(&settings, prefs);
 }
 
 #[derive(Clone, Copy)]
@@ -1056,7 +1142,38 @@ pub(super) fn restore_library(ui: &MainWindow, state: &State) {
 
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let settings = ui.global::<Settings>();
+    let shortcut_feedback = Rc::new(Timer::default());
     settings.set_macos(cfg!(target_os = "macos"));
+    if let Some(font) = shortcut_font() {
+        settings.set_shortcut_font(font.family.as_str().into());
+    }
+    settings.set_shortcut_counts(model(
+        ShortcutScope::ALL.map(|scope| visible_shortcuts(scope).count() as i32).to_vec(),
+    ));
+    settings.on_show_recording_modifiers({
+        let weak = ui.as_weak();
+        move |mask| {
+            if let Some(ui) = weak.upgrade() {
+                let settings = ui.global::<Settings>();
+                let held = modifiers(mask).collect::<Vec<_>>().join(" + ");
+                if settings.get_recording_modifiers() != held.as_str() {
+                    settings.set_recording_modifiers(held.into());
+                    if settings.get_recording() != Action::None {
+                        settings.invoke_refresh_shortcuts();
+                    }
+                }
+            }
+        }
+    });
+    settings.on_refresh_shortcuts({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                publish_shortcuts(&ui.global::<Settings>(), &state.borrow().desktop.player.preferences);
+            }
+        }
+    });
     settings.set_themes(model(
         THEMES.iter().map(|&(_, label)| label.into()).collect(),
     ));
@@ -1148,6 +1265,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.on_bind_shortcut({
         let weak = ui.as_weak();
         let state = state.clone();
+        let feedback = shortcut_feedback.clone();
         move |scope, action, key, modifiers| {
             let Some(ui) = weak.upgrade() else { return };
             let Some(shortcut) = scope
@@ -1179,8 +1297,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 && modifiers == (CONTROL | SHIFT)
                 && matches!(code, 'v' | 'V')
             {
-                ui.global::<Settings>()
-                    .set_shortcut_message("This shortcut is reserved.".into());
+                show_shortcut_error(&ui, &feedback, "This shortcut is reserved.");
                 return;
             }
             let binding = ShortcutBinding {
@@ -1192,8 +1309,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     .global::<Settings>()
                     .invoke_supported_global_key(binding.key.as_str().into(), modifiers)
             {
-                ui.global::<Settings>()
-                    .set_shortcut_message("Use a supported key with at least one modifier.".into());
+                show_shortcut_error(&ui, &feedback, "Use a supported key with at least one modifier.");
                 return;
             }
             update_shortcut(
@@ -1202,12 +1318,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 scope,
                 shortcut,
                 binding,
+                &feedback,
             );
         }
     });
     settings.on_reset_shortcut({
         let weak = ui.as_weak();
         let state = state.clone();
+        let feedback = shortcut_feedback.clone();
         move |scope, action| {
             let Some(ui) = weak.upgrade() else { return };
             let Some(shortcut) = scope
@@ -1223,25 +1341,25 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 scope,
                 shortcut,
                 shortcut.default_binding(),
+                &feedback,
             );
         }
     });
-    settings.on_reset_shortcut_section({
+    settings.on_reset_all_shortcuts({
         let weak = ui.as_weak();
         let state = state.clone();
-        move |scope| {
+        move || {
             let Some(ui) = weak.upgrade() else { return };
-            let settings = ui.global::<Settings>();
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
-            scope.bindings_mut(prefs).clear();
-            settings.set_recording(Action::None);
-            let message = match scope {
-                ShortcutScope::Main => "Main window shortcuts restored.",
-                ShortcutScope::Overlay => "Miniplayer shortcuts restored.",
-                ShortcutScope::System => "Global shortcuts restored.",
-            };
-            settings.set_shortcut_message(message.into());
+            for scope in ShortcutScope::ALL {
+                scope.bindings_mut(prefs).clear();
+            }
+            let defaults = Preferences::default();
+            prefs.volume_shortcut_repeats = defaults.volume_shortcut_repeats;
+            prefs.volume_shortcut_step = defaults.volume_shortcut_step;
+            publish(&ui, prefs);
+            let settings = ui.global::<Settings>();
             search(&settings, prefs, &settings.get_query());
         }
     });
@@ -1254,6 +1372,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let app = ui.global::<App>();
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
+            let playback_changed = match setting {
+                crate::SettingsToggle::Autoplay => prefs.autoplay_similar != value,
+                crate::SettingsToggle::PauseOnDeviceChange => prefs.pause_on_device_change != value,
+                crate::SettingsToggle::Resume => (prefs.default_playback_context == DefaultPlaybackContext::Resume) != value,
+                _ => false,
+            };
             match setting {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar = value,
                 crate::SettingsToggle::PauseOnDeviceChange => prefs.pause_on_device_change = value,
@@ -1281,6 +1405,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled = value,
             }
             publish(&ui, prefs);
+            if playback_changed { state.save_playback_preferences(&ui); }
             if matches!(
                 setting,
                 crate::SettingsToggle::Liked | crate::SettingsToggle::Local
@@ -1480,9 +1605,10 @@ fn update_shortcut(
     scope: ShortcutScope,
     shortcut: &Shortcut,
     binding: ShortcutBinding,
+    feedback: &Timer,
 ) {
     let settings = ui.global::<Settings>();
-    let conflicting = [ShortcutScope::Main, ShortcutScope::Overlay, ShortcutScope::System]
+    let conflicting = ShortcutScope::ALL
         .into_iter()
         .filter(|&other_scope| {
             other_scope == scope
@@ -1496,7 +1622,7 @@ fn update_shortcut(
             })
         });
     if let Some(other) = conflicting {
-        settings.set_shortcut_message(format!("Already assigned to {}.", other.title).into());
+        show_shortcut_error(ui, feedback, &format!("Already used by \"{}\"", other.title));
         return;
     }
     let bindings = scope.bindings_mut(prefs);
@@ -1508,6 +1634,16 @@ fn update_shortcut(
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
     search(&settings, prefs, &settings.get_query());
+}
+
+fn show_shortcut_error(ui: &MainWindow, timer: &Timer, message: &str) {
+    ui.global::<Settings>().set_shortcut_message(message.into());
+    let weak = ui.as_weak();
+    timer.start(TimerMode::SingleShot, Duration::from_millis(2500), move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Settings>().set_shortcut_message("".into());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1537,6 +1673,10 @@ mod tests {
         let rows = matching_entries(PLAYBACK, "двойной клик");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, SettingId::TrackClick);
+        assert_eq!(matching_entries(PLAYBACK, "audio output device")[0].id, SettingId::PauseOnDeviceChange);
+        assert!(matching_entries(PLAYBACK, "play instantly").is_empty());
+        assert!(matching_entries(PLAYBACK, "queue behavior").is_empty());
+        assert_eq!(groups("queue behavior", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
         assert_eq!(matching_entries(APPEARANCE, "overall appearance").len(), 1);
         assert_eq!(matching_entries(APPEARANCE, "remember").len(), 2);
         assert!(matching_entries(APPEARANCE, "youtube").is_empty());

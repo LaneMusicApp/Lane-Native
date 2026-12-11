@@ -252,6 +252,13 @@ struct State {
 }
 
 impl State {
+    fn save_playback_preferences(&mut self, ui: &MainWindow) {
+        let expanded = ui.global::<Shell>().get_expanded();
+        if let Err(error) = self.desktop.save_session(expanded) {
+            eprintln!("Save playback preferences: {error}");
+        }
+    }
+
     fn liked_rows(&self) -> impl Iterator<Item = usize> + '_ {
         let likes = self.liked_indices.as_ref().or(self.offline_likes.as_ref());
         likes.into_iter().flatten().copied()
@@ -1934,8 +1941,11 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         ui.global::<App>().on_set_double_click_queues(move |queue| {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = state.borrow_mut();
-            state.desktop.player.preferences.track_double_click_behavior = if queue { "queue" } else { "play" }.into();
+            let behavior = if queue { "queue" } else { "play" };
+            if state.desktop.player.preferences.track_double_click_behavior == behavior { return; }
+            state.desktop.player.preferences.track_double_click_behavior = behavior.into();
             ui.global::<App>().set_double_click_queues(queue);
+            state.save_playback_preferences(&ui);
         });
     }
     {
