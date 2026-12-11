@@ -1424,6 +1424,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         timers.push(visible_smoke::start_global_search(&ui));
     }
+    if matches!(options.scenario.as_str(), "global-search-results-screenshot" | "global-search-empty-screenshot") {
+        if !seed_fixture_history {
+            return Err("global search screenshots require a synthetic Home fixture".into());
+        }
+        visible_smoke::seed_global_search_screenshot(&ui, options.scenario == "global-search-results-screenshot");
+    }
     if matches!(options.scenario.as_str(), "home-account-smoke" | "settings-account-smoke") {
         if !account_enabled { return Err("Account smoke requires the online account service".into()); }
         timers.push(visible_smoke::start_home_account(&ui, options.scenario == "settings-account-smoke")?);
@@ -1547,6 +1553,38 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     sync_history_shortcut(ui, state);
     effects::publish(ui, &state.desktop.player.preferences, &mut state.effects_view);
     publish_search_history(ui, state);
+}
+
+fn search_display_rows(
+    tracks: ModelRc<TrackRow>,
+    collections: ModelRc<CollectionRow>,
+    filter: i32,
+) -> ModelRc<SearchDisplayRow> {
+    use collections::{ALBUM, ARTIST, COUNTRY, LOCAL, OWNED, PLAYLIST, USER};
+    let track_rows = || tracks.iter().map(|track| SearchDisplayRow {
+        kind: SearchDisplayKind::Track, track, ..Default::default()
+    });
+    let collection_row = |collection| SearchDisplayRow {
+        kind: SearchDisplayKind::Collection, collection, ..Default::default()
+    };
+    let mut rows = Vec::new();
+    if matches!(filter, 0 | 2 | 4) {
+        let mut group = |title: &str, entries: Vec<SearchDisplayRow>| {
+            if entries.is_empty() { return; }
+            rows.push(SearchDisplayRow { kind: SearchDisplayKind::Section, title: title.into(), ..Default::default() });
+            rows.extend(entries);
+        };
+        group("PEOPLE", collections.iter().filter(|row| row.kind == USER).map(collection_row).collect());
+        group("SONGS", track_rows().collect());
+        group("ARTISTS", collections.iter().filter(|row| row.kind == ARTIST).map(collection_row).collect());
+        group("ALBUMS", collections.iter().filter(|row| row.kind == ALBUM).map(collection_row).collect());
+        group("PLAYLISTS", collections.iter().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect());
+        group("IN YOUR LIBRARY", collections.iter().filter(|row| matches!(row.kind, 0 | LOCAL)).map(collection_row).collect());
+    } else {
+        rows.extend(collections.iter().map(collection_row));
+        rows.extend(track_rows());
+    }
+    ModelRc::new(VecModel::from(rows))
 }
 
 fn publish_search_history(ui: &MainWindow, state: &mut State) {
@@ -1826,6 +1864,7 @@ fn install_window_callbacks(ui: &MainWindow) {
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
     let weak = ui.as_weak();
+    ui.on_search_display_rows(search_display_rows);
     ui.global::<App>().on_mix_tile_color(mix_tile_color);
     ui.global::<App>().on_country_group(home::country_group);
     ui.global::<App>().on_country_tile(home::country_tile);

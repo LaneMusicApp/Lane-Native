@@ -117,6 +117,15 @@ export struct CollectionRow {
     pinned: bool,
 }
 
+export enum SearchDisplayKind { Section, Track, Collection }
+
+export struct SearchDisplayRow {
+    kind: SearchDisplayKind,
+    title: string,
+    track: TrackRow,
+    collection: CollectionRow,
+}
+
 // ---------------------------------------------------------------------------
 // Global app state and Rust callbacks
 // ---------------------------------------------------------------------------
@@ -536,6 +545,9 @@ component TrackCard inherits Rectangle {
 
 component TrackListRow inherits Rectangle {
     in property <bool> pointer-cursor;
+    in property <color> row-title-color: #ffffff;
+    in property <color> row-artist-color: #a1a1aa;
+    in property <bool> comfortable-type;
     out property <bool> hovered: row-hit.has-hover;
     callback pointer-pressed();
     public function activate-now() { play-single-click.stop(); self.activate(); }
@@ -559,6 +571,7 @@ component TrackListRow inherits Rectangle {
         padding-right: root.history-row ? 90px : root.like-label == "" && !root.track-actions ? 14px : 52px;
         spacing: root.history-row ? 16px : 14px;
         cross-axis-alignment: center;
+        states [ comfortable when root.comfortable-type: { padding-left: 8px; spacing: 16px; } ]
         if root.number > 0: Text {
             text: root.number;
             color: #52525b;
@@ -578,17 +591,23 @@ component TrackListRow inherits Rectangle {
             alignment: center;
             Text {
                 text: root.track.title;
-                color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : #ffffff;
+                color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : root.row-title-color;
                 font-size: root.history-row ? 16px : 13px;
                 font-weight: root.history-row ? 400 : 500;
                 overflow: elide;
+                states [ comfortable when root.comfortable-type: {
+                    font-family: "Inter"; font-size: 16px; font-weight: 400; line-height-factor: 1.2;
+                } ]
             }
             artist := Text {
                 text: root.track.only-on-device != "" ? "Only on " + root.track.only-on-device : root.track.artists;
-                color: root.history-row ? (artist-hit.has-hover ? Theme.foreground : Theme.secondary) : #a1a1aa;
+                color: root.history-row ? (artist-hit.has-hover ? Theme.foreground : Theme.secondary) : root.row-artist-color;
                 font-size: root.history-row ? 15px : 12px;
                 font-weight: root.history-row ? 350 : 400;
                 overflow: elide;
+                states [ comfortable when root.comfortable-type: {
+                    font-family: "Inter"; font-size: 15px; font-weight: 350; line-height-factor: 1.2;
+                } ]
             }
         }
         if !root.history-row: Text {
@@ -598,6 +617,9 @@ component TrackListRow inherits Rectangle {
             width: 48px;
             horizontal-alignment: end;
             vertical-alignment: center;
+            states [ comfortable when root.comfortable-type: {
+                font-family: "Inter"; font-size: 14px; font-weight: 400; line-height-factor: 1.5; color: Theme.tertiary;
+            } ]
         }
     }
     row-keys := FocusScope {
@@ -2475,21 +2497,16 @@ component HomeShelf inherits Rectangle {
 component HomeTextButton inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
-    in property <bool> search-filter;
     callback clicked;
     width: caption.preferred-width + 24px;
     height: 32px;
     accessible-role: button;
     accessible-label: text;
-    accessible-checkable: root.search-filter;
-    accessible-checked: root.selected;
     accessible-action-default => { root.clicked(); }
     Rectangle {
         width: parent.width * (press.pressed ? 0.97 : 1);
         height: parent.height * (press.pressed ? 0.97 : 1);
         border-radius: 10px;
-        border-width: filter-keys.has-focus ? 1px : 0px;
-        border-color: Theme.foreground;
         background: root.selected ? #f4f4f4 : press.has-hover ? #1c1c1c : Theme.panel;
         animate width, height, background { duration: 150ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
         caption := Text {
@@ -2497,17 +2514,6 @@ component HomeTextButton inherits Rectangle {
             font-size: 13px; font-weight: 500;
             color: root.selected ? #000 : Theme.foreground;
             horizontal-alignment: center; vertical-alignment: center;
-        }
-    }
-    filter-keys := FocusScope {
-        enabled: root.search-filter;
-        key-pressed(event) => {
-            if event.text == Key.Escape { Shell.search-open = false; return accept; }
-            if event.text == " " || event.text == Key.Return {
-                if !event.repeat { root.clicked(); }
-                return accept;
-            }
-            return reject;
         }
     }
     press := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
@@ -2904,12 +2910,16 @@ component CollectionTile inherits Rectangle {
         width: parent.width - self.x - 8px; overflow: elide;
         text: root.entry.title; color: Theme.foreground; font-size: root.list-layout ? 16px : 14px;
         font-weight: root.list-layout ? 400 : 500; height: 21px; vertical-alignment: center;
+        states [ search when root.search-row: { font-family: "Inter"; line-height-factor: 1.2; } ]
     }
     Text {
         x: root.list-layout ? 72px : 0px; y: root.list-layout ? 34px : root.tile-size + 34px;
         width: parent.width - self.x - 8px; overflow: elide;
         text: root.entry.kind == 0 ? App.track-count + " songs" : root.entry.subtitle;
         color: Theme.tertiary; font-size: 13px;
+        states [ search when root.search-row: {
+            font-family: "Inter"; font-size: 15px; font-weight: 350; line-height-factor: 1.2; color: Theme.secondary;
+        } ]
     }
     accessible-role: button;
     accessible-label: entry.title;
@@ -2951,11 +2961,50 @@ component CollectionTile inherits Rectangle {
     }
 }
 
+component SearchFilterButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> selected;
+    callback clicked();
+    width: caption.preferred-width + 48px;
+    height: 30px;
+    border-radius: 10px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.foreground;
+    background: root.selected ? Theme.ink.transparentize(0.92)
+        : hit.has-hover ? Theme.ink.transparentize(0.95) : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+    Image {
+        x: 13px; width: 15px; height: 15px;
+        source: root.icon; colorize: root.selected ? Theme.foreground : Theme.secondary;
+    }
+    caption := Text {
+        x: 35px; text: root.label; font-family: "Inter"; font-size: 13.5px;
+        font-weight: 400; line-height-factor: 1.2; vertical-alignment: center;
+        color: root.selected ? Theme.foreground : Theme.secondary;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { Shell.search-open = false; return accept; }
+            if event.text == " " || event.text == Key.Return {
+                if !event.repeat { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
 component SearchTrackRow inherits Rectangle {
     in property <TrackRow> track;
-    in property <int> number;
     height: 64px;
-    border-radius: 8px;
+    border-radius: 10px;
     background: keys.has-focus || row.hovered ? Theme.hover : transparent;
     accessible-role: button;
     accessible-label: root.track.title + (root.track.artists == "" ? "" : " · " + root.track.artists);
@@ -2975,33 +3024,47 @@ component SearchTrackRow inherits Rectangle {
         }
     }
     row := TrackListRow {
-        track: root.track; number: root.number;
+        track: root.track; number: 0;
         current: root.track.index == App.now-index;
         track-actions: true; song-card: true; pointer-cursor: true;
+        row-title-color: Theme.foreground; row-artist-color: Theme.secondary; comfortable-type: true;
         pointer-pressed => { if root.track.only-on-device == "" { keys.focus(); } }
+    }
+    ChromeButton {
+        x: parent.width - 115px; width: 24px; height: 24px;
+        icon: root.track.liked ? @image-url("icons/liked.svg") : @image-url("icons/heart.svg");
+        icon-size: 16px; label: root.track.liked ? "Unlike" : "Like";
+        enabled: Auth.enabled && App.likes-ready && !Auth.busy;
+        clicked => { App.toggle-like(root.track.index); }
     }
 }
 
 component SearchResults inherits ListView {
-    in property <[CollectionRow]> collections;
-    in property <[TrackRow]> tracks;
+    in property <[SearchDisplayRow]> rows;
     in property <string> query;
     in property <int> active-filter;
     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
     changed query => { self.content-y = 0px; }
     changed active-filter => { self.content-y = 0px; }
 
-    for result in collections.length + tracks.length: Rectangle {
-        height: 64px;
-        if result < root.collections.length: CollectionTile {
-            entry: root.collections[result];
+    for result[index] in root.rows: Rectangle {
+        height: result.kind == SearchDisplayKind.Section ? (index == 0 ? 28px : 40px) : 70px;
+        if result.kind == SearchDisplayKind.Section: HorizontalLayout {
+            x: 8px; width: parent.width - 16px; y: parent.height - 26px; height: 18px; spacing: 10px;
+            cross-axis-alignment: center;
+            Text {
+                text: result.title; color: Theme.tertiary; font-family: "Inter"; font-size: 12px; font-weight: 600;
+                line-height-factor: 1.5; letter-spacing: 0.72px; vertical-alignment: center;
+            }
+            Rectangle { height: 1px; horizontal-stretch: 1; background: Theme.ink.transparentize(0.92); }
+        }
+        if result.kind == SearchDisplayKind.Collection: CollectionTile {
+            entry: result.collection;
             list-layout: true;
             search-row: true;
         }
-        if result >= root.collections.length: SearchTrackRow {
-            property <int> track-position: result - root.collections.length;
-            track: root.tracks[self.track-position];
-            number: App.catalog-enabled ? self.track-position + 1 : self.track.index + 1;
+        if result.kind == SearchDisplayKind.Track: SearchTrackRow {
+            track: result.track;
         }
     }
 }
@@ -3569,6 +3632,7 @@ export component MainWindow inherits Window {
     in property <[TrackRow]> list-model;
     in property <[TrackRow]> search-model;
     in property <string> search-status: "No tracks found in your library";
+    pure callback search-display-rows([TrackRow], [CollectionRow], int) -> [SearchDisplayRow];
     in property <[TrackRow]> history-model;
     in property <[SidebarPin]> sidebar-pins;
     in property <[string]> playlists;
@@ -4123,6 +4187,7 @@ export component MainWindow inherits Window {
         if Shell.search-open || search-box.opacity > 0: Rectangle {
             x: surface.x; y: surface.y; width: surface.width; height: surface.height;
             background: #0000001f;
+            backdrop-blur: 2px;
             opacity: search-box.opacity;
             TouchArea { clicked => { Shell.search-open = false; shortcuts.focus(); } }
         }
@@ -4134,9 +4199,13 @@ export component MainWindow inherits Window {
             property <bool> loading: root.search-status == "Searching catalog…" || root.search-status == "Searching people…";
             animate opacity, y { duration: 180ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
             visible: Shell.search-open || self.opacity > 0;
-            border-radius: 12px; background: #1a1a1af5;
-            border-width: 1px; border-color: #ffffff10;
-            if !search-box.loading: Image { x: 18px; width: 19px; height: 19px; source: @image-url("icons/search.svg"); opacity: 0.45; }
+            border-radius: 12px; background: Theme.panel.transparentize(0.08);
+            backdrop-blur: 24px;
+            border-width: 1px; border-color: Theme.border.transparentize(0.6);
+            if !search-box.loading: Image {
+                x: 18px; width: 19px; height: 19px; source: @image-url("icons/search.svg");
+                colorize: Theme.tertiary;
+            }
             if search-box.loading: Spinner {
                 x: 18px; width: 19px; height: 19px;
                 indeterminate: true;
@@ -4144,11 +4213,15 @@ export component MainWindow inherits Window {
             }
             Text {
                 x: 51px; width: parent.width - 100px; text: "Search"; color: Theme.tertiary;
-                font-size: 16px; vertical-alignment: center; visible: search-input.text == "";
+                font-family: "Inter"; font-size: 16px; font-weight: 400;
+                letter-spacing: -0.4px; line-height-factor: 1.2;
+                vertical-alignment: center; visible: search-input.text == "";
             }
             search-input := TextInput {
                 x: 51px; width: parent.width - 102px; height: parent.height;
-                font-size: 16px; color: Theme.foreground; vertical-alignment: center;
+                font-family: "Inter"; font-size: 16px; font-weight: 400;
+                letter-spacing: -0.4px; line-height-factor: 1.2;
+                color: Theme.foreground; vertical-alignment: center;
                 single-line: true; enabled: Shell.search-open; accessible-label: "Search";
                 text <=> App.search-text;
                 edited => { Shell.search(self.text, false); }
@@ -4159,22 +4232,9 @@ export component MainWindow inherits Window {
                 }
             }
             if search-input.text != "": ChromeButton {
-                x: parent.width - 40px; y: 12px; icon: @image-url("icons/clear.svg"); label: "Clear search";
+                x: parent.width - 44px; y: 11px; width: 32px; height: 32px;
+                icon: @image-url("icons/clear.svg"); icon-size: 18px; label: "Clear search";
                 clicked => { search-input.text = ""; Shell.search("", false); search-input.focus(); }
-            }
-            if search-input.text != "": Rectangle {
-                x: 0; y: 62px; width: parent.width; height: 38px; border-radius: 10px;
-                background: Theme.panel; clip: true;
-                Flickable {
-                    width: parent.width; height: parent.height;
-                    content-width: 9 * 96px + 8px; content-height: self.height;
-                    for label[index] in ["All", "People", "Library", "Songs", "YouTube", "SoundCloud", "Artists", "Albums", "Playlists"]: HomeTextButton {
-                        x: 4px + index * 96px; y: 3px; width: 92px; height: 32px;
-                        text: label; selected: App.search-active-filter == index;
-                        search-filter: true;
-                        clicked => { App.select-search-filter(index); }
-                    }
-                }
             }
             if search-input.text == "" && App.search-history.length > 0: Rectangle {
                 x: 0; y: 62px; width: parent.width;
@@ -4214,24 +4274,53 @@ export component MainWindow inherits Window {
                 }
             }
             if search-input.text != "": Rectangle {
-                x: 0; y: 106px; width: parent.width;
-                height: min(search-box.space-below - self.y, 440px, max(64px, (root.search-model.length + App.search-collections.length) * 64px));
-                border-radius: 12px; background: Theme.panel; clip: true;
-                if root.search-model.length == 0 && App.search-collections.length == 0 && root.search-status != "": VerticalLayout {
-                    alignment: center; spacing: 4px;
+                x: 0px; y: 62px; width: parent.width;
+                height: max(0px, min(search-box.space-below - self.y, 500px));
+                border-radius: 14px; background: Theme.panel.transparentize(0.08); clip: true;
+                backdrop-blur: 24px;
+                border-width: 1px; border-color: Theme.border.transparentize(0.6);
+                Flickable {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: 48px;
+                    content-width: filter-strip.preferred-width; content-height: self.height;
+                    filter-strip := HorizontalLayout {
+                        x: 0px; y: 12px; width: self.preferred-width; height: 30px;
+                        padding-left: 14px; padding-right: 14px; spacing: 6px;
+                        for entry[index] in [
+                            { label: "All", icon: @image-url("icons/grid-fill.svg") },
+                            { label: "People", icon: @image-url("icons/artists.svg") },
+                            { label: "Library", icon: @image-url("icons/library.svg") },
+                            { label: "Songs", icon: @image-url("icons/music.svg") },
+                            { label: "YouTube", icon: @image-url("icons/youtube.svg") },
+                            { label: "SoundCloud", icon: @image-url("icons/soundcloud.svg") },
+                            { label: "Artists", icon: @image-url("icons/artists.svg") },
+                            { label: "Albums", icon: @image-url("icons/album-fill.svg") },
+                            { label: "Playlists", icon: @image-url("icons/playlists.svg") },
+                        ]: SearchFilterButton {
+                            label: entry.label; icon: entry.icon;
+                            selected: App.search-active-filter == index;
+                            clicked => { App.select-search-filter(index); }
+                        }
+                    }
+                }
+                if root.search-model.length == 0 && App.search-collections.length == 0 && root.search-status != "" && !search-box.loading: VerticalLayout {
+                    y: 49px; height: max(0px, parent.height - self.y);
+                    alignment: center; spacing: 6px;
                     Text {
-                        text: root.search-status; font-size: 14px; color: Theme.secondary;
+                        text: root.search-status == "No results" ? "No results found" : root.search-status;
+                        font-family: "Inter"; font-size: 14px; font-weight: 500;
+                        line-height-factor: 1.5; color: Theme.foreground;
                         overflow: elide; horizontal-alignment: center;
                         accessible-live-region: polite;
                     }
                     if root.search-status == "No results" || root.search-status == "No library results": Text {
-                        text: "Try another search term."; font-size: 12px; color: Theme.tertiary;
+                        text: "Try another search term."; font-family: "Inter"; font-size: 12px;
+                        font-weight: 400; line-height-factor: 1.5; color: Theme.tertiary;
                         horizontal-alignment: center;
                     }
                 }
                 if App.search-collections.length + root.search-model.length > 0: SearchResults {
-                    collections: App.search-collections;
-                    tracks: root.search-model;
+                    x: 15px; y: 57px; width: parent.width - 30px; height: max(0px, parent.height - self.y - 8px);
+                    rows: root.search-display-rows(root.search-model, App.search-collections, App.search-active-filter);
                     query: search-input.text;
                     active-filter: App.search-active-filter;
                 }

@@ -141,7 +141,9 @@ Lane, уменьшив потребление ресурсов, не измен�
   arrives and merges supplemental providers and profiles for the current
   query. Typing is debounced, Enter submits immediately, and focused results
   support Enter or Space. Playing a song keeps search open, and Escape closes
-  it. The offline desktop CI scenario `global-search-smoke` uses
+  it. The desktop popup uses the original 660 px input and shared 500 px
+  result panel when space permits, with grouped results and the bundled Inter
+  family for Latin and Cyrillic text. The offline desktop CI scenario `global-search-smoke` uses
   `lane-ui/assets/home-fixture` to exercise input focus, submission, result
   activation and stale-row removal. Live catalog ranking and metadata parity
   and playback on physical audio devices remain separate checks.
