@@ -14,6 +14,7 @@ use lane_platform::catalog::PublicProfile;
 use crate::{
     account_view::AccountView,
     content::{self, Detail, Job, Media},
+    home_view::{HomeAction, HomeView},
     library_view::{LibraryAction, LibraryView},
     player::Player,
     search_view::{SearchAction, SearchView},
@@ -57,6 +58,7 @@ pub struct LaneApp {
     liked_size: usize,
     search: SearchView,
     library: LibraryView,
+    home: HomeView,
     local_library: bool,
     player: Player,
     page: Page,
@@ -136,6 +138,7 @@ impl LaneApp {
             back: Page::Home,
             search: SearchView::default(),
             library: LibraryView::default(),
+            home: HomeView::default(),
             local_library: false,
             queue_open: false,
             chart: None,
@@ -167,6 +170,7 @@ impl LaneApp {
             self.player.reset();
             self.search = SearchView::default();
             self.library = LibraryView::default();
+            self.home = HomeView::default();
             self.local_library = false;
             self.owner = new_owner.map(str::to_owned);
             self.liked_size = 0;
@@ -218,6 +222,9 @@ impl LaneApp {
 
     fn navigate(&mut self, page: Page) {
         self.search.close();
+        if page != Page::Home {
+            self.home.cancel_vibe();
+        }
         self.page = page;
     }
 
@@ -293,25 +300,20 @@ impl LaneApp {
     }
 
     fn home(&mut self, ui: &mut Ui) {
-        ui.heading("Home");
-        ui.add_space(15.);
-        ui.label(RichText::new("Popular this week").size(21.).strong());
-        match &self.chart {
-            None => {
-                ui.spinner();
-            }
-            Some(Ok(tracks)) if tracks.is_empty() => {
-                ui.label("The chart is empty.");
-            }
-            Some(Ok(tracks)) => {
-                track_list(ui, &self.icons, &mut self.player, tracks, "weekly-chart");
-            }
-            Some(Err(error)) => {
-                ui.colored_label(theme::ERROR, error);
-                if ui.button("Retry").clicked() {
-                    self.load_chart(ui.ctx());
-                }
-            }
+        let action = self.home.show(
+            ui,
+            &mut self.account,
+            self.chart.as_ref(),
+            self.player.queue.context(),
+            self.player.playing(),
+            self.player.loading(),
+        );
+        match action {
+            Some(HomeAction::Play(tracks, position)) => self.player.play(tracks, position),
+            Some(HomeAction::PlayVibe(tracks, context)) => self.player.play_vibe(tracks, context),
+            Some(HomeAction::ToggleVibe) => self.player.toggle(),
+            Some(HomeAction::RetryChart) => self.load_chart(ui.ctx()),
+            None => {}
         }
     }
 
@@ -648,6 +650,7 @@ impl LaneApp {
         self.search.set_content_rect(main.response.rect);
         match self.search.show(&ctx) {
             Some(SearchAction::Play { tracks, position }) => {
+                self.home.cancel_vibe();
                 if let Some(smoke) = &mut self.smoke {
                     smoke.track_clicked = true;
                 }

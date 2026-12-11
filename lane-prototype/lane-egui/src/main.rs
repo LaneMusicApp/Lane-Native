@@ -10,6 +10,8 @@ mod app;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod content;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod home_view;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod library_view;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod player;

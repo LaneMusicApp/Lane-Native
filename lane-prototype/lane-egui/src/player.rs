@@ -11,7 +11,7 @@ use std::{
 use eframe::egui::Context;
 use lane_core::{
     client_track::Track,
-    playback_queue::{PlaybackAction, PlaybackQueue},
+    playback_queue::{ContextUpdate, PlayOptions, PlaybackAction, PlaybackQueue},
     player_state::AudioQuality,
 };
 use lane_platform::{
@@ -62,12 +62,36 @@ impl Player {
     }
 
     pub fn play(&mut self, tracks: Vec<Track>, position: usize) {
-        if let Some(mut queue) = PlaybackQueue::from_selection(tracks, position) {
-            queue.set_repeat(self.queue.repeat());
-            queue.set_shuffle(self.queue.is_shuffled(), |limit| fastrand::usize(..limit));
-            self.queue = queue;
-            self.load_current();
-        }
+        self.play_context(tracks, position, None);
+    }
+
+    pub fn play_vibe(&mut self, tracks: Vec<Track>, context: String) {
+        self.play_context(tracks, 0, Some(context));
+    }
+
+    fn play_context(&mut self, tracks: Vec<Track>, position: usize, context: Option<String>) {
+        let (Some(track), Ok(index)) = (tracks.get(position).cloned(), i32::try_from(position))
+        else {
+            return;
+        };
+        let mut queue = PlaybackQueue::default();
+        queue.set_repeat(self.queue.repeat());
+        queue.set_shuffle(self.queue.is_shuffled(), |limit| fastrand::usize(..limit));
+        queue.play_track(
+            track,
+            tracks,
+            PlayOptions {
+                index: Some(index),
+                context: ContextUpdate {
+                    context: Some(context),
+                    cover: None,
+                },
+                ..PlayOptions::default()
+            },
+            |limit| fastrand::usize(..limit),
+        );
+        self.queue = queue;
+        self.load_current();
     }
 
     pub fn select(&mut self, position: usize) {
