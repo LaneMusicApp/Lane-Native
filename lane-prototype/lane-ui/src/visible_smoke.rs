@@ -1021,7 +1021,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert!(opened_collection.get(), "search collections must have their own vertical rows");
                 click(ui.window(), 385.0, 331.0);
                 let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(300), move || {
+                // Winit follows the platform's double-click interval, which can be below 300 ms.
+                Timer::single_shot(Duration::from_millis(50), move || {
                     if let Some(ui) = second.upgrade() { click(ui.window(), 385.0, 331.0); }
                 });
             }
@@ -1033,7 +1034,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             26 => {
                 click(ui.window(), 430.0, 331.0);
                 let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(300), move || {
+                Timer::single_shot(Duration::from_millis(50), move || {
                     if let Some(ui) = second.upgrade() { click(ui.window(), 430.0, 331.0); }
                 });
             }
@@ -1080,7 +1081,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 let x = ui.window().size().width as f32 / ui.window().scale_factor() - ui.get_content_width() - 6.0 + 75.0;
                 click(ui.window(), x, 250.0);
                 let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(300), move || {
+                Timer::single_shot(Duration::from_millis(50), move || {
                     if let Some(ui) = second.upgrade() { click(ui.window(), x, 250.0); }
                 });
             }
