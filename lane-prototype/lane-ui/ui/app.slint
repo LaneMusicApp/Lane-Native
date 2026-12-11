@@ -189,6 +189,11 @@ export global App {
     in property <int> search-active-filter: 0;
     in-out property <float> vibe-phase: 0;
     in-out property <image> vibe-image;
+    in-out property <image> vibe-soft-image;
+    in-out property <float> vibe-silk-x: 0;
+    in-out property <float> vibe-silk-y: 0;
+    in-out property <float> vibe-silk-width: 1;
+    in-out property <float> vibe-silk-height: 1;
     in-out property <float> hero-opacity: 1;
     in-out property <int> track-count: 0;
     in-out property <string> status-text: "Ready";
@@ -1578,10 +1583,20 @@ component VisibleVibeHero inherits Rectangle {
     in property <bool> expanded;
     callback toggle-expanded;
     background: Theme.surface;
-    Image {
+    Rectangle {
         x: (parent.width - self.width) / 2; y: -70px;
         width: root.expanded ? parent.width : min(parent.width, 1200px); height: parent.height + 70px;
-        source: App.vibe-image; image-fit: fill; opacity: App.hero-opacity;
+        // Opacity is applied to the composed group, as for the original frame.
+        opacity: App.hero-opacity;
+        Image {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            source: App.vibe-soft-image; image-fit: fill;
+        }
+        Image {
+            x: parent.width * App.vibe-silk-x; y: parent.height * App.vibe-silk-y;
+            width: parent.width * App.vibe-silk-width; height: parent.height * App.vibe-silk-height;
+            source: App.vibe-image; image-fit: fill;
+        }
     }
     VerticalLayout {
         alignment: center; spacing: 14px;
