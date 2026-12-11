@@ -411,3 +411,23 @@ The public repository contains a clean source snapshot of the latest stacked des
   repeated page switches, verifying both scroll offsets actually change and
   recording rendering-notifier frame intervals. Exact-head desktop CI and
   physical Fedora scroll/animation FPS and appearance remain acceptance gates.
+
+
+### My Vibe layered rendering (11 Dec 2026)
+
+- The default Layered mode retains the existing strand geometry, light stops,
+  mask, audio response, adaptive quality and half-rate glow/bloom refresh. The
+  hot silk texture is cropped with a transparent filtering border. The soft
+  texture is reused until refreshed. Slint composites and scales both images
+  (on the selected renderer); there is no CPU full-stage bilinear upscale in
+  the live layered path. Retimed remains available via
+  `LANE_UI_VIBE_RENDER=retimed` for direct comparison/rollback.
+- Skip empty groups of stroke-mask pixels before conic shading. A synthetic
+  regression reconstructs the original premultiplied software composite from
+  the cropped silk and cached soft image, checks upload size, refresh cadence,
+  visibility-generation republish, resize and mode changes.
+- Linux navigation profiling compares both modes by raster scale and reports
+  median/p95 worker times and texture payload sizes. Cross-platform exact-head
+  CI and physical Fedora on-screen/off-screen FPS, visual comparison and
+  GPU/CPU/RAM measurements remain acceptance gates; do not infer 60 FPS from
+  worker timing alone.

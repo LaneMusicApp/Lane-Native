@@ -9,7 +9,9 @@
 //! the whole closed stroke once, then shade its coverage with the original 36
 //! interpolated colour stops. Separate round-capped arcs overexposed their
 //! joins under additive composition, producing dots and an excessively bright
-//! halo, especially on the wide glow stroke.
+//! halo, especially on the wide glow stroke. The live layered mode leaves
+//! upscaling and source-over composition to Slint instead of baking a full
+//! stage-sized RGBA texture each frame.
 
 use std::f32::consts::TAU;
 
@@ -41,6 +43,8 @@ const NEUTRAL_PALETTE: [Rgb; 3] = [
 ///   at 20 FPS.
 /// - [`VibeRenderMode::Retimed`] keeps the `Native` pipeline but runs the strand
 ///   field at a full 60 FPS cadence.
+/// - [`VibeRenderMode::Layered`] (default) submits cropped silk and cached
+///   low-resolution soft lighting as independent Slint images.
 /// - [`VibeRenderMode::Procedural`] bypasses the dedicated bloom pixmap and adds
 ///   the soft glow strands straight into the composite image; strands run at 60
 ///   FPS.
@@ -48,17 +52,18 @@ const NEUTRAL_PALETTE: [Rgb; 3] = [
 pub enum VibeRenderMode {
     Native,
     Retimed,
+    Layered,
     Procedural,
 }
 
 impl VibeRenderMode {
     /// Strategy selected with `LANE_UI_VIBE_RENDER` for offline A/B runs.
     pub fn from_env() -> Self {
-        match std::env::var("LANE_UI_VIBE_RENDER").as_deref().unwrap_or("retimed") {
+        match std::env::var("LANE_UI_VIBE_RENDER").as_deref().unwrap_or("layered") {
             "native" | "baseline" | "canvas" => Self::Native,
             "retimed" | "native60" | "fast" => Self::Retimed,
             "procedural" | "optimized" | "direct" => Self::Procedural,
-            _ => Self::Retimed,
+            _ => Self::Layered,
         }
     }
 
@@ -66,7 +71,7 @@ impl VibeRenderMode {
     pub fn interval(self) -> f32 {
         match self {
             Self::Native => 0.05,
-            Self::Retimed | Self::Procedural => 1.0 / 60.0,
+            Self::Retimed | Self::Layered | Self::Procedural => 1.0 / 60.0,
         }
     }
 
@@ -80,6 +85,7 @@ impl VibeRenderMode {
         match self {
             Self::Native => "native",
             Self::Retimed => "retimed",
+            Self::Layered => "layered",
             Self::Procedural => "procedural",
         }
     }
@@ -319,11 +325,12 @@ impl VibeRenderer {
         self.phase
     }
 
-    /// Experimental A/B cycle: Native -> Retimed -> Procedural -> Native.
+    /// Experimental A/B cycle: Native -> Retimed -> Layered -> Procedural -> Native.
     pub fn cycle(&mut self) -> VibeRenderMode {
         let next = match self.mode {
             VibeRenderMode::Native => VibeRenderMode::Retimed,
-            VibeRenderMode::Retimed => VibeRenderMode::Procedural,
+            VibeRenderMode::Retimed => VibeRenderMode::Layered,
+            VibeRenderMode::Layered => VibeRenderMode::Procedural,
             VibeRenderMode::Procedural => VibeRenderMode::Native,
         };
         self.set_mode(next);
@@ -440,6 +447,32 @@ impl VibeRenderer {
     }
 
     fn draw(&mut self) {
+        self.draw_layers();
+        // Keep the software compositor for reference captures and rollback.
+        let composite_started = std::time::Instant::now();
+        if self.mode == VibeRenderMode::Native {
+            let behind = PixmapPaint {
+                blend_mode: BlendMode::DestinationOver,
+                quality: FilterQuality::Bilinear,
+                ..PixmapPaint::default()
+            };
+            let upscale = Transform::from_scale(
+                self.width as f32 / self.glow.width() as f32,
+                self.height as f32 / self.glow.height() as f32,
+            );
+            for layer in [&self.bloom, &self.glow] {
+                self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &behind, upscale, None);
+            }
+        } else {
+            let soft = if self.mode.bloom_direct() { &self.glow } else { &self.scratch };
+            bilinear_behind(&mut self.pixmap, soft, &self.upscale_x, &self.upscale_y);
+        }
+        if std::env::var("LANE_UI_VIBE_SECTIONS").is_ok() {
+            println!("VIBE_SECTION composite us={}", composite_started.elapsed().as_micros());
+        }
+    }
+
+    fn draw_layers(&mut self) -> bool {
         self.pixmap.fill(Color::TRANSPARENT);
         let scale = self.width as f32 / self.logical_width;
         let transform = Transform::from_scale(scale, scale);
@@ -546,32 +579,34 @@ impl VibeRenderer {
         // The CSS mask applies to each of the three canvases before they are
         // composited. Fading the already-composited image makes a visible band.
         mask_bottom(&mut self.pixmap);
-        if self.mode == VibeRenderMode::Native {
-            // Keep the original compositor for reference captures.
-            let behind = PixmapPaint {
-                blend_mode: BlendMode::DestinationOver,
-                quality: FilterQuality::Bilinear,
-                ..PixmapPaint::default()
-            };
-            let upscale = Transform::from_scale(
-                self.width as f32 / self.glow.width() as f32,
-                self.height as f32 / self.glow.height() as f32,
-            );
-            for layer in [&self.bloom, &self.glow] {
-                self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &behind, upscale, None);
-            }
-        } else {
-            // Both soft layers already have their individual CSS masks.
-            // Combine them at their shared low resolution only when refreshed.
-            // Reuse the blur scratch buffer, not an extra full-size texture.
-            if refresh_soft_layers && !self.mode.bloom_direct() {
-                self.scratch.data_mut().copy_from_slice(self.bloom.data());
-                blend_behind(self.scratch.data_mut(), self.glow.data());
-            }
-            let soft = if self.mode.bloom_direct() { &self.glow } else { &self.scratch };
-            bilinear_behind(&mut self.pixmap, soft, &self.upscale_x, &self.upscale_y);
+        // Soft textures have the same size and individually applied masks.
+        // Reuse the scratch buffer; it remains untouched on silk-only frames.
+        if refresh_soft_layers && !self.mode.bloom_direct() && self.mode != VibeRenderMode::Native {
+            self.scratch.data_mut().copy_from_slice(self.bloom.data());
+            blend_behind(self.scratch.data_mut(), self.glow.data());
         }
-        report("composite", &mut lap);
+        report("soft-combine", &mut lap);
+        refresh_soft_layers
+    }
+
+    fn render_live(&mut self, force_soft: bool) -> FramePixels {
+        if self.mode != VibeRenderMode::Layered {
+            return FramePixels {
+                silk: self.render_pixels(),
+                soft: if force_soft { SoftUpdate::Clear } else { SoftUpdate::Keep },
+                bounds: [0.0, 0.0, 1.0, 1.0],
+            };
+        }
+        let refreshed = self.draw_layers();
+        let (silk, bounds) = crop_silk(&self.pixmap);
+        let soft = if refreshed || force_soft {
+            SoftUpdate::Replace(SharedPixelBuffer::clone_from_slice(
+                self.scratch.data(), self.scratch.width(), self.scratch.height(),
+            ))
+        } else {
+            SoftUpdate::Keep
+        };
+        FramePixels { silk, soft, bounds }
     }
 
     pub fn save_comparison_frame(
@@ -725,23 +760,79 @@ impl VibeRenderer {
         let mask_pixels = mask.data();
         let dst = target.data_mut();
         for y in top..bottom {
-            for x in left..right {
-                let pixel = y * tw + x;
-                let idx = pixel * 4;
-                let coverage = mask_pixels[idx + 3];
-                if coverage == 0 { continue; }
-                // The conic centre is invariant during an animation. Reuse an
-                // angle lookup from resize instead of atan2 for every stroke.
-                let angle = angles[pixel] as usize;
-                let first = angle / 256;
-                let fraction = (angle % 256) as f32 / 256.0;
-                for c in 0..4 {
-                    let value = stops[first][c] + (stops[first + 1][c] - stops[first][c]) * fraction;
-                    dst[idx + c] = dst[idx + c].saturating_add((value * coverage as f32).round() as u8);
+            let start = y * tw + left;
+            let end = y * tw + right;
+            // Rings occupy a thin fraction of their bounding rectangle. Test
+            // eight transparent pixels together before doing any shading.
+            // The cleared, premultiplied white mask is zero iff coverage is zero.
+            for ((mask_block, dst_block), angle_block) in mask_pixels[start*4..end*4]
+                .chunks(32).zip(dst[start*4..end*4].chunks_mut(32))
+                .zip(angles[start..end].chunks(8))
+            {
+                if mask_block == &([0u8; 32])[..mask_block.len()] { continue; }
+                for ((mask_pixel, dst_pixel), &angle) in mask_block.chunks_exact(4)
+                    .zip(dst_block.chunks_exact_mut(4)).zip(angle_block)
+                {
+                    let coverage = mask_pixel[3];
+                    if coverage == 0 { continue; }
+                    // The conic centre is invariant during an animation.
+                    let angle = angle as usize;
+                    let first = angle / 256;
+                    let fraction = (angle % 256) as f32 / 256.0;
+                    for c in 0..4 {
+                        let value = stops[first][c] + (stops[first + 1][c] - stops[first][c]) * fraction;
+                        dst_pixel[c] = dst_pixel[c].saturating_add((value * coverage as f32).round() as u8);
+                    }
                 }
             }
         }
     }
+}
+
+/// Exclude transparent stage margins from the hot texture. Include a one-pixel
+/// transparent border so linear filtering at the crop edges matches the full
+/// texture. Bounds are normalized to the exact raster dimensions, not logical
+/// coordinates, so adaptive raster quality and resize keep the same alignment.
+fn crop_silk(pixmap: &Pixmap) -> (SharedPixelBuffer<Rgba8Pixel>, [f32; 4]) {
+    let w = pixmap.width() as usize;
+    let h = pixmap.height() as usize;
+    let stride = w * 4;
+    let mut left = w;
+    let mut right = 0;
+    let mut top = h;
+    let mut bottom = 0;
+    for (y, row) in pixmap.data().chunks_exact(stride).enumerate() {
+        let mut pixels = row.chunks_exact(4);
+        if let Some(first) = pixels.position(|p| p[3] != 0) {
+            let last = pixels.rposition(|p| p[3] != 0)
+                .map_or(first, |last| first + 1 + last);
+            left = left.min(first);
+            right = right.max(last + 1);
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    if bottom == 0 {
+        return (SharedPixelBuffer::clone_from_slice(&[0u8; 4], 1, 1),
+            [0.0, 0.0, 0.0, 0.0]);
+    }
+    left = left.saturating_sub(1);
+    top = top.saturating_sub(1);
+    right = (right + 1).min(w);
+    bottom = (bottom + 1).min(h);
+    let cw = right - left;
+    let ch = bottom - top;
+    let pixels = if cw == w {
+        SharedPixelBuffer::clone_from_slice(&pixmap.data()[top * stride..bottom * stride], cw as u32, ch as u32)
+    } else {
+        let mut packed = Vec::with_capacity(cw * ch * 4);
+        for row in pixmap.data()[top * stride..bottom * stride].chunks_exact(stride) {
+            packed.extend_from_slice(&row[left * 4..right * 4]);
+        }
+        SharedPixelBuffer::clone_from_slice(&packed, cw as u32, ch as u32)
+    };
+    (pixels, [left as f32 / w as f32, top as f32 / h as f32,
+        cw as f32 / w as f32, ch as f32 / h as f32])
 }
 
 /// Centre-aligned, edge-clamped bilinear coordinates. Computed on resize only.
@@ -901,9 +992,29 @@ struct FrameRequest {
     mood: crate::vibe_taste::Mood,
     palette: Option<[Rgb; 3]>, pulse: u64, mode: VibeRenderMode,
 }
+enum SoftUpdate {
+    Keep,
+    Clear,
+    Replace(SharedPixelBuffer<Rgba8Pixel>),
+}
+
+struct FramePixels {
+    silk: SharedPixelBuffer<Rgba8Pixel>,
+    soft: SoftUpdate,
+    bounds: [f32; 4],
+}
+
+pub struct VibeFrame {
+    pub silk: Image,
+    /// None means reuse the previous soft texture; Some(default) clears it.
+    pub soft: Option<Image>,
+    pub bounds: [f32; 4],
+    pub phase: f32,
+}
+
 struct FrameResult {
     generation: u64,
-    image: Option<(SharedPixelBuffer<Rgba8Pixel>, f32)>,
+    image: Option<(FramePixels, f32)>,
 }
 impl VibeView {
     pub fn new() -> Self {
@@ -928,17 +1039,24 @@ impl VibeView {
                     renderer.target_palette = palette;
                     renderer.has_track = true;
                 } else { renderer.has_track = false; }
-                if resumed { renderer.pulse = 0.0; }
+                if resumed { renderer.pulse = 0.0; renderer.glow_age = 0; }
                 if pulse != req.pulse { pulse = req.pulse; renderer.trigger_like(); }
-                let scale = if req.mode == VibeRenderMode::Retimed { quality.scale() } else { 1.0 };
+                let adaptive = matches!(req.mode, VibeRenderMode::Retimed | VibeRenderMode::Layered);
+                let scale = if adaptive { quality.scale() } else { 1.0 };
                 let resized = renderer.resize_with_quality(req.width, req.height, scale);
                 let updated = renderer.tick(dt, req.playing, req.bass);
-                let image = (updated || resized || resumed).then(|| (renderer.render_pixels(), renderer.phase()));
-                if image.is_some() && !resized && req.mode == VibeRenderMode::Retimed {
+                let image = (updated || resized || resumed).then(|| (renderer.render_live(resized || resumed), renderer.phase()));
+                if image.is_some() && !resized && adaptive {
                     quality.observe(started.elapsed().as_secs_f32() * 1000.0);
                 }
-                if timing && image.is_some() {
-                    println!("VIBE_FRAME render_us={} scale={scale:.2}", started.elapsed().as_micros());
+                if timing {
+                    if let Some((frame, _)) = &image {
+                        let bytes = frame.silk.as_bytes().len() + match &frame.soft {
+                            SoftUpdate::Replace(pixels) => pixels.as_bytes().len(),
+                            _ => 0,
+                        };
+                        println!("VIBE_FRAME render_us={} scale={scale:.2} mode={} texture_bytes={bytes}", started.elapsed().as_micros(), req.mode.label());
+                    }
                 }
                 if out.send(FrameResult { generation: req.generation, image }).is_err() { break; }
             }
@@ -964,18 +1082,27 @@ impl VibeView {
     pub fn cycle(&mut self) -> VibeRenderMode {
         self.mode = match self.mode {
             VibeRenderMode::Native => VibeRenderMode::Retimed,
-            VibeRenderMode::Retimed => VibeRenderMode::Procedural,
+            VibeRenderMode::Retimed => VibeRenderMode::Layered,
+            VibeRenderMode::Layered => VibeRenderMode::Procedural,
             VibeRenderMode::Procedural => VibeRenderMode::Native,
         };
         self.generation = self.generation.wrapping_add(1);
         self.mode
     }
-    pub fn frame(&mut self, width: f32, height: f32, playing: bool, bass: Option<f32>, mood: crate::vibe_taste::Mood) -> Option<(Image, f32)> {
+    pub fn frame(&mut self, width: f32, height: f32, playing: bool, bass: Option<f32>, mood: crate::vibe_taste::Mood) -> Option<VibeFrame> {
         let mut current = None;
         if let Ok(result) = self.frames.try_recv() {
             self.in_flight = false;
             if self.visible && result.generation == self.generation {
-                current = result.image.map(|(pixels, phase)| (Image::from_rgba8_premultiplied(pixels), phase));
+                current = result.image.map(|(pixels, phase)| VibeFrame {
+                    silk: Image::from_rgba8_premultiplied(pixels.silk),
+                    soft: match pixels.soft {
+                        SoftUpdate::Keep => None,
+                        SoftUpdate::Clear => Some(Image::default()),
+                        SoftUpdate::Replace(pixels) => Some(Image::from_rgba8_premultiplied(pixels)),
+                    },
+                    bounds: pixels.bounds, phase,
+                });
             }
         }
         if self.visible && !self.in_flight {
@@ -1034,6 +1161,79 @@ mod tests {
             assert!(mean < 3.0, "mean channel error {mean}");
             assert!(fast.pixmap.data().chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
         }
+    }
+
+    #[test]
+    fn cropped_silk_retains_every_painted_pixel_and_filter_border() {
+        let mut pixmap = Pixmap::new(12, 8).unwrap();
+        for (x, y) in [(3, 2), (7, 2), (5, 4)] {
+            let offset = (y * 12 + x) * 4;
+            pixmap.data_mut()[offset..offset + 4].copy_from_slice(&[50, 80, 90, 100]);
+        }
+        let (pixels, bounds) = crop_silk(&pixmap);
+        assert_eq!((pixels.width(), pixels.height()), (7, 5));
+        assert_eq!(bounds, [2.0 / 12.0, 1.0 / 8.0, 7.0 / 12.0, 5.0 / 8.0]);
+        for (y, row) in pixels.as_bytes().chunks_exact(7 * 4).enumerate() {
+            let start = ((y + 1) * 12 + 2) * 4;
+            assert_eq!(row, &pixmap.data()[start..start + 7 * 4]);
+        }
+        pixmap.fill(Color::TRANSPARENT);
+        let (empty, bounds) = crop_silk(&pixmap);
+        assert_eq!(bounds, [0.0; 4]);
+        assert_eq!(empty.as_bytes(), &[0u8; 4]);
+    }
+
+    #[test]
+    fn layered_frames_preserve_composite_and_reuse_soft_texture() {
+        let mut reference = VibeRenderer::new();
+        reference.set_mode(VibeRenderMode::Retimed);
+        reference.resize(1200.0, 470.0);
+        let mut layered = VibeRenderer::new();
+        layered.set_mode(VibeRenderMode::Layered);
+        layered.resize(1200.0, 470.0);
+        let mut last_soft: Option<Pixmap> = None;
+        for i in 0..6 {
+            for renderer in [&mut reference, &mut layered] {
+                renderer.time = i as f32 / 60.0;
+                renderer.pulse = if i >= 2 { 0.8 } else { 0.0 };
+            }
+            reference.draw();
+            let frame = layered.render_live(false);
+            let mut uploaded = frame.silk.as_bytes().len();
+            match frame.soft {
+                SoftUpdate::Replace(pixels) => {
+                    assert_eq!(i % 2, 0);
+                    uploaded += pixels.as_bytes().len();
+                    let mut soft = Pixmap::new(pixels.width(), pixels.height()).unwrap();
+                    soft.data_mut().copy_from_slice(pixels.as_bytes());
+                    last_soft = Some(soft);
+                }
+                SoftUpdate::Keep => assert_eq!(i % 2, 1),
+                SoftUpdate::Clear => panic!("layered frame must not clear lighting"),
+            }
+            let mut reconstructed = Pixmap::new(layered.width, layered.height).unwrap();
+            let x = (frame.bounds[0] * layered.width as f32).round() as usize;
+            let y = (frame.bounds[1] * layered.height as f32).round() as usize;
+            let stride = layered.width as usize * 4;
+            let sw = frame.silk.width() as usize * 4;
+            for (row, pixels) in frame.silk.as_bytes().chunks_exact(sw).enumerate() {
+                let start = (y + row) * stride + x * 4;
+                reconstructed.data_mut()[start..start+sw].copy_from_slice(pixels);
+            }
+            assert_eq!(reconstructed.data(), layered.pixmap.data(), "silk crop changed a pixel");
+            bilinear_behind(&mut reconstructed, last_soft.as_ref().unwrap(),
+                &layered.upscale_x, &layered.upscale_y);
+            assert_eq!(reconstructed.data(), reference.pixmap.data(), "composite changed at frame {i}");
+            assert!(uploaded < reference.pixmap.data().len(), "layered upload must be smaller");
+        }
+        // A visibility/account generation change may occur on a silk-only
+        // frame. Republish soft pixels even if their raster was not refreshed.
+        layered.render_live(false);
+        assert!(matches!(layered.render_live(true).soft, SoftUpdate::Replace(_)));
+        layered.resize_with_quality(916.0, 470.0, 0.72);
+        assert!(matches!(layered.render_live(false).soft, SoftUpdate::Replace(_)));
+        layered.set_mode(VibeRenderMode::Retimed);
+        assert!(matches!(layered.render_live(true).soft, SoftUpdate::Clear));
     }
 
     #[test]
