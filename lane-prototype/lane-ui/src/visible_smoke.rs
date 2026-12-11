@@ -1161,7 +1161,15 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             app.invoke_nav(3);
             let tile = app.get_library_rows().iter().find(|row| row.id.as_str() == "local").expect("My tracks tile");
             app.invoke_open_collection(tile);
-            assert!(app.get_local_busy());
+            // The account-scoped cached model must be immediately usable on
+            // reopen, without a redundant scan or a loading spinner.
+            assert!(!app.get_local_busy());
+            let reopened = app.get_local_tracks();
+            assert_eq!(reopened.row_count(), 1);
+            let reopened_row = reopened.row_data(0).expect("cached local row");
+            assert_eq!(reopened_row.index, row.index);
+            assert_eq!(reopened_row.title, row.title);
+            assert_eq!(reopened_row.artists, row.artists);
             step = 1;
         } else {
             println!("LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true");
