@@ -535,13 +535,16 @@ component TrackCard inherits Rectangle {
 }
 
 component TrackListRow inherits Rectangle {
+    in property <bool> pointer-cursor;
+    out property <bool> hovered: row-hit.has-hover;
+    callback pointer-pressed();
+    public function activate-now() { play-single-click.stop(); self.activate(); }
     in property <TrackRow> track;
     in property <bool> current: false;
     in property <string> like-label;
     in property <bool> liked-actions;
     in property <bool> track-actions: root.liked-actions;
     in property <bool> history-row: false;
-    in property <bool> search-row: false;
     in property <bool> song-card: root.liked-actions || root.history-row;
     property <bool> liked: root.history-row && track.liked;
     in property <int> number: track.index + 1;
@@ -549,15 +552,8 @@ component TrackListRow inherits Rectangle {
     activate => { App.play-index(root.track.index); }
     height: 64px;
     border-radius: 8px;
-    background: root.search-row && (row-keys.has-focus || row-hit.has-hover) ? Theme.hover
-        : root.history-row && (row-hit.has-hover || options.hovering || heart.hovered) ? #ffffff09
+    background: root.history-row && (row-hit.has-hover || options.hovering || heart.hovered) ? #ffffff09
         : current ? rgba(255,77,77,0.10) : transparent;
-    if root.search-row: Rectangle {
-        accessible-role: button;
-        accessible-label: root.track.title + (root.track.artists == "" ? "" : " · " + root.track.artists);
-        accessible-enabled: root.track.only-on-device == "";
-        accessible-action-default => { if root.track.only-on-device == "" { root.activate(); } }
-    }
     HorizontalLayout {
         padding-left: root.history-row ? 8px : 10px;
         padding-right: root.history-row ? 90px : root.like-label == "" && !root.track-actions ? 14px : 52px;
@@ -605,11 +601,10 @@ component TrackListRow inherits Rectangle {
         }
     }
     row-keys := FocusScope {
-        enabled: (root.history-row || root.search-row) && root.track.only-on-device == "";
+        enabled: root.history-row && root.track.only-on-device == "";
         key-pressed(event) => {
-            if root.search-row && event.text == Key.Escape { Shell.search-open = false; return accept; }
             if event.text == " " || event.text == Key.Return {
-                if !root.search-row || !event.repeat { play-single-click.stop(); root.activate(); }
+                root.activate();
                 return accept;
             }
             return reject;
@@ -618,10 +613,10 @@ component TrackListRow inherits Rectangle {
     row-hit := TouchArea {
         property <int> track-index: root.track.index;
         changed track-index => { play-single-click.stop(); }
-        mouse-cursor: (root.history-row || root.search-row) && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
+        mouse-cursor: root.history-row && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
             if root.track.only-on-device == "" {
-                if root.history-row || root.search-row { row-keys.focus(); }
+                if root.history-row { row-keys.focus(); }
                 if root.song-card { play-single-click.stop(); play-single-click.start(); }
                 else { root.activate(); }
             }
@@ -634,11 +629,17 @@ component TrackListRow inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.pointer-pressed();
+            }
             if root.track-actions && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                 play-single-click.stop();
                 options.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px);
             }
         }
+        states [
+            custom-cursor when root.pointer-cursor && root.track.only-on-device == "": { mouse-cursor: MouseCursor.pointer; }
+        ]
     }
     play-single-click := Timer {
         // Slint's default double-click interval is 500 ms. Allow the
@@ -2950,6 +2951,37 @@ component CollectionTile inherits Rectangle {
     }
 }
 
+component SearchTrackRow inherits Rectangle {
+    in property <TrackRow> track;
+    in property <int> number;
+    height: 64px;
+    border-radius: 8px;
+    background: keys.has-focus || row.hovered ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.track.title + (root.track.artists == "" ? "" : " · " + root.track.artists);
+    accessible-enabled: root.track.only-on-device == "";
+    accessible-action-default => { if root.track.only-on-device == "" { row.activate-now(); } }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        enabled: root.track.only-on-device == "";
+        key-pressed(event) => {
+            if event.text == Key.Escape { Shell.search-open = false; return accept; }
+            if event.text == " " || event.text == Key.Return {
+                if !event.repeat { row.activate-now(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    row := TrackListRow {
+        track: root.track; number: root.number;
+        current: root.track.index == App.now-index;
+        track-actions: true; song-card: true; pointer-cursor: true;
+        pointer-pressed => { if root.track.only-on-device == "" { keys.focus(); } }
+    }
+}
+
 component SearchResults inherits ListView {
     in property <[CollectionRow]> collections;
     in property <[TrackRow]> tracks;
@@ -2966,14 +2998,10 @@ component SearchResults inherits ListView {
             list-layout: true;
             search-row: true;
         }
-        if result >= root.collections.length: TrackListRow {
+        if result >= root.collections.length: SearchTrackRow {
             property <int> track-position: result - root.collections.length;
             track: root.tracks[self.track-position];
-            current: self.track.index == App.now-index;
             number: App.catalog-enabled ? self.track-position + 1 : self.track.index + 1;
-            track-actions: true;
-            song-card: true;
-            search-row: true;
         }
     }
 }

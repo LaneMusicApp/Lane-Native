@@ -1388,12 +1388,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
     }
-    if options.scenario == "global-search-smoke" {
-        if !seed_fixture_history {
-            return Err("global-search-smoke requires a synthetic Home fixture".into());
-        }
-        timers.push(visible_smoke::start_global_search(&ui));
-    }
     if options.scenario == "home-native-pointer-smoke" {
         if !cfg!(target_os = "linux") || !seed_fixture_history {
             return Err("home-native-pointer-smoke requires the Linux synthetic Home fixture".into());
@@ -1423,6 +1417,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "catalog-smoke" {
         timers.push(visible_smoke::start_catalog(&ui));
+    }
+    if options.scenario == "global-search-smoke" {
+        if !seed_fixture_history {
+            return Err("global-search-smoke requires a synthetic Home fixture".into());
+        }
+        timers.push(visible_smoke::start_global_search(&ui));
     }
     if matches!(options.scenario.as_str(), "home-account-smoke" | "settings-account-smoke") {
         if !account_enabled { return Err("Account smoke requires the online account service".into()); }
