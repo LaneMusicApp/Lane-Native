@@ -1865,6 +1865,13 @@ fn install_window_callbacks(ui: &MainWindow) {
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
     let weak = ui.as_weak();
     ui.on_search_display_rows(search_display_rows);
+    // Match the visual weight of the reference's search labels on Windows.
+    if cfg!(target_os = "windows") {
+        let app = ui.global::<App>();
+        app.set_search_title_weight(500);
+        app.set_search_artist_weight(425);
+        app.set_search_empty_weight(550);
+    }
     ui.global::<App>().on_mix_tile_color(mix_tile_color);
     ui.global::<App>().on_country_group(home::country_group);
     ui.global::<App>().on_country_tile(home::country_tile);

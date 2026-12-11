@@ -324,6 +324,9 @@ export global App {
     callback adjust-lyrics-offset(float);
     callback record-search-query(string);
     callback select-search-filter(int);
+    in property <int> search-title-weight: 400;
+    in property <int> search-artist-weight: 350;
+    in property <int> search-empty-weight: 500;
     callback remove-search-query(string);
     callback clear-search-history();
     callback open-search-item(string);
@@ -578,6 +581,7 @@ component TrackListRow inherits Rectangle {
             vertical-alignment: center;
         }
         CoverArt {
+            states [ comfortable when root.comfortable-type: { background: Theme.elevated; radius: 12px; } ]
             track-index: root.track.index;
             width: 48px;
             height: 48px;
@@ -593,7 +597,7 @@ component TrackListRow inherits Rectangle {
                 font-weight: root.history-row ? 400 : 500;
                 overflow: elide;
                 states [ comfortable when root.comfortable-type: {
-                    font-family: "Inter"; font-size: 16px; font-weight: 400; line-height-factor: 1.2;
+                    font-family: "Inter"; font-size: 16px; font-weight: App.search-title-weight; line-height-factor: 1.2;
                     color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : Theme.foreground;
                 } ]
             }
@@ -604,7 +608,7 @@ component TrackListRow inherits Rectangle {
                 font-weight: root.history-row ? 350 : 400;
                 overflow: elide;
                 states [ comfortable when root.comfortable-type: {
-                    font-family: "Inter"; font-size: 15px; font-weight: 350; line-height-factor: 1.2;
+                    font-family: "Inter"; font-size: 15px; font-weight: App.search-artist-weight; line-height-factor: 1.2;
                     color: root.track.only-on-device != "" ? Theme.tertiary : Theme.secondary;
                 } ]
             }
@@ -620,6 +624,7 @@ component TrackListRow inherits Rectangle {
                 font-family: "Inter"; font-size: 14px; font-weight: 400; line-height-factor: 1.5; color: Theme.tertiary;
             } ]
         }
+        states [ comfortable when root.comfortable-type: { padding-left: 8px; spacing: 16px; } ]
     }
     row-keys := FocusScope {
         enabled: root.history-row && root.track.only-on-device == "";
@@ -2899,6 +2904,7 @@ component CollectionTile inherits Rectangle {
         Image { source: @image-url("icons/music.svg"); width: parent.width * 0.4; height: self.width; colorize: Theme.secondary; }
     }
     if entry.kind != 0 && entry.kind != 7: CoverArt {
+        states [ search when root.search-row: { background: Theme.elevated; radius: 12px; } ]
         x: root.list-layout ? 8px : 0px; y: self.x;
         width: root.tile-size; height: self.width;
         cover-slot: root.entry.cover-slot;
@@ -2909,7 +2915,9 @@ component CollectionTile inherits Rectangle {
         width: parent.width - self.x - 8px; overflow: elide;
         text: root.entry.title; color: Theme.foreground; font-size: root.list-layout ? 16px : 14px;
         font-weight: root.list-layout ? 400 : 500; height: 21px; vertical-alignment: center;
-        states [ search when root.search-row: { font-family: "Inter"; line-height-factor: 1.2; } ]
+        states [ search when root.search-row: {
+            font-family: "Inter"; font-weight: App.search-title-weight; line-height-factor: 1.2;
+        } ]
     }
     Text {
         x: root.list-layout ? 72px : 0px; y: root.list-layout ? 34px : root.tile-size + 34px;
@@ -2917,7 +2925,8 @@ component CollectionTile inherits Rectangle {
         text: root.entry.kind == 0 ? App.track-count + " songs" : root.entry.subtitle;
         color: Theme.tertiary; font-size: 13px;
         states [ search when root.search-row: {
-            font-family: "Inter"; font-size: 15px; font-weight: 350; line-height-factor: 1.2; color: Theme.secondary;
+            font-family: "Inter"; font-size: 15px; font-weight: App.search-artist-weight;
+            line-height-factor: 1.2; color: Theme.secondary;
         } ]
     }
     accessible-role: button;
@@ -3058,11 +3067,13 @@ component SearchResults inherits ListView {
             Rectangle { height: 1px; horizontal-stretch: 1; background: Theme.ink.transparentize(0.92); }
         }
         if result.kind == SearchDisplayKind.Collection: CollectionTile {
+            y: 0px;
             entry: result.collection;
             list-layout: true;
             search-row: true;
         }
         if result.kind == SearchDisplayKind.Track: SearchTrackRow {
+            y: 0px;
             track: result.track;
         }
     }
@@ -4306,7 +4317,7 @@ export component MainWindow inherits Window {
                     alignment: center; spacing: 6px;
                     Text {
                         text: root.search-status == "No results" ? "No results found" : root.search-status;
-                        font-family: "Inter"; font-size: 14px; font-weight: 500;
+                        font-family: "Inter"; font-size: 14px; font-weight: App.search-empty-weight;
                         line-height-factor: 1.5; color: Theme.foreground;
                         overflow: elide; horizontal-alignment: center;
                         accessible-live-region: polite;
