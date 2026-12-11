@@ -545,8 +545,6 @@ component TrackCard inherits Rectangle {
 
 component TrackListRow inherits Rectangle {
     in property <bool> pointer-cursor;
-    in property <color> row-title-color: #ffffff;
-    in property <color> row-artist-color: #a1a1aa;
     in property <bool> comfortable-type;
     out property <bool> hovered: row-hit.has-hover;
     callback pointer-pressed();
@@ -571,7 +569,6 @@ component TrackListRow inherits Rectangle {
         padding-right: root.history-row ? 90px : root.like-label == "" && !root.track-actions ? 14px : 52px;
         spacing: root.history-row ? 16px : 14px;
         cross-axis-alignment: center;
-        states [ comfortable when root.comfortable-type: { padding-left: 8px; spacing: 16px; } ]
         if root.number > 0: Text {
             text: root.number;
             color: #52525b;
@@ -591,22 +588,24 @@ component TrackListRow inherits Rectangle {
             alignment: center;
             Text {
                 text: root.track.title;
-                color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : root.row-title-color;
+                color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : #ffffff;
                 font-size: root.history-row ? 16px : 13px;
                 font-weight: root.history-row ? 400 : 500;
                 overflow: elide;
                 states [ comfortable when root.comfortable-type: {
                     font-family: "Inter"; font-size: 16px; font-weight: 400; line-height-factor: 1.2;
+                    color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : Theme.foreground;
                 } ]
             }
             artist := Text {
                 text: root.track.only-on-device != "" ? "Only on " + root.track.only-on-device : root.track.artists;
-                color: root.history-row ? (artist-hit.has-hover ? Theme.foreground : Theme.secondary) : root.row-artist-color;
+                color: root.history-row ? (artist-hit.has-hover ? Theme.foreground : Theme.secondary) : #a1a1aa;
                 font-size: root.history-row ? 15px : 12px;
                 font-weight: root.history-row ? 350 : 400;
                 overflow: elide;
                 states [ comfortable when root.comfortable-type: {
                     font-family: "Inter"; font-size: 15px; font-weight: 350; line-height-factor: 1.2;
+                    color: root.track.only-on-device != "" ? Theme.tertiary : Theme.secondary;
                 } ]
             }
         }
@@ -3027,7 +3026,7 @@ component SearchTrackRow inherits Rectangle {
         track: root.track; number: 0;
         current: root.track.index == App.now-index;
         track-actions: true; song-card: true; pointer-cursor: true;
-        row-title-color: Theme.foreground; row-artist-color: Theme.secondary; comfortable-type: true;
+        comfortable-type: true;
         pointer-pressed => { if root.track.only-on-device == "" { keys.focus(); } }
     }
     ChromeButton {
