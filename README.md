@@ -1,6 +1,6 @@
 # Lane-Native
 
-Experimental native Rust/Slint Lane client. This development snapshot is not a production release.
+Experimental native Rust client for Lane. An egui client with wgpu is available for desktop testing. The Slint client remains the default and supplies the Android client.
 
 Build and test instructions: [lane-prototype/README.md](lane-prototype/README.md).
 Migration and acceptance gates: [lane-prototype/MIGRATION_PLAN.md](lane-prototype/MIGRATION_PLAN.md).

@@ -40,7 +40,7 @@ jobs:
         name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev xvfb xauth xdotool x11-utils gnome-keyring dbus-x11
+          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev mesa-vulkan-drivers xvfb xauth xdotool x11-utils gnome-keyring dbus-x11
       - if: runner.os == 'Windows'
         name: Install static SQLite for native Rust storage
         shell: pwsh
@@ -105,6 +105,21 @@ jobs:
           grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|restore_complete=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
           test "$status" -eq 0
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true' "$private_log"
+      - name: Compile egui and wgpu desktop client
+        working-directory: lane-prototype
+        run: cargo build --locked --release -p lane-egui -j 2
+      - if: runner.os == 'Linux'
+        name: Verify the egui desktop wgpu framebuffer
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          WGPU_BACKEND: vulkan
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1400x900x24' ./target/release/lane-egui --gpu-smoke --screenshot egui-sign-in.png | tee egui-smoke.log
+          grep -E '^EGUI_GPU_SMOKE_OK backend=Vulkan .*framebuffer=1280x800 search_playback=false$' egui-smoke.log
+          test -s egui-sign-in.png
       - name: Compile native client
         working-directory: lane-prototype
         run: cargo build --locked --release -p lane-ui -j 2

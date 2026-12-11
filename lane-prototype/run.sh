@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Launch the native Lane client without recompiling when it is already built.
-# Passes all arguments through to lane-ui.
+# Launch the Slint client by default while the egui desktop port is underway.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-binary="target/release/lane-ui"
+package=lane-ui
+case "${1:-}" in
+    --egui) package=lane-egui; shift ;;
+    --slint) shift ;;
+esac
+binary="${CARGO_TARGET_DIR:-target}/release/$package"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) binary+=".exe" ;;
+esac
 if [[ ! -x "$binary" ]]; then
-    echo "lane-ui is not built yet; building once (1 job, low memory mode)..."
-    cargo build --release -p lane-ui -j 1
+    cargo build --locked --release -p "$package" -j 2
 fi
 
 exec "$binary" "$@"

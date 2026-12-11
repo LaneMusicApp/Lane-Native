@@ -1328,21 +1328,7 @@ impl Drop for Desktop {
 }
 
 pub(crate) fn profile_dir() -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(path) = std::env::var_os("LANE_SLINT_DATA_DIR") {
-        let path = PathBuf::from(path);
-        if !path.is_absolute() {
-            return Err("LANE_SLINT_DATA_DIR must be absolute".into());
-        }
-        return Ok(path.join("lane-slint"));
-    }
-    #[cfg(target_os = "windows")]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"));
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    Ok(base.ok_or("could not locate the native data directory")?.join("lane-slint"))
+    lane_platform::local_media::native_profile_dir().map_err(Into::into)
 }
 
 #[derive(serde::Deserialize)]

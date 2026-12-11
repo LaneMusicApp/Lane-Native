@@ -1,0 +1,17 @@
+[package]
+name = "lane-egui"
+description = "Lane's native desktop client with egui and wgpu"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
+fastrand = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lane-core = { path = "../lane-core" }
+lane-platform = { path = "../lane-platform" }
+resvg = { version = "0.47", default-features = false }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+tempfile = "3"
+zeroize = "1"

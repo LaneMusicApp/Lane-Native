@@ -6,6 +6,7 @@ members = [
     "lane-audio",
     "lane-platform",
     "lane-ui",
+    "lane-egui",
 ]
 
 [workspace.package]
