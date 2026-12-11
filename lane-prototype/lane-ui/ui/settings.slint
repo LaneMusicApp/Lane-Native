@@ -15,6 +15,11 @@ export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 
 export global Settings {
+    // Opt-in comparison mode retains the original live stacked blur.
+    in property <bool> legacy-effects: false;
+    in property <bool> profile-scroll: false;
+    in-out property <length> profile-nav-offset: 0px;
+    in-out property <length> profile-body-offset: 0px;
     in property <[SettingsGroup]> groups;
     in property <[SettingEntry]> playback-entries;
     in property <[SettingEntry]> theme-entries;
@@ -532,6 +537,7 @@ export component SettingsDialog inherits Rectangle {
     callback dismiss();
     callback open-local-tracks();
     private property <bool> confirm-shortcut-reset;
+    private property <bool> entering-page;
     function cancel-recording() {
         let was-recording = Settings.recording != ShortcutAction.None;
         Settings.recording = ShortcutAction.None;
@@ -546,9 +552,13 @@ export component SettingsDialog inherits Rectangle {
     }
     border-radius: 24px;
     border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
-    background: Theme.surface.transparentize(0.50);
-    backdrop-blur: 28px;
-    drop-shadow-color: #0000007a; drop-shadow-blur: 90px; drop-shadow-offset-y: 28px;
+    // Live blur forces repeated scene capture/filtering on every scroll or
+    // animated control. Keep the frosted tint and rounded silhouette without
+    // the extra offscreen passes in the default path.
+    background: Theme.surface.transparentize(Settings.legacy-effects ? 0.50 : 0.08);
+    backdrop-blur: Settings.legacy-effects ? 28px : 0px;
+    drop-shadow-color: #0000007a; drop-shadow-blur: Settings.legacy-effects ? 90px : 32px;
+    drop-shadow-offset-y: Settings.legacy-effects ? 28px : 12px;
 
     scope := FocusScope {
         key-pressed(event) => {
@@ -603,6 +613,9 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
             nav := ScrollView {
+                changed content-y => {
+                    if Settings.profile-scroll { Settings.profile-nav-offset = self.content-y; }
+                }
                 x: 13px; y: 63px; width: parent.width - 24px; height: parent.height - 64px;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -667,15 +680,19 @@ export component SettingsDialog inherits Rectangle {
                         }
                     }
                 }
-                body := ScrollView {
+                page-viewport := Rectangle {
+                    vertical-stretch: 1;
+                    body := ScrollView {
+                    changed content-y => {
+                        if Settings.profile-scroll { Settings.profile-body-offset = self.content-y; }
+                    }
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
                     property <SettingsPage> page: Settings.page;
                     property <bool> confirm-cache-clear;
-                    property <bool> entering;
                     states [
-                        // Do not re-layout all settings rows on every animation
-                        // frame. Keep the existing fade and stable scroll extent.
-                        entering when self.entering: { opacity: 0; }
-                        settled when !self.entering: {
+                        // Keep the old group opacity only for opt-in A/B.
+                        entering when Settings.legacy-effects && root.entering-page: { opacity: 0; }
+                        settled when Settings.legacy-effects && !root.entering-page: {
                             opacity: 1;
                             in { animate opacity { duration: 120ms; easing: ease-out; } }
                         }
@@ -683,14 +700,15 @@ export component SettingsDialog inherits Rectangle {
                     entry-animation := Timer {
                         interval: 16ms;
                         running: false;
-                        triggered => { body.entering = false; self.stop(); }
+                        triggered => { root.entering-page = false; self.stop(); }
                     }
                     changed page => {
                         self.content-y = 0px;
                         self.confirm-cache-clear = false;
-                        self.entering = true;
-                        entry-animation.start();
-                        if self.page != SettingsPage.Shortcuts {
+                        root.entering-page = true;
+                        entry-animation.stop(); entry-animation.start();
+                        if self.page != SettingsPage.Shortcuts
+                            && (Settings.shortcut-query != "" || Settings.shortcut-scope != ShortcutScope.Main) {
                             Settings.shortcut-query = "";
                             Settings.shortcut-scope = ShortcutScope.Main;
                             Settings.refresh-shortcuts();
@@ -699,7 +717,6 @@ export component SettingsDialog inherits Rectangle {
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                     vertical-scrollbar-policy: Settings.page == SettingsPage.Shortcuts ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
                     content-width: self.visible-width;
-                    vertical-stretch: 1;
                     rows := VerticalLayout {
                         spacing: 16px; alignment: start; padding-bottom: 16px;
                         if Settings.page == SettingsPage.Playback && Settings.playback-entries.length > 0: SettingCard {
@@ -820,7 +837,7 @@ export component SettingsDialog inherits Rectangle {
                         if Settings.page == SettingsPage.Shortcuts: VerticalLayout {
                             padding-top: 8px; spacing: 8px;
                             changed width => {
-                                if self.width > 0px {
+                                if self.width > 0px && abs(Settings.shortcut-width - self.width) > 0.5px {
                                     Settings.shortcut-width = self.width;
                                     Settings.refresh-shortcuts();
                                 }
@@ -1085,11 +1102,25 @@ export component SettingsDialog inherits Rectangle {
                             }
                         }
                     }
+                    }
+                    if !Settings.legacy-effects: Rectangle {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        // Fade a single flat color instead of offscreen-rendering
+                        // the whole ScrollView subtree at fractional opacity.
+                        background: root.entering-page ? Theme.surface : transparent;
+                        states [
+                            entering when root.entering-page: { background: Theme.surface; }
+                            settled when !root.entering-page: {
+                                background: Theme.surface.transparentize(1.0);
+                                in { animate background { duration: 120ms; easing: ease-out; } }
+                            }
+                        ]
+                    }
                 }
             }
         }
         if root.confirm-shortcut-reset: Rectangle {
-            z: 2; background: #00000057; backdrop-blur: 12px;
+            z: 2; background: #00000057; backdrop-blur: Settings.legacy-effects ? 12px : 0px;
             x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
             width: Shell.window-width; height: Shell.window-height;
             TouchArea { clicked => { root.outside-click(); } }
@@ -1097,7 +1128,7 @@ export component SettingsDialog inherits Rectangle {
                 width: 310px; height: 144px; border-radius: 12px;
                 border-width: 1px; border-color: Theme.ink.transparentize(0.90);
                 background: Theme.surface;
-                drop-shadow-color: #0008; drop-shadow-blur: 40px; drop-shadow-offset-y: 12px;
+                drop-shadow-color: #0008; drop-shadow-blur: Settings.legacy-effects ? 40px : 16px; drop-shadow-offset-y: 12px;
                 accessible-role: groupbox; accessible-label: "Reset all shortcuts";
                 TouchArea {}
                 reset-focus := FocusScope {

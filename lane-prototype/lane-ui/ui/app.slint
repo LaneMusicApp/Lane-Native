@@ -4306,8 +4306,8 @@ export component MainWindow inherits Window {
         if Shell.settings-open && !Auth.locked: Rectangle {
             z: 5;
             border-radius: Shell.edge-to-edge ? 0px : 24px;
-            backdrop-blur: 10px;
-            background: #00000038;
+            backdrop-blur: Settings.legacy-effects ? 10px : 0px;
+            background: Settings.legacy-effects ? #00000038 : #00000069;
             TouchArea {
                 clicked => {
                     let dx = (self.mouse-x - self.pressed-x) / 1px;

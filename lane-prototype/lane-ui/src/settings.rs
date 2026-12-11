@@ -949,7 +949,9 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
     settings.set_global_enabled(prefs.global_shortcuts_enabled);
-    publish_shortcuts(&settings, prefs);
+    if settings.get_page() == SettingsPage::Shortcuts {
+        publish_shortcuts(&settings, prefs);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1152,6 +1154,7 @@ pub(super) fn restore_library(ui: &MainWindow, state: &State) {
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let settings = ui.global::<Settings>();
     let shortcut_feedback = Rc::new(Timer::default());
+    settings.set_legacy_effects(std::env::var("LANE_UI_SETTINGS_RENDER").as_deref() == Ok("legacy"));
     settings.set_macos(cfg!(target_os = "macos"));
     if let Some(font) = shortcut_font() {
         settings.set_shortcut_font(font.family.as_str().into());
@@ -1225,6 +1228,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     }
     settings.on_select_page({
         let weak = ui.as_weak();
+        let state = state.clone();
         move |page| {
             if let Some(ui) = weak.upgrade() {
                 let settings = ui.global::<Settings>();
@@ -1234,6 +1238,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_title(title.into());
                 settings.set_description(description.into());
                 settings.set_page(page);
+                if page == SettingsPage::Shortcuts {
+                    // A hidden page may have skipped a preferences refresh.
+                    if let Ok(state) = state.try_borrow() {
+                        publish_shortcuts(&settings, &state.desktop.player.preferences);
+                    }
+                }
             }
         }
     });
@@ -1243,6 +1253,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |text| {
             if let Some(ui) = weak.upgrade() {
                 let settings = ui.global::<Settings>();
+                if settings.get_query() == text && settings.get_recording() == Action::None {
+                    return;
+                }
                 settings.set_recording(Action::None);
                 settings.set_shortcut_message("".into());
                 search(

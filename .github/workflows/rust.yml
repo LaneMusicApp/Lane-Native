@@ -222,6 +222,34 @@ jobs:
             ./target/release/lane-ui | tee settings-smoke.log
           fi
           grep -F 'SETTINGS_SMOKE_OK' settings-smoke.log
+      - if: runner.os == 'Linux'
+        name: Compare settings scrolling and page animations
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_PROFILE: '1'
+          LANE_UI_SCENARIO: settings-profile
+          LANE_UI_DURATION_MS: '20000'
+          LANE_UI_WINDOW_SIZE: '1100x705'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          for mode in legacy fast; do
+            export LANE_UI_SETTINGS_RENDER="$mode"
+            export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-settings-profile.XXXXXX")"
+            log="settings-profile-$mode.log"
+            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee "$log"
+            grep -F "SETTINGS_PROFILE mode=$mode" "$log"
+            grep -F 'SETTINGS_PROFILE_OK nav=true body=true pages=8' "$log"
+            for label in settings-nav-scroll settings-body-scroll settings-page-animations; do
+              grep -F "FRAME_STATS label=$label " "$log"
+            done
+            rm -rf -- "$LANE_SLINT_DATA_DIR"
+          done
+          # Runner rendering/load vary; report actual frame intervals without
+          # imposing a hardware-specific 60 FPS threshold.
       - name: Exercise the synthetic Home page (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2

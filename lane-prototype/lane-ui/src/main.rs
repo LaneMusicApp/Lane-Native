@@ -938,6 +938,11 @@ impl FrameStats {
         self.navigation = Some((page, Instant::now(), None, Vec::new()));
     }
 
+    fn begin_window(&mut self) {
+        self.window_start = self.intervals_ms.len();
+        self.last_frame = None;
+    }
+
     fn print_window(&mut self, label: &str) {
         let window = &self.intervals_ms[self.window_start..];
         self.window_start = self.intervals_ms.len();
@@ -2947,7 +2952,7 @@ fn install_timers(
         let mut hidden = false;
         let mut toggle = false;
         let mut playback_started = None;
-        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "hide") { 16 } else { 250 };
+        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "hide" | "settings-profile") { 16 } else { 250 };
         timer.start(TimerMode::Repeated, Duration::from_millis(interval), move || {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
@@ -3051,6 +3056,70 @@ fn install_timers(
                                 phase_time = 0.0;
                             }
                         }
+                    }
+                }
+                "settings-profile" => {
+                    let settings = ui.global::<Settings>();
+                    let shell = ui.global::<Shell>();
+                    let window = ui.window();
+                    let scale = window.scale_factor();
+                    let size = window.size();
+                    let width = size.width as f32 / scale;
+                    let height = size.height as f32 / scale;
+                    let left = (width - 900.0_f32.min(width - 32.0)) / 2.0;
+                    let top = (height - 700.0_f32.min(height * 0.92)) / 2.0;
+                    match phase {
+                        0 if phase_time >= 0.5 => {
+                            settings.set_profile_scroll(true);
+                            app.invoke_nav(4);
+                            settings.invoke_select_page(SettingsPage::Audio);
+                            assert!(shell.get_settings_open());
+                            println!("SETTINGS_PROFILE mode={}", if settings.get_legacy_effects() { "legacy" } else { "fast" });
+                            phase = 1;
+                            phase_time = 0.0;
+                        }
+                        1 if phase_time >= 0.6 => {
+                            stats.borrow_mut().begin_window();
+                            phase = 2;
+                            phase_time = 0.0;
+                        }
+                        2 | 3 => {
+                            // Wheel events traverse the real ScrollViews instead
+                            // of assigning offsets, so scroll hit testing is exercised.
+                            let nav = phase == 2;
+                            let x = if nav { left + 110.0 } else { width - left - 42.0 };
+                            let delta_y = if (phase_time * 2.0) as u32 % 2 == 0 { -18.0 } else { 18.0 };
+                            window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                                position: slint::LogicalPosition::new(x, top + 330.0),
+                                delta_x: 0.0, delta_y,
+                            });
+                            let value = if nav { settings.get_profile_nav_offset() } else { settings.get_profile_body_offset() };
+                            offset = offset.max(value.abs());
+                            if phase_time >= 2.5 {
+                                let label = if nav { "settings-nav-scroll" } else { "settings-body-scroll" };
+                                stats.borrow_mut().print_window(label);
+                                println!("SETTINGS_SCROLL label={label} max_offset={offset:.2}");
+                                assert!(offset > 1.0, "{label} did not scroll");
+                                stats.borrow_mut().begin_window();
+                                offset = 0.0;
+                                phase += 1;
+                                phase_time = 0.0;
+                            }
+                        }
+                        4 if phase_time >= 0.3 => {
+                            let page = [SettingsPage::Playback, SettingsPage::Appearance, SettingsPage::Shortcuts, SettingsPage::Audio][cycle as usize % 4];
+                            let started = Instant::now();
+                            settings.invoke_select_page(page);
+                            println!("SETTINGS_PAGE cycle={cycle} dispatch_us={}", started.elapsed().as_micros());
+                            cycle += 1;
+                            phase_time = 0.0;
+                            if cycle >= 8 {
+                                stats.borrow_mut().print_window("settings-page-animations");
+                                println!("SETTINGS_PROFILE_OK nav=true body=true pages={cycle}");
+                                phase = 5;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 "nav-cycles" => {

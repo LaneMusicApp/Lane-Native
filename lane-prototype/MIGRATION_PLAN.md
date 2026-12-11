@@ -393,3 +393,21 @@ The public repository contains a clean source snapshot of the latest stacked des
 - The combined head must pass fresh desktop CI before promotion. Provider
   timeouts, authenticated account writes, actual-device audio and measured
   60 FPS remain open. No production release or backend changes.
+
+
+### Settings viewport responsiveness (11 Dec 2026)
+
+- Replace repeated live stacked backdrop blurs with a stable tinted glass
+  panel and dimmer, and reduce the shadow extent. The default retains panel
+  dimensions, colors, keyboard controls, settings, and a 120 ms fade; the glass
+  is intentionally more opaque. `LANE_UI_SETTINGS_RENDER=legacy` restores the
+  previous visual effects for A/B comparison.
+- Fade a flat scrim rather than compositing the whole scrolling subtree at
+  fractional opacity. Avoid rebuilding shortcut models on unrelated page
+  changes and re-opening an unchanged search; refresh hidden shortcut data
+  when entering its page.
+- Existing cross-platform settings pointer/keyboard/persistence smoke remains.
+  Add Linux A/B profiling of real wheel events in both settings panes and
+  repeated page switches, verifying both scroll offsets actually change and
+  recording rendering-notifier frame intervals. Exact-head desktop CI and
+  physical Fedora scroll/animation FPS and appearance remain acceptance gates.
