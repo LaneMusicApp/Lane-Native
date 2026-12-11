@@ -3205,12 +3205,14 @@ component LaneMiniPlayer inherits Rectangle {
         }
     }
     volume-popup := Rectangle {
-        x: tools.x + 123px; y: root.volume-open ? -116px : -108px;
+        x: tools.x + 123px; y: -116px;
         width: 46px; height: 128px; border-radius: 12px; background: #101010e8;
         border-width: 1px; border-color: #ffffff19;
         opacity: root.volume-open ? 1 : 0;
-        visible: self.opacity > 0;
-        animate opacity, y { duration: 160ms; easing: ease-out; }
+        // Keep the hit target active from the first hover, even before the
+        // opacity animation has advanced on a freshly opened popup.
+        visible: root.volume-open || self.opacity > 0;
+        animate opacity { duration: 160ms; easing: ease-out; }
         volume-hover := TouchArea { enabled: root.volume-open; height: parent.height + 5px; }
         Rectangle {
             x: 4px; y: 4px; width: 38px; height: 120px; border-radius: 8px; clip: true;
