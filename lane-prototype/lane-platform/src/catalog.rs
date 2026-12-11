@@ -1088,6 +1088,8 @@ mod audio_transport_tests {
                         Err(error) => panic!("fixture HTTP accept: {error}"),
                     }
                 };
+                // On Windows the accepted socket inherits the listener's nonblocking mode.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut reader = BufReader::new(&stream);
