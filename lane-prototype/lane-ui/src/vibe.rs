@@ -35,12 +35,12 @@ const NEUTRAL_PALETTE: [Rgb; 3] = [
 
 /// Experimental render strategies for the My Vibe strand field.
 ///
-/// - [`VibeRenderMode::Native`] is the shipped port of the web/native Canvas
+/// - [`VibeRenderMode::Native`] is the 20 FPS comparison port of the web/native Canvas
 ///   tier: glow + bloom are rasterized on the CPU at a third of the stage size
 ///   with a blur, then composited through upscaled copies; the strand field runs
 ///   at 20 FPS.
-/// - [`VibeRenderMode::Retimed`] keeps the `Native` pipeline but runs the strand
-///   field at a full 60 FPS cadence.
+/// - [`VibeRenderMode::Retimed`] is the default, using the same layered pipeline
+///   and targeting 60 FPS with adaptive raster resolution.
 /// - [`VibeRenderMode::Procedural`] bypasses the dedicated bloom pixmap and adds
 ///   the soft glow strands straight into the composite image; strands run at 60
 ///   FPS.
@@ -54,11 +54,11 @@ pub enum VibeRenderMode {
 impl VibeRenderMode {
     /// Strategy selected with `LANE_UI_VIBE_RENDER` for offline A/B runs.
     pub fn from_env() -> Self {
-        match std::env::var("LANE_UI_VIBE_RENDER").as_deref().unwrap_or("native") {
+        match std::env::var("LANE_UI_VIBE_RENDER").as_deref().unwrap_or("retimed") {
             "native" | "baseline" | "canvas" => Self::Native,
             "retimed" | "native60" | "fast" => Self::Retimed,
             "procedural" | "optimized" | "direct" => Self::Procedural,
-            _ => Self::Native,
+            _ => Self::Retimed,
         }
     }
 
@@ -249,6 +249,7 @@ pub struct VibeRenderer {
     height: u32,
     logical_width: f32,
     logical_height: f32,
+    quality: f32,
     time: f32,
     seconds: f32,
     bass: f32,
@@ -262,7 +263,9 @@ pub struct VibeRenderer {
 }
 
 impl VibeRenderer {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::new_at(916.0, 470.0) }
+
+    fn new_at(width: f32, height: f32) -> Self {
         let mut renderer = Self {
             pixmap: Pixmap::new(4, 4).unwrap(),
             glow: Pixmap::new(4, 4).unwrap(),
@@ -280,6 +283,7 @@ impl VibeRenderer {
             height: 4,
             logical_width: 916.0,
             logical_height: 470.0,
+            quality: 1.0,
             time: 0.0,
             seconds: 0.0,
             bass: 0.0,
@@ -292,7 +296,7 @@ impl VibeRenderer {
             has_track: false,
         };
         renderer.frame_interval = renderer.mode.interval();
-        renderer.resize(916.0, 470.0);
+        renderer.resize(width, height);
         renderer
     }
 
@@ -301,47 +305,38 @@ impl VibeRenderer {
             self.mode = mode;
             self.frame_interval = mode.interval();
             self.accumulator = 0.0;
+            self.glow_age = 0;
         }
-    }
-
-    pub fn mode(&self) -> VibeRenderMode {
-        self.mode
     }
 
     pub fn phase(&self) -> f32 {
         self.phase
     }
 
-    /// Experimental A/B cycle: Native -> Retimed -> Procedural -> Native.
-    pub fn cycle(&mut self) -> VibeRenderMode {
-        let next = match self.mode {
-            VibeRenderMode::Native => VibeRenderMode::Retimed,
-            VibeRenderMode::Retimed => VibeRenderMode::Procedural,
-            VibeRenderMode::Procedural => VibeRenderMode::Native,
-        };
-        self.set_mode(next);
-        next
-    }
-
     /// Size of the stage in logical pixels.
     pub fn resize(&mut self, logical_width: f32, logical_height: f32) -> bool {
+        self.resize_with_quality(logical_width, logical_height, 1.0)
+    }
+
+    fn resize_with_quality(&mut self, logical_width: f32, logical_height: f32, quality: f32) -> bool {
         let logical_width = logical_width.round().max(1.0);
         let logical_height = logical_height.round().max(1.0);
-        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height {
+        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height && self.quality == quality {
             return false;
         }
         self.logical_width = logical_width;
         self.logical_height = logical_height;
+        self.quality = quality;
         // The silk layer carries the fine neon tubes, so it keeps most of the
         // resolution; the blurred layers are cheap at a third of it.
         // The normal hero is already cropped to a centered 1200px stage by
         // the UI. Keep silk at 1 logical pixel per texel at desktop widths.
         // Expanded hero can be larger: retain the existing bounded texture.
         let max_width = if logical_height > HERO_HEIGHT + BLEED + 50.0 { 900.0 } else { 1200.0 };
-        let scale = (max_width / logical_width).min(1.0);
+        let scale = (max_width / logical_width).min(1.0) * quality;
         self.width = (self.logical_width * scale).round().max(1.0) as u32;
         self.height = (self.logical_height * scale).round().max(1.0) as u32;
-        let soft_scale = 0.4_f32.min(scale);
+        let soft_scale = (0.4_f32 * quality).min(scale);
         let soft_width = (self.logical_width * soft_scale).round().max(1.0) as u32;
         let soft_height = (self.logical_height * soft_scale).round().max(1.0) as u32;
         self.pixmap = Pixmap::new(self.width, self.height).unwrap();
@@ -359,11 +354,6 @@ impl VibeRenderer {
 
     pub fn trigger_like(&mut self) {
         self.pulse = 1.0;
-    }
-
-    pub fn palette_from_cover(&mut self, rgba: &[u8], width: u32, height: u32) {
-        self.target_palette = palette_from_pixels(rgba, width, height);
-        self.has_track = true;
     }
 
     pub fn set_mood(&mut self, mood: crate::vibe_taste::Mood) {
@@ -387,8 +377,9 @@ impl VibeRenderer {
             return false;
         }
         let interval = self.frame_interval;
-        let elapsed = self.accumulator.min(0.1);
-        self.accumulator %= interval;
+        let remainder = self.accumulator % interval;
+        let elapsed = (self.accumulator - remainder).min(0.1);
+        self.accumulator = remainder;
         self.step(elapsed, input_bass)
     }
 
@@ -415,13 +406,9 @@ impl VibeRenderer {
         true
     }
 
-    pub fn render(&mut self) -> Image {
+    fn render_pixels(&mut self) -> SharedPixelBuffer<Rgba8Pixel> {
         self.draw();
-        Image::from_rgba8_premultiplied(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            self.pixmap.data(),
-            self.width,
-            self.height,
-        ))
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(self.pixmap.data(), self.width, self.height)
     }
 
     fn draw(&mut self) {
@@ -660,14 +647,6 @@ impl VibeRenderer {
         }
         builder.close();
         let Some(path) = builder.finish() else { return };
-        mask.fill(Color::TRANSPARENT);
-        let mut paint = Paint::default();
-        paint.set_color(Color::WHITE);
-        paint.anti_alias = true;
-        mask.stroke_path(&path, &paint, &Stroke {
-            width, line_join: LineJoin::Round, ..Stroke::default()
-        }, transform, None);
-
         // Only visit the stroke's bounding rectangle, and calculate the
         // angular shade only on pixels actually covered by the rasterizer.
         let sx = transform.sx;
@@ -684,6 +663,18 @@ impl VibeRenderer {
         let right = (((x1 + pad) * sx).ceil() as usize).min(tw);
         let top = (((y0 - pad) * sy).floor() as usize).min(th);
         let bottom = (((y1 + pad) * sy).ceil() as usize).min(th);
+        // Only this region is sampled. Clear it before rasterizing, even when
+        // the shared scratch pixmap previously held a blurred layer.
+        if left >= right || top >= bottom { return; }
+        for y in top..bottom {
+            mask.data_mut()[(y * tw + left) * 4..(y * tw + right) * 4].fill(0);
+        }
+        let mut paint = Paint::default();
+        paint.set_color(Color::WHITE);
+        paint.anti_alias = true;
+        mask.stroke_path(&path, &paint, &Stroke {
+            width, line_join: LineJoin::Round, ..Stroke::default()
+        }, transform, None);
         let stops: [[f32; 4]; COLOR_SEGMENTS + 1] = std::array::from_fn(|i| {
             let k = light_stop(i as f32 / COLOR_SEGMENTS as f32 * TAU, time);
             let mixed = lerp(from, to, k * amount);
@@ -709,6 +700,186 @@ impl VibeRenderer {
                 }
             }
         }
+    }
+}
+
+// Only pixel data crosses threads. Slint Image stays on the UI thread.
+// A single in-flight request bounds memory and prevents a slow rasterizer
+// from queuing stale frames while the user is navigating or resizing.
+// Hysteresis prevents resize churn: lower resolution only after sustained
+// misses, and restore detail much more slowly when there is headroom. The
+// ring geometry, palette, layers and layout are unchanged.
+#[derive(Default)]
+struct FrameQuality {
+    tier: usize,
+    slow: u16,
+    fast: u16,
+    average_ms: Option<f32>,
+}
+
+impl FrameQuality {
+    fn scale(&self) -> f32 { [1.0, 0.85, 0.72, 0.62][self.tier] }
+
+    fn observe(&mut self, ms: f32) {
+        let average = self.average_ms.map_or(ms, |previous| previous * 0.85 + ms * 0.15);
+        self.average_ms = Some(average);
+        if average > 15.0 {
+            self.slow = self.slow.saturating_add(1);
+            self.fast = 0;
+            if self.slow >= 24 && self.tier < 3 {
+                self.tier += 1;
+                self.slow = 0;
+            }
+        } else if average < 8.0 {
+            self.fast = self.fast.saturating_add(1);
+            self.slow = 0;
+            if self.fast >= 180 && self.tier > 0 {
+                self.tier -= 1;
+                self.fast = 0;
+            }
+        } else {
+            self.slow = self.slow.saturating_sub(1);
+            self.fast = 0;
+        }
+    }
+}
+
+struct RenderRequest {
+    generation: u64,
+    width: f32,
+    height: f32,
+    dt: f32,
+    playing: bool,
+    bass: Option<f32>,
+    mood: crate::vibe_taste::Mood,
+    mode: VibeRenderMode,
+    palette: Option<[Rgb; 3]>,
+    like: bool,
+}
+
+struct RenderedFrame {
+    generation: u64,
+    pixels: SharedPixelBuffer<Rgba8Pixel>,
+    phase: f32,
+    render_us: u128,
+}
+
+pub struct VibeWorker {
+    requests: std::sync::mpsc::SyncSender<RenderRequest>,
+    frames: std::sync::mpsc::Receiver<RenderedFrame>,
+    in_flight: bool,
+    active: bool,
+    generation: u64,
+    last_request: Option<std::time::Instant>,
+    mode: VibeRenderMode,
+    palette: Option<[Rgb; 3]>,
+    like: bool,
+    timing: bool,
+}
+
+impl VibeWorker {
+    pub fn new() -> Self {
+        let (requests, rx) = std::sync::mpsc::sync_channel::<RenderRequest>(1);
+        let (tx, frames) = std::sync::mpsc::sync_channel::<RenderedFrame>(1);
+        // Lazily allocate the raster surfaces only after Home is visible.
+        std::thread::Builder::new().name("lane-vibe".into()).spawn(move || {
+            let mut renderer: Option<VibeRenderer> = None;
+            let mut quality = FrameQuality::default();
+            while let Ok(request) = rx.recv() {
+                let started = std::time::Instant::now();
+                let renderer = renderer.get_or_insert_with(|| VibeRenderer::new_at(request.width, request.height));
+                renderer.set_mode(request.mode);
+                let scale = if request.mode == VibeRenderMode::Retimed { quality.scale() } else { 1.0 };
+                let resized = renderer.resize_with_quality(request.width, request.height, scale);
+                renderer.set_mood(request.mood);
+                if let Some(palette) = request.palette {
+                    renderer.target_palette = palette;
+                    renderer.has_track = true;
+                }
+                if request.like { renderer.trigger_like(); }
+                renderer.playing = request.playing;
+                renderer.seconds += request.dt;
+                renderer.step(request.dt, request.bass);
+                let pixels = renderer.render_pixels();
+                if !resized && request.mode == VibeRenderMode::Retimed {
+                    quality.observe(started.elapsed().as_secs_f32() * 1000.0);
+                }
+                if tx.send(RenderedFrame {
+                    generation: request.generation,
+                    pixels,
+                    phase: renderer.phase(),
+                    render_us: started.elapsed().as_micros(),
+                }).is_err() { break; }
+            }
+        }).expect("start My Vibe renderer");
+        Self {
+            requests, frames, in_flight: false, active: false, generation: 0,
+            last_request: None, mode: VibeRenderMode::from_env(), palette: None,
+            like: false, timing: std::env::var_os("LANE_UI_VIBE_TIMING").is_some(),
+        }
+    }
+
+    pub fn mode(&self) -> VibeRenderMode { self.mode }
+
+    pub fn cycle(&mut self) -> VibeRenderMode {
+        self.mode = match self.mode {
+            VibeRenderMode::Native => VibeRenderMode::Retimed,
+            VibeRenderMode::Retimed => VibeRenderMode::Procedural,
+            VibeRenderMode::Procedural => VibeRenderMode::Native,
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.last_request = None;
+        self.mode
+    }
+
+    pub fn trigger_like(&mut self) { self.like = true; }
+
+    pub fn palette_from_cover(&mut self, rgba: &[u8], width: u32, height: u32) {
+        // The palette extractor samples at most roughly 32x32 pixels.
+        self.palette = Some(palette_from_pixels(rgba, width, height));
+    }
+
+    pub fn pause(&mut self) {
+        if self.active {
+            self.active = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.last_request = None;
+        }
+        // Drain the single outstanding image, without waiting for it.
+        if self.frames.try_recv().is_ok() { self.in_flight = false; }
+    }
+
+    pub fn update(&mut self, width: f32, height: f32, playing: bool, bass: Option<f32>,
+        mood: crate::vibe_taste::Mood) -> Option<(Image, f32)> {
+        self.active = true;
+        let frame = match self.frames.try_recv() {
+            Ok(frame) => {
+                self.in_flight = false;
+                if frame.generation == self.generation {
+                    if self.timing { println!("VIBE_FRAME render_us={}", frame.render_us); }
+                    Some((Image::from_rgba8_premultiplied(frame.pixels), frame.phase))
+                } else { None }
+            }
+            Err(_) => None,
+        };
+        let now = std::time::Instant::now();
+        let interval = self.mode.interval();
+        // Allow sub-millisecond timer jitter without alternating 16/32ms
+        // frames; the 8ms UI poll never blocks on rasterization.
+        let elapsed = self.last_request.map_or(interval, |last| now.duration_since(last).as_secs_f32());
+        if !self.in_flight && elapsed + 0.001 >= interval {
+            let request = RenderRequest {
+                generation: self.generation, width, height, dt: elapsed.min(0.1),
+                playing, bass, mood, mode: self.mode, palette: self.palette, like: self.like,
+            };
+            if self.requests.try_send(request).is_ok() {
+                self.in_flight = true;
+                self.last_request = Some(now);
+                self.palette = None;
+                self.like = false;
+            }
+        }
+        frame
     }
 }
 
@@ -761,6 +932,59 @@ mod tests {
         assert!(!renderer.tick(0.016, false, None));
         assert!(renderer.tick(0.016, false, None));
         assert!(!renderer.tick(0.016, false, None));
+    }
+
+    #[test]
+    fn quality_changes_only_after_sustained_load_and_recovers_slowly() {
+        let mut quality = FrameQuality::default();
+        for _ in 0..23 { quality.observe(25.0); }
+        assert_eq!(quality.scale(), 1.0);
+        quality.observe(25.0);
+        assert_eq!(quality.scale(), 0.85);
+        for _ in 0..179 { quality.observe(5.0); }
+        assert_eq!(quality.scale(), 0.85);
+        for _ in 0..30 { quality.observe(5.0); }
+        assert_eq!(quality.scale(), 1.0);
+    }
+
+    #[test]
+    fn worker_produces_a_bounded_frame_and_drops_hidden_generation() {
+        let mut worker = VibeWorker::new();
+        let mood = crate::vibe_taste::Mood::Any;
+        assert!(worker.update(160.0, 120.0, false, None, mood).is_none());
+        assert!(worker.in_flight);
+        worker.pause();
+        // Wait only in the test, never in the application event loop.
+        if worker.in_flight {
+            let frame = worker.frames.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_ne!(frame.generation, worker.generation);
+            assert_eq!((frame.pixels.width(), frame.pixels.height()), (160, 120));
+        }
+    }
+
+    #[test]
+    fn elapsed_time_is_not_counted_twice() {
+        let mut renderer = VibeRenderer::new();
+        renderer.set_mode(VibeRenderMode::Native);
+        for _ in 0..100 { renderer.tick(0.016, false, None); }
+        assert!((renderer.phase() - 1.6).abs() <= 0.051);
+        assert!(renderer.phase() <= 1.601);
+    }
+
+    #[test]
+    fn dirty_scratch_does_not_change_stroke_output() {
+        let mut clean = Pixmap::new(120, 120).unwrap();
+        let mut dirty = clean.clone();
+        let mut mask = clean.clone();
+        let mut old_mask = clean.clone();
+        old_mask.fill(Color::WHITE);
+        let angles = conic_angles(120, 120, 1.0, 60.0, 60.0);
+        let points = VibeRenderer::strand(60.0, 60.0, 25.0, 0.0, 0.0);
+        for (target, scratch) in [(&mut clean, &mut mask), (&mut dirty, &mut old_mask)] {
+            VibeRenderer::stroke_lit(target, scratch, &angles, &points, 12.0,
+                0.0, WHITE, WHITE, 1.0, 0.5, Transform::identity());
+        }
+        assert_eq!(clean.data(), dirty.data());
     }
 
     #[test]

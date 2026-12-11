@@ -3691,11 +3691,14 @@ export component MainWindow inherits Window {
             page-content := Rectangle {
                 property <int> page: App.page;
                 in-out property <bool> entering: false;
+                // Fade a single solid veil rather than compositing the whole
+                // page (images, text and virtual lists) into a temporary layer.
+                property <float> reveal-veil: 0;
                 states [
-                    enter when self.entering: { y: 6px; opacity: 0; }
+                    enter when self.entering: { y: 6px; reveal-veil: 1; }
                     settled when !self.entering: {
-                        y: 0px; opacity: 1;
-                        in { animate opacity, y { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+                        y: 0px; reveal-veil: 0;
+                        in { animate reveal-veil, y { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
                     }
                 ]
                 changed page => { if self.page != 0 { root.vibe-expanded = false; } self.entering = true; effects.start(); }
@@ -4019,6 +4022,14 @@ export component MainWindow inherits Window {
                         rest: Theme.panel;
                          clicked => { App.nav(App.history-source-page == 6 ? 5 : 0); }
                     }
+                }
+                Rectangle {
+                    z: 4;
+                    x: -surface.home-bleed;
+                    width: parent.width + surface.home-bleed;
+                    height: parent.height;
+                    visible: page-content.reveal-veil > 0;
+                    background: Theme.surface.transparentize(1 - page-content.reveal-veil);
                 }
             }
             WindowMoveArea {

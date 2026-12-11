@@ -672,11 +672,12 @@ export component SettingsDialog inherits Rectangle {
                     property <bool> confirm-cache-clear;
                     property <bool> entering;
                     states [
-                        entering when self.entering: { opacity: 0; rows.padding-top: 7px; }
+                        // Do not re-layout all settings rows on every animation
+                        // frame. Keep the existing fade and stable scroll extent.
+                        entering when self.entering: { opacity: 0; }
                         settled when !self.entering: {
                             opacity: 1;
-                            rows.padding-top: 0px;
-                            in { animate opacity, rows.padding-top { duration: 120ms; easing: ease-out; } }
+                            in { animate opacity { duration: 120ms; easing: ease-out; } }
                         }
                     ]
                     entry-animation := Timer {
