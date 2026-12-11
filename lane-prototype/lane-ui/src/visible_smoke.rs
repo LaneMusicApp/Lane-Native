@@ -258,9 +258,11 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
 pub fn start(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
+    let started = Instant::now();
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(380), move || {
         let Some(ui) = weak.upgrade() else { return };
+        if step == 7 && ui.global::<App>().get_player_loading() && started.elapsed() < Duration::from_secs(15) { return; }
         if let Err(message) = exercise(&ui, step) {
             eprintln!("VISIBLE_SMOKE_FAIL step={step}: {message}");
             std::process::exit(1);

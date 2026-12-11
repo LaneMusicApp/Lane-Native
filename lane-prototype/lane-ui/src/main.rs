@@ -12,6 +12,7 @@
 slint::include_modules!();
 
 mod account;
+mod audio_lifecycle;
 mod collections;
 mod covers;
 mod desktop;
@@ -186,10 +187,11 @@ struct VibeLaunch {
 }
 
 struct State {
+    session_restore_error: bool,
     desktop: Desktop,
     library: Library,
     covers: CoverCache,
-    vibe: VibeRenderer,
+    vibe: vibe::VibeView,
     vibe_launch: Option<VibeLaunch>,
     charts: trends::Controller,
     releases: new_releases::Controller,
@@ -254,7 +256,7 @@ struct State {
 impl State {
     fn save_playback_preferences(&mut self, ui: &MainWindow) {
         let expanded = ui.global::<Shell>().get_expanded();
-        if let Err(error) = self.desktop.save_session(expanded) {
+        if let Err(error) = self.desktop.queue_session(expanded) {
             eprintln!("Save playback preferences: {error}");
         }
     }
@@ -274,6 +276,7 @@ impl State {
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        self.session_restore_error = false;
         ui.global::<App>().set_home_share_open(false);
         ui.global::<App>().set_home_share_link("".into());
         self.lyrics_view.reset(ui);
@@ -287,6 +290,8 @@ impl State {
         ui.global::<App>().set_tag_counts(ModelRc::default());
         ui.global::<App>().set_tag_status("".into());
         self.vibe_launch = None;
+        self.vibe.reset();
+        ui.global::<App>().set_vibe_image(slint::Image::default());
         self.charts = trends::Controller::default();
         self.releases = new_releases::Controller::default();
         ui.global::<App>().set_vibe_loading(false);
@@ -725,7 +730,10 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
             || track.album.as_ref().is_some_and(|album| album.title.to_lowercase().contains(&query))),
         |index| state.track(index).is_some_and(|track| track.only_on_device.is_none()),
     );
-    state.list_model.set_vec(visible.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>());
+    let rows = visible.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
+    let rows_changed = state.list_model.row_count() != rows.len()
+        || !state.list_model.iter().eq(rows.iter().cloned());
+    if rows_changed { state.list_model.set_vec(rows); }
     app.set_visible_liked_count(visible.len() as i32);
     app.set_playable_liked_count(playable.len() as i32);
     let duration = state.liked_rows().filter_map(|index| state.track(index))
@@ -735,9 +743,10 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
     } else {
         format!("{} min {} sec", duration / 60, duration % 60)
     }.into());
+    let grid_changed = rows_changed || state.visible_likes != visible;
     state.visible_likes = visible;
     state.playable_likes = playable;
-    state.columns = 0;
+    if grid_changed { state.columns = 0; }
     rebuild_grid(ui, state);
 }
 
@@ -1031,10 +1040,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         desktop.library.visible().iter().map(|track| track.id.clone()).collect()
     };
     let state = Rc::new(RefCell::new(State {
+        session_restore_error: false,
         desktop,
         library,
         covers,
-        vibe: VibeRenderer::new(),
+        vibe: vibe::VibeView::new(),
         vibe_launch: None,
         charts: trends::Controller::default(),
         releases: new_releases::Controller::default(),
@@ -1136,9 +1146,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_liked_thumbs(ModelRc::new(VecModel::from(liked_thumbs(&state))));
         if !account_enabled {
             ui.set_sidebar_pins(ModelRc::new(VecModel::from(sidebar_pins(&options.assets))));
-        }
-        if !account_enabled {
-            app.set_vibe_image(state.vibe.render());
         }
         ui.global::<Shell>().set_expanded(state.desktop.sidebar_expanded);
         publish_player(&ui, &mut state);
@@ -1282,6 +1289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let mut state = state.borrow_mut();
         state.desktop.checkpoint_history(true, true, false);
+        state.desktop.flush_history();
         if let Err(error) = state.desktop.save_session(ui.global::<Shell>().get_expanded()) {
             eprintln!("save native session: {error}");
         }
@@ -1297,7 +1305,8 @@ fn print_window_final(stats: &Rc<RefCell<FrameStats>>, label: &str) {
 
 fn publish_player(ui: &MainWindow, state: &mut State) {
     // Refill tracks are new catalog entries, not necessarily in the library.
-    if state.shown_queue_session != Some(state.desktop.player.queue().session()) {
+    if state.shown_queue_session != Some(state.desktop.player.queue().session())
+        || state.queue_model.row_count() != state.desktop.player.queue().entries().len() {
         let missing: Vec<_> = state.desktop.player.queue().entries().iter()
             .filter(|track| state.index_of(&track.id).is_none()).map(|track| (**track).clone()).collect();
         if !missing.is_empty() { state.register_tracks(missing); }
@@ -1336,7 +1345,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             }
         }
     }
-    if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled() {
+    if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled()
+        || state.queue_model.row_count() != queue.entries().len() || app.get_queue_position() != queue.cursor() {
         state.shown_queue_session = Some(queue.session());
         app.set_queue_context_position(-1);
         let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
@@ -1850,7 +1860,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let backend = if state.desktop.account_owner().is_some_and(|owner| owner.starts_with("hyprr:")) { "hyprr" } else { "liner" };
             if let Some(fetches) = state.fetches.as_mut() {
                 fetches.query(query, backend, filter);
-                ui.set_search_status(if query.is_empty() { "" } else if filter == remote::SearchFilter::Library { "No library results" } else if exact { "Searching users…" } else { "Searching catalog…" }.into());
+                ui.set_search_status(if query.is_empty() { "" } else if filter == remote::SearchFilter::Library { if state.search_results.is_empty() && app.get_search_collections().row_count() == 0 { "No library results" } else { "" } } else if exact { "Searching users…" } else { "Searching catalog…" }.into());
             } else if !query.is_empty() {
                 ui.set_search_status(if exact { "User search needs an Internet connection" } else { "No results" }.into());
             }
@@ -1897,11 +1907,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                                     app.set_history_loading(true);
                                     app.set_history_error("".into());
                                 }
-                            }
-                            if page == 10 && app.get_page() != 10 {
-                                state.local_media.invalidate();
-                                app.set_local_tracks(ModelRc::default());
-                                app.set_local_busy(true);
                             }
                         }
                         app.set_fullscreen_player(false);
@@ -2217,9 +2222,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let state = state.clone();
             move || {
                 let mut state = state.borrow_mut();
+                let before = state.vibe.mode();
                 let next = state.vibe.cycle();
-                println!("VIBE_RENDER_MODE {} -> {}", state.vibe.mode().label(), next.label());
-                state.vibe.set_mode(next);
+                println!("VIBE_RENDER_MODE {} -> {}", before.label(), next.label());
             }
         });
     }
@@ -2609,36 +2614,25 @@ fn install_timers(
         let weak = weak.clone();
         let state = state.clone();
         let timer = Timer::default();
-        let mut last_vibe_tick: Option<Instant> = None;
         timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
+            let shell = ui.global::<Shell>();
             let visible = !ui.global::<Auth>().get_locked()
-                && app.get_page() == 0 && !app.get_fullscreen_player() && !app.get_vibe_settings_open() && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
+                && app.get_page() == 0 && !app.get_fullscreen_player() && !app.get_vibe_settings_open()
+                && !shell.get_settings_open() && !shell.get_search_open()
+                && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
                 && !ui.window().is_minimized();
-            if !visible {
-                last_vibe_tick = None;
-                return;
-            }
             let mut state = state.borrow_mut();
-            let started = Instant::now();
-            let resized = state.vibe.resize(ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0);
-            let resumed = last_vibe_tick.is_none();
-            let now = Instant::now();
-            let dt = last_vibe_tick.map(|last| now.duration_since(last).as_secs_f32()).unwrap_or(0.016);
-            last_vibe_tick = Some(now);
+            state.vibe.set_visible(visible);
+            let (width, height) = if visible { (ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0) } else { (1.0, 1.0) };
             let bass = state.desktop.audio.as_ref().map(|audio| audio.bass_level());
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
-            state.vibe.set_mood(vibe_taste::Mood::from_index(app.get_vibe_mood()));
-            let updated = state.vibe.tick(dt, playing, bass);
-            if !updated && !resized && !resumed { return; }
-            let image = state.vibe.render();
-            let rendered = started.elapsed();
-            app.set_vibe_image(image);
-            app.set_vibe_phase(state.vibe.phase());
-            if std::env::var("LANE_UI_VIBE_TIMING").is_ok() {
-                println!("VIBE_FRAME render_us={}", rendered.as_micros());
+            if let Some((image, phase)) = state.vibe.frame(width, height,
+                    playing, bass, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
+                app.set_vibe_image(image);
+                app.set_vibe_phase(phase);
             }
         });
         timers.push(timer);
@@ -2653,7 +2647,6 @@ fn install_timers(
         let timer = Timer::default();
         let mut last_metrics = Instant::now();
         let mut last_save = Instant::now();
-        let mut last_saved_state = None;
         let mut last_history_flush = Instant::now();
         timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -2684,7 +2677,7 @@ fn install_timers(
                 last_save = Instant::now();
                 let expanded = ui.global::<Shell>().get_expanded();
                 // Save only when the serialized content actually changed.
-                if let Err(error) = state.desktop.save_session_if_changed(expanded, &mut last_saved_state) {
+                if let Err(error) = state.desktop.queue_session(expanded) {
                     eprintln!("Save playback checkpoint: {error}");
                 }
             }

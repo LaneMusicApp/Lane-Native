@@ -15,10 +15,12 @@ pub struct View {
     pending: Option<Receiver<ResultSet>>,
     records: Vec<LocalRecord>,
     loaded: bool,
+    failed: bool,
+    was_visible: bool,
     pub indices: Vec<usize>,
 }
 impl View {
-    pub fn invalidate(&mut self) { self.loaded = false; self.indices.clear(); self.records.clear(); }
+    pub fn invalidate(&mut self) { self.pending = None; self.loaded = false; self.failed = false; self.was_visible = false; self.indices.clear(); self.records.clear(); }
     pub(crate) fn start(&mut self, root: PathBuf, paths: Vec<PathBuf>) {
         if self.pending.is_some() { return; }
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -35,6 +37,12 @@ pub fn root() -> Option<PathBuf> { crate::desktop::profile_dir().ok().map(|direc
 
 pub fn tick(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<App>();
+    let visible = app.get_page() == 10;
+    if visible && !state.local_media.was_visible && state.local_media.failed {
+        state.local_media.loaded = false;
+        state.local_media.failed = false;
+    }
+    state.local_media.was_visible = visible;
     let result = state.local_media.pending.as_ref().and_then(|pending| match pending.try_recv() {
         Ok(result) => Some(Ok(result)), Err(TryRecvError::Disconnected) => Some(Err(())), Err(TryRecvError::Empty) => None,
     });
@@ -44,13 +52,12 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
         match result {
             Ok(result) => {
                 state.local_media.records = result.records;
-                if app.get_page() == 10 {
-                    publish(ui, state);
-                    app.set_local_status(result.message.into());
-                } else { state.local_media.invalidate(); }
+                publish(ui, state);
+                app.set_local_status(result.message.into());
             }
             Err(_) => {
                 state.local_media.loaded = true;
+                state.local_media.failed = true;
                 app.set_local_status("Local media worker stopped. Reopen My tracks to retry.".into());
             }
         }
@@ -62,6 +69,7 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
             app.set_local_status("Loading this device…".into());
         } else {
             state.local_media.loaded = true;
+            state.local_media.failed = true;
             app.set_local_busy(false);
             app.set_local_status("Device storage is unavailable".into());
         }
@@ -73,6 +81,7 @@ fn publish(ui: &MainWindow, state: &mut State) {
     let rows = indices.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
     state.local_media.indices = indices;
     state.local_media.loaded = true;
+    state.local_media.failed = false;
     ui.global::<App>().set_local_tracks(ModelRc::new(VecModel::from(rows)));
 }
 pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {

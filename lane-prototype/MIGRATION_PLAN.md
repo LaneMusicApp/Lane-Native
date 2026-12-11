@@ -336,3 +336,26 @@ The public repository contains a clean source snapshot of the latest stacked des
 
 - Native playback speed and pitch now use actual streaming PCM DSP; the Electron picker presets, bidirectional linked controls and reverb amount are wired to these preferences. See [playback parity follow-up](../docs/ELECTRON_PLAYBACK_PARITY_2026-12-11.md).
 - Public playback can attempt an alternate provider with conservative recording matching and stops on rate limiting. Full-file staging, actual provider audio, authenticated Liner playback, full quality options and visual acceptance are separate remaining gates.
+
+### Native responsiveness and transport regressions (11 Dec 2026)
+
+- Prepare audio devices silently on a dedicated lifecycle worker; only accept
+  the current playback session, and retire stopped decoders off the UI thread.
+  Stage one upcoming remote track, cancel obsolete downloads, and reuse staged
+  media. Bound automatic skipping on source failure; stop on rate limiting.
+- Refill radio/autoplay before the queue ends; do not interrupt the current track
+  for a background refill. Playback still stages complete audio files, not
+  incremental network streaming.
+- My Vibe renders off the Slint event thread with one frame in flight, a 60 Hz
+  target, and no new work while hidden. Keep the existing visual renderer and
+  the baseline mode for comparisons. Actual FPS/resource use requires measurement.
+- Allow a newer debounced search to run while older requests finish (maximum
+  three); discard stale responses. Reuse local-media and unchanged liked models,
+  and honor song double-click behavior for grid, local and Daily Mix rows.
+- SQLite session writes and durable playback-history checkpoints run off the UI
+  thread; final process exit still flushes. Preserve account-scoped CAS and
+  outbox revisions. Report account-session restore failures instead of silently
+  replacing saved state.
+- Exact-head desktop CI, physical playback, authenticated provider parity,
+  incremental streaming, and reference FPS/RAM remain separate acceptance gates.
+  Stable UI track indices still need a reference-aware reclamation design.

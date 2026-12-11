@@ -494,9 +494,23 @@ component TrackCard inherits Rectangle {
             height: 16px;
         }
     }
+    card-click := Timer {
+        interval: 200ms; running: false;
+        triggered => { self.stop(); if root.track.only-on-device == "" { App.play-index(root.track.index); } }
+    }
     TouchArea {
-        clicked => { if root.track.only-on-device == "" { App.play-index(root.track.index); } }
+        property <int> track-index: root.track.index;
+        changed track-index => { card-click.stop(); }
+        clicked => { if root.track.only-on-device == "" { card-click.stop(); card-click.start(); } }
+        double-clicked => {
+            card-click.stop();
+            if root.track.only-on-device == "" {
+                if App.double-click-queues { App.enqueue-track(root.track.index, false); }
+                else { App.play-index(root.track.index); }
+            }
+        }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down { card-click.stop(); }
             if root.liked-actions && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                 options.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px);
             }
@@ -2814,7 +2828,7 @@ component HomeMixCollection inherits Rectangle {
         x: 320px; y: 56px;
         width: parent.width - 336px; height: parent.height - self.y - 16px;
         for track[position] in root.tracks: TrackListRow {
-            track: track; number: position + 1; current: track.index == App.now-index;
+            track: track; number: position + 1; current: track.index == App.now-index; song-card: true;
             activate => { App.play-mix(root.mix-index, position); }
         }
     }
@@ -3030,7 +3044,7 @@ component LocalTracksPage inherits Rectangle {
         ListView {
             vertical-stretch: 1;
             for row[i] in App.local-tracks: TrackListRow {
-                track: row; number: i + 1; current: row.index == App.now-index; track-actions: true;
+                track: row; number: i + 1; current: row.index == App.now-index; track-actions: true; song-card: true;
             }
         }
     }

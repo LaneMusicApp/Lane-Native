@@ -12,6 +12,7 @@ pub enum Feed {
 }
 
 pub const HOME_FEED_COUNT: usize = 3;
+const MAX_SEARCH_JOBS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SearchFilter { All, Users, Library, Songs, Youtube, SoundCloud, Artists, Albums, Playlists }
@@ -29,10 +30,24 @@ impl SearchFilter {
 }
 pub type Search = (Result<Vec<Track>, String>, Vec<SearchResult>, Result<Vec<PublicProfile>, String>);
 
+fn poll_search_jobs(jobs: &mut Vec<(u64, Receiver<Search>)>, revision: u64) -> Option<Search> {
+        let mut latest = None;
+        jobs.retain(|(job_revision, receiver)| {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => (Err("Search stopped".into()), Vec::new(), Err("User search stopped".into())),
+                Err(TryRecvError::Empty) => return true,
+            };
+            if *job_revision == revision { latest = Some(result); }
+            false
+        });
+    latest
+}
+
 pub struct Fetches {
     catalog: Catalog,
     home: Receiver<(Feed, Result<Vec<ChartEntry>, String>)>,
-    search: Option<(u64, Receiver<Search>)>,
+    search: Vec<(u64, Receiver<Search>)>,
     pending: Option<(String, String, SearchFilter, Instant)>,
     revision: u64,
 }
@@ -56,7 +71,7 @@ impl Fetches {
         Self {
             catalog,
             home,
-            search: None,
+            search: Vec::new(),
             pending: None,
             revision: 0,
         }
@@ -79,19 +94,8 @@ impl Fetches {
     }
 
     pub fn poll_search(&mut self) -> Option<Search> {
-        let mut latest = None;
-        if let Some((revision, receiver)) = &self.search {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Disconnected) => (Err("Search stopped".into()), Vec::new(), Err("User search stopped".into())),
-                Err(TryRecvError::Empty) => return None,
-            };
-            if *revision == self.revision {
-                latest = Some(result);
-            }
-            self.search = None;
-        }
-        if self
+        let latest = poll_search_jobs(&mut self.search, self.revision);
+        if self.search.len() < MAX_SEARCH_JOBS && self
             .pending
             .as_ref()
             .is_some_and(|(_, _, _, due)| Instant::now() >= *due)
@@ -126,7 +130,7 @@ impl Fetches {
                 };
                 let _ = sender.send(result);
             });
-            self.search = Some((self.revision, result));
+            self.search.push((self.revision, result));
         }
         latest
     }
@@ -141,5 +145,23 @@ mod search_tests {
         assert!(SearchFilter::from_index(2, "Song").local());
         assert!(!SearchFilter::from_index(5, "Song").local());
         assert_eq!(SearchFilter::from_index(8, "List").index(), 8);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slow_obsolete_search_does_not_block_new_result() {
+        let (old_tx, old_rx) = std::sync::mpsc::channel();
+        let (new_tx, new_rx) = std::sync::mpsc::channel();
+        let mut jobs = vec![(1, old_rx), (2, new_rx)];
+        new_tx.send((Err("new result".into()), Vec::new(), Ok(Vec::new()))).unwrap();
+        assert!(matches!(poll_search_jobs(&mut jobs, 2), Some((Err(message), _, _)) if message == "new result"));
+        assert_eq!(jobs.len(), 1);
+        old_tx.send((Err("stale result".into()), Vec::new(), Ok(Vec::new()))).unwrap();
+        assert!(poll_search_jobs(&mut jobs, 2).is_none());
+        assert!(jobs.is_empty());
     }
 }

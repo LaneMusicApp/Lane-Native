@@ -14,6 +14,7 @@ use lane_platform::catalog::{AudioFile, Catalog};
 use lane_platform::audio_cache::AudioCache;
 use lane_platform::streaming::StreamingPlayer;
 use lane_storage::SqliteStorage;
+use crate::audio_lifecycle::{Lifecycle, Pending as AudioOpening, Ready as AudioReady, Source as AudioSource};
 
 const OWNER: &str = "visible-migration-fixture";
 
@@ -43,6 +44,28 @@ fn synthetic_liked_snapshot() -> Result<Vec<u8>, serde_json::Error> {
 #[cfg(test)]
 mod synthetic_fixture_tests {
     use super::*;
+    #[test]
+    fn background_session_writer_preserves_account_and_order() {
+        let directory = std::env::temp_dir().join(format!("lane-session-test-{:016x}", fastrand::u64(..)));
+        std::fs::create_dir_all(&directory).unwrap();
+        let db_path = directory.join("snapshots.sqlite3");
+        let storage = SqliteStorage::open(&db_path).unwrap();
+        let writer = SessionWriter::new(storage, None, Some("test:owner".into())).unwrap();
+        let mut desktop = Desktop::open(&directory, None, false, None, false).unwrap();
+        desktop.player.preferences.volume = 0.25;
+        writer.save(desktop.session_snapshot(false), false).unwrap();
+        desktop.player.preferences.volume = 0.75;
+        writer.save(desktop.session_snapshot(true), true).unwrap();
+        let storage = SqliteStorage::open(&db_path).unwrap();
+        let saved = storage.load(SnapshotKey::AccountPlayer { owner: "test:owner" }).unwrap().unwrap();
+        let session: NativeSession = serde_json::from_slice(&saved.bytes).unwrap();
+        assert!(session.sidebar_expanded);
+        assert_eq!(PlayerState::restore(session.player).preferences.volume, 0.75);
+        assert!(storage.load(SnapshotKey::AccountPlayer { owner: "other:owner" }).unwrap().is_none());
+        drop(storage);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(directory);
+    }
     #[test]
     fn synthetic_library_is_deterministic_and_has_expected_size() {
         let first = synthetic_liked_snapshot().unwrap();
@@ -100,24 +123,95 @@ pub struct Desktop {
     pub sidebar_expanded: bool,
     pub liked_view: i32,
     indices: HashMap<String, usize>,
-    session_storage: Option<(SqliteStorage, Option<i64>)>,
+    session_storage: Option<SessionWriter>,
     player_owner: Option<String>,
     audio_fixture: Option<PathBuf>,
     audio_dir: Option<PathBuf>,
     catalog: Option<Catalog>,
     pub(crate) audio_cache: Option<AudioCache>,
-    remote_file: Option<AudioFile>,
+    remote_file: Option<Arc<AudioFile>>,
+    audio_lifecycle: Lifecycle,
+    audio_opening: Option<AudioOpening>,
+    consecutive_source_errors: u8,
     audio_request: Option<(u64, Track)>,
     audio_downloads: AudioDownloads,
+    prefetch: Option<Prefetch>,
+    adopted_prefetch: Option<u64>,
     radio_refill: Option<RadioRefill>,
+    last_refill_session: Option<u64>,
     vibe_profile: Option<crate::vibe_session::Profile>,
     history: crate::playback_history::Recorder,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionSnapshot {
+    queue: Vec<Arc<Track>>,
+    current_index: i32,
+    current_track: Option<Track>,
+    playback_context: Option<String>,
+    playback_context_cover: Option<String>,
+    repeat: RepeatMode,
+    shuffle: bool,
+    sidebar_expanded: bool,
+    liked_view: i32,
+    #[serde(flatten)]
+    preferences: lane_core::player_state::Preferences,
+    playback_mode: Option<lane_core::player_state::PlaybackMode>,
+    position_ms: f64,
+    duration_ms: f64,
+}
+
+// A single connection and CAS version belong to the worker. Synchronous
+// barriers are reserved for shutdown, explicit fixture checks and sign-out.
+struct SessionWriter {
+    send: mpsc::Sender<(SessionSnapshot, Option<mpsc::Sender<Result<(), String>>>)>,
+}
+impl SessionWriter {
+    fn new(mut storage: SqliteStorage, mut version: Option<i64>, owner: Option<String>) -> Result<Self, Box<dyn Error>> {
+        let (send, receive) = mpsc::channel::<(SessionSnapshot, Option<mpsc::Sender<Result<(), String>>>)>();
+        std::thread::Builder::new().name("lane-session-writer".into()).spawn(move || {
+            let mut last = None;
+            while let Ok((snapshot, reply)) = receive.recv() {
+                let key = owner.as_deref().map_or(SnapshotKey::Player, |owner| SnapshotKey::AccountPlayer { owner });
+                let result = serde_json::to_vec(&snapshot).map_err(|error| error.to_string()).and_then(|bytes| {
+                    if last.as_ref() == Some(&bytes) { return Ok(()); }
+                    match storage.save(key, version, &bytes) {
+                        Ok(SaveResult::Saved(next)) => { version = Some(next); last = Some(bytes); Ok(()) }
+                        Ok(SaveResult::Conflict) => Err("native session was updated by another window; skipped saving this one".into()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                });
+                if let Some(reply) = reply { let _ = reply.send(result); }
+                else if let Err(error) = result { eprintln!("Save playback checkpoint: {error}"); }
+            }
+        })?;
+        Ok(Self { send })
+    }
+    fn save(&self, snapshot: SessionSnapshot, sync: bool) -> Result<(), Box<dyn Error>> {
+        if sync {
+            let (reply, result) = mpsc::channel();
+            self.send.send((snapshot, Some(reply))).map_err(|_| "Session writer stopped")?;
+            result.recv()?.map_err(Into::into)
+        } else {
+            self.send.send((snapshot, None)).map_err(|_| "Session writer stopped")?;
+            Ok(())
+        }
+    }
 }
 
 struct RadioRefill {
     request: RefillRequest,
     session: u64,
+    context: Option<String>,
+    waiting: bool,
     result: Receiver<Result<Vec<Track>, String>>,
+}
+
+struct Prefetch {
+    id: String,
+    quality: lane_core::player_state::AudioQuality,
+    download: AudioDownload,
 }
 
 struct AudioDownload {
@@ -142,11 +236,13 @@ impl AudioDownloads {
         self.retired.retain(|download| matches!(download.result.try_recv(), Err(TryRecvError::Empty)));
     }
 
+    fn retire(&mut self, download: AudioDownload) {
+        download.cancelled.store(true, Ordering::Relaxed);
+        self.retired.push(download);
+        self.prune();
+    }
     fn cancel(&mut self) {
-        if let Some(download) = self.active.take() {
-            download.cancelled.store(true, Ordering::Relaxed);
-            self.retired.push(download);
-        }
+        if let Some(download) = self.active.take() { self.retire(download); }
         self.prune();
     }
 
@@ -182,7 +278,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_request: None, audio_downloads: Default::default(), radio_refill: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, consecutive_source_errors: 0, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, radio_refill: None, last_refill_session: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -222,7 +318,7 @@ impl Desktop {
         }
         Ok(Self {
             library, indices, audio_fixture, sidebar_expanded, liked_view,
-            session_storage: remember_session.then_some((storage, saved.map(|entry| entry.version))),
+            session_storage: if remember_session { Some(SessionWriter::new(storage, saved.map(|entry| entry.version), None)?) } else { None },
             player_owner: None,
             audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
             audio: None,
@@ -233,33 +329,34 @@ impl Desktop {
             catalog,
             audio_cache: None,
             remote_file: None,
+            audio_lifecycle: Lifecycle::new(),
+            audio_opening: None,
+            consecutive_source_errors: 0,
             audio_request: None,
             audio_downloads: Default::default(),
+            prefetch: None,
+            adopted_prefetch: None,
             radio_refill: None,
+            last_refill_session: None,
             vibe_profile: None,
             history: Default::default(),
         })
     }
 
     pub fn save_session(&mut self, expanded: bool) -> Result<(), Box<dyn Error>> {
-        self.save_session_if_changed(expanded, &mut None)
+        self.write_session(expanded, true)
     }
 
-    pub fn save_session_if_changed(&mut self, expanded: bool, last: &mut Option<(Option<String>, Vec<u8>)>) -> Result<(), Box<dyn Error>> {
-        let Some((storage, version)) = &mut self.session_storage else { *last = None; return Ok(()) };
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Session<'a> {
-            #[serde(flatten)]
-            queue: lane_core::playback_queue::QueueSnapshot<'a>,
-            sidebar_expanded: bool,
-            liked_view: i32,
-            #[serde(flatten)]
-            preferences: &'a lane_core::player_state::Preferences,
-            playback_mode: Option<lane_core::player_state::PlaybackMode>,
-            position_ms: f64,
-            duration_ms: f64,
-        }
+    pub fn queue_session(&mut self, expanded: bool) -> Result<(), Box<dyn Error>> {
+        self.write_session(expanded, false)
+    }
+
+    fn write_session(&mut self, expanded: bool, sync: bool) -> Result<(), Box<dyn Error>> {
+        let Some(writer) = &self.session_storage else { return Ok(()) };
+        writer.save(self.session_snapshot(expanded), sync)
+    }
+
+    fn session_snapshot(&self, expanded: bool) -> SessionSnapshot {
         let mut queue = self.player.queue().snapshot();
         let resume = self.player.preferences.default_playback_context
             == lane_core::player_state::DefaultPlaybackContext::Resume;
@@ -270,23 +367,21 @@ impl Desktop {
             queue.playback_context = None;
             queue.playback_context_cover = None;
         }
-        let bytes = serde_json::to_vec(&Session {
-            queue,
+        SessionSnapshot {
+            queue: queue.queue.to_vec(),
+            current_index: queue.current_index,
+            current_track: queue.current_track.cloned(),
+            playback_context: queue.playback_context.map(str::to_owned),
+            playback_context_cover: queue.playback_context_cover.map(str::to_owned),
+            repeat: queue.repeat,
+            shuffle: queue.shuffle,
             sidebar_expanded: expanded,
             liked_view: self.liked_view,
-            preferences: &self.player.preferences,
+            preferences: self.player.preferences.clone(),
             playback_mode: self.player.playback_mode.filter(|_| resume),
             position_ms: if resume { self.player.position_ms } else { 0.0 },
             duration_ms: if resume { self.player.duration_ms } else { 0.0 },
-        })?;
-        let owner = self.player_owner.clone();
-        if last.as_ref().is_some_and(|(previous_owner, previous_bytes)| *previous_owner == owner && *previous_bytes == bytes) { return Ok(()); }
-        let key = owner.as_deref().map_or(SnapshotKey::Player, |owner| SnapshotKey::AccountPlayer { owner });
-        match storage.save(key, *version, &bytes)? {
-            SaveResult::Saved(next) => { *version = Some(next); *last = Some((owner, bytes)); },
-            SaveResult::Conflict => return Err("native session was updated by another window; skipped saving this one".into()),
         }
-        Ok(())
     }
 
     pub(crate) fn account_owner(&self) -> Option<&str> { self.player_owner.as_deref() }
@@ -311,9 +406,9 @@ impl Desktop {
         self.audio_cache = Some(AudioCache::new(
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
         ));
+        self.session_storage = Some(SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.clone()))?);
         self.player_owner = Some(owner);
         self.last_unmuted_volume = None;
-        self.session_storage = Some((storage, saved.map(|entry| entry.version)));
         Ok(true)
     }
 
@@ -342,6 +437,9 @@ impl Desktop {
     }
 
     pub fn select(&mut self, index: usize, shuffle: bool, play: bool) {
+        self.radio_refill = None;
+        self.last_refill_session = None;
+        self.consecutive_source_errors = 0;
         let tracks = self.library.visible();
         let Some(track) = tracks.get(index) else { return };
         let effect = self.player.edit_queue(0.0, |queue| {
@@ -363,7 +461,8 @@ impl Desktop {
         if play {
             self.apply(effect);
         } else {
-            self.audio = None;
+            self.cancel_audio_request();
+            self.retire_audio();
             self.player.set_status(Status::Paused, None);
         }
     }
@@ -393,16 +492,30 @@ impl Desktop {
 
     pub fn skip(&mut self, next: bool, auto_end: bool) {
         if next && self.player.queue().next_index(auto_end).is_none() {
-            if self.radio_refill.is_some() { return; }
+            if !self.player.queue().is_radio() && !self.player.preferences.autoplay_similar {
+                self.radio_refill = None;
+            }
+            if self.radio_refill.is_some() {
+                if self.radio_refill.as_ref().is_some_and(|refill| !refill.waiting) {
+                    self.finish_vibe_departure(self.vibe_departure(), auto_end, true);
+                    self.wait_for_refill();
+                    if let Some(refill) = self.radio_refill.as_mut() { refill.waiting = true; }
+                }
+                return;
+            }
             if self.catalog.is_some()
                 && let Some(request) = self.player.queue().refill_request(self.player.preferences.autoplay_similar)
             {
                 self.finish_vibe_departure(self.vibe_departure(), auto_end, true);
-                self.begin_refill(request);
+                self.begin_refill(request, true);
                 return;
             }
         }
-        self.radio_refill = None;
+        // Keep a background radio refill while advancing within the same
+        // context; an explicit new queue cancels it in play_tracks/select.
+        if self.radio_refill.as_ref().is_some_and(|refill| refill.waiting) {
+            self.radio_refill = None;
+        }
         self.skip_without_refill(next, auto_end);
     }
 
@@ -417,6 +530,7 @@ impl Desktop {
     }
 
     pub fn play_queue_position(&mut self, position: i32) {
+        self.consecutive_source_errors = 0;
         let before = self.vibe_departure();
         let effect = self.player.edit_queue(0.0, |queue| {
             if queue.select(position) { PlaybackAction::Play } else { PlaybackAction::Unchanged }
@@ -462,6 +576,9 @@ impl Desktop {
     }
 
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: usize, context: &str) {
+        self.radio_refill = None;
+        self.last_refill_session = None;
+        self.consecutive_source_errors = 0;
         if start >= tracks.len() { return; }
         let position = tracks.iter().skip(start).position(|track| track.only_on_device.is_none()).map(|offset| start + offset)
             .or_else(|| tracks.iter().position(|track| track.only_on_device.is_none()));
@@ -484,6 +601,9 @@ impl Desktop {
     }
 
     pub fn shuffle_tracks(&mut self, tracks: Vec<Track>, context: &str) {
+        self.radio_refill = None;
+        self.last_refill_session = None;
+        self.consecutive_source_errors = 0;
         let tracks = tracks.into_iter().filter(|track| track.only_on_device.is_none()).collect();
         let effect = self.player.edit_queue(0.0, |queue| {
             let context = ContextUpdate { context: Some(Some(context.into())), cover: None };
@@ -511,6 +631,7 @@ impl Desktop {
     }
 
     pub fn toggle(&mut self) {
+        self.consecutive_source_errors = 0;
         if self.player.queue().current().is_none() {
             return;
         }
@@ -592,53 +713,37 @@ impl Desktop {
             self.reopen_output = true;
         }
         self.poll_audio_download();
+        self.poll_audio_open();
         self.poll_radio_refill();
+        self.maybe_refill_early();
+        self.maybe_prefetch_audio();
         self.history.retry_pending();
         self.checkpoint_history(false, false, false);
         if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
             self.player.position_ms = audio.position().as_millis() as f64;
             if audio.failed() {
                 self.checkpoint_history(true, true, false);
-                self.audio = None;
-                self.remote_file = None;
+                self.retire_audio();
                 self.player.set_status(Status::Error, Some("Audio output failed".into()));
             } else if audio.finished() && self.player.status == Status::Playing {
                 if advance && self.player.queue().repeat() == RepeatMode::One {
                     let path = audio.path().map(Path::to_path_buf);
                     let submitted = audio.submitted_ms();
                     self.history.looped(submitted);
-                    self.audio = None;
+                    let file = self.remote_file.clone();
+                    self.retire_audio();
                     if let Some(path) = path {
-                        let result = StreamingPlayer::new().and_then(|mut audio| {
-                            audio.set_volume(self.player.preferences.volume as f32);
-                            audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
-                                self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
-                            audio.set_rate(self.player.preferences.playback_rate as f32, self.player.preferences.pitch_semitones as f32, self.player.preferences.is_pitch_linked);
-                            audio.play_file(&path)?;
-                            Ok(audio)
-                        });
-                        match result {
-                            Ok(audio) => {
-                                self.player.position_ms = 0.0;
-                                self.audio = Some(audio);
-                                return;
-                            }
-                            Err(error) => {
-                                self.history.update(0, true, true, false);
-                                self.remote_file = None;
-                                self.player.set_status(Status::Error, Some(error));
-                                return;
-                            }
-                        }
+                        self.player.position_ms = 0.0;
+                        self.player.set_status(Status::Loading, None);
+                        self.schedule_audio(self.player.queue().session(), 0.0, path, file, false);
+                    } else {
+                        self.history.update(0, true, true, false);
+                        self.player.set_status(Status::Error, Some("Audio source unavailable for repeat".into()));
                     }
-                    self.history.update(0, true, true, false);
-                    self.remote_file = None;
-                    self.player.set_status(Status::Error, Some("Audio source unavailable for repeat".into()));
                     return;
                 }
                 self.checkpoint_history(true, true, true);
-                self.audio = None;
-                self.remote_file = None;
+                self.retire_audio();
                 if advance {
                     self.skip(true, true);
                 } else {
@@ -649,8 +754,10 @@ impl Desktop {
     }
 
     pub fn needs_tick(&self) -> bool {
-        self.audio.is_some() || self.audio_request.is_some() || self.audio_downloads.busy() || self.radio_refill.is_some() || self.history.has_pending()
+        self.audio.is_some() || self.audio_opening.is_some() || self.audio_request.is_some() || self.audio_downloads.busy() || self.prefetch.is_some() || self.radio_refill.is_some() || self.history.has_pending()
     }
+
+    pub fn flush_history(&mut self) { self.history.flush(); }
 
     pub fn checkpoint_history(&mut self, force: bool, final_track: bool, completed: bool) {
         if let Some(audio) = &self.audio {
@@ -663,14 +770,20 @@ impl Desktop {
             PlayerEffect::Load { session, position_ms } => {
                 self.reopen_output = false;
                 self.checkpoint_history(true, true, false);
-                self.radio_refill = None;
+                if self.radio_refill.as_ref().is_some_and(|refill| refill.waiting ||
+                    !self.player.queue().is_radio() ||
+                    refill.context.as_deref() != self.player.queue().context()) {
+                    self.radio_refill = None;
+                }
                 self.cancel_audio_request();
-                self.audio = None;
-                self.remote_file = None;
-                let Some(track) = self.player.queue().current() else { return };
+                self.retire_audio();
+                let Some(track) = self.player.queue().current().cloned() else { return };
+                if self.prefetch.as_ref().is_some_and(|p| p.id != track.id || p.quality != self.player.preferences.audio_quality) {
+                    self.cancel_prefetch();
+                }
                 if track.id.starts_with("local:") {
                     let file = crate::local_media::root().and_then(|root| lane_platform::local_media::audio_path(&root, &track.id));
-                    if let Some(file) = file { self.open_audio(session, position_ms, &file); }
+                    if let Some(file) = file { self.schedule_audio(session, position_ms, file, None, true); }
                     else { self.player.update_from_audio(session, Status::Error, Some("This audio file is not on this device".into())); }
                     return;
                 }
@@ -680,7 +793,7 @@ impl Desktop {
                     .filter(|file| file.is_file());
                 let fixture = self.indices.contains_key(&track.id).then(|| self.audio_fixture.clone()).flatten();
                 if let Some(file) = local.or(fixture) {
-                    self.open_audio(session, position_ms, &file);
+                    self.schedule_audio(session, position_ms, file, None, true);
                 } else if self.catalog.is_some() || self.audio_cache.is_some() {
                     self.audio_request = Some((session, track.clone()));
                     self.player.set_status(Status::Loading, None);
@@ -692,28 +805,28 @@ impl Desktop {
             }
             PlayerEffect::Pause | PlayerEffect::CancelLoad => {
                 self.checkpoint_history(true, self.player.queue().current().is_none(), false);
-                self.radio_refill = None;
+                if self.radio_refill.take().is_some() { self.last_refill_session = None; }
                 self.cancel_audio_request();
                 if let Some(audio) = &self.audio { audio.pause(); }
                 if self.player.queue().current().is_none() {
+                    self.cancel_prefetch();
                     self.reopen_output = false;
-                    self.audio = None;
-                    self.remote_file = None;
+                    self.retire_audio();
                 }
             }
             PlayerEffect::Resume => {
                 if std::mem::take(&mut self.reopen_output) {
-                    if let Some(audio) = &mut self.audio {
+                    if let Some(audio) = &self.audio {
                         let source = audio.path().map(Path::to_path_buf);
                         self.history.restarted_output(audio.submitted_ms());
-                        let result = source.ok_or_else(|| "Audio source unavailable".into()).and_then(|path| {
-                            audio.play_file_at(&path, self.player.position_ms.max(0.0) as u64)
-                        });
-                        if let Err(error) = result {
+                        let file = self.remote_file.clone();
+                        self.retire_audio();
+                        if let Some(path) = source {
+                            self.player.set_status(Status::Loading, None);
+                            self.schedule_audio(self.player.queue().session(), self.player.position_ms, path, file, false);
+                        } else {
                             self.history.update(0, true, true, false);
-                            self.audio = None;
-                            self.remote_file = None;
-                            self.player.set_status(Status::Error, Some(error));
+                            self.player.set_status(Status::Error, Some("Audio source unavailable".into()));
                         }
                     }
                 } else if let Some(audio) = &self.audio { audio.play(); }
@@ -726,25 +839,51 @@ impl Desktop {
                 }
             }
             PlayerEffect::Stop => {
+                self.cancel_prefetch();
                 self.reopen_output = false;
                 self.checkpoint_history(true, true, false);
                 self.radio_refill = None;
                 self.cancel_audio_request();
-                self.audio = None;
-                self.remote_file = None;
+                self.retire_audio();
             }
-            PlayerEffect::Refill(request) => self.begin_refill(request),
+            PlayerEffect::Refill(request) => self.begin_refill(request, true),
             PlayerEffect::None => {}
         }
     }
 
-    fn begin_refill(&mut self, request: RefillRequest) {
-        if request.seed_id.starts_with("local:") { self.skip_without_refill(true, false); return; }
+    fn maybe_refill_early(&mut self) {
+        let queue = self.player.queue();
+        if self.player.status != Status::Playing || self.radio_refill.is_some() ||
+            self.last_refill_session == Some(queue.session()) || self.catalog.is_none() ||
+            queue.cursor() < 0 { return; }
+        let remaining = queue.entries().len().saturating_sub(queue.cursor() as usize + 1);
+        if (queue.is_radio() && remaining <= 1)
+            || (!queue.is_radio() && remaining == 0 && queue.next_index(true).is_none()
+                && self.player.preferences.autoplay_similar) {
+            if let Some(request) = queue.refill_request(self.player.preferences.autoplay_similar) {
+                if !request.seed_id.starts_with("local:") {
+                    self.begin_refill(request, false);
+                }
+            }
+        }
+    }
+
+    fn wait_for_refill(&mut self) {
+        self.checkpoint_history(true, true, false);
+        self.cancel_audio_request();
+        self.retire_audio();
+        self.player.set_status(Status::Loading, None);
+    }
+
+    fn begin_refill(&mut self, request: RefillRequest, waiting: bool) {
+        if request.seed_id.starts_with("local:") { if waiting { self.skip_without_refill(true, false); } return; }
         let Some(catalog) = self.catalog.clone() else {
-            self.skip_without_refill(true, false);
+            if waiting { self.skip_without_refill(true, false); }
             return;
         };
         let session = self.player.queue().session();
+        self.last_refill_session = Some(session);
+        let context = self.player.queue().context().map(str::to_owned);
         let seed = request.seed_id.clone();
         let history: Vec<_> = self.player.queue().entries().iter().rev().take(100)
             .map(|track| track.id.clone()).collect();
@@ -754,11 +893,7 @@ impl Desktop {
         let profile = self.vibe_profile.clone().filter(|profile| Some(profile.character) == vibe_character && profile.mood == vibe_mood && profile.language == vibe_language);
         let exclude = self.player.queue().entries().iter().map(|track| track.id.clone()).collect::<std::collections::HashSet<_>>();
         let (sender, result) = mpsc::sync_channel(1);
-        self.checkpoint_history(true, true, false);
-        self.cancel_audio_request();
-        self.audio = None;
-        self.remote_file = None;
-        self.player.set_status(Status::Loading, None);
+        if waiting { self.wait_for_refill(); }
         match std::thread::Builder::new().name("lane-radio-fetch".into()).spawn(move || {
             let batch = if let Some(profile) = profile {
                 let tracks = profile.batch(&catalog, &exclude, false);
@@ -769,8 +904,9 @@ impl Desktop {
             } else { catalog.radio(&seed, &history) };
             let _ = sender.send(batch);
         }) {
-            Ok(_) => self.radio_refill = Some(RadioRefill { request, session, result }),
-            Err(error) => self.player.set_status(Status::Error, Some(format!("Start radio: {error}"))),
+            Ok(_) => self.radio_refill = Some(RadioRefill { request, session, context, waiting, result }),
+            Err(error) if waiting => self.player.set_status(Status::Error, Some(format!("Start radio: {error}"))),
+            Err(_) => {},
         }
     }
 
@@ -782,7 +918,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
         };
         let Some(refill) = self.radio_refill.take() else { return };
-        if self.player.status != Status::Loading || self.player.queue().session() != refill.session {
+        let queue = self.player.queue();
+        let same_session = queue.session() == refill.session;
+        let same_radio = queue.is_radio() && queue.context() == refill.context.as_deref();
+        if !(same_session || same_radio) || (refill.waiting && self.player.status != Status::Loading) {
             return;
         }
         match result {
@@ -793,40 +932,115 @@ impl Desktop {
                     queue.finish_refill(refill.request, tracks, autoplay, |track| track.catalog_unavailable != Some(true));
                     PlaybackAction::Unchanged
                 });
-                self.skip_without_refill(true, false);
+                if refill.waiting {
+                    // The departure was already recorded when we began waiting.
+                    let effect = self.player.edit_queue(0.0, |queue| queue.skip_next(true, false));
+                    self.apply(effect);
+                }
             }
+            Err(error) if refill.waiting => self.player.set_status(Status::Error, Some(error)),
+            Err(_) => {},
+        }
+    }
+
+    fn schedule_audio(&mut self, session: u64, position_ms: f64, path: PathBuf, file: Option<Arc<AudioFile>>, new_history: bool) {
+        if let Some(pending) = self.audio_opening.take() { self.audio_lifecycle.cancel(pending); }
+        self.audio_opening = Some(self.audio_lifecycle.open(
+            AudioSource { path, file }, &self.player.preferences, session, position_ms, new_history,
+        ));
+    }
+
+    fn retire_audio(&mut self) {
+        if let Some(audio) = self.audio.take() {
+            self.audio_lifecycle.retire(AudioReady { audio, file: self.remote_file.take() });
+        } else {
+            self.remote_file = None;
+        }
+    }
+
+    fn poll_audio_open(&mut self) {
+        let Some(result) = self.audio_opening.as_ref().and_then(AudioOpening::take_ready) else { return };
+        let Some(pending) = self.audio_opening.take() else { return };
+        let session = pending.session;
+        if self.player.status != Status::Loading || self.player.queue().session() != session {
+            if let Ok(ready) = result { self.audio_lifecycle.retire(ready); }
+            return;
+        }
+        match result {
+            Ok(ready) => {
+                let AudioReady { audio, file } = ready;
+                let prefs = &self.player.preferences;
+                // Settings and seek can change while the device is opening.
+                audio.set_volume(prefs.volume as f32);
+                audio.set_effects(prefs.is_eq_enabled, &prefs.eq_gains, prefs.is_reverb_enabled, prefs.reverb_level as f32);
+                audio.set_rate(prefs.playback_rate as f32, prefs.pitch_semitones as f32, prefs.is_pitch_linked);
+                let duration = audio.duration().as_millis() as f64;
+                if duration > 0.0 {
+                    self.player.duration_ms = duration;
+                    if (self.player.position_ms - pending.position_ms).abs() > 0.5 {
+                        let _ = audio.seek((self.player.position_ms / duration) as f32);
+                    }
+                }
+                if pending.new_history {
+                    if let Some(track) = self.player.queue().current().cloned() {
+                        self.history.start(self.player_owner.as_deref(), track, self.player.queue().context().map(str::to_owned), self.player.duration_ms.max(0.0) as u64);
+                    }
+                }
+                self.consecutive_source_errors = 0;
+                audio.play();
+                self.audio = Some(audio);
+                self.remote_file = file;
+                self.player.update_from_audio(session, Status::Playing, None);
+            }
+            Err(error) => {
+                self.history.update(0, true, true, false);
+                self.player.update_from_audio(session, Status::Error, Some(error));
+            }
+        }
+    }
+
+    fn cancel_prefetch(&mut self) {
+        if let Some(prefetch) = self.prefetch.take() { self.audio_downloads.retire(prefetch.download); }
+    }
+
+    fn maybe_prefetch_audio(&mut self) {
+        if self.player.status != Status::Playing || self.catalog.is_none() ||
+            self.audio_fixture.is_some() || self.audio_request.is_some() ||
+            self.audio_downloads.active.is_some() { return; }
+        let queue = self.player.queue();
+        let next = queue.next_index(true).and_then(|index| queue.entries().get(index as usize))
+            .filter(|track| queue.current().is_some_and(|current| current.id != track.id))
+            .filter(|track| !track.id.starts_with("local:") && track.only_on_device.is_none())
+            .map(|track| (**track).clone());
+        let Some(track) = next else { self.cancel_prefetch(); return };
+        let quality = self.player.preferences.audio_quality;
+        if self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == quality) { return; }
+        self.cancel_prefetch();
+        if !self.audio_downloads.can_start() { return; }
+        let id = track.id.clone();
+        if let Ok(download) = self.spawn_audio_download(0, track) {
+            self.prefetch = Some(Prefetch { id, quality, download });
+        }
+    }
+
+    fn start_audio_download(&mut self) {
+        if !self.audio_downloads.can_start() { return; }
+        let Some((session, track)) = self.audio_request.take() else { return };
+        if self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == self.player.preferences.audio_quality) {
+            let mut download = self.prefetch.take().expect("checked prefetch").download;
+            download.session = session;
+            self.audio_downloads.active = Some(download);
+            self.adopted_prefetch = Some(session);
+            return;
+        }
+        self.cancel_prefetch();
+        match self.spawn_audio_download(session, track) {
+            Ok(download) => self.audio_downloads.active = Some(download),
             Err(error) => self.player.set_status(Status::Error, Some(error)),
         }
     }
 
-    fn open_audio(&mut self, session: u64, position_ms: f64, file: &Path) {
-        let result = StreamingPlayer::new().and_then(|mut audio| {
-            audio.set_volume(self.player.preferences.volume as f32);
-            audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
-                self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
-            audio.set_rate(self.player.preferences.playback_rate as f32, self.player.preferences.pitch_semitones as f32, self.player.preferences.is_pitch_linked);
-            audio.play_file_at(file, position_ms.max(0.0) as u64)?;
-            let duration = audio.duration().as_millis() as f64;
-            if duration > 0.0 {
-                self.player.duration_ms = duration;
-            }
-            if let Some(track) = self.player.queue().current().cloned() {
-                self.history.start(self.player_owner.as_deref(), track, self.player.queue().context().map(str::to_owned), self.player.duration_ms.max(0.0) as u64);
-            }
-            self.audio = Some(audio);
-            Ok(())
-        });
-        match result {
-            Ok(()) => self.player.update_from_audio(session, Status::Playing, None),
-            Err(error) => self.player.update_from_audio(session, Status::Error, Some(error)),
-        };
-    }
-
-    fn start_audio_download(&mut self) {
-        if !self.audio_downloads.can_start() {
-            return;
-        }
-        let Some((session, track)) = self.audio_request.take() else { return };
+    fn spawn_audio_download(&self, session: u64, track: Track) -> Result<AudioDownload, String> {
         let id = track.id.clone();
         let catalog = self.catalog.clone();
         let cache = self.audio_cache.clone();
@@ -837,7 +1051,7 @@ impl Desktop {
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
-        match std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
+        std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
             let cached = cache.as_ref().and_then(|cache| cache.get_playable(&id, quality));
             if flag.load(Ordering::Relaxed) {
                 let _ = sender.send(Err("Audio load cancelled".into()));
@@ -866,23 +1080,36 @@ impl Desktop {
             });
             let audio = if flag.load(Ordering::Relaxed) { Err("Audio load cancelled".into()) } else { audio };
             let _ = sender.send(audio);
-        }) {
-            Ok(_) => self.audio_downloads.active = Some(AudioDownload { session, cancelled, result }),
-            Err(error) => self.player.set_status(Status::Error, Some(format!("Start audio download: {error}"))),
-        }
+        }).map_err(|error| format!("Start audio download: {error}"))?;
+        Ok(AudioDownload { session, cancelled, result })
     }
 
     fn poll_audio_download(&mut self) {
         if let Some((session, result)) = self.audio_downloads.take_ready()
             && self.player.status == Status::Loading && self.player.queue().session() == session {
+            let adopted = self.adopted_prefetch.take() == Some(session);
             match result {
                 Ok(file) => {
-                    self.open_audio(session, self.player.position_ms, file.path());
-                    self.remote_file = self.audio.is_some().then_some(file);
+                    let path = file.path().to_path_buf();
+                    self.schedule_audio(session, self.player.position_ms, path, Some(Arc::new(file)), true);
+                }
+                Err(ref error) if adopted && !rate_limited(error) => {
+                    if let Some(track) = self.player.queue().current().cloned() {
+                        self.audio_request = Some((session, track));
+                    }
                 }
                 Err(error) => {
                     eprintln!("Remote playback: {error}");
-                    self.player.update_from_audio(session, Status::Error, Some(error));
+                    // Skip unavailable sources, but stop after a bounded run of
+                    // failures; an outage must not consume the entire queue.
+                    self.consecutive_source_errors = self.consecutive_source_errors.saturating_add(1);
+                    let cursor = self.player.queue().cursor();
+                    let has_next = cursor >= 0 && (cursor as usize + 1) < self.player.queue().entries().len();
+                    if self.consecutive_source_errors < 3 && has_next && !rate_limited(&error) {
+                        self.skip_without_refill(true, false);
+                    } else {
+                        self.player.update_from_audio(session, Status::Error, Some(error));
+                    }
                 }
             }
         }
@@ -890,7 +1117,9 @@ impl Desktop {
     }
 
     fn cancel_audio_request(&mut self) {
+        if let Some(pending) = self.audio_opening.take() { self.audio_lifecycle.cancel(pending); }
         self.audio_request = None;
+        self.adopted_prefetch = None;
         self.audio_downloads.cancel();
     }
 
@@ -928,6 +1157,25 @@ mod audio_download_tests {
     }
 
     #[test]
+    fn upcoming_download_is_adopted_for_current_session() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let track = Track { id: "next".into(), ..Track::default() };
+        let (sender, cancelled) = start(&mut desktop.audio_downloads, 0);
+        desktop.prefetch = Some(Prefetch {
+            id: track.id.clone(),
+            quality: desktop.player.preferences.audio_quality,
+            download: desktop.audio_downloads.active.take().unwrap(),
+        });
+        desktop.audio_request = Some((99, track));
+        desktop.start_audio_download();
+        assert!(desktop.prefetch.is_none());
+        assert_eq!(desktop.adopted_prefetch, Some(99));
+        assert!(!cancelled.load(Ordering::Relaxed));
+        sender.send(Err("prefetched result".into())).unwrap();
+        assert!(matches!(desktop.audio_downloads.take_ready(), Some((99, Err(message))) if message == "prefetched result"));
+    }
+
+    #[test]
     fn rapid_skips_are_bounded_and_resume_when_any_worker_finishes() {
         let mut set = AudioDownloads::default();
         let mut senders = Vec::new();
@@ -944,6 +1192,10 @@ mod audio_download_tests {
     }
 }
 
+fn rate_limited(error: &str) -> bool {
+    error.contains("HTTP 429") || error.contains("rate limited")
+}
+
 pub(crate) fn cache_limit_bytes(limit: u8) -> u64 {
     u64::from(if matches!(limit, 0 | 1 | 3 | 10) { limit } else { 1 }) << 30
 }
@@ -951,6 +1203,8 @@ pub(crate) fn cache_limit_bytes(limit: u8) -> u64 {
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.cancel_audio_request();
+        self.cancel_prefetch();
+        self.retire_audio();
     }
 }
 

@@ -143,6 +143,16 @@ impl StreamingPlayer {
     /// Queue the initial seek before starting the decoder, so a restored session
     /// cannot briefly submit the beginning of a track to the device.
     pub fn play_file_at(&mut self, path: &Path, position_ms: u64) -> Result<(), String> {
+        self.open_file_at(path, position_ms, true)
+    }
+
+    /// Initialize a device off the UI thread without emitting PCM before the
+    /// caller accepts this session. A superseded load must never be audible.
+    pub fn prepare_file_at(&mut self, path: &Path, position_ms: u64) -> Result<(), String> {
+        self.open_file_at(path, position_ms, false)
+    }
+
+    fn open_file_at(&mut self, path: &Path, position_ms: u64, playing: bool) -> Result<(), String> {
         self.stop_thread();
         let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = open_source(path)?;
         let child = Arc::new(Mutex::new(None));
@@ -161,7 +171,7 @@ impl StreamingPlayer {
         self.shared = fresh;
         let shared = self.shared.clone();
         shared.stop.store(false, Ordering::SeqCst);
-        shared.playing.store(true, Ordering::SeqCst);
+        shared.playing.store(playing, Ordering::SeqCst);
         shared.position_ms.store(start_ms, Ordering::SeqCst);
         shared.submitted_ms.store(0, Ordering::SeqCst);
         shared.bass.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -217,8 +227,15 @@ impl StreamingPlayer {
         Ok(())
     }
 
-    fn stop_thread(&mut self) {
+    /// Signal cancellation immediately; the blocking device teardown belongs
+    /// on the audio lifecycle worker, never in the window event loop.
+    pub fn request_stop(&self) {
+        self.shared.playing.store(false, Ordering::SeqCst);
         self.shared.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn stop_thread(&mut self) {
+        self.request_stop();
         if let Some(child) = self.child.as_ref() {
             if let Ok(mut slot) = child.lock() {
                 if let Some(mut child) = slot.take() {
@@ -838,6 +855,11 @@ mod tests {
         }
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
         let mut player = StreamingPlayer::new().unwrap();
+        player.prepare_file_at(&file, 1000).expect("prepare actual desktop audio output");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!player.is_playing());
+        assert_eq!(player.submitted_ms(), 0, "preparation must be silent");
+        assert_eq!(player.position(), Duration::from_secs(1));
         player.play_file(&file).expect("open actual desktop audio output");
         assert!(player.is_playing());
         wait_for(&player, || player.submitted_ms() >= 400);

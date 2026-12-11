@@ -30,6 +30,21 @@ pub(crate) struct Recorder {
     offset_ms: u64,
     pending: BTreeMap<String, (u64, Report)>,
     retry_at: Option<Instant>,
+    writing: Option<std::sync::mpsc::Receiver<WriteResult>>,
+}
+
+type WriteResult = (Vec<(String, u64)>, Result<(), String>);
+
+fn persist_batch(pending: BTreeMap<String, (u64, Report)>) -> WriteResult {
+    let mut saved = Vec::new();
+    let result = directory().and_then(|dir| {
+        for (key, (revision, report)) in pending {
+            persist_at(&dir, &report, revision)?;
+            saved.push((key, revision));
+        }
+        Ok(())
+    }).map_err(|error| error.to_string());
+    (saved, result)
 }
 
 fn id() -> String {
@@ -102,22 +117,52 @@ impl Recorder {
 
     pub fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
-    pub fn retry_pending(&mut self) {
-        if self.pending.is_empty() || self.retry_at.is_some_and(|at| Instant::now() < at) { return; }
-        let result = directory().and_then(|dir| {
-            let keys: Vec<_> = self.pending.keys().cloned().collect();
-            for key in keys {
-                let (revision, report) = self.pending.get(&key).expect("pending checkpoint");
-                persist_at(&dir, report, *revision)?;
+    fn accept_write(&mut self, (saved, result): WriteResult) {
+        for (key, revision) in saved {
+            if self.pending.get(&key).is_some_and(|(current, _)| *current == revision) {
                 self.pending.remove(&key);
             }
-            Ok(())
-        });
+        }
         if let Err(error) = result {
             eprintln!("Save playback event: {error}");
             self.retry_at = Some(Instant::now() + Duration::from_secs(5));
         } else { self.retry_at = None; }
     }
+
+    pub fn retry_pending(&mut self) {
+        if let Some(worker) = &self.writing {
+            match worker.try_recv() {
+                Ok(result) => { self.writing = None; self.accept_write(result); }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.writing = None;
+                    self.accept_write((Vec::new(), Err("Playback writer stopped".into())));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        if self.pending.is_empty() || self.retry_at.is_some_and(|at| Instant::now() < at) { return; }
+        let batch = self.pending.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        match std::thread::Builder::new().name("lane-history-writer".into()).spawn(move || {
+            let _ = send.send(persist_batch(batch));
+        }) {
+            Ok(_) => self.writing = Some(receive),
+            Err(error) => self.accept_write((Vec::new(), Err(error.to_string()))),
+        }
+    }
+
+    // Only on process exit, after the event loop has ended: retain durability
+    // without joining a filesystem worker during ordinary transport actions.
+    pub fn flush(&mut self) {
+        if let Some(worker) = self.writing.take() {
+            if let Ok(result) = worker.recv() { self.accept_write(result); }
+        }
+        if !self.pending.is_empty() {
+            let result = persist_batch(self.pending.clone());
+            self.accept_write(result);
+        }
+    }
+
 }
 
 fn directory() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
@@ -337,6 +382,20 @@ mod tests {
         assert_eq!(pending[&report.playback_id].newest.played_ms, 60_000);
         assert_eq!(read_pending(&dir, "liner:a").len(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_ack_does_not_remove_newer_checkpoint() {
+        let mut recorder = Recorder::default();
+        recorder.start(Some("test:owner"), track(), None, 60_000);
+        let mut report = recorder.active.clone().unwrap();
+        report.played_ms = 40_000;
+        let key = report.playback_id.clone();
+        recorder.pending.insert(key.clone(), (2, report));
+        recorder.accept_write((vec![(key.clone(), 1)], Ok(())));
+        assert_eq!(recorder.pending[&key].0, 2);
+        recorder.accept_write((vec![(key.clone(), 2)], Ok(())));
+        assert!(!recorder.has_pending());
     }
 
     #[test]

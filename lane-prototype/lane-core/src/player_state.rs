@@ -63,7 +63,7 @@ impl SearchHistoryItem {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default = "legacy_preferences", rename_all = "camelCase")]
 pub struct Preferences {
     pub volume: f64,
@@ -174,7 +174,7 @@ pub enum AudioQuality {
     High,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OverlayPreferences {
     pub enabled: bool,

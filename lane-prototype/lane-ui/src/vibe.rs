@@ -54,11 +54,11 @@ pub enum VibeRenderMode {
 impl VibeRenderMode {
     /// Strategy selected with `LANE_UI_VIBE_RENDER` for offline A/B runs.
     pub fn from_env() -> Self {
-        match std::env::var("LANE_UI_VIBE_RENDER").as_deref().unwrap_or("native") {
+        match std::env::var("LANE_UI_VIBE_RENDER").as_deref().unwrap_or("retimed") {
             "native" | "baseline" | "canvas" => Self::Native,
             "retimed" | "native60" | "fast" => Self::Retimed,
             "procedural" | "optimized" | "direct" => Self::Procedural,
-            _ => Self::Native,
+            _ => Self::Retimed,
         }
     }
 
@@ -387,8 +387,9 @@ impl VibeRenderer {
             return false;
         }
         let interval = self.frame_interval;
-        let elapsed = self.accumulator.min(0.1);
-        self.accumulator %= interval;
+        let remainder = self.accumulator % interval;
+        let elapsed = (self.accumulator - remainder).min(0.1);
+        self.accumulator = remainder;
         self.step(elapsed, input_bass)
     }
 
@@ -416,12 +417,12 @@ impl VibeRenderer {
     }
 
     pub fn render(&mut self) -> Image {
+        Image::from_rgba8_premultiplied(self.render_pixels())
+    }
+
+    fn render_pixels(&mut self) -> SharedPixelBuffer<Rgba8Pixel> {
         self.draw();
-        Image::from_rgba8_premultiplied(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            self.pixmap.data(),
-            self.width,
-            self.height,
-        ))
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(self.pixmap.data(), self.width, self.height)
     }
 
     fn draw(&mut self) {
@@ -660,13 +661,6 @@ impl VibeRenderer {
         }
         builder.close();
         let Some(path) = builder.finish() else { return };
-        mask.fill(Color::TRANSPARENT);
-        let mut paint = Paint::default();
-        paint.set_color(Color::WHITE);
-        paint.anti_alias = true;
-        mask.stroke_path(&path, &paint, &Stroke {
-            width, line_join: LineJoin::Round, ..Stroke::default()
-        }, transform, None);
 
         // Only visit the stroke's bounding rectangle, and calculate the
         // angular shade only on pixels actually covered by the rasterizer.
@@ -684,6 +678,22 @@ impl VibeRenderer {
         let right = (((x1 + pad) * sx).ceil() as usize).min(tw);
         let top = (((y0 - pad) * sy).floor() as usize).min(th);
         let bottom = (((y1 + pad) * sy).ceil() as usize).min(th);
+        // A stroke only reads this rectangle. Clear just those rows rather
+        // than rewriting the entire full-resolution mask for each strand.
+        if left >= right || top >= bottom { return; }
+        {
+            let pixels = mask.data_mut();
+            for y in top..bottom {
+                pixels[(y * tw + left) * 4..(y * tw + right) * 4].fill(0);
+            }
+        }
+        let mut paint = Paint::default();
+        paint.set_color(Color::WHITE);
+        paint.anti_alias = true;
+        mask.stroke_path(&path, &paint, &Stroke {
+            width, line_join: LineJoin::Round, ..Stroke::default()
+        }, transform, None);
+
         let stops: [[f32; 4]; COLOR_SEGMENTS + 1] = std::array::from_fn(|i| {
             let k = light_stop(i as f32 / COLOR_SEGMENTS as f32 * TAU, time);
             let mixed = lerp(from, to, k * amount);
@@ -748,6 +758,106 @@ fn midpoint(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
 }
 
+/// UI-side handle. The renderer and all resize/raster/blur work live off
+/// the event loop. There is at most one frame in flight, not an animation
+/// backlog; a slow renderer can never delay navigation or mouse input.
+pub struct VibeView {
+    request: std::sync::mpsc::SyncSender<FrameRequest>,
+    frames: std::sync::mpsc::Receiver<FrameResult>,
+    generation: u64,
+    visible: bool,
+    in_flight: bool,
+    mode: VibeRenderMode,
+    palette: Option<[Rgb; 3]>,
+    pulse: u64,
+}
+
+struct FrameRequest {
+    generation: u64,
+    width: f32, height: f32, playing: bool, bass: Option<f32>,
+    mood: crate::vibe_taste::Mood,
+    palette: Option<[Rgb; 3]>, pulse: u64, mode: VibeRenderMode,
+}
+struct FrameResult {
+    generation: u64,
+    image: Option<(SharedPixelBuffer<Rgba8Pixel>, f32)>,
+}
+impl VibeView {
+    pub fn new() -> Self {
+        use std::{sync::mpsc, time::Instant};
+        let (request, work) = mpsc::sync_channel::<FrameRequest>(1);
+        let (out, frames) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("lane-vibe-render".into()).spawn(move || {
+            let mut renderer = VibeRenderer::new();
+            let mut last: Option<(u64, Instant)> = None;
+            let mut pulse = 0;
+            let timing = std::env::var("LANE_UI_VIBE_TIMING").is_ok();
+            while let Ok(req) = work.recv() {
+                let started = Instant::now();
+                let resumed = last.is_none_or(|(generation, _)| generation != req.generation);
+                let dt = last.filter(|(generation, _)| *generation == req.generation)
+                    .map_or(0.016, |(_, at)| started.duration_since(at).as_secs_f32());
+                last = Some((req.generation, started));
+                renderer.set_mode(req.mode);
+                renderer.set_mood(req.mood);
+                if let Some(palette) = req.palette {
+                    renderer.target_palette = palette;
+                    renderer.has_track = true;
+                } else { renderer.has_track = false; }
+                if resumed { renderer.pulse = 0.0; }
+                if pulse != req.pulse { pulse = req.pulse; renderer.trigger_like(); }
+                let resized = renderer.resize(req.width, req.height);
+                let updated = renderer.tick(dt, req.playing, req.bass);
+                let image = (updated || resized || resumed).then(|| (renderer.render_pixels(), renderer.phase()));
+                if timing && image.is_some() {
+                    println!("VIBE_FRAME render_us={}", started.elapsed().as_micros());
+                }
+                if out.send(FrameResult { generation: req.generation, image }).is_err() { break; }
+            }
+        }).expect("start Vibe renderer");
+        Self { request, frames, generation: 0, visible: false, in_flight: false,
+            mode: VibeRenderMode::from_env(), palette: None, pulse: 0 }
+    }
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible != visible {
+            self.visible = visible;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+    pub fn reset(&mut self) {
+        self.palette = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+    pub fn trigger_like(&mut self) { self.pulse = self.pulse.wrapping_add(1); }
+    pub fn palette_from_cover(&mut self, rgba: &[u8], width: u32, height: u32) {
+        self.palette = Some(palette_from_pixels(rgba, width, height));
+    }
+    pub fn mode(&self) -> VibeRenderMode { self.mode }
+    pub fn cycle(&mut self) -> VibeRenderMode {
+        self.mode = match self.mode {
+            VibeRenderMode::Native => VibeRenderMode::Retimed,
+            VibeRenderMode::Retimed => VibeRenderMode::Procedural,
+            VibeRenderMode::Procedural => VibeRenderMode::Native,
+        };
+        self.mode
+    }
+    pub fn frame(&mut self, width: f32, height: f32, playing: bool, bass: Option<f32>, mood: crate::vibe_taste::Mood) -> Option<(Image, f32)> {
+        let mut current = None;
+        if let Ok(result) = self.frames.try_recv() {
+            self.in_flight = false;
+            if self.visible && result.generation == self.generation {
+                current = result.image.map(|(pixels, phase)| (Image::from_rgba8_premultiplied(pixels), phase));
+            }
+        }
+        if self.visible && !self.in_flight {
+            let request = FrameRequest { generation: self.generation, width, height, playing,
+                bass, mood, palette: self.palette, pulse: self.pulse, mode: self.mode };
+            if self.request.try_send(request).is_ok() { self.in_flight = true; }
+        }
+        current
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,6 +871,16 @@ mod tests {
         assert!(!renderer.tick(0.016, false, None));
         assert!(renderer.tick(0.016, false, None));
         assert!(!renderer.tick(0.016, false, None));
+    }
+
+    #[test]
+    fn retimed_renderer_does_not_double_count_frame_remainder() {
+        let mut renderer = VibeRenderer::new();
+        renderer.set_mode(VibeRenderMode::Retimed);
+        let initial_phase = renderer.phase();
+        for _ in 0..100 { renderer.tick(0.016, false, None); }
+        let elapsed = renderer.phase() - initial_phase;
+        assert!((1.58..=1.601).contains(&elapsed), "elapsed phase {elapsed}");
     }
 
     #[test]
