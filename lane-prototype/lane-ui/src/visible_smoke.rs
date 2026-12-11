@@ -673,6 +673,13 @@ fn click(window: &Window, x: f32, y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
 }
 
+fn double_click(window: &Window, x: f32, y: f32) {
+    // Keep the synthetic gesture in one event loop turn. A timer can be delivered
+    // after Winit's platform double-click interval on a busy runner.
+    click(window, x, y);
+    click(window, x, y);
+}
+
 // Winit's simulated WindowEvent is delivered to the main component. Real
 // X11 pointer events also reach its independently rendered PopupWindow.
 fn native_pointer_move(x: i32, y: i32, focus_main: bool) {
@@ -1019,12 +1026,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             24 => {
                 click(ui.window(), 385.0, 267.0);
                 assert!(opened_collection.get(), "search collections must have their own vertical rows");
-                click(ui.window(), 385.0, 331.0);
-                let second = ui.as_weak();
-                // Winit follows the platform's double-click interval, which can be below 300 ms.
-                Timer::single_shot(Duration::from_millis(50), move || {
-                    if let Some(ui) = second.upgrade() { click(ui.window(), 385.0, 331.0); }
-                });
+                double_click(ui.window(), 385.0, 331.0);
             }
             25 => {
                 assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");
@@ -1032,11 +1034,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.invoke_set_double_click_queues(true);
             }
             26 => {
-                click(ui.window(), 430.0, 331.0);
-                let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(50), move || {
-                    if let Some(ui) = second.upgrade() { click(ui.window(), 430.0, 331.0); }
-                });
+                double_click(ui.window(), 430.0, 331.0);
             }
             27 => {
                 assert_eq!(queued_search_track.get(), 1, "double-click must queue one occurrence");
@@ -1079,11 +1077,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             31 => {
                 let x = ui.window().size().width as f32 / ui.window().scale_factor() - ui.get_content_width() - 6.0 + 75.0;
-                click(ui.window(), x, 250.0);
-                let second = ui.as_weak();
-                Timer::single_shot(Duration::from_millis(50), move || {
-                    if let Some(ui) = second.upgrade() { click(ui.window(), x, 250.0); }
-                });
+                double_click(ui.window(), x, 250.0);
             }
             32 => {
                 assert_eq!(queued_search_track.get(), 2, "liked grid must enqueue once");
