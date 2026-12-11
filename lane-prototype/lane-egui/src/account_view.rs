@@ -4,8 +4,13 @@ use std::sync::{
 };
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
-use lane_core::{account::User, client_track::Track, library::LikedLibrary};
-use lane_platform::account::{AccountClient, Error, account_lock};
+use lane_core::{
+    account::{User, UserPlaylistDetails},
+    catalog::UserPlaylist,
+    client_track::{Track, TrackDate},
+    library::LikedLibrary,
+};
+use lane_platform::account::{AccountClient, Error, account_lock, collection_date_ms};
 use zeroize::Zeroizing;
 
 const SERVICE_UNAVAILABLE: &str = "The account service stopped. Reopen Lane and try again.";
@@ -17,6 +22,15 @@ enum Command {
         password: Zeroizing<String>,
     },
     Logout,
+    ReadLikes {
+        owner: String,
+        user: String,
+    },
+    ReadPlaylists(String),
+    ReadPlaylist {
+        owner: String,
+        id: String,
+    },
 }
 
 struct Session {
@@ -29,7 +43,16 @@ enum Event {
     SignedOut(&'static str),
     Likes {
         owner: String,
-        tracks: Vec<Arc<Track>>,
+        tracks: Result<Vec<Arc<Track>>, &'static str>,
+    },
+    Playlists {
+        owner: String,
+        rows: Result<Vec<UserPlaylist>, &'static str>,
+    },
+    Playlist {
+        owner: String,
+        id: String,
+        contents: Result<PlaylistContents, &'static str>,
     },
     Failed {
         message: &'static str,
@@ -45,11 +68,25 @@ enum Phase {
     Unavailable,
 }
 
+pub(crate) struct PlaylistContents {
+    pub playlist: UserPlaylist,
+    pub tracks: Vec<Arc<Track>>,
+}
+
+type Read<T> = Option<Result<T, &'static str>>;
+
+#[derive(Default)]
+struct Library {
+    likes: Read<Vec<Arc<Track>>>,
+    playlists: Read<Vec<UserPlaylist>>,
+    playlist: Option<(String, Read<PlaylistContents>)>,
+}
+
 pub(crate) struct AccountView {
     commands: Option<Sender<Command>>,
     events: Receiver<Event>,
     session: Option<Session>,
-    likes: Vec<Arc<Track>>,
+    library: Library,
     phase: Phase,
     message: &'static str,
     email: String,
@@ -78,7 +115,7 @@ impl AccountView {
             commands,
             events,
             session: None,
-            likes: Vec::new(),
+            library: Library::default(),
             phase: Phase::Ready,
             message: "",
             email: String::new(),
@@ -106,7 +143,62 @@ impl AccountView {
     }
 
     pub(crate) fn liked_tracks(&self) -> &[Arc<Track>] {
-        &self.likes
+        self.likes().and_then(Result::ok).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn likes(&self) -> Read<&Vec<Arc<Track>>> {
+        as_read(&self.library.likes)
+    }
+
+    pub(crate) fn playlists(&self) -> Read<&Vec<UserPlaylist>> {
+        as_read(&self.library.playlists)
+    }
+
+    pub(crate) fn playlist(&self, id: &str) -> Read<&PlaylistContents> {
+        self.library
+            .playlist
+            .as_ref()
+            .filter(|(selected, _)| selected == id)
+            .and_then(|(_, result)| as_read(result))
+    }
+
+    pub(crate) fn request_likes(&mut self) {
+        if let Some(session) = &self.session
+            && self.send_read(Command::ReadLikes {
+                owner: session.key.clone(),
+                user: session.user.id.clone(),
+            })
+        {
+            self.library.likes = None;
+        }
+    }
+
+    pub(crate) fn request_playlists(&mut self) {
+        if let Some(owner) = self.account_key().map(str::to_owned) {
+            if self.send_read(Command::ReadPlaylists(owner)) {
+                self.library.playlists = None;
+            }
+        }
+    }
+
+    pub(crate) fn request_playlist(&mut self, id: &str) {
+        if let Some(owner) = self.account_key().map(str::to_owned) {
+            let id = id.to_owned();
+            if self.send_read(Command::ReadPlaylist {
+                owner,
+                id: id.clone(),
+            }) {
+                self.library.playlist = Some((id, None));
+            }
+        }
+    }
+
+    fn send_read(&self, command: Command) -> bool {
+        !self.busy()
+            && self
+                .commands
+                .as_ref()
+                .is_some_and(|tx| tx.send(command).is_ok())
     }
 
     pub(crate) fn status_message(&self) -> &str {
@@ -166,7 +258,7 @@ impl AccountView {
         match event {
             Event::SignedIn(session, message) => {
                 if self.account_key() != Some(&session.key) {
-                    self.likes.clear();
+                    self.library = Library::default();
                 }
                 self.session = Some(session);
                 self.phase = Phase::Ready;
@@ -176,14 +268,31 @@ impl AccountView {
             }
             Event::SignedOut(message) => {
                 self.session = None;
-                self.likes.clear();
+                self.library = Library::default();
                 self.phase = Phase::Ready;
                 self.message = message;
                 self.focus = true;
             }
             Event::Likes { owner, tracks } => {
                 if self.account_key() == Some(&owner) {
-                    self.likes = tracks;
+                    self.library.likes = Some(tracks);
+                }
+            }
+            Event::Playlists { owner, rows } => {
+                if self.account_key() == Some(&owner) {
+                    self.library.playlists = Some(rows);
+                }
+            }
+            Event::Playlist {
+                owner,
+                id,
+                contents,
+            } => {
+                if self.account_key() == Some(&owner)
+                    && let Some((selected, result)) = &mut self.library.playlist
+                    && *selected == id
+                {
+                    *result = Some(contents);
                 }
             }
             Event::Failed {
@@ -279,7 +388,7 @@ impl AccountView {
             // Password-mode edits are masked, but egui keeps an ordinary undo history.
             edited.state.clear_undoer();
             edited.state.store(ui.ctx(), edited.response.id);
-            let password = edited.response.labelled_by(password_label.id);
+            let password = edited.response.response.labelled_by(password_label.id);
             if self.focus {
                 if self.email.is_empty() {
                     email.request_focus();
@@ -422,10 +531,10 @@ mod tests {
         responses
             .send(Event::Likes {
                 owner: "liner:fixture".into(),
-                tracks: vec![Arc::new(Track {
+                tracks: Ok(vec![Arc::new(Track {
                     id: "example-track".into(),
                     ..Track::default()
-                })],
+                })]),
             })
             .unwrap();
         view.poll();
@@ -438,7 +547,7 @@ mod tests {
         responses
             .send(Event::Likes {
                 owner: "liner:fixture".into(),
-                tracks: Vec::new(),
+                tracks: Ok(Vec::new()),
             })
             .unwrap();
         view.poll();
@@ -450,6 +559,40 @@ mod tests {
         assert!(view.user().is_none());
         assert!(view.account_key().is_none());
         assert!(view.liked_tracks().is_empty());
+    }
+
+    #[test]
+    fn a_late_playlist_read_cannot_update_a_different_owner_or_selection() {
+        let (mut view, _requests, responses) = view_with_channel();
+        responses
+            .send(Event::SignedIn(session("liner", "fixture"), ""))
+            .unwrap();
+        view.poll();
+        view.request_playlist("first");
+        view.request_playlist("second");
+        for (owner, id) in [("liner:fixture", "first"), ("hyprr:fixture", "second")] {
+            responses
+                .send(Event::Playlist {
+                    owner: owner.into(),
+                    id: id.into(),
+                    contents: Err("stale result"),
+                })
+                .unwrap();
+        }
+        view.poll();
+        assert!(view.playlist("second").is_none());
+        responses
+            .send(Event::Playlist {
+                owner: "liner:fixture".into(),
+                id: "second".into(),
+                contents: Err("current result"),
+            })
+            .unwrap();
+        view.poll();
+        assert!(matches!(
+            view.playlist("second"),
+            Some(Err("current result"))
+        ));
     }
 
     #[test]
@@ -527,6 +670,62 @@ fn paint_brand(painter: &egui::Painter, panel: Rect, logo: egui::TextureId) {
     );
 }
 
+fn as_read<T>(result: &Read<T>) -> Read<&T> {
+    result
+        .as_ref()
+        .map(|value| value.as_ref().map_err(|error| *error))
+}
+
+fn read_event<T>(
+    client: &AccountClient,
+    result: Result<T, Error>,
+    event: impl FnOnce(Result<T, &'static str>) -> Event,
+) -> Event {
+    if client.has_session() {
+        event(result.map_err(|error| error.message()))
+    } else {
+        Event::SignedOut(
+            result
+                .as_ref()
+                .err()
+                .map_or(Error::Expired.message(), Error::message),
+        )
+    }
+}
+
+fn playlists(client: &mut AccountClient, owner: String) -> Event {
+    let rows = client.playlists().map(|mut rows| {
+        rows.sort_by_key(|playlist| std::cmp::Reverse(collection_date_ms(&playlist.updated_at)));
+        rows
+    });
+    read_event(client, rows, |rows| Event::Playlists { owner, rows })
+}
+
+fn likes(client: &mut AccountClient, owner: String, user: &str) -> Event {
+    let mut library = LikedLibrary::default();
+    let tracks = client
+        .update_likes(user, &mut library)
+        .map(|_| library.visible().to_vec());
+    read_event(client, tracks, |tracks| Event::Likes { owner, tracks })
+}
+
+fn playlist_contents(details: UserPlaylistDetails) -> PlaylistContents {
+    let tracks = details
+        .items
+        .into_iter()
+        .map(|item| {
+            let mut track: Track = item.track.into();
+            track.playlist_item_id = Some(item.id);
+            track.playlist_added_at = Some(TrackDate::Text(item.added_at));
+            Arc::new(track)
+        })
+        .collect();
+    PlaylistContents {
+        playlist: details.playlist,
+        tracks,
+    }
+}
+
 fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Context) {
     let publish = |event| {
         let delivered = responses.send(event).is_ok();
@@ -550,6 +749,7 @@ fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Contex
             return;
         }
     };
+    let mut active_owner = None;
     while let Ok(command) = requests.recv() {
         let result = match command {
             Command::Restore => client.restore(),
@@ -563,8 +763,37 @@ fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Contex
                         recoverable: true,
                     }
                 } else {
+                    active_owner = None;
                     Event::SignedOut(message)
                 };
+                if !publish(event) {
+                    break;
+                }
+                continue;
+            }
+            request => {
+                let event = match request {
+                    Command::ReadLikes { owner, user } if active_owner.as_ref() == Some(&owner) => {
+                        likes(&mut client, owner, &user)
+                    }
+                    Command::ReadPlaylists(owner) if active_owner.as_ref() == Some(&owner) => {
+                        playlists(&mut client, owner)
+                    }
+                    Command::ReadPlaylist { owner, id }
+                        if active_owner.as_ref() == Some(&owner) =>
+                    {
+                        let contents = client.playlist(&id).map(playlist_contents);
+                        read_event(&client, contents, |contents| Event::Playlist {
+                            owner,
+                            id,
+                            contents,
+                        })
+                    }
+                    _ => continue,
+                };
+                if matches!(event, Event::SignedOut(_)) {
+                    active_owner = None;
+                }
                 if !publish(event) {
                     break;
                 }
@@ -574,6 +803,7 @@ fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Contex
         let event = match result {
             Ok(Some(user)) => match client.account_key(&user) {
                 Some(key) => {
+                    active_owner = Some(key.clone());
                     let warning = client
                         .save_session()
                         .as_ref()
@@ -589,14 +819,14 @@ fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Contex
                     )) {
                         break;
                     }
-                    let mut library = LikedLibrary::default();
-                    match client.update_likes(&user_id, &mut library) {
-                        Ok(_) => Event::Likes {
-                            owner: key,
-                            tracks: library.visible().to_vec(),
-                        },
-                        Err(error) if !client.has_session() => Event::SignedOut(error.message()),
-                        Err(_) => continue,
+                    let event = likes(&mut client, key.clone(), &user_id);
+                    if matches!(event, Event::SignedOut(_)) {
+                        event
+                    } else {
+                        if !publish(event) {
+                            break;
+                        }
+                        playlists(&mut client, key)
                     }
                 }
                 None => Event::SignedOut(Error::Expired.message()),
@@ -611,6 +841,9 @@ fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Contex
                     || matches!(error, Error::Vault | Error::InvalidResponse),
             },
         };
+        if matches!(event, Event::SignedOut(_)) {
+            active_owner = None;
+        }
         if !publish(event) {
             break;
         }
