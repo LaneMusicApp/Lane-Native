@@ -431,8 +431,15 @@ impl SearchView {
 
         let should_close = dialog.should_close();
         let action = dialog.inner;
-        if action.is_some() || should_close {
+        if should_close
+            || matches!(
+                &action,
+                Some(SearchAction::OpenCollection(_) | SearchAction::OpenProfile(_))
+            )
+        {
             self.close();
+        } else if matches!(&action, Some(SearchAction::Play { .. })) {
+            self.focus_input = true;
         }
         action
     }
@@ -578,6 +585,7 @@ impl SearchView {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().button_padding.x = 12.0;
                         ui.horizontal(|ui| {
                             for (filter, label) in Filter::OPTIONS {
                                 let selected = filter == effective;
@@ -666,6 +674,9 @@ impl SearchView {
                             for (index, item) in self.results.collections.iter().enumerate() {
                                 let kind = collection_identity(item).0;
                                 if last_kind != Some(kind) {
+                                    if last_kind.is_some() || !self.results.tracks.is_empty() {
+                                        ui.add_space(12.0);
+                                    }
                                     section(
                                         ui,
                                         ["ARTISTS", "ALBUMS", "PLAYLISTS", "SONGS"][kind as usize],
@@ -693,6 +704,11 @@ impl SearchView {
                                 }
                             }
                             if !self.results.people.is_empty() {
+                                if !self.results.tracks.is_empty()
+                                    || !self.results.collections.is_empty()
+                                {
+                                    ui.add_space(12.0);
+                                }
                                 section(ui, "PEOPLE", palette);
                             }
                             for (index, profile) in self.results.people.iter().enumerate() {
@@ -739,6 +755,7 @@ impl SearchView {
         }
         activate.and_then(|row| {
             self.remember();
+            self.selected = Some(row);
             self.results.action(row)
         })
     }
@@ -951,7 +968,9 @@ fn fetch_mixed(
 #[derive(Clone, Copy)]
 struct Palette {
     panel: Color32,
+    frame_border: Color32,
     border: Color32,
+    cover: Color32,
     text: Color32,
     muted: Color32,
     selected: Color32,
@@ -964,16 +983,20 @@ impl Palette {
         if dark {
             Self {
                 panel: gray(24),
+                frame_border: gray(28),
                 border: gray(42),
+                cover: gray(20),
                 text: gray(247),
                 muted: gray(158),
-                selected: gray(57),
+                selected: gray(40),
                 tile: gray(35),
             }
         } else {
             Self {
                 panel: gray(251),
+                frame_border: gray(230),
                 border: gray(219),
+                cover: gray(233),
                 text: gray(30),
                 muted: gray(96),
                 selected: gray(218),
@@ -985,7 +1008,7 @@ impl Palette {
     fn frame(self, radius: u8) -> egui::Frame {
         egui::Frame::NONE
             .fill(self.panel)
-            .stroke(egui::Stroke::new(1.0, self.border))
+            .stroke(egui::Stroke::new(1.0, self.frame_border))
             .corner_radius(radius)
     }
 }
@@ -1146,7 +1169,7 @@ fn result_row(
                 .with_texture(texture, uv),
         );
     } else {
-        painter.rect_filled(cover, rounding, palette.panel.gamma_multiply(0.87));
+        painter.rect_filled(cover, rounding, palette.cover);
     }
     let right = if trailing.is_empty() {
         8.0
@@ -1164,7 +1187,7 @@ fn result_row(
     );
     title_job.wrap.max_rows = 1;
     painter.galley(
-        rect.min + egui::vec2(72.0, if subtitle.is_empty() { 22.0 } else { 12.0 }),
+        rect.min + egui::vec2(73.0, if subtitle.is_empty() { 24.0 } else { 14.0 }),
         ui.ctx().fonts_mut(|fonts| fonts.layout_job(title_job)),
         palette.text,
     );
@@ -1177,7 +1200,7 @@ fn result_row(
         );
         job.wrap.max_rows = 1;
         painter.galley(
-            rect.min + egui::vec2(72.0, 32.0),
+            rect.min + egui::vec2(73.0, 34.0),
             ui.ctx().fonts_mut(|fonts| fonts.layout_job(job)),
             palette.muted,
         );
@@ -1385,7 +1408,7 @@ mod tests {
             "Down should highlight the first result"
         );
         check_play(frame(&mut search, vec![key(Key::Enter)]), "Enter");
-        assert!(!search.is_open());
+        assert!(search.is_open());
 
         search.open_library_query("песня");
         frame(&mut search, vec![]);
@@ -1401,6 +1424,8 @@ mod tests {
             vec![egui::Event::PointerMoved(pos), click(true)],
         );
         check_play(frame(&mut search, vec![click(false)]), "Click");
+        assert!(search.is_open());
+        frame(&mut search, vec![key(Key::Escape)]);
         assert!(!search.is_open());
     }
 }
