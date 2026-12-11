@@ -48,7 +48,7 @@ pub enum CoverSource {
 
 struct Response {
     key: CoverKey,
-    decoded: Result<image::RgbaImage, String>,
+    decoded: Result<SharedPixelBuffer<Rgba8Pixel>, String>,
 }
 
 pub struct CoverCache {
@@ -155,7 +155,7 @@ impl CoverCache {
         let Response { key, decoded } = self.result_rx.try_recv().ok()?;
         self.pending.remove(&key);
         let retry = self.pending.len() < 24 && std::mem::take(&mut self.queue_full);
-        let rgba = match decoded {
+        let pixels = match decoded {
             Ok(rgba) => rgba,
             Err(error) => {
                 self.failed.insert(key.source_variant(), Instant::now() + Duration::from_secs(30));
@@ -163,14 +163,12 @@ impl CoverCache {
                 return Some((key, retry));
             }
         };
-        let bytes = rgba.as_raw().len();
+        let bytes = pixels.as_bytes().len();
         while bytes > self.budget - self.used {
             let oldest = self.lru.pop_front().expect("cache byte count matches the LRU");
             self.used -= self.entries.remove(&oldest).expect("LRU entry exists").bytes;
         }
-        let image = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            rgba.as_raw(), rgba.width(), rgba.height(),
-        ));
+        let image = Image::from_rgba8(pixels);
         self.entries.insert(key, Entry { image, bytes });
         self.used += bytes;
         self.peak_used = self.peak_used.max(self.used);
@@ -227,6 +225,10 @@ fn decode(request: Request, catalog: Option<&Catalog>) -> Response {
         }
         round_corners(&mut rgba, u32::from(request.key.corner_radius));
         rgba
+    }).map(|rgba| {
+        // Allocate and convert the decoded pixels in the worker, not when
+        // the UI receives a cover (up to 4 MiB for fullscreen artwork).
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height())
     });
     Response { key: request.key, decoded }
 }
