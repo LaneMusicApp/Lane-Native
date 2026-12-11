@@ -762,6 +762,7 @@ struct RenderedFrame {
     pixels: SharedPixelBuffer<Rgba8Pixel>,
     phase: f32,
     render_us: u128,
+    scale: f32,
 }
 
 pub struct VibeWorker {
@@ -809,6 +810,7 @@ impl VibeWorker {
                     pixels,
                     phase: renderer.phase(),
                     render_us: started.elapsed().as_micros(),
+                    scale,
                 }).is_err() { break; }
             }
         }).expect("start My Vibe renderer");
@@ -856,7 +858,7 @@ impl VibeWorker {
             Ok(frame) => {
                 self.in_flight = false;
                 if frame.generation == self.generation {
-                    if self.timing { println!("VIBE_FRAME render_us={}", frame.render_us); }
+                    if self.timing { println!("VIBE_FRAME render_us={} scale={:.2}", frame.render_us, frame.scale); }
                     Some((Image::from_rgba8_premultiplied(frame.pixels), frame.phase))
                 } else { None }
             }

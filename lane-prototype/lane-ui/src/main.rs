@@ -190,6 +190,7 @@ struct State {
     library: Library,
     covers: CoverCache,
     vibe: VibeWorker,
+    vibe_timer: Option<Rc<Timer>>,
     vibe_launch: Option<VibeLaunch>,
     charts: trends::Controller,
     releases: new_releases::Controller,
@@ -1062,6 +1063,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         library,
         covers,
         vibe: VibeWorker::new(),
+        vibe_timer: None,
         vibe_launch: None,
         charts: trends::Controller::default(),
         releases: new_releases::Controller::default(),
@@ -2641,10 +2643,11 @@ fn install_timers(
     // My Vibe: one background raster job, never wait on the UI thread.
     {
         let weak = weak.clone();
-        let state = state.clone();
-        let timer = Timer::default();
+        let weak_state = Rc::downgrade(&state);
+        let timer = Rc::new(Timer::default());
+        let weak_timer = Rc::downgrade(&timer);
         timer.start(TimerMode::Repeated, Duration::from_millis(8), move || {
-            let Some(ui) = weak.upgrade() else { return };
+            let (Some(ui), Some(state), Some(timer)) = (weak.upgrade(), weak_state.upgrade(), weak_timer.upgrade()) else { return };
             let app = ui.global::<App>();
             let shell = ui.global::<Shell>();
             let visible = !ui.global::<Auth>().get_locked()
@@ -2652,6 +2655,9 @@ fn install_timers(
                 && !app.get_vibe_settings_open() && !shell.get_settings_open()
                 && !shell.get_search_open() && app.get_scroll_offset() > -400.0
                 && ui.window().is_visible() && !ui.window().is_minimized();
+            // Off-screen polling must not keep a minimized/idle app at 125 Hz.
+            let interval = Duration::from_millis(if visible { 8 } else { 80 });
+            if timer.interval() != interval { timer.set_interval(interval); }
             let mut state = state.borrow_mut();
             if !visible {
                 state.vibe.pause();
@@ -2668,7 +2674,7 @@ fn install_timers(
                 app.set_vibe_phase(phase);
             }
         });
-        timers.push(timer);
+        state.borrow_mut().vibe_timer = Some(timer);
     }
 
     // UI state: playback position, window resize, periodic metrics.
