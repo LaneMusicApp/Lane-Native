@@ -107,7 +107,7 @@ pub struct Desktop {
     catalog: Option<Catalog>,
     pub(crate) audio_cache: Option<AudioCache>,
     remote_file: Option<AudioFile>,
-    audio_request: Option<(u64, String)>,
+    audio_request: Option<(u64, Track)>,
     audio_downloads: AudioDownloads,
     radio_refill: Option<RadioRefill>,
     vibe_profile: Option<crate::vibe_session::Profile>,
@@ -682,7 +682,7 @@ impl Desktop {
                 if let Some(file) = local.or(fixture) {
                     self.open_audio(session, position_ms, &file);
                 } else if self.catalog.is_some() || self.audio_cache.is_some() {
-                    self.audio_request = Some((session, track.id.clone()));
+                    self.audio_request = Some((session, track.clone()));
                     self.player.set_status(Status::Loading, None);
                     self.start_audio_download();
                 } else {
@@ -826,7 +826,8 @@ impl Desktop {
         if !self.audio_downloads.can_start() {
             return;
         }
-        let Some((session, id)) = self.audio_request.take() else { return };
+        let Some((session, track)) = self.audio_request.take() else { return };
+        let id = track.id.clone();
         let catalog = self.catalog.clone();
         let cache = self.audio_cache.clone();
         let quality = self.player.preferences.audio_quality;
@@ -845,7 +846,7 @@ impl Desktop {
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    let result = catalog.download_audio_with_quality(&id, quality, &flag);
+                    let result = catalog.download_track_audio_with_quality(&track, quality, &flag);
                     if let (Ok((audio, retrieved_quality)), Some(cache), Some(generation)) = (&result, &cache, generation)
                         && !flag.load(Ordering::Relaxed) {
                         let _ = cache.put(&id, *retrieved_quality, audio, generation);

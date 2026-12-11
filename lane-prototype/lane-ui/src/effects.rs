@@ -183,17 +183,20 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     callback!(on_save_eq_preset, |name| |prefs: &mut Preferences| { save_custom(prefs, name.as_str()); });
     callback!(on_delete_eq_preset, |id| |prefs: &mut Preferences| { remove_custom(prefs, id.as_str()); });
     callback!(on_reset_eq, | | |prefs: &mut Preferences| { prefs.eq_gains = vec![0.0; 10]; });
-    callback!(on_set_reverb_enabled, |enabled| |prefs: &mut Preferences| prefs.is_reverb_enabled = enabled);
+    callback!(on_set_reverb_enabled, |enabled| |prefs: &mut Preferences| {
+        if enabled && (!prefs.reverb_level.is_finite() || prefs.reverb_level < 0.1) { prefs.reverb_level = 0.4; }
+        prefs.is_reverb_enabled = enabled;
+    });
     callback!(on_set_reverb_level, |level| |prefs: &mut Preferences| {
         if level.is_finite() { prefs.reverb_level = f64::from(level.clamp(0.0, 1.0)); }
     });
     callback!(on_set_playback_rate, |value| |prefs: &mut Preferences| {
-        if value.is_finite() { prefs.playback_rate = f64::from(value.clamp(0.5, 2.0)); }
+        prefs.set_playback_rate(f64::from(value));
     });
     callback!(on_set_pitch, |value| |prefs: &mut Preferences| {
-        if value.is_finite() && !prefs.is_pitch_linked { prefs.pitch_semitones = f64::from(value.clamp(-12.0, 12.0)); }
+        prefs.set_pitch_semitones(f64::from(value));
     });
-    callback!(on_set_pitch_linked, |value| |prefs: &mut Preferences| prefs.is_pitch_linked = value);
+    callback!(on_set_pitch_linked, |value| |prefs: &mut Preferences| prefs.set_pitch_linked(value));
     callback!(on_set_keep_speed, |value| |prefs: &mut Preferences| prefs.keep_speed_across_tracks = value);
     callback!(on_reset_speed, | | |prefs: &mut Preferences| {
         prefs.playback_rate = 1.0; prefs.pitch_semitones = 0.0;

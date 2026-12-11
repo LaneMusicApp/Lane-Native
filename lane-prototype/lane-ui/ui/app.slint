@@ -3244,33 +3244,107 @@ component LaneMiniPlayer inherits Rectangle {
     }
 }
 
+// A ruler like the Electron picker: neutral speed is the visual midpoint.
+component PlaybackRuler inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text;
+    in property <float> value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> neutral: (minimum + maximum) / 2;
+    in property <float> step;
+    callback changed(float);
+    property <float> ratio: value <= neutral ? (value - minimum) / max(0.001, neutral - minimum) * 0.5 : 0.5 + (value - neutral) / max(0.001, maximum - neutral) * 0.5;
+
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: root.label; color: Theme.foreground; font-size: 12px; }
+        Rectangle {
+            height: 38px;
+            for i in 33: Rectangle {
+                x: i * (parent.width - 3px) / 32; y: 13px;
+                width: 3px; height: 25px; border-radius: 1px;
+                background: @linear-gradient(180deg, #ffffff00, #ffffff33);
+            }
+            Rectangle {
+                x: clamp(root.ratio * parent.width - 1.5px, 0px, parent.width - 3px);
+                y: 19px; width: 3px; height: 19px; border-radius: 2px; background: white;
+            }
+            Text { text: "▼"; color: #ffffff99; font-size: 14px; x: clamp(root.ratio * parent.width - self.width / 2, 0px, parent.width - self.width); y: 0px; }
+            hit := TouchArea {
+                mouse-cursor: pointer;
+                function update-value() {
+                    let r = clamp(self.mouse-x / max(1px, self.width), 0, 1);
+                    let raw = r <= 0.5 ? root.minimum + (root.neutral - root.minimum) * r * 2 : root.neutral + (root.maximum - root.neutral) * (r - 0.5) * 2;
+                    root.changed(clamp(root.minimum + round((raw - root.minimum) / root.step) * root.step, root.minimum, root.maximum));
+                }
+                pointer-event(e) => { if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { self.update-value(); } }
+                moved => { if self.pressed { self.update-value(); } }
+            }
+        }
+        HorizontalLayout {
+            height: 28px;
+            AccountButton { width: 36px; height: 28px; label: "−"; enabled: root.value > root.minimum; clicked => { root.changed(max(root.minimum, root.value - root.step)); } }
+            Rectangle { }
+            Rectangle {
+                width: 76px; height: 28px; border-radius: 8px; background: #ffffff19;
+                Text { text: root.value-text; color: Theme.foreground; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle { }
+            AccountButton { width: 36px; height: 28px; label: "+"; enabled: root.value < root.maximum; clicked => { root.changed(min(root.maximum, root.value + root.step)); } }
+        }
+    }
+}
+
 component PlaybackRatePanel inherits Rectangle {
     VerticalLayout {
         spacing: 12px;
         HorizontalLayout {
+            height: 26px; spacing: 4px;
+            for rate in [0.8, 0.9, 1.0, 1.15, 1.25, 1.35]: AccountButton {
+                height: 26px; label: "x" + rate; primary: abs(App.playback-rate - rate) < 0.02;
+                clicked => { App.set-playback-rate(rate); }
+            }
+        }
+        HorizontalLayout {
             height: 34px;
-            Text { text: "Speed and pitch"; color: Theme.foreground; font-size: 19px; font-weight: 650; vertical-alignment: center; }
-            ChromeButton { width: 30px; height: 30px; label: "Close speed and pitch"; icon: @image-url("icons/close.svg"); clicked => { App.speed-open = false; } }
+            VerticalLayout {
+                Text { text: "Link speed and pitch"; color: Theme.foreground; font-size: 12px; }
+                Text { text: App.pitch-linked ? "Speed and pitch change together" : "Keep the original key"; color: Theme.secondary; font-size: 10px; }
+            }
+            SettingSwitch { label: "Link speed and pitch"; checked: App.pitch-linked; toggled(value) => { App.set-pitch-linked(value); } }
+        }
+        PlaybackRuler {
+            height: 90px; label: "Speed"; minimum: 0.5; maximum: 2; neutral: 1; step: 0.05; value: App.playback-rate;
+            value-text: "x" + round(App.playback-rate * 100) / 100;
+            changed(value) => { App.set-playback-rate(value); }
+        }
+        PlaybackRuler {
+            height: 90px; label: "Pitch"; minimum: -12; maximum: 12; step: 0.5; value: App.pitch-semitones;
+            value-text: (App.pitch-semitones > 0 ? "+" : "") + round(App.pitch-semitones * 10) / 10 + " st";
+            changed(value) => { App.set-pitch(value); }
         }
         HorizontalLayout {
-            Text { text: "Playback speed"; color: Theme.foreground; font-size: 14px; }
-            Text { text: round(App.playback-rate * 100) / 100 + "×"; color: Theme.secondary; horizontal-alignment: right; }
-        }
-        Slider { minimum: 0.5; maximum: 2; step: 0.05; value: App.playback-rate; changed(value) => { App.set-playback-rate(value); } }
-        HorizontalLayout {
-            Text { text: "Pitch"; color: Theme.foreground; font-size: 14px; }
-            Text { text: App.pitch-linked ? "Linked" : (round(App.pitch-semitones) + " st"); color: Theme.secondary; horizontal-alignment: right; }
-        }
-        Slider { minimum: -12; maximum: 12; step: 1; value: App.pitch-semitones; enabled: !App.pitch-linked; changed(value) => { App.set-pitch(value); } }
-        HorizontalLayout {
-            Text { text: "Link pitch to speed"; color: Theme.foreground; vertical-alignment: center; }
-            SettingSwitch { label: "Link pitch to speed"; checked: App.pitch-linked; toggled(value) => { App.set-pitch-linked(value); } }
-        }
-        HorizontalLayout {
-            Text { text: "Keep speed across tracks"; color: Theme.foreground; vertical-alignment: center; }
+            height: 34px;
+            VerticalLayout {
+                Text { text: "Keep speed across tracks"; color: Theme.foreground; font-size: 12px; }
+                Text { text: "Remember the current speed and pitch"; color: Theme.secondary; font-size: 10px; }
+            }
             SettingSwitch { label: "Keep speed across tracks"; checked: App.keep-speed; toggled(value) => { App.set-keep-speed(value); } }
         }
-        AccountButton { height: 30px; label: "Reset"; clicked => { App.reset-speed(); } }
+        HorizontalLayout {
+            height: 34px;
+            VerticalLayout {
+                Text { text: "Reverb"; color: Theme.foreground; font-size: 12px; }
+                Text { text: "Add space to the sound"; color: Theme.secondary; font-size: 10px; }
+            }
+            SettingSwitch { label: "Reverb"; checked: App.reverb-enabled; toggled(value) => { App.set-reverb-enabled(value); } }
+        }
+        if App.reverb-enabled: PlaybackRuler {
+            height: 90px; label: "Reverb amount"; minimum: 0.05; maximum: 1; step: 0.05;
+            value: App.reverb-level; value-text: round(App.reverb-level * 100) + "%";
+            changed(value) => { App.set-reverb-level(value); }
+        }
     }
 }
 
@@ -4082,10 +4156,12 @@ export component MainWindow inherits Window {
             }
         }
         if App.speed-open && !Auth.locked: Rectangle {
-            z: 3; background: #0008;
+            z: 3; background: App.fullscreen-player ? #0008 : transparent;
             TouchArea { clicked => { App.speed-open = false; } }
             Rectangle {
-                width: 380px; height: 310px; border-radius: 18px;
+                width: 300px; height: App.reverb-enabled ? 500px : 398px; border-radius: 18px;
+                x: App.fullscreen-player ? (parent.width - self.width) / 2 : clamp(parent.width - 179px - self.width / 2, 8px, parent.width - self.width - 8px);
+                y: App.fullscreen-player ? (parent.height - self.height) / 2 : max(8px, root.player-top - self.height - 10px);
                 background: Theme.panel; border-width: 1px; border-color: #ffffff19;
                 TouchArea {}
                 PlaybackRatePanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }

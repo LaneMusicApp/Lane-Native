@@ -1317,6 +1317,8 @@ mod menu_tests {
         app.on_reorder_queue({ let reordered = reordered.clone(); move |from, to| reordered.set((from, to)) });
         let volume = Rc::new(Cell::new(-1.0));
         app.on_set_volume({ let volume = volume.clone(); move |gain| volume.set(gain) });
+        let speed = Rc::new(Cell::new(0.0));
+        app.on_set_playback_rate({ let speed = speed.clone(); move |rate| speed.set(rate) });
         let removed = Rc::new(Cell::new(-1));
         app.on_remove_queue_row({ let removed = removed.clone(); move |position| removed.set(position) });
         ui.show().unwrap();
@@ -1335,6 +1337,8 @@ mod menu_tests {
         artist.set(-1);
         click(ui.window(), 1020.0, player_y);
         assert!(app.get_speed_open(), "mini speed button");
+        click(ui.window(), 1089.0, ui.get_player_top() - 398.0 - 10.0 + 29.0);
+        assert!((speed.get() - 1.25).abs() < 0.001, "speed preset click");
         click(ui.window(), 100.0, 100.0);
         assert!(!app.get_speed_open(), "click outside speed panel");
         // Hover the mini volume tool and then click the vertical slider.
