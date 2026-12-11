@@ -1,7 +1,7 @@
 //! Account-owned My Vibe batch generation. Never block the UI thread.
 use std::{collections::{HashSet, HashMap}, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
 use lane_core::client_track::Track;
-use lane_platform::catalog::Catalog;
+use crate::catalog::Catalog;
 use crate::{vibe_taste::{self, Character, Mood, Taste}, vibe_language::Language, vibe_language_filter::Cache};
 
 fn pool_queries(character: Character, mood: Mood, language: Language) -> Vec<String> {

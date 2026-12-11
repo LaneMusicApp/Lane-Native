@@ -10,6 +10,7 @@ serde_json = { workspace = true }
 argon2 = "0.5"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+fastrand = "2"
 zeroize = { version = "1", features = ["derive"] }
 rand = "0.8"
 regex = "1"

@@ -20,6 +20,10 @@ pub mod lyrics;
 pub mod track_tags;
 pub mod local_media;
 pub mod output_device;
+pub mod vibe_language;
+mod vibe_language_filter;
+pub mod vibe_session;
+pub mod vibe_taste;
 mod soundcloud;
 mod chart_match;
 

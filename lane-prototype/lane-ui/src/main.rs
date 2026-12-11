@@ -30,11 +30,8 @@ mod library;
 mod playback_history;
 mod remote;
 mod vibe;
-mod vibe_language;
-mod vibe_language_filter;
-mod vibe_session;
-mod vibe_taste;
 mod vibe_blur;
+use lane_platform::{vibe_language, vibe_session, vibe_taste};
 mod visible_smoke;
 mod settings;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]

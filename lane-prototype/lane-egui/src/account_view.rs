@@ -5,10 +5,11 @@ use std::sync::{
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
 use lane_core::{
-    account::{User, UserPlaylistDetails},
+    account::{DailyMix, User, UserPlaylistDetails},
     catalog::UserPlaylist,
     client_track::{Track, TrackDate},
     library::LikedLibrary,
+    mixes::{MIX_ARTIST_COUNT, mix_artist_names},
 };
 use lane_platform::account::{AccountClient, Error, account_lock, collection_date_ms};
 use zeroize::Zeroizing;
@@ -22,6 +23,7 @@ enum Command {
         password: Zeroizing<String>,
     },
     Logout,
+    ReadHome(String),
     ReadLikes {
         owner: String,
         user: String,
@@ -54,6 +56,14 @@ enum Event {
         id: String,
         contents: Result<PlaylistContents, &'static str>,
     },
+    Recent {
+        owner: String,
+        tracks: Result<Vec<Track>, &'static str>,
+    },
+    Mixes {
+        owner: String,
+        mixes: Result<Vec<HomeMix>, &'static str>,
+    },
     Failed {
         message: &'static str,
         recoverable: bool,
@@ -73,7 +83,19 @@ pub(crate) struct PlaylistContents {
     pub tracks: Vec<Arc<Track>>,
 }
 
+pub(crate) struct HomeMix {
+    pub title: String,
+    pub artists: String,
+    pub tracks: Vec<Track>,
+}
+
 type Read<T> = Option<Result<T, &'static str>>;
+
+#[derive(Default)]
+struct Home {
+    recent: Read<Vec<Track>>,
+    mixes: Read<Vec<HomeMix>>,
+}
 
 #[derive(Default)]
 struct Library {
@@ -87,6 +109,7 @@ pub(crate) struct AccountView {
     events: Receiver<Event>,
     session: Option<Session>,
     library: Library,
+    home: Home,
     phase: Phase,
     message: &'static str,
     email: String,
@@ -116,6 +139,7 @@ impl AccountView {
             events,
             session: None,
             library: Library::default(),
+            home: Home::default(),
             phase: Phase::Ready,
             message: "",
             email: String::new(),
@@ -148,6 +172,22 @@ impl AccountView {
 
     pub(crate) fn likes(&self) -> Read<&Vec<Arc<Track>>> {
         as_read(&self.library.likes)
+    }
+
+    pub(crate) fn recent(&self) -> Read<&Vec<Track>> {
+        as_read(&self.home.recent)
+    }
+
+    pub(crate) fn daily_mixes(&self) -> Read<&Vec<HomeMix>> {
+        as_read(&self.home.mixes)
+    }
+
+    pub(crate) fn request_home(&mut self) {
+        if let Some(owner) = self.account_key().map(str::to_owned)
+            && self.send_read(Command::ReadHome(owner))
+        {
+            self.home = Home::default();
+        }
     }
 
     pub(crate) fn playlists(&self) -> Read<&Vec<UserPlaylist>> {
@@ -259,6 +299,7 @@ impl AccountView {
             Event::SignedIn(session, message) => {
                 if self.account_key() != Some(&session.key) {
                     self.library = Library::default();
+                    self.home = Home::default();
                 }
                 self.session = Some(session);
                 self.phase = Phase::Ready;
@@ -269,6 +310,7 @@ impl AccountView {
             Event::SignedOut(message) => {
                 self.session = None;
                 self.library = Library::default();
+                self.home = Home::default();
                 self.phase = Phase::Ready;
                 self.message = message;
                 self.focus = true;
@@ -293,6 +335,16 @@ impl AccountView {
                     && *selected == id
                 {
                     *result = Some(contents);
+                }
+            }
+            Event::Recent { owner, tracks } => {
+                if self.account_key() == Some(&owner) {
+                    self.home.recent = Some(tracks);
+                }
+            }
+            Event::Mixes { owner, mixes } => {
+                if self.account_key() == Some(&owner) {
+                    self.home.mixes = Some(mixes);
                 }
             }
             Event::Failed {
@@ -584,6 +636,52 @@ mod tests {
     }
 
     #[test]
+    fn account_switch_discards_recent_and_daily_mix_data() {
+        let (mut view, _, responses) = view_with_channel();
+        responses
+            .send(Event::SignedIn(session("liner", "fixture"), ""))
+            .unwrap();
+        responses
+            .send(Event::Recent {
+                owner: "liner:fixture".into(),
+                tracks: Ok(vec![Track {
+                    id: "old-track".into(),
+                    ..Track::default()
+                }]),
+            })
+            .unwrap();
+        responses
+            .send(Event::Mixes {
+                owner: "liner:fixture".into(),
+                mixes: Ok(vec![HomeMix {
+                    title: "Old mix".into(),
+                    artists: String::new(),
+                    tracks: Vec::new(),
+                }]),
+            })
+            .unwrap();
+        view.poll();
+        assert_eq!(view.recent().and_then(Result::ok).map(Vec::len), Some(1));
+        assert_eq!(
+            view.daily_mixes().and_then(Result::ok).map(Vec::len),
+            Some(1)
+        );
+
+        responses
+            .send(Event::SignedIn(session("hyprr", "fixture"), ""))
+            .unwrap();
+        responses
+            .send(Event::Recent {
+                owner: "liner:fixture".into(),
+                tracks: Ok(Vec::new()),
+            })
+            .unwrap();
+        view.poll();
+        assert!(view.recent().is_none());
+        assert!(view.daily_mixes().is_none());
+    }
+
+    #[test]
     fn a_late_playlist_read_cannot_update_a_different_owner_or_selection() {
         let (mut view, _requests, responses) = view_with_channel();
         responses
@@ -778,6 +876,89 @@ fn likes(client: &mut AccountClient, owner: String, user: &str) -> Event {
     read_event(client, tracks, |tracks| Event::Likes { owner, tracks })
 }
 
+fn home_mix(mix: DailyMix) -> HomeMix {
+    let tracks: Vec<Track> = mix.tracks.into_iter().map(Into::into).collect();
+    let credits: Vec<_> = tracks.iter().collect();
+    let artists = mix_artist_names(&mix.cluster_artists, &credits, MIX_ARTIST_COUNT).join(", ");
+    HomeMix {
+        title: mix.title,
+        artists,
+        tracks,
+    }
+}
+
+fn read_home(
+    client: &mut AccountClient,
+    owner: String,
+    publish: &impl Fn(Event) -> bool,
+) -> Option<Event> {
+    let tracks = client.history_page(None, 50).map(|page| {
+        page.items
+            .into_iter()
+            .map(|item| item.track.into())
+            .collect()
+    });
+    let recent = read_event(client, tracks, |tracks| Event::Recent {
+        owner: owner.clone(),
+        tracks,
+    });
+    if matches!(recent, Event::SignedOut(_)) {
+        return Some(recent);
+    }
+    if !publish(recent) {
+        return None;
+    }
+    let mixes = client.mixes().map(|mixes| {
+        mixes
+            .into_iter()
+            .filter(|mix| !mix.tracks.is_empty())
+            .map(home_mix)
+            .collect()
+    });
+    Some(read_event(client, mixes, |mixes| Event::Mixes {
+        owner,
+        mixes,
+    }))
+}
+
+fn activate_session(
+    client: &mut AccountClient,
+    user: User,
+    key: String,
+    publish: &impl Fn(Event) -> bool,
+) -> Option<Event> {
+    let warning = client
+        .save_session()
+        .as_ref()
+        .err()
+        .map_or("", Error::message);
+    let user_id = user.id.clone();
+    if !publish(Event::SignedIn(
+        Session {
+            user,
+            key: key.clone(),
+        },
+        warning,
+    )) {
+        return None;
+    }
+    let home = read_home(client, key.clone(), publish)?;
+    if matches!(home, Event::SignedOut(_)) {
+        return Some(home);
+    }
+    if !publish(home) {
+        return None;
+    }
+    let likes = likes(client, key.clone(), &user_id);
+    if matches!(likes, Event::SignedOut(_)) {
+        return Some(likes);
+    }
+    if !publish(likes) {
+        return None;
+    }
+    Some(playlists(client, key))
+}
+
 fn playlist_contents(details: UserPlaylistDetails) -> PlaylistContents {
     let tracks = details
         .items
@@ -842,6 +1023,12 @@ fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Contex
             }
             request => {
                 let event = match request {
+                    Command::ReadHome(owner) if active_owner.as_ref() == Some(&owner) => {
+                        let Some(event) = read_home(&mut client, owner, &publish) else {
+                            break;
+                        };
+                        event
+                    }
                     Command::ReadLikes { owner, user } if active_owner.as_ref() == Some(&owner) => {
                         likes(&mut client, owner, &user)
                     }
@@ -873,30 +1060,10 @@ fn work(requests: Receiver<Command>, responses: Sender<Event>, ctx: egui::Contex
             Ok(Some(user)) => match client.account_key(&user) {
                 Some(key) => {
                     active_owner = Some(key.clone());
-                    let warning = client
-                        .save_session()
-                        .as_ref()
-                        .err()
-                        .map_or("", Error::message);
-                    let user_id = user.id.clone();
-                    if !publish(Event::SignedIn(
-                        Session {
-                            user,
-                            key: key.clone(),
-                        },
-                        warning,
-                    )) {
+                    let Some(event) = activate_session(&mut client, user, key, &publish) else {
                         break;
-                    }
-                    let event = likes(&mut client, key.clone(), &user_id);
-                    if matches!(event, Event::SignedOut(_)) {
-                        event
-                    } else {
-                        if !publish(event) {
-                            break;
-                        }
-                        playlists(&mut client, key)
-                    }
+                    };
+                    event
                 }
                 None => Event::SignedOut(Error::Expired.message()),
             },

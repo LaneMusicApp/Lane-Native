@@ -1,7 +1,7 @@
 //! Bounded language lookups for My Vibe; only verdicts are cached.
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex, OnceLock, mpsc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use lane_core::client_track::Track;
-use lane_platform::lyrics::{LanguageSample, LyricsClient};
+use crate::lyrics::{LanguageSample, LyricsClient};
 use crate::{vibe_language::{self, Language, Verdict}, vibe_taste};
 
 #[derive(Default)]
