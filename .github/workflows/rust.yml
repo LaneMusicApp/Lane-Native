@@ -145,6 +145,29 @@ jobs:
             ./target/release/lane-ui | tee smoke.log
           fi
           grep -F 'SCENARIO_DEADLINE scenario=library' smoke.log
+      - if: runner.os == 'Linux'
+        name: Profile repeated native page switches and My Vibe
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_PROFILE: '1'
+          LANE_UI_SCENARIO: nav-cycles
+          LANE_UI_DURATION_MS: '10000'
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LANE_UI_VIBE_TIMING: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-nav.XXXXXX")"
+          trap 'rm -rf -- "$LANE_SLINT_DATA_DIR"' EXIT
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee nav-cycles.log
+          for page in 1 3 5 0; do grep -F "NAV_SWITCH page=$page " nav-cycles.log; done
+          grep -F 'VIBE_FRAME render_us=' nav-cycles.log
+          grep -F 'SCENARIO_DEADLINE scenario=nav-cycles' nav-cycles.log
+          # Runner GPU and load vary; report timings rather than enforcing a
+          # hardware-dependent FPS target on software-rendered CI.
       - if: runner.os == 'macOS'
         name: Maximize and restore native macOS window (regression smoke)
         working-directory: lane-prototype
@@ -332,6 +355,7 @@ jobs:
             lane-prototype/home-lower.png
             lane-prototype/history.png
             lane-prototype/home-wide-timing.log
+            lane-prototype/nav-cycles.log
       - if: always() && runner.os == 'Linux' && steps.home_account.outcome == 'failure'
         name: Require live account smoke when credentials are configured
         run: exit 1

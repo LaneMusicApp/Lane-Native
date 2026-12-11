@@ -2,7 +2,7 @@
 //! renderer and streaming audio.
 //!
 //! Profiling hooks (all optional, via environment):
-//!   LANE_UI_SCENARIO=idle|home-offscreen|library|scroll|cycles|fullscreen|playback|resize|hide
+//!   LANE_UI_SCENARIO=idle|home-offscreen|library|scroll|cycles|nav-cycles|fullscreen|playback|resize|hide
 //!   LANE_UI_DURATION_MS=...     stop and print final metrics after this time
 //!   LANE_UI_ASSETS=...         asset directory (defaults to ./assets next to the binary)
 //!   LANE_UI_EMPTY=1            show only an empty window
@@ -12,6 +12,7 @@
 slint::include_modules!();
 
 mod account;
+mod audio_lifecycle;
 mod collections;
 mod covers;
 mod desktop;
@@ -186,10 +187,12 @@ struct VibeLaunch {
 }
 
 struct State {
+    session_restore_error: bool,
     desktop: Desktop,
     library: Library,
     covers: CoverCache,
-    vibe: VibeRenderer,
+    vibe: vibe::VibeView,
+    vibe_timer: Option<Rc<Timer>>,
     vibe_launch: Option<VibeLaunch>,
     charts: trends::Controller,
     releases: new_releases::Controller,
@@ -214,7 +217,7 @@ struct State {
     lyrics_view: lyrics::View,
     shown_queue_session: Option<u64>,
     fetches: Option<remote::Fetches>,
-    remote_tracks: Vec<Track>,
+    remote_tracks: HashMap<usize, Track>,
     remote_indices: HashMap<String, usize>,
     remote_covers: Vec<String>,
     remote_cover_ids: HashMap<String, usize>,
@@ -254,7 +257,7 @@ struct State {
 impl State {
     fn save_playback_preferences(&mut self, ui: &MainWindow) {
         let expanded = ui.global::<Shell>().get_expanded();
-        if let Err(error) = self.desktop.save_session(expanded) {
+        if let Err(error) = self.desktop.queue_session(expanded) {
             eprintln!("Save playback preferences: {error}");
         }
     }
@@ -266,14 +269,15 @@ impl State {
     }
 
     fn track(&self, index: usize) -> Option<&Track> {
-        if let Some(remote) = index.checked_sub(self.library.len()) {
-            self.remote_tracks.get(remote)
+        if index >= self.library.len() {
+            self.remote_tracks.get(&index)
         } else {
             self.desktop.library.visible().get(index).map(AsRef::as_ref)
         }
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        self.session_restore_error = false;
         ui.global::<App>().set_home_share_open(false);
         ui.global::<App>().set_home_share_link("".into());
         self.lyrics_view.reset(ui);
@@ -287,6 +291,8 @@ impl State {
         ui.global::<App>().set_tag_counts(ModelRc::default());
         ui.global::<App>().set_tag_status("".into());
         self.vibe_launch = None;
+        self.vibe.reset();
+        ui.global::<App>().set_vibe_image(slint::Image::default());
         self.charts = trends::Controller::default();
         self.releases = new_releases::Controller::default();
         ui.global::<App>().set_vibe_loading(false);
@@ -434,8 +440,8 @@ impl State {
                 duration: track.duration.clone(),
                 only_on_device: SharedString::default(),
             },
-            None if index >= self.library.len() && index - self.library.len() < self.remote_tracks.len() => {
-                let track = &self.remote_tracks[index - self.library.len()];
+            None if self.remote_tracks.contains_key(&index) => {
+                let track = &self.remote_tracks[&index];
                 TrackRow {
                     liked,
                     index: index as i32,
@@ -459,14 +465,14 @@ impl State {
     fn register_tracks(&mut self, tracks: Vec<Track>) -> Vec<usize> {
         tracks.into_iter().map(|mut track| {
             if let Some(&index) = self.remote_indices.get(&track.id) {
-                let old = &self.remote_tracks[index - self.library.len()];
+                let old = &self.remote_tracks[&index];
                 if track.id.starts_with("local:") {
                     if track.liked_at.is_none() { track.liked_at = old.liked_at.clone(); }
                     if old.cover_url != track.cover_url {
                         let slot = self.register_cover(&track.cover_url);
                         self.track_cover_slots.set_row_data(index, slot);
                     }
-                    self.remote_tracks[index - self.library.len()] = track;
+                    self.remote_tracks.insert(index, track);
                 } else if track.liked_at.is_some() {
                     if track.cover_url.is_empty() { track.cover_url.clone_from(&old.cover_url); }
                     if track.title == track.id { track.title.clone_from(&old.title); }
@@ -476,21 +482,72 @@ impl State {
                         let slot = self.register_cover(&track.cover_url);
                         self.track_cover_slots.set_row_data(index, slot);
                     }
-                    self.remote_tracks[index - self.library.len()] = track;
+                    self.remote_tracks.insert(index, track);
                 } else if old.cover_url.is_empty() && !track.cover_url.is_empty() {
                     let slot = self.register_cover(&track.cover_url);
                     self.track_cover_slots.set_row_data(index, slot);
-                    self.remote_tracks[index - self.library.len()].cover_url = track.cover_url;
+                    self.remote_tracks.get_mut(&index).expect("registered track").cover_url = track.cover_url;
                 }
                 return index;
             }
-            let index = self.library.len() + self.remote_tracks.len();
+            // Never recycle a row identity within an account session.
+            let index = self.track_cover_slots.row_count().max(self.library.len());
             let slot = self.register_cover(&track.cover_url);
             self.remote_indices.insert(track.id.clone(), index);
-            self.remote_tracks.push(track);
+            self.remote_tracks.insert(index, track);
+            while self.track_cover_slots.row_count() < index { self.track_cover_slots.push(0); }
             self.track_cover_slots.push(slot);
             index
         }).collect()
+    }
+
+    /// Reclaim orphaned catalog metadata, not visible or retained tracks.
+    /// Stable row IDs are never reassigned, including delayed click callbacks.
+    fn reclaim_catalog_tracks(&mut self, ui: &MainWindow) {
+        const HIGH_WATER: usize = 4096;
+        if self.remote_tracks.len() <= HIGH_WATER { return; }
+        let app = ui.global::<App>();
+        let mut keep = HashSet::new();
+        for list in [&self.popular, &self.trending, &self.search_results, &self.playlist_tracks,
+                     &self.visible_likes, &self.playable_likes, &self.local_media.indices] {
+            keep.extend(list.iter().copied());
+        }
+        keep.extend(self.liked_rows());
+        keep.extend(self.offline_likes.iter().flatten().copied());
+        keep.extend(self.list_model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        keep.extend(self.queue_model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        keep.extend(self.history_recent.iter().filter_map(|&i| usize::try_from(i).ok()));
+        keep.extend(self.history_plays.iter().map(history::Play::track_index));
+        keep.extend(self.mixes.iter().flat_map(|mix| mix.track_indices.iter().copied()));
+        self.collections.retain_track_indices(&mut keep);
+        self.charts.retain_track_indices(&mut keep);
+        keep.extend(self.desktop.player.queue().entries().iter()
+            .filter_map(|track| self.index_of(&track.id)));
+        if let Some(track) = self.desktop.player.queue().current() {
+            keep.extend(self.index_of(&track.id));
+        }
+        keep.extend(self.shown_index);
+        for i in [app.get_now_index(), app.get_playlist_picker_track()] {
+            keep.extend(usize::try_from(i).ok());
+        }
+        for model in [ui.get_search_model(), ui.get_history_model(), ui.get_playlist_tracks(),
+            ui.get_liked_thumbs(), ui.get_history_thumbs(), app.get_mix_tracks(),
+            app.get_popular_model(), app.get_trending_model(), app.get_local_tracks(),
+            app.get_detail_tracks()] {
+            keep.extend(model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        }
+        for model in [app.get_trends_russia(), app.get_trends_world()] {
+            keep.extend(model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        }
+        for model in [app.get_weekly_chart(), app.get_all_time_chart(), app.get_release_model()] {
+            keep.extend(model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        }
+        // Keep the most recent 1024 registered tracks to avoid churn while
+        // users browse back and forth. Track models keep all live IDs.
+        let recent = self.track_cover_slots.row_count().saturating_sub(1024);
+        for index in reclaim_orphan_tracks(&mut self.remote_tracks, &mut self.remote_indices, &keep, recent) {
+            self.track_cover_slots.set_row_data(index, 0);
+        }
     }
 
     fn register_cover(&mut self, url: &str) -> i32 {
@@ -630,6 +687,74 @@ impl State {
 
 }
 
+/// Keep row identities stable; remove both lookup directions atomically.
+fn reclaim_orphan_tracks(
+    tracks: &mut HashMap<usize, Track>,
+    indices: &mut HashMap<String, usize>,
+    keep: &HashSet<usize>,
+    recent_start: usize,
+) -> Vec<usize> {
+    let mut released = Vec::new();
+    tracks.retain(|&index, track| {
+        let retain = index >= recent_start || keep.contains(&index);
+        if !retain {
+            indices.remove(&track.id);
+            released.push(index);
+        }
+        retain
+    });
+    released
+}
+
+/// A transport cursor change should not reset a large virtualized queue.
+fn publish_queue_rows(model: &VecModel<QueueRow>, rows: Vec<QueueRow>) {
+    if model.row_count() == rows.len() {
+        let changed: Vec<_> = model.iter().zip(&rows).enumerate()
+            .filter_map(|(i, (old, new))| (old != *new).then_some(i))
+            .take(3).collect();
+        if changed.len() <= 2 {
+            for i in changed { model.set_row_data(i, rows[i].clone()); }
+            return;
+        }
+    }
+    model.set_vec(rows);
+}
+
+#[cfg(test)]
+mod catalog_reclaim_tests {
+    use super::*;
+
+    #[test]
+    fn reclamation_preserves_live_and_recent_tracks_and_removes_lookup() {
+        let mut tracks = (0..5000).map(|i| (i, Track {
+            id: format!("track-{i}"), ..Track::default()
+        })).collect::<HashMap<_, _>>();
+        let mut indices = tracks.iter().map(|(&i, t)| (t.id.clone(), i)).collect();
+        let released = reclaim_orphan_tracks(&mut tracks, &mut indices, &HashSet::from([5, 2020]), 3976);
+        assert_eq!(released.len(), 3974);
+        assert_eq!(tracks.len(), 1026);
+        assert_eq!(indices.len(), tracks.len());
+        assert_eq!(indices.get("track-5"), Some(&5));
+        assert_eq!(indices.get("track-4999"), Some(&4999));
+        assert!(!indices.contains_key("track-6"));
+        assert!(released.contains(&6));
+    }
+
+    #[test]
+    fn queue_cursor_update_preserves_row_order_and_content() {
+        let rows = (0..1850).map(|index| QueueRow {
+            index, title: format!("track-{index}").into(),
+            artists: "artist".into(), current: index == 0,
+        }).collect::<Vec<_>>();
+        let model = VecModel::from(rows.clone());
+        let mut changed = rows;
+        changed[0].current = false;
+        changed[1].current = true;
+        publish_queue_rows(&model, changed.clone());
+        assert!(model.iter().eq(changed));
+    }
+}
+
 fn build_grid_rows(state: &State, columns: usize) -> Vec<GridRow> {
     state.visible_likes.chunks(columns)
         .map(|chunk| GridRow {
@@ -725,7 +850,10 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
             || track.album.as_ref().is_some_and(|album| album.title.to_lowercase().contains(&query))),
         |index| state.track(index).is_some_and(|track| track.only_on_device.is_none()),
     );
-    state.list_model.set_vec(visible.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>());
+    let rows = visible.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
+    let rows_changed = state.list_model.row_count() != rows.len()
+        || !state.list_model.iter().eq(rows.iter().cloned());
+    if rows_changed { state.list_model.set_vec(rows); }
     app.set_visible_liked_count(visible.len() as i32);
     app.set_playable_liked_count(playable.len() as i32);
     let duration = state.liked_rows().filter_map(|index| state.track(index))
@@ -735,9 +863,10 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
     } else {
         format!("{} min {} sec", duration / 60, duration % 60)
     }.into());
+    let grid_changed = rows_changed || state.visible_likes != visible;
     state.visible_likes = visible;
     state.playable_likes = playable;
-    state.columns = 0;
+    if grid_changed { state.columns = 0; }
     rebuild_grid(ui, state);
 }
 
@@ -751,6 +880,7 @@ struct FrameStats {
     intervals_ms: Vec<f64>,
     window_start: usize,
     first_frame_printed: bool,
+    navigation: Option<(i32, Instant, Option<Instant>, Vec<f64>)>,
 }
 
 impl FrameStats {
@@ -761,11 +891,22 @@ impl FrameStats {
             intervals_ms: Vec::new(),
             window_start: 0,
             first_frame_printed: false,
+            navigation: None,
         }
     }
 
     fn record(&mut self) {
         let now = Instant::now();
+        if let Some((page, started, previous, intervals)) = &mut self.navigation {
+            if previous.is_none() {
+                println!("NAV_FIRST_FRAME page={page} ms={:.2}", now.duration_since(*started).as_secs_f64() * 1000.0);
+                *previous = Some(now);
+            } else if now.duration_since(*started) <= Duration::from_millis(300) {
+                if let Some(last) = previous.replace(now) {
+                    intervals.push(now.duration_since(last).as_secs_f64() * 1000.0);
+                }
+            }
+        }
         if !self.first_frame_printed {
             self.first_frame_printed = true;
             println!("FIRST_FRAME_MS={:.3}", now.duration_since(self.started).as_secs_f64() * 1000.0);
@@ -780,6 +921,21 @@ impl FrameStats {
             }
         }
         self.last_frame = Some(now);
+    }
+
+    fn finish_navigation(&mut self) {
+        if let Some((page, _, _, mut intervals)) = self.navigation.take() {
+            intervals.sort_by(f64::total_cmp);
+            if let Some(max) = intervals.last() {
+                let p95 = intervals[((intervals.len() - 1) as f64 * 0.95).round() as usize];
+                println!("NAV_ANIMATION page={page} intervals={} p95_ms={p95:.2} max_ms={max:.2}", intervals.len());
+            }
+        }
+    }
+
+    fn start_navigation(&mut self, page: i32) {
+        self.finish_navigation();
+        self.navigation = Some((page, Instant::now(), None, Vec::new()));
     }
 
     fn print_window(&mut self, label: &str) {
@@ -1031,10 +1187,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         desktop.library.visible().iter().map(|track| track.id.clone()).collect()
     };
     let state = Rc::new(RefCell::new(State {
+        session_restore_error: false,
         desktop,
         library,
         covers,
-        vibe: VibeRenderer::new(),
+        vibe: vibe::VibeView::new(),
+        vibe_timer: None,
         vibe_launch: None,
         charts: trends::Controller::default(),
         releases: new_releases::Controller::default(),
@@ -1059,7 +1217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         lyrics_view: lyrics::View::default(),
         shown_queue_session: None,
         fetches: if account_enabled { None } else { catalog.clone().map(remote::Fetches::new) },
-        remote_tracks: Vec::new(),
+        remote_tracks: HashMap::new(),
         remote_indices: HashMap::new(),
         remote_covers: Vec::new(),
         remote_cover_ids: HashMap::new(),
@@ -1136,9 +1294,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_liked_thumbs(ModelRc::new(VecModel::from(liked_thumbs(&state))));
         if !account_enabled {
             ui.set_sidebar_pins(ModelRc::new(VecModel::from(sidebar_pins(&options.assets))));
-        }
-        if !account_enabled {
-            app.set_vibe_image(state.vibe.render());
         }
         ui.global::<Shell>().set_expanded(state.desktop.sidebar_expanded);
         publish_player(&ui, &mut state);
@@ -1282,6 +1437,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let mut state = state.borrow_mut();
         state.desktop.checkpoint_history(true, true, false);
+        state.desktop.flush_history();
         if let Err(error) = state.desktop.save_session(ui.global::<Shell>().get_expanded()) {
             eprintln!("save native session: {error}");
         }
@@ -1297,7 +1453,8 @@ fn print_window_final(stats: &Rc<RefCell<FrameStats>>, label: &str) {
 
 fn publish_player(ui: &MainWindow, state: &mut State) {
     // Refill tracks are new catalog entries, not necessarily in the library.
-    if state.shown_queue_session != Some(state.desktop.player.queue().session()) {
+    if state.shown_queue_session != Some(state.desktop.player.queue().session())
+        || state.queue_model.row_count() != state.desktop.player.queue().entries().len() {
         let missing: Vec<_> = state.desktop.player.queue().entries().iter()
             .filter(|track| state.index_of(&track.id).is_none()).map(|track| (**track).clone()).collect();
         if !missing.is_empty() { state.register_tracks(missing); }
@@ -1336,7 +1493,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             }
         }
     }
-    if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled() {
+    if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled()
+        || state.queue_model.row_count() != queue.entries().len() || app.get_queue_position() != queue.cursor() {
         state.shown_queue_session = Some(queue.session());
         app.set_queue_context_position(-1);
         let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
@@ -1345,7 +1503,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             artists: track.artists.as_str().into(),
             current: position as i32 == queue.cursor(),
         }).collect();
-        state.queue_model.set_vec(rows);
+        publish_queue_rows(&state.queue_model, rows);
     }
     app.set_queue_position(queue.cursor());
     app.set_playing(player.status == Status::Playing);
@@ -1426,7 +1584,14 @@ fn update_player_colors(ui: &MainWindow, state: &mut State, ready: Option<CoverK
         .and_then(|key| state.covers.pixels(key));
     if let Some(pixels) = pixels {
         state.vibe.palette_from_cover(pixels.as_bytes(), pixels.width(), pixels.height());
-        app.set_progress_tint(progress_tint(pixels.as_slice().iter()
+        // Sample a bounded two-dimensional grid instead of scanning large
+        // fullscreen cover textures on the UI thread.
+        let width = pixels.width() as usize;
+        let height = pixels.height() as usize;
+        let step_x = (width / 32).max(1);
+        let step_y = (height / 32).max(1);
+        app.set_progress_tint(progress_tint(pixels.as_slice().chunks_exact(width.max(1))
+            .step_by(step_y).flat_map(|row| row.iter().step_by(step_x))
             .filter(|pixel| pixel.a >= 128)
             .map(|pixel| [pixel.r, pixel.g, pixel.b])));
     }
@@ -1850,7 +2015,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let backend = if state.desktop.account_owner().is_some_and(|owner| owner.starts_with("hyprr:")) { "hyprr" } else { "liner" };
             if let Some(fetches) = state.fetches.as_mut() {
                 fetches.query(query, backend, filter);
-                ui.set_search_status(if query.is_empty() { "" } else if filter == remote::SearchFilter::Library { "No library results" } else if exact { "Searching users…" } else { "Searching catalog…" }.into());
+                ui.set_search_status(if query.is_empty() { "" } else if filter == remote::SearchFilter::Library { if state.search_results.is_empty() && app.get_search_collections().row_count() == 0 { "No library results" } else { "" } } else if exact { "Searching users…" } else { "Searching catalog…" }.into());
             } else if !query.is_empty() {
                 ui.set_search_status(if exact { "User search needs an Internet connection" } else { "No results" }.into());
             }
@@ -1898,11 +2063,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                                     app.set_history_error("".into());
                                 }
                             }
-                            if page == 10 && app.get_page() != 10 {
-                                state.local_media.invalidate();
-                                app.set_local_tracks(ModelRc::default());
-                                app.set_local_busy(true);
-                            }
                         }
                         app.set_fullscreen_player(false);
                         let previous = app.get_page();
@@ -1915,6 +2075,11 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                             }
                             if previous == 0 { app.set_return_home_offset(app.get_scroll_offset()); }
                             let offset = if page == 0 { app.get_return_home_offset() } else { 0.0 };
+                            if page == 1 {
+                                if let Ok(mut state) = state.try_borrow_mut() {
+                                    rebuild_grid(&ui, &mut state);
+                                }
+                            }
                             app.set_page(page);
                             app.set_scroll_offset(offset);
                         }
@@ -2217,9 +2382,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let state = state.clone();
             move || {
                 let mut state = state.borrow_mut();
+                let before = state.vibe.mode();
                 let next = state.vibe.cycle();
-                println!("VIBE_RENDER_MODE {} -> {}", state.vibe.mode().label(), next.label());
-                state.vibe.set_mode(next);
+                println!("VIBE_RENDER_MODE {} -> {}", before.label(), next.label());
             }
         });
     }
@@ -2603,45 +2768,36 @@ fn install_timers(
     let mut timers = Vec::new();
     let weak = ui.as_weak();
 
-    // My Vibe: frame cadence follows the experimental render mode, paused when
-    // off screen.
+    // My Vibe: one background raster job, never wait on the UI thread.
     {
         let weak = weak.clone();
-        let state = state.clone();
-        let timer = Timer::default();
-        let mut last_vibe_tick: Option<Instant> = None;
-        timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-            let Some(ui) = weak.upgrade() else { return };
+        let weak_state = Rc::downgrade(&state);
+        let timer = Rc::new(Timer::default());
+        let weak_timer = Rc::downgrade(&timer);
+        timer.start(TimerMode::Repeated, Duration::from_millis(8), move || {
+            let (Some(ui), Some(state), Some(timer)) = (weak.upgrade(), weak_state.upgrade(), weak_timer.upgrade()) else { return };
             let app = ui.global::<App>();
+            let shell = ui.global::<Shell>();
             let visible = !ui.global::<Auth>().get_locked()
-                && app.get_page() == 0 && !app.get_fullscreen_player() && !app.get_vibe_settings_open() && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
+                && app.get_page() == 0 && !app.get_fullscreen_player() && !app.get_vibe_settings_open()
+                && !shell.get_settings_open() && !shell.get_search_open()
+                && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
                 && !ui.window().is_minimized();
-            if !visible {
-                last_vibe_tick = None;
-                return;
-            }
+            let interval = Duration::from_millis(if visible { 8 } else { 80 });
+            if timer.interval() != interval { timer.set_interval(interval); }
             let mut state = state.borrow_mut();
-            let started = Instant::now();
-            let resized = state.vibe.resize(ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0);
-            let resumed = last_vibe_tick.is_none();
-            let now = Instant::now();
-            let dt = last_vibe_tick.map(|last| now.duration_since(last).as_secs_f32()).unwrap_or(0.016);
-            last_vibe_tick = Some(now);
+            state.vibe.set_visible(visible);
+            let (width, height) = if visible { (ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0) } else { (1.0, 1.0) };
             let bass = state.desktop.audio.as_ref().map(|audio| audio.bass_level());
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
-            state.vibe.set_mood(vibe_taste::Mood::from_index(app.get_vibe_mood()));
-            let updated = state.vibe.tick(dt, playing, bass);
-            if !updated && !resized && !resumed { return; }
-            let image = state.vibe.render();
-            let rendered = started.elapsed();
-            app.set_vibe_image(image);
-            app.set_vibe_phase(state.vibe.phase());
-            if std::env::var("LANE_UI_VIBE_TIMING").is_ok() {
-                println!("VIBE_FRAME render_us={}", rendered.as_micros());
+            if let Some((image, phase)) = state.vibe.frame(width, height,
+                    playing, bass, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
+                app.set_vibe_image(image);
+                app.set_vibe_phase(phase);
             }
         });
-        timers.push(timer);
+        state.borrow_mut().vibe_timer = Some(timer);
     }
 
     // UI state: playback position, window resize, periodic metrics.
@@ -2653,7 +2809,7 @@ fn install_timers(
         let timer = Timer::default();
         let mut last_metrics = Instant::now();
         let mut last_save = Instant::now();
-        let mut last_saved_state = None;
+        let mut last_reclaim = Instant::now();
         let mut last_history_flush = Instant::now();
         timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -2680,16 +2836,21 @@ fn install_timers(
                     let _ = commands.send(account::Command::FlushPlayback);
                 }
             }
+            if last_reclaim.elapsed() >= Duration::from_secs(30) {
+                last_reclaim = Instant::now();
+                state.reclaim_catalog_tracks(&ui);
+            }
             if last_save.elapsed() >= Duration::from_secs(10) {
                 last_save = Instant::now();
                 let expanded = ui.global::<Shell>().get_expanded();
                 // Save only when the serialized content actually changed.
-                if let Err(error) = state.desktop.save_session_if_changed(expanded, &mut last_saved_state) {
+                if let Err(error) = state.desktop.queue_session(expanded) {
                     eprintln!("Save playback checkpoint: {error}");
                 }
             }
-            if (width - state.window_width).abs() > 1.0 || (height - state.window_height).abs() > 1.0
-                || (ui.get_content_width() - state.content_width).abs() > 1.0 {
+            if ui.global::<App>().get_page() == 1 &&
+                ((width - state.window_width).abs() > 1.0 || (height - state.window_height).abs() > 1.0
+                || (ui.get_content_width() - state.content_width).abs() > 1.0) {
                 rebuild_grid(&ui, &mut state);
             }
             if profile && last_metrics.elapsed() >= Duration::from_secs(5) {
@@ -2892,6 +3053,18 @@ fn install_timers(
                         }
                     }
                 }
+                "nav-cycles" => {
+                    // Exercise the real navigation callback, not just page bindings.
+                    if phase_time >= 1.0 {
+                        phase_time = 0.0;
+                        let page = [1, 3, 5, 0][cycle as usize % 4];
+                        if profile { stats.borrow_mut().start_navigation(page); }
+                        let started = Instant::now();
+                        app.invoke_nav(page);
+                        println!("NAV_SWITCH page={page} dispatch_us={}", started.elapsed().as_micros());
+                        cycle += 1;
+                    }
+                }
                 "resize" => {
                     if phase_time > 2.0 {
                         phase_time = 0.0;
@@ -2924,7 +3097,9 @@ fn install_timers(
                     println!("SCENARIO_DEADLINE scenario={scenario} elapsed_ms={}", scenario_started.elapsed().as_millis());
                     print_metrics("final", &state.borrow());
                     if profile {
-                        stats.borrow_mut().print_window("scenario-final");
+                        let mut stats = stats.borrow_mut();
+                        stats.finish_navigation();
+                        stats.print_window("scenario-final");
                     }
                     slint::quit_event_loop().ok();
                 }

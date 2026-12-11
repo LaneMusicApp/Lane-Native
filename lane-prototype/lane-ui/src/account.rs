@@ -1064,6 +1064,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
             match state.desktop.restore_account_player(owner) {
                 Ok(true) => {
+                    state.session_restore_error = false;
                     let tracks = state
                         .desktop
                         .player
@@ -1084,7 +1085,10 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                     publish_player(ui, state);
                 }
                 Ok(false) => {}
-                Err(error) => eprintln!("Restore account playback state: {error}"),
+                Err(error) => {
+                    state.session_restore_error = true;
+                    eprintln!("Restore account playback state: {error}");
+                },
             }
             show_profile_identity(&auth, &user);
             auth.set_email(user.email.as_deref().unwrap_or("").into());
@@ -1356,6 +1360,9 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         }
         Event::SyncDone(message) => {
             auth.set_busy(false);
+            let message = if state.session_restore_error {
+                format!("{}{}Could not restore player state. Player settings are not being saved; retry account sync.", message, if message.is_empty() { "" } else { "\n" })
+            } else { message };
             auth.set_message(message.into());
         }
         Event::SignedOut(message) => {

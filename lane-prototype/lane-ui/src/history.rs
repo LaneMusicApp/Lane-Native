@@ -97,6 +97,10 @@ pub(super) struct Play {
     played_ms: f64,
 }
 
+impl Play {
+    pub(super) fn track_index(&self) -> usize { self.index }
+}
+
 struct Group {
     source: Source,
     tracks: Vec<usize>,

@@ -147,6 +147,13 @@ pub(crate) struct Controller {
     match_retry: HashMap<String, Instant>,
 }
 
+impl Controller {
+    pub(super) fn retain_track_indices(&self, keep: &mut HashSet<usize>) {
+        keep.extend(self.resolved.values().copied());
+        keep.extend(self.likes.iter().copied());
+    }
+}
+
 fn match_song(catalog: &Catalog, song: &AppleSong) -> Result<Option<Track>, String> {
     let mut matched = catalog.chart_track(&song.title, &song.artist)?;
     if let Some(track) = &mut matched {

@@ -1,0 +1,124 @@
+//! Single background owner of blocking audio device initialization and teardown.
+//! Jobs are coalesced by cancellation; prepared audio is silent until accepted.
+use std::{path::PathBuf, sync::{Arc, Mutex, mpsc}, thread};
+use lane_core::player_state::Preferences;
+use lane_platform::{catalog::AudioFile, streaming::StreamingPlayer};
+
+pub struct Source {
+    pub path: PathBuf,
+    pub file: Option<Arc<AudioFile>>,
+}
+pub struct Ready {
+    pub audio: StreamingPlayer,
+    pub file: Option<Arc<AudioFile>>,
+}
+struct Config {
+    volume: f32, eq_enabled: bool, gains: Vec<f32>,
+    reverb: bool, reverb_level: f32, rate: f32, pitch: f32, linked: bool,
+}
+impl From<&Preferences> for Config {
+    fn from(p: &Preferences) -> Self {
+        Self { volume: p.volume as f32, eq_enabled: p.is_eq_enabled, gains: p.eq_gains.clone(),
+            reverb: p.is_reverb_enabled, reverb_level: p.reverb_level as f32,
+            rate: p.playback_rate as f32, pitch: p.pitch_semitones as f32, linked: p.is_pitch_linked }
+    }
+}
+
+enum Slot { Pending, Cancelled, Done(Result<Ready, String>) }
+pub struct Pending {
+    slot: Arc<Mutex<Slot>>,
+    pub session: u64,
+    pub position_ms: f64,
+    pub new_history: bool,
+}
+impl Pending {
+    pub fn take_ready(&self) -> Option<Result<Ready, String>> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*slot, Slot::Done(_)) {
+            if let Slot::Done(result) = std::mem::replace(&mut *slot, Slot::Cancelled) { return Some(result); }
+        }
+        None
+    }
+    fn cancel(&self) -> Option<Ready> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *slot, Slot::Cancelled) {
+            Slot::Done(Ok(ready)) => Some(ready), _ => None,
+        }
+    }
+}
+
+enum Job {
+    Open { slot: Arc<Mutex<Slot>>, source: Source, config: Config, position: u64 },
+    Retire(Ready),
+}
+pub struct Lifecycle { send: mpsc::Sender<Job> }
+impl Lifecycle {
+    pub fn new() -> Self {
+        let (send, receive) = mpsc::channel::<Job>();
+        thread::Builder::new().name("lane-audio-lifecycle".into()).spawn(move || {
+            while let Ok(job) = receive.recv() {
+                match job {
+                    Job::Retire(ready) => { drop(ready.audio); drop(ready.file); }
+                    Job::Open { slot, source, config, position } => {
+                        if matches!(*slot.lock().unwrap_or_else(|e| e.into_inner()), Slot::Cancelled) { continue; }
+                        let result = StreamingPlayer::new().and_then(|mut audio| {
+                            audio.set_volume(config.volume);
+                            audio.set_effects(config.eq_enabled, &config.gains, config.reverb, config.reverb_level);
+                            audio.set_rate(config.rate, config.pitch, config.linked);
+                            audio.prepare_file_at(&source.path, position)?;
+                            Ok(Ready { audio, file: source.file })
+                        });
+                        let mut target = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(*target, Slot::Pending) { *target = Slot::Done(result); }
+                        else {
+                            // Drop the lock before potentially blocking driver teardown.
+                            drop(target);
+                            drop(result);
+                        }
+                    }
+                }
+            }
+        }).expect("start audio lifecycle worker");
+        Self { send }
+    }
+    pub fn open(&self, source: Source, prefs: &Preferences, session: u64, position_ms: f64, new_history: bool) -> Pending {
+        let slot = Arc::new(Mutex::new(Slot::Pending));
+        if self.send.send(Job::Open { slot: slot.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64 }).is_err() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Slot::Done(Err("Audio lifecycle worker stopped".into()));
+        }
+        Pending { slot, session, position_ms, new_history }
+    }
+    pub fn cancel(&self, pending: Pending) {
+        if let Some(ready) = pending.cancel() { self.retire(ready); }
+    }
+    pub fn retire(&self, ready: Ready) {
+        ready.audio.request_stop();
+        // Receiver owns the resources until the decoder has exited. This also
+        // keeps the temporary audio file alive during teardown on Windows.
+        if let Err(error) = self.send.send(Job::Retire(ready)) {
+            // Worker failure is exceptional; never make the UI join a decoder.
+            thread::spawn(move || drop(error));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pending(slot: Slot) -> Pending {
+        Pending { slot: Arc::new(Mutex::new(slot)), session: 42, position_ms: 0.0, new_history: true }
+    }
+    #[test]
+    fn result_is_consumed_once() {
+        let request = pending(Slot::Done(Err("device unavailable".into())));
+        assert!(matches!(request.take_ready(), Some(Err(message)) if message == "device unavailable"));
+        assert!(request.take_ready().is_none());
+    }
+    #[test]
+    fn cancellation_discards_unaccepted_result() {
+        let request = pending(Slot::Done(Err("old request".into())));
+        assert!(request.cancel().is_none());
+        assert!(request.take_ready().is_none());
+        assert!(matches!(*request.slot.lock().unwrap(), Slot::Cancelled));
+    }
+}

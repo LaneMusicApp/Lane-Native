@@ -147,6 +147,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
                 assert_eq!(settings.get_recording(), crate::ShortcutAction::None);
                 assert_eq!(settings.get_shortcut_rows().row_data(0).unwrap().entries.row_data(0).unwrap().keys.row_data(0).unwrap(), "U");
+                assert!(settings.get_shortcut_rows().row_data(0).unwrap().entries.row_data(0).unwrap().customized);
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true)
+                    .expect("reopen fixture after binding");
+                assert_eq!(restored.player.preferences.main_shortcuts.get("toggleMute").map(|binding| binding.key.as_str()), Some("u"));
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!shell.get_settings_open());
                 window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
@@ -229,6 +233,17 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "m".into(), 0), ShortcutAction::Mute);
                 assert_eq!(settings.get_volume_step(), 5);
                 assert!(settings.get_volume_repeats());
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true)
+                    .expect("reopen fixture immediately after resetting shortcuts");
+                assert!(restored.player.preferences.main_shortcuts.is_empty());
+                assert!(restored.player.preferences.overlay_shortcuts.is_empty());
+                assert_eq!(restored.player.preferences.volume_shortcut_step, 5);
+                assert!(restored.player.preferences.volume_shortcut_repeats);
+                settings.invoke_search("Volume step".into());
+                assert!(settings.get_groups().iter().any(|group|
+                    group.tabs.iter().any(|tab| tab.page == crate::SettingsPage::Shortcuts)));
+                assert!(settings.get_show_volume_keys());
+                settings.invoke_search("".into());
                 println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
@@ -258,9 +273,11 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
 pub fn start(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
+    let started = Instant::now();
     let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_millis(380), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(650), move || {
         let Some(ui) = weak.upgrade() else { return };
+        if step == 7 && ui.global::<App>().get_player_loading() && started.elapsed() < Duration::from_secs(15) { return; }
         if let Err(message) = exercise(&ui, step) {
             eprintln!("VISIBLE_SMOKE_FAIL step={step}: {message}");
             std::process::exit(1);
@@ -613,6 +630,29 @@ fn exercise_likes(ui: &MainWindow, state: &RefCell<State>, step: i32) -> Result<
             app.invoke_filter_likes();
             app.invoke_liked_action(1);
             require(app.get_shuffle() && ui.get_queue_model().row_count() == 1850, "shuffle lost tracks from the account queue")?;
+            // A background autoplay refill must be visible before advancing.
+            {
+                use lane_core::{client_track::Track, playback_queue::PlaybackAction};
+                let mut state = state.borrow_mut();
+                let session = state.desktop.player.queue().session();
+                let request = state.desktop.player.queue().refill_request(true).expect("refill seed");
+                let _ = state.desktop.player.edit_queue(0.0, |queue| {
+                    let added = queue.finish_refill(request, vec![Track {
+                        id: "synthetic-prefetch-only".into(),
+                        title: "Synthetic prefetch".into(),
+                        ..Track::default()
+                    }], true, |_| true);
+                    assert_eq!(added, 1);
+                    PlaybackAction::Unchanged
+                });
+                assert_eq!(state.desktop.player.queue().session(), session);
+                crate::publish_player(ui, &mut state);
+                let rows = ui.get_queue_model();
+                require(rows.row_count() == 1851, "prefetched track is missing from queue UI")?;
+                let row = rows.row_data(1850).expect("prefetched track row");
+                require(row.index >= 0 && row.title.as_str() == "Synthetic prefetch",
+                    "prefetched track did not register a playable UI index")?;
+            }
             println!("LIKED_SONGS_SMOKE_OK tracks=1850 pages=19 remote_indices=true");
             let _ = slint::quit_event_loop();
         }
@@ -755,7 +795,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     let opened_collection = Rc::new(Cell::new(false));
     let pinned_collection = Rc::new(Cell::new(false));
     let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(650), move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         match step {
@@ -979,7 +1019,10 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 click(ui.window(), 385.0, 267.0);
                 assert!(opened_collection.get(), "search collections must have their own vertical rows");
                 click(ui.window(), 385.0, 331.0);
-                click(ui.window(), 385.0, 331.0);
+                let second = ui.as_weak();
+                Timer::single_shot(Duration::from_millis(300), move || {
+                    if let Some(ui) = second.upgrade() { click(ui.window(), 385.0, 331.0); }
+                });
             }
             25 => {
                 assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");
@@ -988,7 +1031,10 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             26 => {
                 click(ui.window(), 430.0, 331.0);
-                click(ui.window(), 430.0, 331.0);
+                let second = ui.as_weak();
+                Timer::single_shot(Duration::from_millis(300), move || {
+                    if let Some(ui) = second.upgrade() { click(ui.window(), 430.0, 331.0); }
+                });
             }
             27 => {
                 assert_eq!(queued_search_track.get(), 1, "double-click must queue one occurrence");
@@ -1012,6 +1058,35 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             30 => {
                 click(ui.window(), 205.0, 204.0);
                 assert!(pinned_collection.get(), "Library context menu must pin the selected collection");
+                app.invoke_nav(1);
+                app.invoke_set_view(0);
+                app.invoke_set_double_click_queues(true);
+                let expected = ui.get_grid_model().row_data(0).unwrap().tracks.row_data(0).unwrap().index;
+                app.on_enqueue_track({
+                    let queued = queued_search_track.clone();
+                    move |index, next| {
+                        assert_eq!(index, expected);
+                        assert!(!next);
+                        queued.set(queued.get() + 1);
+                    }
+                });
+                app.on_play_index({
+                    let played = played_search_track.clone();
+                    move |index| { assert_eq!(index, expected); played.set(played.get() + 1); }
+                });
+            }
+            31 => {
+                let x = ui.window().size().width as f32 / ui.window().scale_factor() - ui.get_content_width() - 6.0 + 75.0;
+                click(ui.window(), x, 250.0);
+                let second = ui.as_weak();
+                Timer::single_shot(Duration::from_millis(300), move || {
+                    if let Some(ui) = second.upgrade() { click(ui.window(), x, 250.0); }
+                });
+            }
+            32 => {
+                assert_eq!(queued_search_track.get(), 2, "liked grid must enqueue once");
+                assert_eq!(played_search_track.get(), 2, "liked grid double-click must not play");
+                app.invoke_set_double_click_queues(false);
                 println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
                 let _ = slint::quit_event_loop();
             }
@@ -1055,7 +1130,7 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
     let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(650), move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         match step {
@@ -1159,7 +1234,15 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             app.invoke_nav(3);
             let tile = app.get_library_rows().iter().find(|row| row.id.as_str() == "local").expect("My tracks tile");
             app.invoke_open_collection(tile);
-            assert!(app.get_local_busy());
+            // The account-scoped cached model must be immediately usable on
+            // reopen, without a redundant scan or a loading spinner.
+            assert!(!app.get_local_busy());
+            let reopened = app.get_local_tracks();
+            assert_eq!(reopened.row_count(), 1);
+            let reopened_row = reopened.row_data(0).expect("cached local row");
+            assert_eq!(reopened_row.index, row.index);
+            assert_eq!(reopened_row.title, row.title);
+            assert_eq!(reopened_row.artists, row.artists);
             step = 1;
         } else {
             println!("LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true");
