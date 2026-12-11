@@ -6,6 +6,7 @@ pub enum SnapshotKey<'a> {
     AccountPlayer { owner: &'a str },
     LikedSongs { owner: &'a str },
     GuestPins,
+    TrackLyrics { owner: &'a str, track_id: &'a str },
 }
 
 #[derive(Debug)]
