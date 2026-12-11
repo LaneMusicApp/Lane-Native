@@ -163,16 +163,27 @@ Lane, уменьшив потребление ресурсов, не измен�
   toggle, counts, visible-list playback, capped account-local metadata cache,
   one cancellable worker, bounded response/deadlines/backoff. Tests cover tempo,
   multi-genre and title normalization. Pending CI/real provider verification;
-  local files: native My tracks view, device-owned copied audio (2 GiB cap),
-  atomic publish, metadata, embedded cover/lyrics, UUID paths, local-only
-  decode/playback. Local IDs never hit remote catalog/lyrics/history routes.
+  My tracks: desktop picker and file drop, device-owned audio copies (2 GiB
+  per file), atomic import, tag metadata, embedded cover/lyrics and local
+  decoding. Search matches title, artist and album while Play all, Shuffle
+  and Add to queue use the full list. Rows offer likes, playlist addition
+  and custom lyrics. Confirmed removal clears the managed copy, current
+  account’s custom lyrics and queued occurrences and requests the account
+  unlike through the existing sync path. Playlist references
+  stay in place and display as unavailable. Local IDs bypass the remote
+  catalog, lyrics-provider and history routes.
   Decoder-supported formats only; PCM/Ogg/ALAC enabled, Cargo regenerated
   exact lock blob 658729841ff716a1046d4f1c37fa121997ef25df. Compatible local playlist/hidden likes marker
   reader/writer, original UTF-16 description limit, preserve user text and other
   metadata, use stable device identity, refresh server-confirmed mutations;
   unavailable other-device rows marked and excluded from playback/queue. Audio
-  and local cover/lyrics remain private. Pending CI and real-account A/B;
-  file edit/remove, local-row reorder, offline cache/import migration and provider import remain open.
+  and local cover/lyrics remain private. Windows `local-smoke` verified a
+  synthetic grouped drop, metadata after reopening, search, full-list queue,
+  cancel and removal. Platform and queue tests cover source-WAV preservation,
+  unavailable playlist references and duplicate queue occurrences. Windows
+  1280×800 Dark A/B covers empty and imported My tracks and the local lyrics
+  editor. Physical desktop file-drop, live account synchronization, A/B
+  across themes, offline/cache migration and provider import remain open.
   Existing core library/cover logic is not full original workflow.
 
 ### C. Player/audio (38–66)
@@ -191,10 +202,13 @@ Lane, уменьшив потребление ресурсов, не измен�
   import/linked flows as in original, review/matching/progress/cancel; preserve
   source attribution and provider login boundaries.
 - [ ] D2 (75–78): lyrics provider cascade, parsers/cache, synchronized lines,
-  words/letters karaoke, custom lyrics/offset, track comments. Ветка client-effects
-  добавляет LRCLIB fallback, LRC line timing/plain text, bounded cache,
-  active line and seek, in-session offset. Server cascade, word/letter sync,
-  durable custom lyrics, provider selector and comments остаются открытыми.
+  words/letters karaoke, custom lyrics/offset, track comments. Native desktop:
+  LRCLIB fallback, embedded lyrics, bounded cache, LRC/plain rendering and seek.
+  The plain/LRC editor supports paste, file loading and removal. Custom lyrics
+  take priority and persist with timing offsets per backend, account and track.
+  LRC supports repeated cues and file offsets, with enhanced cues rendered as
+  line-level text. Server cascade, word/letter sync, provider selection, track
+  comments and authenticated desktop parity remain open.
 - [ ] D3 (79–83): themes/custom backgrounds/blur, animations/reduced motion,
   accessibility, all 17 original locales (recount on baseline), menus/modals/
   toasts, responsive mobile gestures/safe areas.

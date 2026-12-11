@@ -75,6 +75,7 @@ export component ChromeButton inherits Rectangle {
     in property <bool> show-caption: Shell.expanded;
     in property <length> caption-size: 13px;
     in property <int> caption-weight: 500;
+    in property <color> caption-color: Theme.foreground;
     in property <length> icon-size: 18px;
     in property <length> icon-left: (self.width - icon-size) / 2;
     in property <length> radius: 8px;
@@ -124,7 +125,7 @@ export component ChromeButton inherits Rectangle {
             x: root.caption-left + (root.show-caption ? 0px : -4px);
             width: max(0px, parent.width - self.x - 8px);
             text: root.caption;
-            color: Theme.foreground;
+            color: root.caption-color;
             vertical-alignment: center;
             overflow: elide;
             font-size: root.caption-size;

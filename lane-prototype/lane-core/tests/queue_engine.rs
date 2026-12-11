@@ -37,6 +37,33 @@ fn removing_current_occurrence_plays_successor_and_never_resurrects_it() {
 }
 
 #[test]
+fn discarding_a_source_purges_duplicates_without_restarting_surviving_audio() {
+    let removed = "local:removed";
+    let current = track("local:current", "selected");
+    let remote = track("remote", "keep");
+    let mut queue = PlaybackQueue::from_selection(
+        vec![track(removed, "first"), current.clone(), track(removed, "second"), remote.clone()],
+        1,
+    ).unwrap();
+    let session = queue.session();
+    assert_eq!(queue.discard_unavailable(|track| track.id == removed), PlaybackAction::Unchanged);
+    assert_eq!(queue.current(), Some(&current));
+    assert_eq!(queue.cursor(), 0);
+    assert_eq!(queue.session(), session);
+
+    queue.set_shuffle(true, |_| 0);
+    queue.add_to_queue(track(removed, "manual"));
+    assert_eq!(queue.discard_unavailable(|track| track.id == removed), PlaybackAction::Unchanged);
+    queue.set_shuffle(false, |_| unreachable!());
+    assert_eq!(queue.entries().len(), 2);
+    assert_eq!(queue.entries()[1].as_ref(), &remote);
+    assert_eq!(queue.discard_unavailable(|track| track.id == current.id), PlaybackAction::Stop);
+    assert!(queue.current().is_none());
+    assert_eq!(queue.entries().len(), 1);
+    assert_eq!(queue.entries()[0].as_ref(), &remote);
+}
+
+#[test]
 fn restored_cursor_is_positional_and_snapshot_keeps_current_track_separate() {
     let first = track("same", "first");
     let second = track("same", "second");

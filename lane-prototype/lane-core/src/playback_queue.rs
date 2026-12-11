@@ -535,6 +535,31 @@ impl PlaybackQueue {
         Some(PlaybackAction::Unchanged)
     }
 
+    /// Purge sources that are no longer playable from both queue orders.
+    /// Stop a discarded selection without starting another track implicitly.
+    pub fn discard_unavailable(&mut self, mut unavailable: impl FnMut(&Track) -> bool) -> PlaybackAction {
+        let stop = self.current().is_some_and(&mut unavailable);
+        let mut position = 0;
+        let cursor = self.cursor;
+        let mut removed_before = 0;
+        self.entries.retain(|track| {
+            let remove = unavailable(track);
+            if remove && position < cursor { removed_before += 1; }
+            position += 1;
+            !remove
+        });
+        self.master.retain(|track| !unavailable(track));
+        self.original_upcoming.retain(|track| !unavailable(track));
+        if stop {
+            self.clear_selection();
+            self.session = self.session.wrapping_add(1);
+            PlaybackAction::Stop
+        } else {
+            self.cursor -= removed_before;
+            PlaybackAction::Unchanged
+        }
+    }
+
     pub fn prune_recommendations(
         &mut self,
         restoring: bool,
