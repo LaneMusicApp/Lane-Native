@@ -4230,7 +4230,7 @@ export component MainWindow inherits Window {
             }
             search-input := TextInput {
                 x: 51px; width: parent.width - 102px; height: parent.height;
-                font-family: "Inter"; font-size: 16px; font-weight: App.search-query-weight;
+                font-family: "Inter"; font-size: 16px; font-weight: Theme.light ? 400 : App.search-query-weight;
                 letter-spacing: -0.4px; line-height-factor: 1.2;
                 color: Theme.foreground; vertical-alignment: center;
                 single-line: true; enabled: Shell.search-open; accessible-label: "Search";
