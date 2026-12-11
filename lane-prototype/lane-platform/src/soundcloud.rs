@@ -82,7 +82,10 @@ struct SearchTrack {
     artwork_url: Option<String>,
     playback_count: Option<f64>,
     user: Option<SearchUser>,
+    publisher_metadata: Option<PublisherMetadata>,
 }
+#[derive(Deserialize)]
+struct PublisherMetadata { artist: Option<String> }
 #[derive(Deserialize)]
 struct SearchUser {
     id: u64,
@@ -99,11 +102,15 @@ impl SearchTrack {
         let name = user.username.filter(|name| !name.trim().is_empty())
             .or_else(|| user.full_name.filter(|name| !name.trim().is_empty()))?;
         let artist_id = format!("sc_user_{}", user.id);
+        let mut credits = vec![lane_core::client_track::ArtistCredit { id: Some(artist_id.clone()), name: name.clone() }];
+        if let Some(artist) = self.publisher_metadata.and_then(|m| m.artist).filter(|s| !s.trim().is_empty() && s != &name) {
+            credits.push(lane_core::client_track::ArtistCredit { id: None, name: artist });
+        }
         let cover_url = self.artwork_url.or(user.avatar_url).filter(|url|
             Url::parse(url).is_ok_and(|url| allowed(&url))).unwrap_or_default();
         Some(lane_core::client_track::Track {
             id: format!("sc:{}", self.audio.id), title: self.title, artists: name.clone(),
-            artist_id: Some(artist_id.clone()), artist_list: Some(vec![lane_core::client_track::ArtistCredit { id: Some(artist_id), name }]),
+            artist_id: Some(artist_id.clone()), artist_list: Some(credits),
             cover_url, duration_ms: duration as f64, play_count: self.playback_count.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or_default(),
             ..Default::default()
         })
@@ -255,18 +262,22 @@ impl SoundCloud {
         if self.cache.lock().map_err(|_| "SoundCloud cache unavailable")?.blocked_until.is_some_and(|at| Instant::now() < at) {
             return Err("SoundCloud rate limited; try again later".into());
         }
-        let cancelled = AtomicBool::new(false);
+        self.search_cancellable(query, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn search_cancellable(&self, query: &str, cancelled: &AtomicBool) -> Result<Vec<lane_core::client_track::Track>, String> {
+        remaining(Instant::now() + RESOLVE_BUDGET, cancelled)?;
         let deadline = Instant::now() + RESOLVE_BUDGET;
         let mut url = api_url(&format!("{API}/search/tracks")).ok_or("Invalid SoundCloud search URL")?;
         url.query_pairs_mut().append_pair("q", query).append_pair("limit", "20");
-        let mut client_id = self.discover(deadline, &cancelled)?;
-        let mut response = self.get(url.clone(), &client_id, None, deadline, &cancelled)?;
+        let mut client_id = self.discover(deadline, cancelled)?;
+        let mut response = self.get(url.clone(), &client_id, None, deadline, cancelled)?;
         if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             self.invalidate(&client_id);
-            let fresh = self.discover(deadline, &cancelled)?;
+            let fresh = self.discover(deadline, cancelled)?;
             if fresh == client_id { return Err("SoundCloud rejected its public client identifier".into()); }
             client_id = fresh;
-            response = self.get(url, &client_id, None, deadline, &cancelled)?;
+            response = self.get(url, &client_id, None, deadline, cancelled)?;
         }
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             self.observe_rate_limit(&response);
@@ -331,6 +342,7 @@ impl SoundCloud {
             remaining(deadline, cancelled)?;
             match save(self.client.get(media), extension) {
                 Ok(audio) => return Ok(audio),
+                Err(error) if error.contains("HTTP 429") => return Err(error),
                 Err(error) => last = error,
             }
         }

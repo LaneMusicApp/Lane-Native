@@ -1,6 +1,6 @@
 //! Equalizer and reverb controls matching Electron playerStore/EqualizerPicker.
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
-use lane_audio::{clamp_eq_gain, normalize_eq_gains, EQ_MAX_CUSTOM_PRESETS, EQ_PRESET_NAME_MAX};
+use lane_audio::{clamp_eq_gain, normalize_eq_gains, EQ_MAX_CUSTOM_PRESETS, EQ_PRESET_NAME_MAX, RateConfig};
 use lane_core::player_state::Preferences;
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -97,12 +97,21 @@ pub(crate) struct ViewCache {
     gains: Option<[f32; 10]>,
     gain_model: Option<Rc<VecModel<f32>>>,
     reverb: Option<(bool, f32)>,
+    rate: Option<(RateConfig, bool)>,
     category: Option<i32>,
     custom: Vec<Value>,
 }
 
 pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCache) {
     let app = ui.global::<App>();
+    let rate = RateConfig::new(prefs.playback_rate as f32, prefs.pitch_semitones as f32, prefs.is_pitch_linked);
+    if cache.rate != Some((rate, prefs.keep_speed_across_tracks)) {
+        app.set_playback_rate(rate.rate);
+        app.set_pitch_semitones(rate.pitch);
+        app.set_pitch_linked(rate.linked);
+        app.set_keep_speed(prefs.keep_speed_across_tracks);
+        cache.rate = Some((rate, prefs.keep_speed_across_tracks));
+    }
     let category = app.get_eq_category().clamp(0, 3);
     let gains = normalize_eq_gains(&prefs.eq_gains);
     let changed = cache.gains != Some(gains) || cache.enabled != prefs.is_eq_enabled;
@@ -174,9 +183,23 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     callback!(on_save_eq_preset, |name| |prefs: &mut Preferences| { save_custom(prefs, name.as_str()); });
     callback!(on_delete_eq_preset, |id| |prefs: &mut Preferences| { remove_custom(prefs, id.as_str()); });
     callback!(on_reset_eq, | | |prefs: &mut Preferences| { prefs.eq_gains = vec![0.0; 10]; });
-    callback!(on_set_reverb_enabled, |enabled| |prefs: &mut Preferences| prefs.is_reverb_enabled = enabled);
+    callback!(on_set_reverb_enabled, |enabled| |prefs: &mut Preferences| {
+        if enabled && (!prefs.reverb_level.is_finite() || prefs.reverb_level < 0.1) { prefs.reverb_level = 0.4; }
+        prefs.is_reverb_enabled = enabled;
+    });
     callback!(on_set_reverb_level, |level| |prefs: &mut Preferences| {
         if level.is_finite() { prefs.reverb_level = f64::from(level.clamp(0.0, 1.0)); }
+    });
+    callback!(on_set_playback_rate, |value| |prefs: &mut Preferences| {
+        prefs.set_playback_rate(f64::from(value));
+    });
+    callback!(on_set_pitch, |value| |prefs: &mut Preferences| {
+        prefs.set_pitch_semitones(f64::from(value));
+    });
+    callback!(on_set_pitch_linked, |value| |prefs: &mut Preferences| prefs.set_pitch_linked(value));
+    callback!(on_set_keep_speed, |value| |prefs: &mut Preferences| prefs.keep_speed_across_tracks = value);
+    callback!(on_reset_speed, | | |prefs: &mut Preferences| {
+        prefs.playback_rate = 1.0; prefs.pitch_semitones = 0.0;
     });
     let weak = ui.as_weak();
     app.on_set_eq_category(move |category| {

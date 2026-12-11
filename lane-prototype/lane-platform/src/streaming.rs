@@ -1,14 +1,14 @@
 //! Streaming audio playback for the native prototype.
 //!
 //! Decoding is done in-process with Symphonia, pulling packets from the file
-//! on demand. On Linux the decoded PCM is streamed to PipeWire through
-//! `pw-cat`; Windows and macOS use CPAL (WASAPI/CoreAudio) directly.
-//! Mobile output and a native Linux backend remain separate work.
+//! on demand. CPAL provides desktop PCM output (ALSA on Linux, WASAPI on
+//! Windows and CoreAudio on macOS). Linux retains explicit/fallback PipeWire
+//! output through `pw-cat`; mobile output remains separate work.
 
 use std::fs::File;
 use std::io::Write;
 use std::sync::mpsc;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[path = "desktop_output.rs"]
 mod desktop_output;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lane_audio::{Equalizer, Limiter, Reverb, normalize_eq_gains};
+use lane_audio::{Equalizer, Limiter, Reverb, normalize_eq_gains, RateConfig, RateProcessor};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -38,6 +38,7 @@ struct Shared {
     volume: AtomicU32,
     bass: AtomicU32,
     effects: Mutex<PcmEffectsConfig>,
+    rate: Mutex<RateConfig>,
     seek_ms: AtomicU64,
     position_ms: AtomicU64,
     submitted_ms: AtomicU64,
@@ -52,6 +53,7 @@ impl Shared {
             volume: AtomicU32::new(0.8f32.to_bits()),
             bass: AtomicU32::new(0.0f32.to_bits()),
             effects: Mutex::new(PcmEffectsConfig::default()),
+            rate: Mutex::new(RateConfig::default()),
             seek_ms: AtomicU64::new(SEEK_NONE),
             position_ms: AtomicU64::new(0),
             submitted_ms: AtomicU64::new(0),
@@ -61,9 +63,62 @@ impl Shared {
     }
 }
 
+struct AudioSource {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    sample_rate: u32,
+    channels: usize,
+    duration: Duration,
+}
+
+/// Pick a supported audio stream, not merely the first non-null codec in a
+/// container (which may be video or another unsupported stream).
+fn open_source(path: &Path) -> Result<AudioSource, String> {
+    let file = File::open(path).map_err(|error| format!("open audio: {error}"))?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+        hint.with_extension(extension);
+    }
+    let format = symphonia::default::get_probe()
+        .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|error| format!("probe audio: {error}"))?.format;
+    let (track, decoder) = format.tracks().iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .find_map(|track| {
+            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+                .ok().map(|decoder| (track, decoder))
+        }).ok_or("no supported audio track")?;
+    let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
+    let channels = track.codec_params.channels.map(|channels| channels.count()).unwrap_or(2).max(1);
+    let duration = track.codec_params.n_frames
+        .map(|frames| Duration::from_secs_f64(frames as f64 / sample_rate as f64))
+        .unwrap_or(Duration::ZERO);
+    let track_id = track.id;
+    Ok(AudioSource { format, decoder, track_id, sample_rate, channels, duration })
+}
+
+/// Verify that downloaded/cached data actually contains decodable PCM before
+/// reporting a successful transfer. No device is opened; probe work is bounded
+/// and a valid first packet is not a claim that the entire recording is intact.
+pub fn validate_audio_file(path: &Path) -> Result<(), String> {
+    let AudioSource { mut format, mut decoder, track_id, .. } = open_source(path)?;
+    for _ in 0..128 {
+        let packet = format.next_packet().map_err(|error| format!("read audio packet: {error}"))?;
+        if packet.track_id() != track_id { continue; }
+        match decoder.decode(&packet) {
+            Ok(audio) if audio.frames() > 0 => return Ok(()),
+            Ok(_) | Err(SymphoniaError::DecodeError(_)) => {}
+            Err(error) => return Err(format!("decode audio packet: {error}")),
+        }
+    }
+    Err("No decodable audio samples found".into())
+}
+
 pub struct StreamingPlayer {
     shared: Arc<Shared>,
-    child: Option<Arc<Mutex<Child>>>,
+    child: Option<Arc<Mutex<Option<Child>>>>,
     thread: Option<JoinHandle<()>>,
     path: Option<PathBuf>,
     duration: Duration,
@@ -89,48 +144,9 @@ impl StreamingPlayer {
     /// cannot briefly submit the beginning of a track to the device.
     pub fn play_file_at(&mut self, path: &Path, position_ms: u64) -> Result<(), String> {
         self.stop_thread();
-        let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-        let stream = MediaSourceStream::new(Box::new(file), Default::default());
-        let mut hint = Hint::new();
-        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
-            hint.with_extension(extension);
-        }
-        let probed = symphonia::default::get_probe()
-            .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
-            .map_err(|error| format!("probe {}: {error}", path.display()))?;
-        let format = probed.format;
-        let track = format
-            .tracks()
-            .iter()
-            .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-            .ok_or("no decodable track")?;
-        let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
-        if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
-        let channels = track
-            .codec_params
-            .channels
-            .map(|channels| channels.count())
-            .unwrap_or(2)
-            .max(1);
-        let duration = track
-            .codec_params
-            .n_frames
-            .map(|frames| Duration::from_secs_f64(frames as f64 / sample_rate as f64))
-            .unwrap_or(Duration::ZERO);
-
-        let track_id = track.id;
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|error| format!("open decoder: {error}"))?;
-        #[cfg(target_os = "linux")]
-        let (pipe, child) = {
-            let mut child = spawn_sink(sample_rate, channels)?;
-            let stdin = child.stdin.take().ok_or("missing audio pipe")?;
-            let child = Arc::new(Mutex::new(child));
-            (Some((stdin, child.clone())), Some(child))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let (pipe, child): (Option<(std::process::ChildStdin, Arc<Mutex<Child>>)>, Option<Arc<Mutex<Child>>>) = (None, None);
+        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = open_source(path)?;
+        let child = Arc::new(Mutex::new(None));
+        let worker_child = child.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let start_ms = if duration.is_zero() { 0 } else { position_ms.min(duration.as_millis() as u64) };
 
@@ -141,6 +157,7 @@ impl StreamingPlayer {
         if let (Ok(config), Ok(mut target)) = (previous.effects.lock(), fresh.effects.lock()) {
             *target = *config;
         }
+        if let (Ok(config), Ok(mut target)) = (previous.rate.lock(), fresh.rate.lock()) { *target = *config; }
         self.shared = fresh;
         let shared = self.shared.clone();
         shared.stop.store(false, Ordering::SeqCst);
@@ -153,7 +170,7 @@ impl StreamingPlayer {
         let thread = std::thread::Builder::new()
             .name("lane-audio-decode".into())
             .spawn(move || {
-                let result = match OutputSink::open(pipe, sample_rate, channels, &shared) {
+                let result = match OutputSink::open(worker_child, sample_rate, channels, &shared) {
                     Ok(mut output) => {
                         if ready_tx.send(Ok(())).is_err() { return; }
                         decode_loop(format, decoder, track_id, sample_rate.into(), &mut output, &shared)
@@ -175,17 +192,8 @@ impl StreamingPlayer {
                 };
                 shared.outcome.store(outcome, Ordering::SeqCst);
             });
-        let thread = thread.map_err(|error| {
-            if let Some(child) = child.as_ref() {
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-            format!("spawn decoder: {error}")
-        })?;
-
-        self.child = child;
+        let thread = thread.map_err(|error| format!("spawn decoder: {error}"))?;
+        self.child = Some(child);
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -195,8 +203,11 @@ impl StreamingPlayer {
             }
             Err(_) => {
                 self.shared.stop.store(true, Ordering::SeqCst);
-                // Do not wait on a stuck platform device initialization.
+                // The worker may still be inside a driver initialization.
+                // The cancelled session owns independent state and will exit
+                // when the driver returns; never block the UI on joining it.
                 self.stop_thread();
+                drop(thread);
                 return Err("audio device initialization timed out".into());
             }
         }
@@ -209,9 +220,11 @@ impl StreamingPlayer {
     fn stop_thread(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(child) = self.child.as_ref() {
-            if let Ok(mut child) = child.lock() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Ok(mut slot) = child.lock() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         }
         if let Some(thread) = self.thread.take() {
@@ -282,8 +295,12 @@ impl StreamingPlayer {
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::SeqCst);
     }
 
-    /// Apply EQ/reverb at the next decoded packet boundary. The native
-    /// speed/pitch resampler is intentionally not exposed until qualified.
+    /// Apply rate/pitch at the next decoded packet boundary.
+    pub fn set_rate(&self, rate: f32, pitch: f32, linked: bool) {
+        if let Ok(mut config) = self.shared.rate.lock() { *config = RateConfig::new(rate, pitch, linked); }
+    }
+
+    /// Apply EQ/reverb at the next decoded packet boundary.
     pub fn set_effects(&self, eq_enabled: bool, gains: &[f32], reverb_enabled: bool, reverb_level: f32) {
         if let Ok(mut config) = self.shared.effects.lock() {
             *config = PcmEffectsConfig {
@@ -328,51 +345,99 @@ fn spawn_sink(sample_rate: u32, channels: usize) -> Result<Child, String> {
 }
 
 enum OutputSink {
-    Pipe { stdin: Option<std::process::ChildStdin>, child: Arc<Mutex<Child>> },
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(test)]
+    Test(Arc<Mutex<Vec<i16>>>),
+    Pipe { stdin: Option<std::process::ChildStdin>, child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize },
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     Native(desktop_output::NativeOutput),
 }
 
 impl OutputSink {
-    fn open(pipe: Option<(std::process::ChildStdin, Arc<Mutex<Child>>)>, rate: u32, channels: usize, shared: &Arc<Shared>) -> Result<Self, String> {
-        if let Some((stdin, child)) = pipe {
-            return Ok(Self::Pipe { stdin: Some(stdin), child });
+    fn open(child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize, shared: &Arc<Shared>) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let force_pipe = std::env::var_os("LANE_UI_PIPEWIRE_TARGET").is_some()
+                || std::env::var_os("LANE_AUDIO_BACKEND").as_deref() == Some(std::ffi::OsStr::new("pipewire"));
+            let native_error = if force_pipe { None } else {
+                match desktop_output::NativeOutput::open(rate, channels, shared.clone()) {
+                    Ok(output) => return Ok(Self::Native(output)),
+                    Err(error) => Some(error),
+                }
+            };
+            if shared.stop.load(Ordering::Acquire) { return Err("Audio startup cancelled".into()); }
+            let result = Self::open_pipe(child, rate, channels, shared);
+            return result.map_err(|error| native_error.map_or(error.clone(), |native| format!("{native}; PipeWire fallback: {error}")));
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        { return desktop_output::NativeOutput::open(rate, channels, shared.clone()).map(Self::Native); }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        { let _ = (rate, channels, shared); Err("Audio output is not yet available on this platform".into()) }
+        { let _ = child; return desktop_output::NativeOutput::open(rate, channels, shared.clone()).map(Self::Native); }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        { let _ = (child, rate, channels, shared); Err("Audio output is not yet available on this platform".into()) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_pipe(child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize, shared: &Shared) -> Result<Self, String> {
+        let mut slot = child.lock().map_err(|_| "audio sink lock poisoned")?;
+        if shared.stop.load(Ordering::Acquire) { return Err("Audio startup cancelled".into()); }
+        let mut process = spawn_sink(rate, channels)?;
+        let stdin = process.stdin.take().ok_or("missing audio pipe")?;
+        *slot = Some(process);
+        drop(slot);
+        Ok(Self::Pipe { stdin: Some(stdin), child, rate, channels })
     }
 
     fn write(&mut self, samples: &[i16], shared: &Shared) -> Result<bool, String> {
         match self {
+            #[cfg(test)]
+            Self::Test(samples_out) => { samples_out.lock().unwrap().extend_from_slice(samples); Ok(true) }
             Self::Pipe { stdin, .. } => {
                 stdin.as_mut().ok_or("audio pipe closed")?.write_all(bytemuck_i16(samples))
                     .map_err(|error| format!("write PCM: {error}"))?;
                 Ok(true)
             }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             Self::Native(output) => output.write(samples, shared),
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, shared: &Shared) -> Result<(), String> {
         match self {
-            Self::Pipe { .. } => {}
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(test)]
+            Self::Test(samples) => samples.lock().unwrap().clear(),
+            #[cfg(target_os = "linux")]
+            Self::Pipe { stdin, child, rate, channels } => {
+                // A raw PipeWire pipe has no flush/seek command. Close the old
+                // stream so audio queued before the seek cannot play afterwards.
+                let mut slot = child.lock().map_err(|_| "audio sink lock poisoned")?;
+                stdin.take();
+                if let Some(mut old) = slot.take() {
+                    let _ = old.kill();
+                    let _ = old.wait();
+                }
+                if shared.stop.load(Ordering::SeqCst) { return Ok(()); }
+                let mut fresh = spawn_sink(*rate, *channels)?;
+                let fresh_stdin = fresh.stdin.take().ok_or("missing audio pipe")?;
+                *slot = Some(fresh);
+                *stdin = Some(fresh_stdin);
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Pipe { .. } => { let _ = shared; }
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             Self::Native(output) => output.reset(),
         }
+        Ok(())
     }
 
     fn drain(&mut self, shared: &Shared) -> Result<bool, String> {
         match self {
-            Self::Pipe { stdin, child } => {
+            #[cfg(test)]
+            Self::Test(_) => Ok(true),
+            Self::Pipe { stdin, child, .. } => {
                 if let Some(mut stdin) = stdin.take() {
                     stdin.flush().map_err(|error| format!("flush PCM: {error}"))?;
                 }
-                wait_for_sink(child, shared).map(|_| true)
+                wait_for_sink(child, shared)
             }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             Self::Native(output) => output.drain(shared),
         }
     }
@@ -380,20 +445,24 @@ impl OutputSink {
 
 /// Poll without holding a lock across the wait: stop_thread must be able to
 /// terminate the sink even while it drains or the device has disappeared.
-fn wait_for_sink(child: &Mutex<Child>, shared: &Shared) -> Result<(), String> {
+fn wait_for_sink(child: &Mutex<Option<Child>>, shared: &Shared) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !shared.stop.load(Ordering::SeqCst) {
-        let status = child.lock().map_err(|_| "audio sink lock poisoned")?
-            .try_wait().map_err(|error| format!("wait for audio sink: {error}"))?;
+        if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { return Ok(false); }
+        let status = {
+            let mut slot = child.lock().map_err(|_| "audio sink lock poisoned")?;
+            let Some(process) = slot.as_mut() else { return Ok(true); };
+            process.try_wait().map_err(|error| format!("wait for audio sink: {error}"))?
+        };
         if let Some(status) = status {
-            return if status.success() { Ok(()) } else { Err(format!("audio sink exited: {status}")) };
+            return if status.success() { Ok(true) } else { Err(format!("audio sink exited: {status}")) };
         }
         if std::time::Instant::now() >= deadline {
             return Err("audio sink did not finish draining".into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -470,9 +539,17 @@ fn decode_loop(
 ) -> Result<(), String> {
     let mut written_frames: u64 = 0;
     let mut submitted_frames: u64 = 0;
+    let mut output_started = false;
+    let time_base = format.tracks().iter().find(|track| track.id == track_id)
+        .and_then(|track| track.codec_params.time_base)
+        .unwrap_or_else(|| symphonia::core::units::TimeBase::new(1, sample_rate as u32));
+    let mut seek_target_ts = None;
     let mut buffer: Option<(SampleBuffer<i16>, symphonia::core::audio::SignalSpec)> = None;
     let mut started = std::time::Instant::now();
-    let mut base_ms: u64 = 0;
+    let mut pace_frames: u64 = 0;
+    let mut rate_processor: Option<(usize, RateProcessor)> = None;
+    let mut rate = RateConfig::default();
+    let mut stretched = Vec::new();
     let mut pause_started: Option<std::time::Instant> = None;
     let mut lowpass = 0.0_f32;
     let mut effects = PcmEffects::new(sample_rate.max(1) as f32);
@@ -484,19 +561,22 @@ fn decode_loop(
         }
         let seek = shared.seek_ms.swap(SEEK_NONE, Ordering::SeqCst);
         if seek != SEEK_NONE {
-            output.reset();
+            if output_started { output.reset(shared)?; }
             let time = Time::new(seek / 1000, (seek % 1000) as f64 / 1000.0);
             let result = format.seek(
                 symphonia::core::formats::SeekMode::Accurate,
                 symphonia::core::formats::SeekTo::Time { time, track_id: Some(track_id) },
             );
-            if result.is_ok() {
+            if let Ok(seeked) = result {
+                seek_target_ts = Some(seeked.required_ts);
                 decoder.reset();
                 lowpass = 0.0;
                 effects = PcmEffects::new(sample_rate.max(1) as f32);
                 shared.bass.store(0.0f32.to_bits(), Ordering::Relaxed);
                 written_frames = seek * sample_rate / 1000;
-                base_ms = seek;
+                shared.position_ms.store(seek, Ordering::SeqCst);
+                pace_frames = 0;
+                rate_processor = None;
                 started = std::time::Instant::now();
                 pause_started = None;
             } else if let Err(error) = result {
@@ -520,6 +600,21 @@ fn decode_loop(
             Err(SymphoniaError::IoError(error))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if let Some((channels, processor)) = rate_processor.as_mut() {
+                    stretched.clear();
+                    processor.flush(&mut stretched);
+                    effects.process(&mut stretched, *channels);
+                    for sample in &mut stretched { *sample = (*sample as f32 * volume) as i16; }
+                    if !stretched.is_empty() {
+                        output_started = true;
+                        if !output.write(&stretched, shared)? { continue; }
+                        submitted_frames += (stretched.len() / *channels) as u64;
+                        shared.submitted_ms.store(submitted_frames * 1000 / sample_rate.max(1), Ordering::Relaxed);
+                    }
+                }
+                if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                    shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
+                }
                 if output.drain(shared)? { break; }
                 continue;
             }
@@ -531,7 +626,7 @@ fn decode_loop(
         match decoder.decode(&packet) {
             Ok(audio) => {
                 let spec = *audio.spec();
-                let frames = audio.frames();
+                let total_frames = audio.frames();
                 let capacity = audio.capacity();
                 if buffer.as_ref().is_none_or(|(buffer, previous_spec)| {
                     *previous_spec != spec || buffer.capacity() < capacity * spec.channels.count()
@@ -542,29 +637,60 @@ fn decode_loop(
                 buffer.copy_interleaved_ref(audio);
                 let channels = spec.channels.count().max(1);
                 if let Ok(config) = shared.effects.try_lock() { effects.configure(*config); }
-                effects.process(buffer.samples_mut(), channels);
+                // Accurate seek reaches the packet at/before the requested
+                // timestamp, not necessarily its exact first sample. Discard
+                // decoder preroll before submitting PCM to the output stream.
+                let skip = seek_target_ts.map_or(0, |target: u64| {
+                    let delta = u128::from(target.saturating_sub(packet.ts()));
+                    let frames = (delta * u128::from(time_base.numer) * u128::from(sample_rate))
+                        .div_ceil(u128::from(time_base.denom));
+                    frames.min(total_frames as u128) as usize
+                });
+                if skip >= total_frames { continue; }
+                seek_target_ts = None;
+                let frames = total_frames - skip;
+                let samples = &mut buffer.samples_mut()[skip * channels..];
+                if let Ok(config) = shared.rate.try_lock() { rate = *config; }
+                let samples = if !rate.is_dry() || rate_processor.as_ref().is_some_and(|(_, p)| !p.is_idle()) {
+                    if rate_processor.as_ref().is_none_or(|(c, _)| *c != channels) {
+                        rate_processor = Some((channels, RateProcessor::new(sample_rate as f32, channels)));
+                    }
+                    rate_processor.as_mut().unwrap().1.process(samples, rate, &mut stretched);
+                    stretched.as_mut_slice()
+                } else { samples };
+                let output_frames = samples.len() / channels;
+                if output_frames == 0 {
+                    written_frames += frames as u64;
+                    continue;
+                }
+                effects.process(samples, channels);
                 let mut energy = 0.0_f32;
-                for frame in buffer.samples().chunks_exact(channels) {
+                for frame in samples.chunks_exact(channels) {
                     let mono = frame.iter().map(|&s| f32::from(s) / 32768.0).sum::<f32>() / channels as f32;
                     lowpass += alpha * (mono - lowpass);
                     energy += lowpass * lowpass;
                 }
-                let bass = ((energy / frames.max(1) as f32).sqrt() * 3.0).clamp(0.0, 1.0);
+                let bass = ((energy / output_frames.max(1) as f32).sqrt() * 3.0).clamp(0.0, 1.0);
                 shared.bass.store(bass.to_bits(), Ordering::Relaxed);
                 if (volume - 1.0).abs() > f32::EPSILON {
-                    for sample in buffer.samples_mut() {
+                    for sample in samples.iter_mut() {
                         *sample = (*sample as f32 * volume) as i16;
                     }
                 }
-                if !output.write(buffer.samples(), shared)? { continue; }
+                if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { continue; }
+                output_started = true;
+                if !output.write(samples, shared)? { continue; }
                 written_frames += frames as u64;
-                submitted_frames += frames as u64;
+                submitted_frames += output_frames as u64;
+                pace_frames += output_frames as u64;
                 shared.submitted_ms.store(submitted_frames * 1000 / sample_rate.max(1), Ordering::Relaxed);
                 let played_ms = written_frames * 1000 / sample_rate.max(1);
-                shared.position_ms.store(played_ms, Ordering::SeqCst);
+                if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                    shared.position_ms.store(played_ms, Ordering::SeqCst);
+                }
                 // Keep the submission close to real time so the pipe cannot
                 // swallow a whole track ahead of playback.
-                let target = played_ms.saturating_sub(base_ms);
+                let target = pace_frames * 1000 / sample_rate.max(1);
                 let elapsed = started.elapsed().as_millis() as u64;
                 if target > elapsed + 150 {
                     std::thread::sleep(Duration::from_millis(target - elapsed - 150));
@@ -574,6 +700,21 @@ fn decode_loop(
             Err(SymphoniaError::IoError(error))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if let Some((channels, processor)) = rate_processor.as_mut() {
+                    stretched.clear();
+                    processor.flush(&mut stretched);
+                    effects.process(&mut stretched, *channels);
+                    for sample in &mut stretched { *sample = (*sample as f32 * volume) as i16; }
+                    if !stretched.is_empty() {
+                        output_started = true;
+                        if !output.write(&stretched, shared)? { continue; }
+                        submitted_frames += (stretched.len() / *channels) as u64;
+                        shared.submitted_ms.store(submitted_frames * 1000 / sample_rate.max(1), Ordering::Relaxed);
+                    }
+                }
+                if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                    shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
+                }
                 if output.drain(shared)? { break; }
                 continue;
             }
@@ -597,6 +738,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preflight_requires_decodable_pcm_not_just_a_mime_type() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        validate_audio_file(&fixture).unwrap();
+        let mut invalid = tempfile::NamedTempFile::new().unwrap();
+        invalid.write_all(b"<html>not an audio stream</html>").unwrap();
+        assert!(validate_audio_file(invalid.path()).is_err());
+        let mut truncated = tempfile::NamedTempFile::new().unwrap();
+        truncated.write_all(&std::fs::read(fixture).unwrap()[..44]).unwrap();
+        assert!(validate_audio_file(truncated.path()).is_err());
+    }
+
+    #[test]
     fn dry_pcm_is_bit_exact_and_eq_keeps_channels_separate() {
         let mut effects = PcmEffects::new(44100.0);
         let mut original = [i16::MIN, 0, i16::MAX, 1];
@@ -613,13 +766,123 @@ mod tests {
         assert!(impulse[1..].iter().step_by(2).all(|sample| *sample == 0));
     }
 
+    #[test]
+    fn wav_seek_while_paused_decodes_requested_samples_at_volume() {
+        let mut file = tempfile::tempfile().unwrap();
+        let frames = 1600u32;
+        let bytes = frames * 2;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF"); wav.extend((36 + bytes).to_le_bytes()); wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes()); wav.extend(1u16.to_le_bytes()); wav.extend(1u16.to_le_bytes());
+        wav.extend(8000u32.to_le_bytes()); wav.extend(16000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes()); wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data"); wav.extend(bytes.to_le_bytes());
+        for i in 0..frames { wav.extend(if i < 800 { 1000i16 } else { -2000i16 }.to_le_bytes()); }
+        file.write_all(&wav).unwrap();
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let source = MediaSourceStream::new(Box::new(file), Default::default());
+        let format = symphonia::default::get_probe().format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default()).unwrap().format;
+        let track = format.default_track().unwrap();
+        let track_id = track.id;
+        let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).unwrap();
+        let shared = Arc::new(Shared::new());
+        shared.playing.store(false, Ordering::SeqCst);
+        shared.seek_ms.store(100, Ordering::SeqCst);
+        shared.volume.store(0.5f32.to_bits(), Ordering::SeqCst);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let worker = shared.clone(); let output = samples.clone();
+        let thread = std::thread::spawn(move || decode_loop(format, decoder, track_id, 8000, &mut OutputSink::Test(output), &worker));
+        let start = std::time::Instant::now();
+        while shared.position_ms.load(Ordering::SeqCst) != 100 && start.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(5)); }
+        let position = shared.position_ms.load(Ordering::SeqCst);
+        let paused_samples = samples.lock().unwrap().len();
+        shared.playing.store(true, Ordering::SeqCst);
+        thread.join().unwrap().unwrap();
+        assert_eq!(position, 100);
+        assert_eq!(paused_samples, 0);
+        let samples = samples.lock().unwrap();
+        assert_eq!(samples.len(), 800);
+        assert!(samples.iter().all(|sample| *sample == -1000));
+        assert_eq!(shared.position_ms.load(Ordering::SeqCst), 200);
+        assert_eq!(shared.submitted_ms.load(Ordering::SeqCst), 100);
+    }
+
+    #[test]
+    fn decoder_rate_changes_pcm_duration_not_track_timeline() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = open_source(&file).unwrap();
+        let shared = Shared::new();
+        *shared.rate.lock().unwrap() = RateConfig::new(2.0, 0.0, false);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        decode_loop(format, decoder, track_id, sample_rate.into(), &mut OutputSink::Test(samples.clone()), &shared).unwrap();
+        let samples = samples.lock().unwrap();
+        let expected = duration.as_millis() as u64;
+        assert!(shared.position_ms.load(Ordering::SeqCst).abs_diff(expected) <= 1);
+        assert!(shared.submitted_ms.load(Ordering::SeqCst).abs_diff(expected / 2) <= 1);
+        assert!(samples.iter().any(|sample| sample.abs_diff(0) > 100));
+        assert_eq!(samples.len() % channels, 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires a configured output device (CI uses ALSA null)"]
+    fn actual_output_transport() {
+        fn wait_for(player: &StreamingPlayer, predicate: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !predicate() && start.elapsed() < Duration::from_secs(5) {
+                assert!(!player.failed(), "audio decoder or device failed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(predicate(), "playback timed out at {:?}", player.position());
+        }
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        let mut player = StreamingPlayer::new().unwrap();
+        player.play_file(&file).expect("open actual desktop audio output");
+        assert!(player.is_playing());
+        wait_for(&player, || player.submitted_ms() >= 400);
+        assert!(player.position() >= Duration::from_millis(400));
+        player.pause();
+        std::thread::sleep(Duration::from_millis(200));
+        let paused = player.position();
+        std::thread::sleep(Duration::from_millis(220));
+        assert_eq!(player.position(), paused, "paused output advanced");
+        player.seek(0.5).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(player.position(), player.duration() / 2);
+        player.play();
+        wait_for(&player, || player.position() > player.duration() / 2 + Duration::from_millis(250));
+        player.play_file(&file).expect("switch source on actual audio output");
+        wait_for(&player, || player.submitted_ms() >= 400);
+        assert!(player.position() < Duration::from_secs(3), "old playback session leaked into next track");
+        player.set_rate(1.5, 3.0, false);
+        player.play_file(&file).expect("start rate-processed audio");
+        wait_for(&player, || player.submitted_ms() >= 400);
+        assert!(player.position().as_millis() as u64 > player.submitted_ms());
+        player.seek(0.98).unwrap();
+        wait_for(&player, || player.finished());
+        assert!(!player.failed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sink_drain_can_be_interrupted_by_seek() {
+        let shared = Shared::new();
+        let child = Mutex::new(Some(Command::new("sleep").arg("30").spawn().unwrap()));
+        shared.seek_ms.store(1000, Ordering::SeqCst);
+        assert_eq!(wait_for_sink(&child, &shared).unwrap(), false);
+        let mut child = child.into_inner().unwrap().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn sink_exit_status_is_not_decoder_eof() {
         let shared = Shared::new();
-        let ok = Mutex::new(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap());
+        let ok = Mutex::new(Some(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap()));
         assert!(wait_for_sink(&ok, &shared).is_ok());
-        let failed = Mutex::new(Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap());
+        let failed = Mutex::new(Some(Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap()));
         assert!(wait_for_sink(&failed, &shared).is_err());
     }
 }

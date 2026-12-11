@@ -46,14 +46,14 @@ tracks from the public Lane radio API when they run out.
 and local search. The bundled Home catalog is fully synthetic. Private local snapshots must be supplied explicitly via `LANE_UI_HOME_SNAPSHOT` and must never be committed. No account is needed for fixture-based UI and playback
 checks. In online mode, the public charts and search retain the existing Lane
 and Audius catalog adapters. Start an Audius track to check playback on Linux
-(`pw-cat` / PipeWire). Remote audio is staged in a temporary file for seeking;
+(CPAL / ALSA; PipeWire fallback). Remote audio is staged in a temporary file for seeking;
 Lane's public YouTube AAC route and Invidious fallback may reject playback.
 Set `LANE_CATALOG_API_URL` to override the public catalog origin. This setting
 does not change where account credentials are sent.
 For a short live check of both feeds, search, a cover and playback progress,
 run `LANE_UI_SCENARIO=catalog-smoke bash run.sh`.
 
-The native client is still an experimental migration. Audio output currently uses PipeWire on Linux; the Windows and macOS builds are intended for compilation checks until native audio adapters are implemented.
+The native client is still an experimental migration. CPAL opens the default output on Linux, Windows and macOS. Real devices and authenticated catalog playback require separate acceptance.
 
 ## Profiling hooks
 
@@ -119,14 +119,12 @@ sink; CI compilation does not validate real audio output.
 
 - SoundCloud clear progressive MP3/AAC uses the original public track/transcoding contract, bounded discovery and playback resolution, provider rate-limit cooldown, and a validated CDN URL. HLS/Opus and cross-provider stand-ins are not yet supported; no preview or blocked stream is treated as a full track.
 - Repeat-one reuses the already downloaded file and keeps one cumulative playback session with loop count. History delivery coalesces older revisions and retains unacknowledged snapshots across reconnects; local write failures retry while the app remains open.
-- Native device audio on Windows/macOS, real-time streaming/DSP integration, and the complete Electron source resolver remain outstanding. This patch does not change the public Electron release.
+- Physical device qualification, independent speed/pitch DSP, and the complete Electron source resolver remain outstanding. This patch does not change the public Electron release.
 
 
 ### Desktop audio and smoke checks (Windows, macOS, Linux)
 
-Windows/macOS use native CPAL output (WASAPI/CoreAudio default device).
-Linux keeps the existing PipeWire `pw-cat` path. Device changes, high-quality
-resampling, mobile output and physical latency qualification remain open.
+CPAL opens the default device (ALSA on Linux, WASAPI on Windows, CoreAudio on macOS). Linux builds require ALSA development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian/Ubuntu). If CPAL cannot open the device, Linux falls back to `pw-cat`. To explicitly test that path, set `LANE_AUDIO_BACKEND=pipewire` or `LANE_UI_PIPEWIRE_TARGET`. Device changes, high-quality resampling, mobile output and physical latency qualification remain open.
 Compile from a clean checkout: `cargo build --locked --release -p lane-ui`.
 
 A built executable can test the actual device using a local audio file

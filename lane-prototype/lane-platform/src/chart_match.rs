@@ -171,11 +171,40 @@ pub(crate) fn select(title: &str, artist: &str, candidates: impl IntoIterator<It
     best.map(|(_, track)| track)
 }
 
+/// Rank only matching recordings of the requested track. A close duration is
+/// mandatory for playback stand-ins; the result never changes queue identity.
+pub(crate) fn playback_candidates(source: &Track, candidates: impl IntoIterator<Item = Track>) -> Vec<Track> {
+    if !source.duration_ms.is_finite() || source.duration_ms <= 0.0 { return Vec::new(); }
+    let mut ranked: Vec<_> = candidates.into_iter().filter_map(|track| {
+        let delta = (source.duration_ms - track.duration_ms).abs();
+        if track.id == source.id || delta > 15_000.0 || delta > source.duration_ms * 0.1 { return None; }
+        score(&source.title, &source.artists, &track).map(|score| (score, delta, track))
+    }).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut seen = std::collections::HashSet::new();
+    ranked.into_iter().map(|(_, _, track)| track).filter(|track| seen.insert(track.id.clone())).take(3).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn track(id: &str, title: &str, artists: &str) -> Track {
         Track { id: id.into(), title: title.into(), artists: artists.into(), duration_ms: 180_000.0, ..Default::default() }
+    }
+
+    #[test]
+    fn playback_standins_reject_versions_previews_and_duplicates() {
+        let original = track("yt:original", "Song", "Artist");
+        let mut preview = track("sc:1", "Song", "Artist");
+        preview.duration_ms = 30_000.0;
+        let mut longer = track("sc:2", "Song", "Artist");
+        longer.duration_ms = 201_000.0;
+        let good = track("sc:3", "Artist - Song", "Uploader");
+        let exact = track("sc:4", "Song", "Artist");
+        let candidates = playback_candidates(&original, vec![preview, longer,
+            track("sc:5", "Song (Remix)", "Artist"), track("sc:6", "Song", "Other"),
+            good.clone(), exact.clone(), exact.clone()]);
+        assert_eq!(candidates.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(), ["sc:4", "sc:3"]);
     }
 
     #[test]

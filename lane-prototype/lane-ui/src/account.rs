@@ -1408,9 +1408,9 @@ fn publish_combined_likes(ui: &MainWindow, state: &mut State) {
     tracks.retain(|track| seen.insert(track.id.clone()));
     let count = tracks.len();
     state.liked_ids = tracks.iter().map(|track| track.id.clone()).collect();
-    app.set_history_likes_revision(app.get_history_likes_revision().wrapping_add(1));
     let indices = state.register_tracks(tracks);
     state.liked_indices = Some(indices);
+    crate::history::refresh_likes(ui, state);
     state.tags.invalidate();
     state.sync_vibe_likes();
     app.set_track_count(count as i32);

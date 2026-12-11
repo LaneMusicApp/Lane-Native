@@ -296,3 +296,38 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Miniplayer shortcuts verification: Linux locked workspace tests and release build passed. Offline settings smokes on headless Wayland at 1100×705 and 1200×780 checked recording, conflict handling, keyboard delivery to the overlay, persistence after reopen and resets. The X11 smoke also confirmed the global shortcut still opens the overlay.
 - Remaining settings screens: interface language, provider accounts and imports (YouTube/Yandex/Spotify), Lane Connect, Discord RPC, profile media customization and signed update flows. The development build does not use the stable update channel. Electron 1.8.19 does not offer Liquid Glass on desktop.
 - The [desktop settings audit](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) inventories all 13 Electron tabs, including integration placeholders, nested states, scroll, settings search and motion. Dialog/backdrop, tab selection, dropdown and control transitions remain open for Native parity.
+
+## Post-Codex regression audit (10 Dec 2026)
+
+- Baseline `6cea623` contains all three merged development branches; the
+  previous Linux PR #3 failed the X11 Daily Mix context-menu check, while
+  Windows/macOS passed. Do not equate merged with verified.
+- Separate real X11 pointer acceptance into a fresh client process; keep the
+  cross-platform synthetic Home checks and require the selected mix's actual
+  queue action, not merely a successful window launch. The authenticated
+  acceptance no longer depends on the deleted feature branch: it is an
+  explicit workflow dispatch on main, with missing credentials reported as
+  a failure rather than a pass.
+- Correct cache replacement quota accounting, capture cache generation before
+  starting an audio worker, and store YouTube fallback under the returned
+  format tier rather than the requested tier. Add deterministic replacement
+  and account/quality isolation tests.
+- Discard an in-flight default device probe when playback pauses. Add a
+  deterministic stale-result regression test; real physical-device behavior
+  remains unverified on all three platforms.
+- History hearts use model data rather than a UI callback borrowing mutable
+  account State. Update only changed rows, and exercise an offline like/unlike
+  round trip in the Home smoke.
+- No production API/updates changed. Exact-head Linux, Windows and macOS CI,
+  physical audio, visual parity, provider integration, and account writes
+  remain separate gates. The integration placeholders are not implementations.
+
+### Player regression follow-up
+
+- Seek now discards packet preroll before submitting PCM, resets the Linux pipe after buffered playback and allows an arriving seek to interrupt sink drain. Synthetic WAV covers paused seek, exact samples, volume and timeline; real output remains an independent acceptance gate.
+- Fullscreen queue no longer closes the player; the shared queue menu is outside virtualized rows. Artist navigation uses the existing collection route. Headless pointer tests exercise mini/fullscreen transport and queue controls. Speed/pitch, Connect, full comment/lyric parity, and real-device validation are not complete.
+
+## Desktop player source comparison (2026-12-11)
+
+- Native playback speed and pitch now use actual streaming PCM DSP; the Electron picker presets, bidirectional linked controls and reverb amount are wired to these preferences. See [playback parity follow-up](../docs/ELECTRON_PLAYBACK_PARITY_2026-12-11.md).
+- Public playback can attempt an alternate provider with conservative recording matching and stops on rate limiting. Full-file staging, actual provider audio, authenticated Liner playback, full quality options and visual acceptance are separate remaining gates.

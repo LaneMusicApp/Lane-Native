@@ -152,6 +152,10 @@ pub struct ConnectivityCheck {
 impl Catalog {
     pub fn new() -> Result<Self, String> {
         let origin = std::env::var("LANE_CATALOG_API_URL").unwrap_or_else(|_| LANE_API.into());
+        Self::with_origin(&origin)
+    }
+
+    fn with_origin(origin: &str) -> Result<Self, String> {
         let lane = Url::parse(origin.trim()).map_err(|_| "Invalid Lane catalog API URL")?;
         if lane.host().is_none()
             || !(lane.scheme() == "https"
@@ -160,9 +164,11 @@ impl Catalog {
         {
             return Err("The Lane catalog API requires HTTPS or a loopback URL".into());
         }
+        // DNS/TLS and proxy negotiation can exceed three seconds even when
+        // the catalog is healthy. Requests run on bounded background workers.
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
             .user_agent("Lane/1.8 (native)")
             .build()
             .map_err(|_| "Could not initialize the catalog HTTP client")?;
@@ -727,32 +733,75 @@ impl Catalog {
 
     pub fn download_audio(&self, id: &str, cancelled_flag: &AtomicBool) -> Result<AudioFile, String> {
         self.download_audio_with_quality(id, lane_core::player_state::AudioQuality::Standard, cancelled_flag)
+            .map(|(audio, _)| audio)
+    }
+
+    /// Keep the requested catalog identity, but try an equivalent recording
+    /// on the alternate provider if the ordinary source fails.
+    pub fn download_track_audio_with_quality(
+        &self, track: &Track, quality: lane_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        let direct = self.download_audio_with_quality(&track.id, quality, cancelled);
+        let Err(primary_error) = direct else { return direct; };
+        if cancelled.load(Ordering::Relaxed) || is_rate_limited(&primary_error) {
+            return Err(primary_error);
+        }
+        let query = format!("{} {}", track.artists.trim(), track.title.trim());
+        if track.title.trim().is_empty() || track.artists.trim().is_empty() {
+            return Err(primary_error);
+        }
+        let candidates = match audio_source_id(&track.id) {
+            Some(AudioSourceId::YouTube(_)) => match self.soundcloud.search_cancellable(&query, cancelled) {
+                Ok(tracks) => tracks,
+                Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
+                Err(_) => Vec::new(),
+            }.into_iter().filter(|t| matches!(audio_source_id(&t.id), Some(AudioSourceId::SoundCloud(_)))).collect(),
+            Some(AudioSourceId::SoundCloud(_)) => self.search_lane(&query, "track").unwrap_or_default()
+                .into_iter().filter_map(|item| match item {
+                    catalog::SearchResult::Track { track, .. } if matches!(audio_source_id(&track.id), Some(AudioSourceId::YouTube(_))) => Some(self.lane_track(track)),
+                    _ => None,
+                }).collect::<Vec<_>>(),
+            _ => return Err(primary_error),
+        };
+        for candidate in chart_match::playback_candidates(track, candidates) {
+            if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+            match self.download_audio_with_quality(&candidate.id, quality, cancelled) {
+                Ok(audio) => return Ok(audio),
+                Err(error) if is_rate_limited(&error) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Err(primary_error)
     }
 
     pub fn download_audio_with_quality(
         &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
-    ) -> Result<AudioFile, String> {
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         use lane_core::player_state::AudioQuality;
         let cancelled = || cancelled_flag.load(Ordering::Relaxed);
         if cancelled() {
             return Err("Audio load cancelled".into());
         }
-        if let Some(raw) = id.strip_prefix("au:").filter(|raw| valid_id(raw)) {
+        let source = audio_source_id(id).ok_or("No native playback source for this provider")?;
+        if let AudioSourceId::Audius(raw) = source {
             let url = format!("{AUDIUS_API}/tracks/{raw}/stream");
             let request = self.client.get(url).query(&[("app_name", "Lane")]);
-            return self.save_audio(request, ".mp3", "Audius audio", cancelled);
+            return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
         }
-        if let Some(raw) = crate::soundcloud::track_id(id).filter(|_| id.starts_with("sc:") || id.starts_with("soundcloud:") || id.bytes().all(|b| b.is_ascii_digit())) {
+        if let AudioSourceId::SoundCloud(raw) = source {
             return self.soundcloud.download(raw, cancelled_flag, |request, suffix| {
                 self.save_audio(request, suffix, "SoundCloud audio", cancelled)
-            });
+            }).map(|audio| (audio, quality));
         }
-        if id.len() == 11 && valid_id(id) {
+        if let AudioSourceId::YouTube(id) = source {
             // Same public AAC proxy and anonymous Invidious fallback used by Lane.
             let proxy = self
                 .lane
                 .join(&format!("/v1/public/youtube/stream/{id}"))
                 .expect("valid endpoint");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let remaining = || deadline.saturating_duration_since(Instant::now());
             let preferred = match quality {
                 AudioQuality::Low => Some("139"),
                 AudioQuality::Standard => None,
@@ -761,23 +810,24 @@ impl Catalog {
             if let Some(itag) = preferred {
                 let request = self.client.get(proxy.clone()).query(&[("itag", itag)]);
                 let audio = self.save_audio_with_timeout(
-                    request, ".m4a", "Lane YouTube audio", Duration::from_secs(8), cancelled,
+                    request, ".m4a", "Lane YouTube audio", Duration::from_secs(8).min(remaining()), cancelled,
                 );
-                if audio.is_ok() || cancelled() {
-                    return audio;
+                if audio.is_ok() || cancelled() || audio.as_ref().is_err_and(|e| is_rate_limited(e)) {
+                    return audio.map(|audio| (audio, quality));
                 }
             }
             let request = self.client.get(proxy).query(&[("itag", "140")]);
-            let primary = self.save_audio(request, ".m4a", "Lane YouTube audio", cancelled);
-            if primary.is_ok() || cancelled() {
-                return primary;
+            let primary = self.save_audio_with_timeout(request, ".m4a", "Lane YouTube audio", remaining().min(Duration::from_secs(10)), cancelled);
+            if primary.is_ok() || cancelled() || primary.as_ref().is_err_and(|e| is_rate_limited(e)) {
+                return primary.map(|audio| (audio, AudioQuality::Standard));
             }
             let request = self
                 .client
                 .get(format!("{INVIDIOUS}/latest_version"))
                 .query(&[("id", id), ("itag", "140"), ("local", "true")]);
             return self
-                .save_audio(request, ".m4a", "Invidious audio", cancelled)
+                .save_audio_with_timeout(request, ".m4a", "Invidious audio", remaining(), cancelled)
+                .map(|audio| (audio, AudioQuality::Standard))
                 .map_err(|fallback| format!("{}; {fallback}", primary.err().unwrap_or_default()));
         }
         Err("No native playback source for this provider".into())
@@ -797,15 +847,20 @@ impl Catalog {
         &self, request: RequestBuilder, suffix: &str, service: &str, timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> Result<AudioFile, String> {
+        if cancelled() { return Err("Audio load cancelled".into()); }
+        if timeout.is_zero() { return Err(format!("{service}: request timed out")); }
         let request = request.timeout(timeout);
         let mut response = send(request, service)?;
+        if cancelled() { return Err("Audio load cancelled".into()); }
         let mime = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            || !(mime.starts_with("audio/") || mime.starts_with("application/octet-stream"))
+            .unwrap_or_default()
+            .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if response.status() != reqwest::StatusCode::OK
+            || response.headers().contains_key(reqwest::header::CONTENT_RANGE)
+            || !(mime.starts_with("audio/") || mime == "application/octet-stream" || mime == "video/mp4")
         {
             return Err(format!(
                 "{service}: incomplete or unsupported audio response"
@@ -839,11 +894,34 @@ impl Catalog {
             file.write_all(&buffer[..read])
                 .map_err(|error| format!("Write temporary audio: {error}"))?;
         }
+        if cancelled() { return Err("Audio load cancelled".into()); }
         if total == 0 || content_length.is_some_and(|length| length != total) {
             return Err(format!("{service}: incomplete audio"));
         }
+        file.flush().map_err(|_| format!("{service}: audio file flush failed"))?;
+        crate::streaming::validate_audio_file(file.path())
+            .map_err(|error| format!("{service}: invalid audio: {error}"))?;
+        if cancelled() { return Err("Audio load cancelled".into()); }
         Ok(AudioFile(file))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioSourceId<'a> {
+    Audius(&'a str),
+    SoundCloud(&'a str),
+    YouTube(&'a str),
+}
+
+fn audio_source_id(id: &str) -> Option<AudioSourceId<'_>> {
+    if let Some(raw) = id.strip_prefix("au:") {
+        return (raw.len() <= 128 && valid_id(raw)).then_some(AudioSourceId::Audius(raw));
+    }
+    if id.starts_with("sc:") || id.starts_with("soundcloud:") || id.bytes().all(|b| b.is_ascii_digit()) {
+        return crate::soundcloud::track_id(id).map(AudioSourceId::SoundCloud);
+    }
+    let raw = id.strip_prefix("yt:").or_else(|| id.strip_prefix("youtube:")).unwrap_or(id);
+    (raw.len() == 11 && valid_id(raw)).then_some(AudioSourceId::YouTube(raw))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -851,6 +929,10 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn is_rate_limited(error: &str) -> bool {
+    error.contains("HTTP 429") || error.contains("rate limited")
 }
 
 fn send(request: RequestBuilder, service: &str) -> Result<Response, String> {
@@ -977,6 +1059,141 @@ impl AudiusTrack {
             duration_ms: (self.duration.unwrap_or_default() * 1000.0).round(),
             ..Track::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod audio_transport_tests {
+    use super::*;
+    use lane_core::player_state::AudioQuality;
+    use std::{io::{BufRead, BufReader}, net::TcpListener};
+
+    /// An isolated loopback provider: no account, public service or licensed
+    /// media. Responses are deliberately controllable for failure tests.
+    fn serve(responses: Vec<(&'static str, &'static str, Vec<u8>)>)
+        -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, mime, body) in responses {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("fixture HTTP accept: {error}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                requests.push(request);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                drop(reader);
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            requests
+        });
+        (origin, worker)
+    }
+
+    fn fixture() -> Vec<u8> {
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav")).unwrap()
+    }
+
+    #[test]
+    fn source_ids_are_validated_without_reinterpreting_explicit_provider() {
+        for id in ["abcdefghijk", "yt:abcdefghijk", "youtube:abcdefghijk", "yt:12345678901"] {
+            assert!(matches!(audio_source_id(id), Some(AudioSourceId::YouTube(_))));
+        }
+        assert_eq!(audio_source_id("12345678901"), Some(AudioSourceId::SoundCloud("12345678901")));
+        assert_eq!(audio_source_id("soundcloud:tracks:123"), Some(AudioSourceId::SoundCloud("123")));
+        assert_eq!(audio_source_id("au:abc_123"), Some(AudioSourceId::Audius("abc_123")));
+        for id in ["", "yt:short", "au:../x", "sc:bad", "local:abcdefghijk", "https://example.com/x"] {
+            assert_eq!(audio_source_id(id), None);
+        }
+    }
+
+    #[test]
+    fn corrupt_preferred_response_falls_back_to_valid_audio_and_actual_quality() {
+        let bytes = fixture();
+        let (origin, server) = serve(vec![
+            ("200 OK", "audio/mp4", b"<html>not audio</html>".to_vec()),
+            ("200 OK", "Audio/WAV; charset=binary", bytes.clone()),
+        ]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let (file, quality) = catalog.download_audio_with_quality("yt:abcdefghijk", AudioQuality::High, &AtomicBool::new(false)).unwrap();
+        assert_eq!(quality, AudioQuality::Standard);
+        assert_eq!(std::fs::read(file.path()).unwrap(), bytes);
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("/v1/public/youtube/stream/abcdefghijk?itag=141"));
+        assert!(requests[1].contains("/v1/public/youtube/stream/abcdefghijk?itag=140"));
+    }
+
+    #[test]
+    fn rate_limit_stops_quality_and_provider_fallback() {
+        let (origin, server) = serve(vec![("429 Too Many Requests", "text/plain", Vec::new())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let track = Track { id: "yt:abcdefghijk".into(), title: "Synthetic title".into(),
+            artists: "Synthetic artist".into(), duration_ms: 60_000.0, ..Default::default() };
+        let error = catalog.download_track_audio_with_quality(&track, AudioQuality::High, &AtomicBool::new(false)).err().unwrap();
+        assert!(is_rate_limited(&error));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a configured output device (CI uses ALSA null)"]
+    fn actual_output_transport_http_cache_and_playback() {
+        use crate::{audio_cache::AudioCache, streaming::StreamingPlayer};
+        let profile = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(profile.path(), "synthetic-account", 1024 * 1024);
+        let id = "yt:abcdefghijk";
+        let bytes = fixture();
+        let (origin, server) = serve(vec![("200 OK", "audio/wav", bytes.clone())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let (downloaded, quality) = catalog.download_audio_with_quality(id, AudioQuality::Standard, &AtomicBool::new(false)).unwrap();
+        assert_eq!(quality, AudioQuality::Standard);
+        assert_eq!(server.join().unwrap().len(), 1);
+        cache.put(id, quality, &downloaded, cache.generation()).unwrap();
+        let mut audio = StreamingPlayer::new().unwrap();
+        audio.play_file(downloaded.path()).unwrap();
+        let wait_pcm = |audio: &StreamingPlayer| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while audio.submitted_ms() < 400 && !audio.failed() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(audio.is_playing() && audio.submitted_ms() >= 400, "no PCM from fixture");
+        };
+        wait_pcm(&audio);
+        // Keep the source alive until the first stream has stopped.
+        drop(audio);
+        drop(downloaded);
+        let cached = cache.get_playable(id, quality).unwrap();
+        assert_eq!(std::fs::read(cached.path()).unwrap(), bytes);
+        let mut audio = StreamingPlayer::new().unwrap();
+        audio.play_file(cached.path()).unwrap();
+        wait_pcm(&audio);
+        println!("HTTP_AUDIO_TRANSPORT_OK download=true cache=true pcm=true");
+    }
+
+    #[test]
+    fn rejects_partial_media_and_cancelled_requests() {
+        let (origin, server) = serve(vec![("206 Partial Content", "audio/wav", fixture()[..44].to_vec())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        assert!(catalog.save_audio(catalog.client.get(&origin), ".wav", "fixture", || false).is_err());
+        assert_eq!(server.join().unwrap().len(), 1);
+        // No server is listening now; cancellation must happen before I/O.
+        assert_eq!(catalog.save_audio(catalog.client.get(&origin), ".wav", "fixture", || true).err().as_deref(), Some("Audio load cancelled"));
     }
 }
 

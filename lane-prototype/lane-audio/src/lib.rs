@@ -21,3 +21,6 @@ pub use pitch_shifter::*;
 pub use reverb::*;
 pub use limiter::*;
 pub use engine::*;
+
+pub mod rate;
+pub use rate::{RateConfig, RateProcessor};

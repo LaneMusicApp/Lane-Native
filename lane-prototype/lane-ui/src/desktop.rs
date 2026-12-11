@@ -107,8 +107,8 @@ pub struct Desktop {
     catalog: Option<Catalog>,
     pub(crate) audio_cache: Option<AudioCache>,
     remote_file: Option<AudioFile>,
-    audio_request: Option<(u64, String)>,
-    audio_download: Option<AudioDownload>,
+    audio_request: Option<(u64, Track)>,
+    audio_downloads: AudioDownloads,
     radio_refill: Option<RadioRefill>,
     vibe_profile: Option<crate::vibe_session::Profile>,
     history: crate::playback_history::Recorder,
@@ -126,6 +126,52 @@ struct AudioDownload {
     result: Receiver<Result<AudioFile, String>>,
 }
 
+// Blocking media requests cannot always be interrupted while waiting for
+// headers or a socket read. Retire cancelled workers immediately, but retain
+// their receivers until completion to bound resource use during rapid skips.
+const MAX_AUDIO_WORKERS: usize = 3;
+
+#[derive(Default)]
+struct AudioDownloads {
+    active: Option<AudioDownload>,
+    retired: Vec<AudioDownload>,
+}
+
+impl AudioDownloads {
+    fn prune(&mut self) {
+        self.retired.retain(|download| matches!(download.result.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    fn cancel(&mut self) {
+        if let Some(download) = self.active.take() {
+            download.cancelled.store(true, Ordering::Relaxed);
+            self.retired.push(download);
+        }
+        self.prune();
+    }
+
+    fn can_start(&mut self) -> bool {
+        self.prune();
+        self.active.is_none() && self.retired.len() < MAX_AUDIO_WORKERS
+    }
+
+    fn busy(&self) -> bool {
+        self.active.is_some() || !self.retired.is_empty()
+    }
+
+    fn take_ready(&mut self) -> Option<(u64, Result<AudioFile, String>)> {
+        self.prune();
+        let download = self.active.as_ref()?;
+        let result = match download.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("Audio download stopped".into()),
+            Err(TryRecvError::Empty) => return None,
+        };
+        let session = self.active.take()?.session;
+        Some((session, result))
+    }
+}
+
 impl Desktop {
     pub fn open(
         assets: &Path, audio_fixture: Option<PathBuf>, remember_session: bool, catalog: Option<Catalog>, fixture: bool,
@@ -136,7 +182,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_request: None, audio_download: None, radio_refill: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, remote_file: None, audio_request: None, audio_downloads: Default::default(), radio_refill: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -188,7 +234,7 @@ impl Desktop {
             audio_cache: None,
             remote_file: None,
             audio_request: None,
-            audio_download: None,
+            audio_downloads: Default::default(),
             radio_refill: None,
             vibe_profile: None,
             history: Default::default(),
@@ -510,6 +556,7 @@ impl Desktop {
         if let Some(audio) = &self.audio {
             let prefs = &self.player.preferences;
             audio.set_effects(prefs.is_eq_enabled, &prefs.eq_gains, prefs.is_reverb_enabled, prefs.reverb_level as f32);
+            audio.set_rate(prefs.playback_rate as f32, prefs.pitch_semitones as f32, prefs.is_pitch_linked);
         }
     }
 
@@ -566,6 +613,7 @@ impl Desktop {
                             audio.set_volume(self.player.preferences.volume as f32);
                             audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
                                 self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
+                            audio.set_rate(self.player.preferences.playback_rate as f32, self.player.preferences.pitch_semitones as f32, self.player.preferences.is_pitch_linked);
                             audio.play_file(&path)?;
                             Ok(audio)
                         });
@@ -601,7 +649,7 @@ impl Desktop {
     }
 
     pub fn needs_tick(&self) -> bool {
-        self.audio.is_some() || self.audio_download.is_some() || self.radio_refill.is_some() || self.history.has_pending()
+        self.audio.is_some() || self.audio_request.is_some() || self.audio_downloads.busy() || self.radio_refill.is_some() || self.history.has_pending()
     }
 
     pub fn checkpoint_history(&mut self, force: bool, final_track: bool, completed: bool) {
@@ -634,7 +682,7 @@ impl Desktop {
                 if let Some(file) = local.or(fixture) {
                     self.open_audio(session, position_ms, &file);
                 } else if self.catalog.is_some() || self.audio_cache.is_some() {
-                    self.audio_request = Some((session, track.id.clone()));
+                    self.audio_request = Some((session, track.clone()));
                     self.player.set_status(Status::Loading, None);
                     self.start_audio_download();
                 } else {
@@ -756,6 +804,7 @@ impl Desktop {
             audio.set_volume(self.player.preferences.volume as f32);
             audio.set_effects(self.player.preferences.is_eq_enabled, &self.player.preferences.eq_gains,
                 self.player.preferences.is_reverb_enabled, self.player.preferences.reverb_level as f32);
+            audio.set_rate(self.player.preferences.playback_rate as f32, self.player.preferences.pitch_semitones as f32, self.player.preferences.is_pitch_linked);
             audio.play_file_at(file, position_ms.max(0.0) as u64)?;
             let duration = audio.duration().as_millis() as f64;
             if duration > 0.0 {
@@ -774,28 +823,35 @@ impl Desktop {
     }
 
     fn start_audio_download(&mut self) {
-        if self.audio_download.is_some() {
+        if !self.audio_downloads.can_start() {
             return;
         }
-        let Some((session, id)) = self.audio_request.take() else { return };
+        let Some((session, track)) = self.audio_request.take() else { return };
+        let id = track.id.clone();
         let catalog = self.catalog.clone();
         let cache = self.audio_cache.clone();
         let quality = self.player.preferences.audio_quality;
+        // Capture at scheduling time: a clear/limit change before the worker
+        // starts must invalidate this request too.
+        let generation = cache.as_ref().map(AudioCache::generation);
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
         match std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
-            let generation = cache.as_ref().map(AudioCache::generation);
-            let cached = cache.as_ref().and_then(|cache| cache.get(&id, quality));
+            let cached = cache.as_ref().and_then(|cache| cache.get_playable(&id, quality));
+            if flag.load(Ordering::Relaxed) {
+                let _ = sender.send(Err("Audio load cancelled".into()));
+                return;
+            }
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    let result = catalog.download_audio_with_quality(&id, quality, &flag);
-                    if let (Ok(audio), Some(cache), Some(generation)) = (&result, &cache, generation)
+                    let result = catalog.download_track_audio_with_quality(&track, quality, &flag);
+                    if let (Ok((audio, retrieved_quality)), Some(cache), Some(generation)) = (&result, &cache, generation)
                         && !flag.load(Ordering::Relaxed) {
-                        let _ = cache.put(&id, quality, audio, generation);
+                        let _ = cache.put(&id, *retrieved_quality, audio, generation);
                     }
-                    result
+                    result.map(|(audio, _)| audio)
                 }
                 (None, None) => Err("Audio is unavailable offline".into()),
             };
@@ -804,28 +860,21 @@ impl Desktop {
                 let fallback = cache.filter(|_| !flag.load(Ordering::Relaxed)).and_then(|cache| {
                     [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low].into_iter()
                         .filter(|candidate| *candidate != quality)
-                        .find_map(|candidate| cache.get(&id, candidate))
+                        .find_map(|candidate| cache.get_playable(&id, candidate))
                 });
                 fallback.ok_or(error)
             });
+            let audio = if flag.load(Ordering::Relaxed) { Err("Audio load cancelled".into()) } else { audio };
             let _ = sender.send(audio);
         }) {
-            Ok(_) => self.audio_download = Some(AudioDownload { session, cancelled, result }),
+            Ok(_) => self.audio_downloads.active = Some(AudioDownload { session, cancelled, result }),
             Err(error) => self.player.set_status(Status::Error, Some(format!("Start audio download: {error}"))),
         }
     }
 
     fn poll_audio_download(&mut self) {
-        let Some(download) = &self.audio_download else { return };
-        let result = match download.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("Audio download stopped".into()),
-            Err(TryRecvError::Empty) => return,
-        };
-        let session = download.session;
-        let cancelled = download.cancelled.load(Ordering::Relaxed);
-        self.audio_download = None;
-        if !cancelled && self.player.status == Status::Loading && self.player.queue().session() == session {
+        if let Some((session, result)) = self.audio_downloads.take_ready()
+            && self.player.status == Status::Loading && self.player.queue().session() == session {
             match result {
                 Ok(file) => {
                     self.open_audio(session, self.player.position_ms, file.path());
@@ -842,9 +891,56 @@ impl Desktop {
 
     fn cancel_audio_request(&mut self) {
         self.audio_request = None;
-        if let Some(download) = &self.audio_download {
-            download.cancelled.store(true, Ordering::Relaxed);
+        self.audio_downloads.cancel();
+    }
+
+}
+
+#[cfg(test)]
+mod audio_download_tests {
+    use super::*;
+    use std::sync::mpsc::SyncSender;
+
+    fn start(set: &mut AudioDownloads, session: u64) -> (SyncSender<Result<AudioFile, String>>, Arc<AtomicBool>) {
+        assert!(set.can_start());
+        let (sender, result) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        set.active = Some(AudioDownload { session, cancelled: cancelled.clone(), result });
+        (sender, cancelled)
+    }
+
+    #[test]
+    fn cancelled_slow_worker_does_not_block_latest_or_publish_stale_result() {
+        let mut set = AudioDownloads::default();
+        let (old, cancelled) = start(&mut set, 7);
+        set.cancel();
+        assert!(cancelled.load(Ordering::Relaxed));
+        // Resuming can reuse the same queue session; the retired receiver
+        // must never be treated as the new active request.
+        let (latest, _) = start(&mut set, 7);
+        old.send(Err("stale result".into())).unwrap();
+        assert!(set.take_ready().is_none());
+        latest.send(Err("latest result".into())).unwrap();
+        let (session, result) = set.take_ready().unwrap();
+        assert_eq!(session, 7);
+        assert!(matches!(result, Err(error) if error == "latest result"));
+        assert!(!set.busy());
+    }
+
+    #[test]
+    fn rapid_skips_are_bounded_and_resume_when_any_worker_finishes() {
+        let mut set = AudioDownloads::default();
+        let mut senders = Vec::new();
+        for session in 0..MAX_AUDIO_WORKERS {
+            senders.push(start(&mut set, session as u64).0);
+            set.cancel();
         }
+        assert!(!set.can_start());
+        drop(senders.pop());
+        assert!(set.can_start());
+        let (_latest, _) = start(&mut set, 99);
+        assert!(!set.can_start());
+        assert_eq!(set.retired.len(), MAX_AUDIO_WORKERS - 1);
     }
 }
 

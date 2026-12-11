@@ -76,6 +76,15 @@ impl AudioCache {
         Some(AudioFile(output))
     }
 
+    /// Legacy entries may have been accepted only by HTTP headers. Validate
+    /// the detached copy before using it, so a bad cache hit cannot prevent
+    /// a fresh download. A successful replacement overwrites the bad entry.
+    pub fn get_playable(&self, id: &str, quality: AudioQuality) -> Option<AudioFile> {
+        let audio = self.get(id, quality)?;
+        crate::streaming::validate_audio_file(audio.path()).ok()?;
+        Some(audio)
+    }
+
     pub fn put(
         &self,
         id: &str,
@@ -105,8 +114,11 @@ impl AudioCache {
         if generation != config.generation || size > config.limit {
             return Ok(());
         }
-        self.trim(config.limit - size)?;
-        output.persist(self.path(id, quality))?;
+        // A replacement consumes only one cache slot. Exclude its old
+        // contents from eviction accounting until the atomic rename succeeds.
+        let destination = self.path(id, quality);
+        self.trim_except(config.limit - size, Some(&destination))?;
+        output.persist(destination)?;
         Ok(())
     }
 
@@ -170,7 +182,12 @@ impl AudioCache {
     }
 
     fn trim(&self, limit: u64) -> io::Result<()> {
+        self.trim_except(limit, None)
+    }
+
+    fn trim_except(&self, limit: u64, exclude: Option<&Path>) -> io::Result<()> {
         let mut entries = self.entries()?;
+        entries.retain(|(path, _, _)| exclude != Some(path.as_path()));
         let mut total: u64 = entries.iter().map(|(_, size, _)| size).sum();
         entries.sort_unstable_by_key(|(_, _, last_used)| *last_used);
         for (path, size, _) in entries {
@@ -192,6 +209,39 @@ impl AudioCache {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn invalid_cached_audio_is_a_miss_and_a_valid_replacement_works() {
+        let profile = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(profile.path(), "account", 1024 * 1024);
+        let mut invalid = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        invalid.0.write_all(b"not audio").unwrap();
+        let generation = cache.generation();
+        cache.put("track", AudioQuality::Standard, &invalid, generation).unwrap();
+        assert!(cache.get_playable("track", AudioQuality::Standard).is_none());
+        let mut valid = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
+        valid.0.write_all(&fs::read(fixture).unwrap()).unwrap();
+        cache.put("track", AudioQuality::Standard, &valid, generation).unwrap();
+        assert!(cache.get_playable("track", AudioQuality::Standard).is_some());
+    }
+
+    #[test]
+    fn replacing_an_entry_does_not_evict_unrelated_audio() {
+        let profile = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(profile.path(), "account", 10);
+        let mut old = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        old.0.write_all(b"12345").unwrap();
+        let mut new = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        new.0.write_all(b"67890").unwrap();
+        let generation = cache.generation();
+        cache.put("a", AudioQuality::High, &old, generation).unwrap();
+        cache.put("b", AudioQuality::High, &old, generation).unwrap();
+        cache.put("b", AudioQuality::High, &new, generation).unwrap();
+        assert_eq!(cache.usage().unwrap(), (2, 10));
+        assert_eq!(fs::read(cache.get("a", AudioQuality::High).unwrap().path()).unwrap(), b"12345");
+        assert_eq!(fs::read(cache.get("b", AudioQuality::High).unwrap().path()).unwrap(), b"67890");
+    }
 
     #[test]
     fn cache_partitions_by_account_and_quality_and_rejects_stale_writes() {

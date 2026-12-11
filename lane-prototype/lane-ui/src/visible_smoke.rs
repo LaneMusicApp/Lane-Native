@@ -263,6 +263,77 @@ pub fn start_likes(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     timer
 }
 
+/// Unlike the callback-only layout smoke, this requires submitted PCM from the
+/// actual StreamingPlayer. The CI device is an isolated ALSA null PCM.
+pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
+    ui.global::<App>().invoke_nav(1);
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    let mut step = 0;
+    let mut paused_ms = 0;
+    let mut resumed_ms = 0;
+    let mut opened_at = Instant::now();
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(220), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let window = ui.window();
+        let width = window.size().width as f32 / window.scale_factor();
+        let main_left = width - ui.get_content_width() - 6.0;
+        let center = main_left + ui.get_content_width() / 2.0;
+        let player_y = ui.get_player_top() + 32.0;
+        let (playing, position, submitted, failed) = {
+            let state = state.borrow();
+            state.desktop.audio.as_ref().map(|audio| (
+                audio.is_playing(), audio.position().as_millis() as u64,
+                audio.submitted_ms(), audio.failed()
+            )).unwrap_or_default()
+        };
+        if failed || started.elapsed() > Duration::from_secs(20) {
+            eprintln!("AUDIO_TRANSPORT_SMOKE_FAIL step={step} position={position} submitted={submitted} error={}", app.get_player_error());
+            std::process::exit(1);
+        }
+        match step {
+            0 => {
+                assert_eq!(app.get_page(), 1);
+                click(window, main_left + 75.0, 250.0);
+            }
+            1 if app.get_now_index() == 0 && app.get_playing() && playing && submitted >= 400 => {
+                click(window, center, player_y);
+                assert!(!app.get_playing());
+            }
+            2 if !playing => { paused_ms = position; }
+            3 if !playing => {
+                assert!(position.abs_diff(paused_ms) <= 100, "paused PCM clock advanced");
+                click(window, main_left + ui.get_content_width() * 0.3, player_y);
+                assert!((app.get_progress() - 0.3).abs() < 0.03);
+            }
+            4 if !playing && position >= 4000 && position <= 5000 => {
+                resumed_ms = position;
+                click(window, center, player_y);
+            }
+            5 if playing && position >= resumed_ms + 300 => {
+                click(window, center + 40.0, player_y);
+                assert_eq!(app.get_now_index(), 1);
+            }
+            6 if app.get_now_index() == 1 && playing && submitted >= 400 => {
+                click(window, width - 83.0, player_y);
+                assert!(app.get_fullscreen_player());
+                opened_at = Instant::now();
+            }
+            7 if opened_at.elapsed() > Duration::from_millis(350) && playing => {
+                click(window, 20.0, 18.0);
+                assert!(!app.get_fullscreen_player());
+                println!("AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true");
+                let _ = slint::quit_event_loop();
+            }
+            _ => return,
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_catalog(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let started = Instant::now();
@@ -599,6 +670,54 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position: end, button });
 }
 
+/// Run OS pointer input in a fresh process, without any injected Slint
+/// WindowEvents in the same event stream. This keeps the actual X11 context
+/// menu acceptance separate from the cross-platform synthetic Home tests.
+pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let queued = Rc::new(Cell::new(0));
+    let played = Rc::new(Cell::new(0));
+    let opened = Rc::new(Cell::new(0));
+    let mut step = 0;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        match step {
+            0 => {
+                assert_eq!(app.get_page(), 0);
+                assert!(app.get_mix_model().row_count() > 0);
+                app.on_enqueue_mix({ let queued = queued.clone(); move |mix| queued.set(mix) });
+                app.on_play_mix({ let played = played.clone(); move |mix, _| played.set(mix) });
+                app.on_open_mix({ let opened = opened.clone(); move |mix| opened.set(mix) });
+                native_pointer_move(165, 620, true);
+            }
+            1 => native_pointer_button(3, true),
+            2 => native_pointer_button(3, false),
+            3 => {
+                assert_eq!(app.get_daily_context_mix(), 1, "native right click must open the selected mix menu");
+                assert_eq!(queued.get(), 0);
+                assert_eq!(played.get(), 0);
+                assert_eq!(opened.get(), 0);
+                native_pointer_move(205, 673, false);
+            }
+            4 => native_pointer_button(1, true),
+            5 => native_pointer_button(1, false),
+            6 => {
+                assert_eq!(queued.get(), 1, "native Daily Mix menu must queue selected mix");
+                assert_eq!(played.get(), 0);
+                assert_eq!(opened.get(), 0);
+                assert_eq!(app.get_daily_context_mix(), -1);
+                println!("DAILY_MIX_CONTEXT_SMOKE_OK");
+                slint::quit_event_loop().expect("quit native pointer smoke");
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_home(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
@@ -704,51 +823,34 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(opened_mix.get(), 0);
                 queued_mix.set(0);
                 played_mix.set(0);
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    // Give Winit an event-loop turn between native focus,
-                    // motion, press and release (xdotool is synchronous).
-                    native_pointer_move(165, 620, true);
-                } else {
-                    right_click(ui.window(), 165.0, 620.0);
-                }
+                right_click(ui.window(), 165.0, 620.0);
             }
             9 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(3, true);
-                }
-            }
-            10 => {
                 assert_eq!(app.get_daily_context_mix(), 1, "right click must open the selected mix menu");
                 assert_eq!(queued_mix.get(), 0);
                 assert_eq!(played_mix.get(), 0);
                 assert_eq!(opened_mix.get(), 0);
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(3, false);
-                }
             }
+            10 => click(ui.window(), 205.0, 673.0),
             11 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_move(205, 673, false);
-                }
+                assert_eq!(queued_mix.get(), 1, "context menu must queue selected mix");
+                assert_eq!(played_mix.get(), 0);
+                assert_eq!(opened_mix.get(), 0);
+                assert_eq!(app.get_daily_context_mix(), -1);
+                right_click(ui.window(), 165.0, 620.0);
             }
             12 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(1, true);
-                }
+                assert_eq!(app.get_daily_context_mix(), 1);
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert_eq!(app.get_daily_context_mix(), -1, "Escape must dismiss Daily Mix menu");
+                right_click(ui.window(), 165.0, 620.0);
             }
             13 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    native_pointer_button(1, false);
-                }
+                click(ui.window(), 500.0, 500.0);
+                assert_eq!(app.get_daily_context_mix(), -1, "outside click must dismiss menu");
+                assert_eq!(queued_mix.get(), 1);
             }
             14 => {
-                if std::env::var("LANE_UI_NATIVE_POINTER_SMOKE").as_deref() == Ok("1") {
-                    assert_eq!(queued_mix.get(), 1, "Daily Mix context menu must queue selected mix");
-                    assert_eq!(played_mix.get(), 0);
-                    assert_eq!(opened_mix.get(), 0);
-                    assert_eq!(app.get_daily_context_mix(), -1, "selected menu must close after action");
-                    println!("DAILY_MIX_CONTEXT_SMOKE_OK");
-                }
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 ui.on_unpin({ let action = unpinned.clone(); move |index| action.set(index) });
                 right_click(ui.window(), 34.0, 352.0);
@@ -773,6 +875,15 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(playlist_position.get(), 1, "toolbar must not cover the playlist rows");
             }
             17 => {
+                // A history row must reflect likes immediately while the
+                // account/offline callback is mutating the shared State.
+                let first = app.get_history_days().row_data(0).unwrap().groups.row_data(0).unwrap().tracks;
+                let index = first.row_data(0).unwrap().index;
+                assert!(first.row_data(0).unwrap().liked);
+                app.invoke_toggle_like(index);
+                assert!(!first.row_data(0).unwrap().liked);
+                app.invoke_toggle_like(index);
+                assert!(first.row_data(0).unwrap().liked);
                 let mut day = app.get_history_days().row_data(0).expect("fixture history day");
                 let mut group = app.get_history_days().iter().flat_map(|day| day.groups.iter().collect::<Vec<_>>())
                     .find(|group| group.tracks.row_count() > 1).expect("fixture history group");
@@ -1118,4 +1229,166 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
         let _ = slint::quit_event_loop();
     });
     Ok(timer)
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod menu_tests {
+    use super::*;
+    use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn daily_mix_menu_selects_and_dismisses_in_window() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        app.set_page(0);
+        ui.global::<Auth>().set_locked(false);
+        app.set_mix_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::MixRow {
+            index: 1, title: "Fixture Mix".into(), artists: "Fixture artist".into(),
+        }])));
+        let queued = Rc::new(Cell::new(0));
+        app.on_enqueue_mix({ let queued = queued.clone(); move |mix| queued.set(mix) });
+        let played = Rc::new(Cell::new(0));
+        app.on_play_mix({ let played = played.clone(); move |mix, _| played.set(mix) });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        right_click(ui.window(), 165.0, 620.0);
+        assert_eq!(app.get_daily_context_mix(), 1);
+        click(ui.window(), 205.0, 673.0);
+        assert_eq!(queued.get(), 1);
+        assert_eq!(played.get(), 0);
+        assert_eq!(app.get_daily_context_mix(), -1);
+        right_click(ui.window(), 165.0, 620.0);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert_eq!(app.get_daily_context_mix(), -1);
+        right_click(ui.window(), 165.0, 620.0);
+        click(ui.window(), 500.0, 500.0);
+        assert_eq!(app.get_daily_context_mix(), -1);
+        assert_eq!(queued.get(), 1);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn player_buttons_and_fullscreen_queue_are_clickable() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        ui.global::<Auth>().set_locked(false);
+        app.set_now_index(0);
+        app.set_now_title("Fixture track".into());
+        app.set_now_artists("Fixture artist".into());
+        app.set_duration_seconds(120.0);
+        app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![0, 0, 0])));
+        app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0])));
+        app.set_volume(0.49);
+        app.set_queue_position(0);
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..3).map(|index| crate::QueueRow {
+            index, title: format!("Fixture track {index}").into(), artists: "Fixture artist".into(), current: index == 0,
+        }).collect::<Vec<_>>())));
+        let artist = Rc::new(Cell::new(-1));
+        app.on_open_player_artist({ let artist = artist.clone(); move |index| artist.set(index) });
+        let transport = Rc::new(Cell::new(0));
+        app.on_play_pause({ let transport = transport.clone(); move || transport.set(1) });
+        app.on_next_track({ let transport = transport.clone(); move || transport.set(2) });
+        app.on_prev_track({ let transport = transport.clone(); move || transport.set(3) });
+        let calls = Rc::new(Cell::new(0));
+        app.on_toggle_mute({ let calls = calls.clone(); move || calls.set(calls.get() + 1) });
+        let weak = ui.as_weak();
+        app.on_open_fullscreen(move || weak.upgrade().unwrap().global::<App>().set_fullscreen_player(true));
+        let weak = ui.as_weak();
+        app.on_close_fullscreen(move || weak.upgrade().unwrap().global::<App>().set_fullscreen_player(false));
+        let seek = Rc::new(Cell::new(-1.0));
+        app.on_seek({ let seek = seek.clone(); move |value| seek.set(value) });
+        let played = Rc::new(Cell::new(-1));
+        app.on_play_queue_row({ let played = played.clone(); move |position| played.set(position) });
+        let reordered = Rc::new(Cell::new((-1, -1)));
+        app.on_reorder_queue({ let reordered = reordered.clone(); move |from, to| reordered.set((from, to)) });
+        let volume = Rc::new(Cell::new(-1.0));
+        app.on_set_volume({ let volume = volume.clone(); move |gain| volume.set(gain) });
+        let speed = Rc::new(Cell::new(0.0));
+        app.on_set_playback_rate({ let speed = speed.clone(); move |rate| speed.set(rate) });
+        let removed = Rc::new(Cell::new(-1));
+        app.on_remove_queue_row({ let removed = removed.clone(); move |position| removed.set(position) });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let player_y = ui.get_player_top() + 32.0;
+        let main_left = 1200.0 - ui.get_content_width() - 6.0;
+        let center = main_left + ui.get_content_width() / 2.0;
+        click(ui.window(), center, player_y);
+        assert_eq!(transport.get(), 1, "mini play/pause button");
+        click(ui.window(), center + 40.0, player_y);
+        assert_eq!(transport.get(), 2, "mini next button");
+        click(ui.window(), center - 40.0, player_y);
+        assert_eq!(transport.get(), 3, "mini previous button");
+        click(ui.window(), main_left + 80.0, player_y + 12.0);
+        assert_eq!(artist.get(), 0, "mini artist link");
+        artist.set(-1);
+        click(ui.window(), 1020.0, player_y);
+        assert!(app.get_speed_open(), "mini speed button");
+        click(ui.window(), 1089.0, ui.get_player_top() - 398.0 - 10.0 + 29.0);
+        assert!((speed.get() - 1.25).abs() < 0.001, "speed preset click");
+        click(ui.window(), 100.0, 100.0);
+        assert!(!app.get_speed_open(), "click outside speed panel");
+        // Hover the mini volume tool and then click the vertical slider.
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(1053.0, player_y) });
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 1053.0, ui.get_player_top() - 52.0);
+        assert!((volume.get() - 0.25).abs() < 0.12, "mini volume popup: {}", volume.get());
+        click(ui.window(), 1158.0, player_y);
+        assert!(shell.get_queue_open(), "mini queue button");
+        click(ui.window(), 1117.0, player_y);
+        assert!(app.get_fullscreen_player(), "mini fullscreen button");
+        slint::platform::update_timers_and_animations();
+        let _: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+        let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        let bounds: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
+        assert!(bounds[1].abs() < 1.0, "fullscreen animation did not settle: {bounds:?}");
+        let controls_x = bounds[0] + cover[0] + cover[2] + 48.0;
+        let top = bounds[1] + cover[1] + (cover[3] - 198.0) / 2.0;
+        eprintln!("fullscreen bounds={bounds:?} cover={cover:?} controls={controls_x} top={top}");
+        click(ui.window(), controls_x + 10.0, top + 40.0);
+        assert_eq!(artist.get(), 0, "fullscreen artist link");
+        click(ui.window(), controls_x + 122.0, top + 186.0);
+        assert_eq!(calls.get(), 1, "fullscreen mute must be interactive");
+        click(ui.window(), controls_x + 272.0, top + 66.0);
+        assert!((seek.get() - 0.5).abs() < 0.02, "fullscreen seek");
+        click(ui.window(), controls_x + 17.0, top + 186.0);
+        assert!(app.get_speed_open(), "fullscreen speed button");
+        click(ui.window(), 100.0, 100.0);
+        assert!(!app.get_speed_open());
+        click(ui.window(), controls_x + 452.0, top + 186.0);
+        assert!(app.get_fullscreen_queue_open(), "fullscreen queue button");
+        assert!(app.get_fullscreen_player(), "opening queue must not close fullscreen");
+        click(ui.window(), 820.0, 135.0);
+        assert_eq!(played.get(), 0, "fullscreen queue row click");
+        drag(ui.window(), 1114.0, 137.0, 205.0);
+        assert_eq!(reordered.get(), (0, 1), "queue drag must reorder selected occurrence");
+        right_click(ui.window(), 820.0, 135.0);
+        assert_eq!(app.get_queue_context_position(), 0, "queue context menu");
+        click(ui.window(), 860.0, 157.0);
+        assert_eq!(removed.get(), 0, "queue context remove must target selected row");
+        assert_eq!(app.get_queue_context_position(), -1);
+        click(ui.window(), 813.0, 28.0);
+        assert!(!app.get_fullscreen_queue_open(), "fullscreen queue back");
+        assert!(app.get_fullscreen_player());
+        click(ui.window(), 20.0, 18.0);
+        assert!(!app.get_fullscreen_player(), "fullscreen back");
+        assert!(shell.get_queue_open(), "normal queue state was not lost");
+        ui.hide().unwrap();
+    }
+
 }

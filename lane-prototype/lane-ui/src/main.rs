@@ -292,6 +292,7 @@ impl State {
         ui.global::<App>().set_search_filter(0);
         ui.global::<App>().set_search_active_filter(0);
         ui.global::<App>().set_effects_open(false);
+        ui.global::<App>().set_speed_open(false);
         if let Err(error) = self.desktop.detach_account_player(ui.global::<Shell>().get_expanded()) {
             eprintln!("Save account playback state: {error}");
         }
@@ -416,8 +417,10 @@ impl State {
     }
 
     fn track_row(&self, index: usize) -> TrackRow {
+        let liked = self.track(index).is_some_and(|track| self.liked_ids.contains(&track.id));
         match self.library.tracks.get(index) {
             Some(track) => TrackRow {
+                liked,
                 index: index as i32,
                 title: track.title.clone(),
                 artists: track.artists.clone(),
@@ -427,6 +430,7 @@ impl State {
             None if index >= self.library.len() && index - self.library.len() < self.remote_tracks.len() => {
                 let track = &self.remote_tracks[index - self.library.len()];
                 TrackRow {
+                    liked,
                     index: index as i32,
                     title: track.title.as_str().into(),
                     artists: track.artists.as_str().into(),
@@ -435,6 +439,7 @@ impl State {
                 }
             }
             None => TrackRow {
+                liked: false,
                 index: -1,
                 title: SharedString::default(),
                 artists: SharedString::default(),
@@ -954,7 +959,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let audio_fixture = std::env::var_os("LANE_UI_AUDIO_FILE").map(PathBuf::from)
-        .or_else(|| matches!(options.scenario.as_str(), "playback" | "visible-smoke" | "likes-smoke")
+        .or_else(|| matches!(options.scenario.as_str(), "playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
             .then(|| options.assets.join("data/lane-fixture.wav")));
     let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
@@ -1015,6 +1020,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.global::<App>().set_track_cover_slots(ModelRc::new(track_cover_slots.clone()));
     ui.global::<App>().set_cover_epochs(ModelRc::new(cover_epochs.clone()));
 
+    let liked_ids = if account_enabled { HashSet::new() } else {
+        desktop.library.visible().iter().map(|track| track.id.clone()).collect()
+    };
     let state = Rc::new(RefCell::new(State {
         desktop,
         library,
@@ -1059,7 +1067,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         catalog,
         liked_indices: account_enabled.then(Vec::new),
         offline_likes: None,
-        liked_ids: HashSet::new(),
+        liked_ids,
         catalog_likes: Vec::new(),
         local_likes: Vec::new(),
         playlists: Vec::new(),
@@ -1169,18 +1177,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = weak.upgrade() else { return };
             let Ok(index) = usize::try_from(index) else { return };
             let mut state = state.borrow_mut();
-            if state.track(index).is_none() { return; }
+            let Some(id) = state.track(index).map(|track| track.id.clone()) else { return };
             let mut likes = state.offline_likes.take().unwrap_or_else(|| (0..state.library.len()).collect());
             if let Some(position) = likes.iter().position(|&liked| liked == index) {
                 likes.remove(position);
+                state.liked_ids.remove(&id);
             } else {
                 likes.insert(0, index);
+                state.liked_ids.insert(id);
                 if ui.global::<App>().get_now_index() == index as i32 { state.vibe.trigger_like(); }
             }
             let app = ui.global::<App>();
             app.set_track_count(likes.len() as i32);
             app.set_now_liked(likes.iter().any(|&liked| liked as i32 == app.get_now_index()));
             state.offline_likes = Some(likes);
+            history::refresh_likes(&ui, &state);
             state.sync_vibe_likes();
             refresh_likes(&ui, &mut state);
             collections::library_rows(&ui, &state);
@@ -1215,6 +1226,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
     }
+    if options.scenario == "home-native-pointer-smoke" {
+        if !cfg!(target_os = "linux") || !seed_fixture_history {
+            return Err("home-native-pointer-smoke requires the Linux synthetic Home fixture".into());
+        }
+        timers.push(visible_smoke::start_home_native_pointer(&ui));
+    }
     if settings_smoke {
         timers.push(visible_smoke::start_settings(&ui, state.clone(), options.assets.clone()));
     }
@@ -1226,6 +1243,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "visible-smoke" {
         timers.push(visible_smoke::start(&ui));
+    }
+    if options.scenario == "audio-transport-smoke" {
+        if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
+            return Err("audio-transport-smoke requires an isolated data directory".into());
+        }
+        timers.push(visible_smoke::start_audio_transport(&ui, state.clone()));
     }
     if options.scenario == "likes-smoke" {
         timers.push(visible_smoke::start_likes(&ui, state.clone()));
@@ -1308,6 +1331,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     }
     if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled() {
         state.shown_queue_session = Some(queue.session());
+        app.set_queue_context_position(-1);
         let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
             index: state.index_of(&track.id).map_or(-1, |index| index as i32),
             title: track.title.as_str().into(),
@@ -2040,14 +2064,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let weak = ui.as_weak();
         ui.global::<App>().on_toggle_history_group(move |day, group| {
             if let Some(ui) = weak.upgrade() { history::toggle_group(&ui, day, group); }
-        });
-    }
-    {
-        let state = state.clone();
-        ui.global::<App>().on_history_track_liked(move |index, _revision| {
-            let Ok(index) = usize::try_from(index) else { return false };
-            let Ok(state) = state.try_borrow() else { return false };
-            state.track(index).is_some_and(|track| state.liked_ids.contains(&track.id))
         });
     }
     {

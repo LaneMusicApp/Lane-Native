@@ -59,7 +59,8 @@ impl View {
 
     pub(crate) fn update(&mut self, ui: &MainWindow, track: Option<&Track>, position: f64, online: bool) {
         let app = ui.global::<App>();
-        let queue_open = ui.global::<Shell>().get_queue_open();
+        let queue_open = if app.get_fullscreen_player() { app.get_fullscreen_queue_open() }
+            else { ui.global::<Shell>().get_queue_open() };
         if !queue_open { app.set_lyrics_tab(false); }
         let visible = app.get_lyrics_open() || (queue_open && app.get_lyrics_tab());
         let target = visible.then(|| track.map(|track| track.id.clone())).flatten();

@@ -190,6 +190,28 @@ impl Default for OverlayPreferences {
 }
 
 impl Preferences {
+    /// Match Electron's bidirectional speed/pitch setters, including its rounding.
+    pub fn set_playback_rate(&mut self, value: f64) {
+        if !value.is_finite() { return; }
+        self.playback_rate = ((value * 100.0).round() / 100.0).clamp(0.5, 2.0);
+        if self.is_pitch_linked {
+            self.pitch_semitones = (120.0 * self.playback_rate.log2()).round() / 10.0;
+        }
+    }
+
+    pub fn set_pitch_semitones(&mut self, value: f64) {
+        if !value.is_finite() { return; }
+        self.pitch_semitones = ((value * 10.0).round() / 10.0).clamp(-12.0, 12.0);
+        if self.is_pitch_linked {
+            self.playback_rate = ((100.0 * 2.0_f64.powf(self.pitch_semitones / 12.0)).round() / 100.0).clamp(0.5, 2.0);
+        }
+    }
+
+    pub fn set_pitch_linked(&mut self, linked: bool) {
+        self.is_pitch_linked = linked;
+        if linked { self.set_playback_rate(self.playback_rate); }
+    }
+
     pub fn recommendation_artist_key(name: &str) -> String {
         name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
     }
@@ -331,6 +353,7 @@ impl PlayerState {
         position_ms: f64,
         operation: impl FnOnce(&mut PlaybackQueue) -> PlaybackAction,
     ) -> PlayerEffect {
+        let previous_session = self.queue.session();
         match operation(&mut self.queue) {
             PlaybackAction::Unchanged => PlayerEffect::None,
             PlaybackAction::Restart => self.seek(0.0),
@@ -347,6 +370,10 @@ impl PlayerState {
                 let Some(track) = self.queue.current() else {
                     return PlayerEffect::None;
                 };
+                if self.queue.session() != previous_session && !self.preferences.keep_speed_across_tracks {
+                    self.preferences.playback_rate = 1.0;
+                    self.preferences.pitch_semitones = 0.0;
+                }
                 self.position_ms = position_ms;
                 self.duration_ms = track.duration_ms;
                 self.set_status(Status::Loading, None);
@@ -470,6 +497,42 @@ mod transport_tests {
         assert!(player.update_from_audio(session, Status::Playing, None));
         assert_eq!(player.status, Status::Playing);
         assert!(matches!(player.resume(true), PlayerEffect::Resume));
+    }
+
+    #[test]
+    fn track_change_resets_speed_only_when_requested() {
+        let tracks = (0..3).map(|i| Track { id: format!("track-{i}"), ..Track::default() }).collect();
+        let mut player = PlayerState {
+            queue: PlaybackQueue::from_selection(tracks, 0).unwrap(),
+            ..PlayerState::default()
+        };
+        player.preferences.playback_rate = 1.5;
+        player.preferences.pitch_semitones = 4.0;
+        player.edit_queue(0.0, |q| q.skip_next(false, false));
+        assert_eq!(player.preferences.playback_rate, 1.5);
+        player.preferences.keep_speed_across_tracks = false;
+        player.edit_queue(0.0, |q| q.skip_next(false, false));
+        assert_eq!(player.preferences.playback_rate, 1.0);
+        assert_eq!(player.preferences.pitch_semitones, 0.0);
+    }
+
+    #[test]
+    fn electron_speed_pitch_link_is_bidirectional_and_rounded() {
+        let mut prefs = Preferences::default();
+        prefs.set_playback_rate(1.25);
+        prefs.set_pitch_semitones(-2.5);
+        assert_eq!((prefs.playback_rate, prefs.pitch_semitones), (1.25, -2.5));
+        prefs.set_pitch_linked(true);
+        assert_eq!(prefs.pitch_semitones, 3.9);
+        prefs.set_pitch_semitones(-6.0);
+        assert_eq!(prefs.playback_rate, 0.71);
+        prefs.set_playback_rate(2.0);
+        assert_eq!(prefs.pitch_semitones, 12.0);
+        prefs.set_pitch_linked(false);
+        prefs.set_playback_rate(1.0);
+        assert_eq!(prefs.pitch_semitones, 12.0);
+        prefs.set_pitch_semitones(f64::NAN);
+        assert_eq!(prefs.pitch_semitones, 12.0);
     }
 
     #[test]
