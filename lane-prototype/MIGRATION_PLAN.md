@@ -359,3 +359,27 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Exact-head desktop CI, physical playback, authenticated provider parity,
   incremental streaming, and reference FPS/RAM remain separate acceptance gates.
   Stable UI track indices still need a reference-aware reclamation design.
+
+### Native runtime follow-up (11 Dec 2026)
+
+- Correct local-media acceptance to require an immediately available cached
+  model on reopen and validate its stable row identity and metadata.
+- Retimed My Vibe composites the individually masked soft layers at their
+  existing low resolution, using a separable fixed-point bilinear upscale.
+  A synthetic pixel comparison against the retained Native compositor covers
+  normal and pulse frames. At 916×470 the isolated release raster benchmark
+  measured 29.17 ms median / 36.96 ms p95 for Native and 19.67 ms / 25.10 ms
+  for Retimed (45 frames each). This is CPU rendering time, not measured FPS.
+- Reclaim unreferenced catalog Track objects and their lookup entries while
+  retaining live view, history, mix, collection and queue references and the
+  most recent 1024 identities. Never recycle account-session row IDs. Cover
+  URL metadata/slot tombstones are still retained; this is not a hard memory cap.
+- Avoid offscreen resize-driven library grid rebuilds and avoid resetting the
+  virtualized queue when a few rows change. Actual page-transition FPS remains
+  an acceptance measurement.
+- Deliver validated downloaded audio to the device lifecycle before copying it
+  into the persistent cache. Count the worker until cache copying finishes.
+  Full-file network staging remains; incremental decode and seeking across a
+  growing network spool require independent acceptance.
+- Settings were not changed. Exact-head desktop CI and physical/audio-provider
+  acceptance remain separate gates.

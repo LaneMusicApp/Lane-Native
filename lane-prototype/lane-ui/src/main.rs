@@ -216,7 +216,7 @@ struct State {
     lyrics_view: lyrics::View,
     shown_queue_session: Option<u64>,
     fetches: Option<remote::Fetches>,
-    remote_tracks: Vec<Track>,
+    remote_tracks: HashMap<usize, Track>,
     remote_indices: HashMap<String, usize>,
     remote_covers: Vec<String>,
     remote_cover_ids: HashMap<String, usize>,
@@ -268,8 +268,8 @@ impl State {
     }
 
     fn track(&self, index: usize) -> Option<&Track> {
-        if let Some(remote) = index.checked_sub(self.library.len()) {
-            self.remote_tracks.get(remote)
+        if index >= self.library.len() {
+            self.remote_tracks.get(&index)
         } else {
             self.desktop.library.visible().get(index).map(AsRef::as_ref)
         }
@@ -439,8 +439,8 @@ impl State {
                 duration: track.duration.clone(),
                 only_on_device: SharedString::default(),
             },
-            None if index >= self.library.len() && index - self.library.len() < self.remote_tracks.len() => {
-                let track = &self.remote_tracks[index - self.library.len()];
+            None if self.remote_tracks.contains_key(&index) => {
+                let track = &self.remote_tracks[&index];
                 TrackRow {
                     liked,
                     index: index as i32,
@@ -464,14 +464,14 @@ impl State {
     fn register_tracks(&mut self, tracks: Vec<Track>) -> Vec<usize> {
         tracks.into_iter().map(|mut track| {
             if let Some(&index) = self.remote_indices.get(&track.id) {
-                let old = &self.remote_tracks[index - self.library.len()];
+                let old = &self.remote_tracks[&index];
                 if track.id.starts_with("local:") {
                     if track.liked_at.is_none() { track.liked_at = old.liked_at.clone(); }
                     if old.cover_url != track.cover_url {
                         let slot = self.register_cover(&track.cover_url);
                         self.track_cover_slots.set_row_data(index, slot);
                     }
-                    self.remote_tracks[index - self.library.len()] = track;
+                    self.remote_tracks.insert(index, track);
                 } else if track.liked_at.is_some() {
                     if track.cover_url.is_empty() { track.cover_url.clone_from(&old.cover_url); }
                     if track.title == track.id { track.title.clone_from(&old.title); }
@@ -481,21 +481,72 @@ impl State {
                         let slot = self.register_cover(&track.cover_url);
                         self.track_cover_slots.set_row_data(index, slot);
                     }
-                    self.remote_tracks[index - self.library.len()] = track;
+                    self.remote_tracks.insert(index, track);
                 } else if old.cover_url.is_empty() && !track.cover_url.is_empty() {
                     let slot = self.register_cover(&track.cover_url);
                     self.track_cover_slots.set_row_data(index, slot);
-                    self.remote_tracks[index - self.library.len()].cover_url = track.cover_url;
+                    self.remote_tracks.get_mut(&index).expect("registered track").cover_url = track.cover_url;
                 }
                 return index;
             }
-            let index = self.library.len() + self.remote_tracks.len();
+            // Never recycle a row identity within an account session.
+            let index = self.track_cover_slots.row_count().max(self.library.len());
             let slot = self.register_cover(&track.cover_url);
             self.remote_indices.insert(track.id.clone(), index);
-            self.remote_tracks.push(track);
+            self.remote_tracks.insert(index, track);
+            while self.track_cover_slots.row_count() < index { self.track_cover_slots.push(0); }
             self.track_cover_slots.push(slot);
             index
         }).collect()
+    }
+
+    /// Reclaim orphaned catalog metadata, not visible or retained tracks.
+    /// Stable row IDs are never reassigned, including delayed click callbacks.
+    fn reclaim_catalog_tracks(&mut self, ui: &MainWindow) {
+        const HIGH_WATER: usize = 4096;
+        if self.remote_tracks.len() <= HIGH_WATER { return; }
+        let app = ui.global::<App>();
+        let mut keep = HashSet::new();
+        for list in [&self.popular, &self.trending, &self.search_results, &self.playlist_tracks,
+                     &self.visible_likes, &self.playable_likes, &self.local_media.indices] {
+            keep.extend(list.iter().copied());
+        }
+        keep.extend(self.liked_rows());
+        keep.extend(self.offline_likes.iter().flatten().copied());
+        keep.extend(self.list_model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        keep.extend(self.queue_model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        keep.extend(self.history_recent.iter().filter_map(|&i| usize::try_from(i).ok()));
+        keep.extend(self.history_plays.iter().map(history::Play::track_index));
+        keep.extend(self.mixes.iter().flat_map(|mix| mix.track_indices.iter().copied()));
+        self.collections.retain_track_indices(&mut keep);
+        self.charts.retain_track_indices(&mut keep);
+        keep.extend(self.desktop.player.queue().entries().iter()
+            .filter_map(|track| self.index_of(&track.id)));
+        if let Some(track) = self.desktop.player.queue().current() {
+            keep.extend(self.index_of(&track.id));
+        }
+        keep.extend(self.shown_index);
+        for i in [app.get_now_index(), app.get_playlist_picker_track()] {
+            keep.extend(usize::try_from(i).ok());
+        }
+        for model in [ui.get_search_model(), ui.get_history_model(), ui.get_playlist_tracks(),
+            ui.get_liked_thumbs(), ui.get_history_thumbs(), app.get_mix_tracks(),
+            app.get_popular_model(), app.get_trending_model(), app.get_local_tracks(),
+            app.get_detail_tracks()] {
+            keep.extend(model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        }
+        for model in [app.get_trends_russia(), app.get_trends_world()] {
+            keep.extend(model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        }
+        for model in [app.get_weekly_chart(), app.get_all_time_chart(), app.get_release_model()] {
+            keep.extend(model.iter().filter_map(|row| usize::try_from(row.index).ok()));
+        }
+        // Keep the most recent 1024 registered tracks to avoid churn while
+        // users browse back and forth. Track models keep all live IDs.
+        let recent = self.track_cover_slots.row_count().saturating_sub(1024);
+        for index in reclaim_orphan_tracks(&mut self.remote_tracks, &mut self.remote_indices, &keep, recent) {
+            self.track_cover_slots.set_row_data(index, 0);
+        }
     }
 
     fn register_cover(&mut self, url: &str) -> i32 {
@@ -633,6 +684,74 @@ impl State {
         publish_player(ui, self);
     }
 
+}
+
+/// Keep row identities stable; remove both lookup directions atomically.
+fn reclaim_orphan_tracks(
+    tracks: &mut HashMap<usize, Track>,
+    indices: &mut HashMap<String, usize>,
+    keep: &HashSet<usize>,
+    recent_start: usize,
+) -> Vec<usize> {
+    let mut released = Vec::new();
+    tracks.retain(|&index, track| {
+        let retain = index >= recent_start || keep.contains(&index);
+        if !retain {
+            indices.remove(&track.id);
+            released.push(index);
+        }
+        retain
+    });
+    released
+}
+
+/// A transport cursor change should not reset a large virtualized queue.
+fn publish_queue_rows(model: &VecModel<QueueRow>, rows: Vec<QueueRow>) {
+    if model.row_count() == rows.len() {
+        let changed: Vec<_> = model.iter().zip(&rows).enumerate()
+            .filter_map(|(i, (old, new))| (old != *new).then_some(i))
+            .take(3).collect();
+        if changed.len() <= 2 {
+            for i in changed { model.set_row_data(i, rows[i].clone()); }
+            return;
+        }
+    }
+    model.set_vec(rows);
+}
+
+#[cfg(test)]
+mod catalog_reclaim_tests {
+    use super::*;
+
+    #[test]
+    fn reclamation_preserves_live_and_recent_tracks_and_removes_lookup() {
+        let mut tracks = (0..5000).map(|i| (i, Track {
+            id: format!("track-{i}"), ..Track::default()
+        })).collect::<HashMap<_, _>>();
+        let mut indices = tracks.iter().map(|(&i, t)| (t.id.clone(), i)).collect();
+        let released = reclaim_orphan_tracks(&mut tracks, &mut indices, &HashSet::from([5, 2020]), 3976);
+        assert_eq!(released.len(), 3974);
+        assert_eq!(tracks.len(), 1026);
+        assert_eq!(indices.len(), tracks.len());
+        assert_eq!(indices.get("track-5"), Some(&5));
+        assert_eq!(indices.get("track-4999"), Some(&4999));
+        assert!(!indices.contains_key("track-6"));
+        assert!(released.contains(&6));
+    }
+
+    #[test]
+    fn queue_cursor_update_preserves_row_order_and_content() {
+        let rows = (0..1850).map(|index| QueueRow {
+            index, title: format!("track-{index}").into(),
+            artists: "artist".into(), current: index == 0,
+        }).collect::<Vec<_>>();
+        let model = VecModel::from(rows.clone());
+        let mut changed = rows;
+        changed[0].current = false;
+        changed[1].current = true;
+        publish_queue_rows(&model, changed.clone());
+        assert!(model.iter().eq(changed));
+    }
 }
 
 fn build_grid_rows(state: &State, columns: usize) -> Vec<GridRow> {
@@ -1069,7 +1188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         lyrics_view: lyrics::View::default(),
         shown_queue_session: None,
         fetches: if account_enabled { None } else { catalog.clone().map(remote::Fetches::new) },
-        remote_tracks: Vec::new(),
+        remote_tracks: HashMap::new(),
         remote_indices: HashMap::new(),
         remote_covers: Vec::new(),
         remote_cover_ids: HashMap::new(),
@@ -1355,7 +1474,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             artists: track.artists.as_str().into(),
             current: position as i32 == queue.cursor(),
         }).collect();
-        state.queue_model.set_vec(rows);
+        publish_queue_rows(&state.queue_model, rows);
     }
     app.set_queue_position(queue.cursor());
     app.set_playing(player.status == Status::Playing);
@@ -1920,6 +2039,11 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                             }
                             if previous == 0 { app.set_return_home_offset(app.get_scroll_offset()); }
                             let offset = if page == 0 { app.get_return_home_offset() } else { 0.0 };
+                            if page == 1 {
+                                if let Ok(mut state) = state.try_borrow_mut() {
+                                    rebuild_grid(&ui, &mut state);
+                                }
+                            }
                             app.set_page(page);
                             app.set_scroll_offset(offset);
                         }
@@ -2647,6 +2771,7 @@ fn install_timers(
         let timer = Timer::default();
         let mut last_metrics = Instant::now();
         let mut last_save = Instant::now();
+        let mut last_reclaim = Instant::now();
         let mut last_history_flush = Instant::now();
         timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -2673,6 +2798,10 @@ fn install_timers(
                     let _ = commands.send(account::Command::FlushPlayback);
                 }
             }
+            if last_reclaim.elapsed() >= Duration::from_secs(30) {
+                last_reclaim = Instant::now();
+                state.reclaim_catalog_tracks(&ui);
+            }
             if last_save.elapsed() >= Duration::from_secs(10) {
                 last_save = Instant::now();
                 let expanded = ui.global::<Shell>().get_expanded();
@@ -2681,8 +2810,9 @@ fn install_timers(
                     eprintln!("Save playback checkpoint: {error}");
                 }
             }
-            if (width - state.window_width).abs() > 1.0 || (height - state.window_height).abs() > 1.0
-                || (ui.get_content_width() - state.content_width).abs() > 1.0 {
+            if ui.global::<App>().get_page() == 1 &&
+                ((width - state.window_width).abs() > 1.0 || (height - state.window_height).abs() > 1.0
+                || (ui.get_content_width() - state.content_width).abs() > 1.0) {
                 rebuild_grid(&ui, &mut state);
             }
             if profile && last_metrics.elapsed() >= Duration::from_secs(5) {

@@ -240,6 +240,8 @@ pub struct VibeRenderer {
     stroke_mask: Pixmap,
     silk_angles: Vec<u16>,
     soft_angles: Vec<u16>,
+    upscale_x: Vec<(usize, usize, u32)>,
+    upscale_y: Vec<(usize, usize, u32)>,
     glow_age: u32,
     mode: VibeRenderMode,
     frame_interval: f32,
@@ -271,6 +273,8 @@ impl VibeRenderer {
             stroke_mask: Pixmap::new(4, 4).unwrap(),
             silk_angles: Vec::new(),
             soft_angles: Vec::new(),
+            upscale_x: Vec::new(),
+            upscale_y: Vec::new(),
             glow_age: 0,
             mode: VibeRenderMode::from_env(),
             frame_interval: 0.05,
@@ -301,6 +305,7 @@ impl VibeRenderer {
             self.mode = mode;
             self.frame_interval = mode.interval();
             self.accumulator = 0.0;
+            self.glow_age = 0;
         }
     }
 
@@ -353,6 +358,8 @@ impl VibeRenderer {
         let cy = BLEED + (logical_height - BLEED).max(1.0) / 2.0;
         self.silk_angles = conic_angles(self.width, self.height, self.width as f32 / logical_width, cx, cy);
         self.soft_angles = conic_angles(soft_width, soft_height, soft_width as f32 / logical_width, cx, cy);
+        self.upscale_x = bilinear_axis(soft_width as usize, self.width as usize);
+        self.upscale_y = bilinear_axis(soft_height as usize, self.height as usize);
         self.glow_age = 0;
         true
     }
@@ -532,22 +539,30 @@ impl VibeRenderer {
         // The CSS mask applies to each of the three canvases before they are
         // composited. Fading the already-composited image makes a visible band.
         mask_bottom(&mut self.pixmap);
-        let behind = PixmapPaint {
-            blend_mode: BlendMode::DestinationOver,
-            quality: FilterQuality::Bilinear,
-            ..PixmapPaint::default()
-        };
-        let upscale = Transform::from_scale(
-            self.width as f32 / self.glow.width() as f32,
-            self.height as f32 / self.glow.height() as f32,
-        );
-        if self.mode.bloom_direct() {
-            // The soft strands were already added into the composite this frame.
-            self.pixmap.draw_pixmap(0, 0, self.glow.as_ref(), &behind, upscale, None);
-        } else {
+        if self.mode == VibeRenderMode::Native {
+            // Keep the original compositor for reference captures.
+            let behind = PixmapPaint {
+                blend_mode: BlendMode::DestinationOver,
+                quality: FilterQuality::Bilinear,
+                ..PixmapPaint::default()
+            };
+            let upscale = Transform::from_scale(
+                self.width as f32 / self.glow.width() as f32,
+                self.height as f32 / self.glow.height() as f32,
+            );
             for layer in [&self.bloom, &self.glow] {
                 self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &behind, upscale, None);
             }
+        } else {
+            // Both soft layers already have their individual CSS masks.
+            // Combine them at their shared low resolution only when refreshed.
+            // Reuse the blur scratch buffer, not an extra full-size texture.
+            if refresh_soft_layers && !self.mode.bloom_direct() {
+                self.scratch.data_mut().copy_from_slice(self.bloom.data());
+                blend_behind(self.scratch.data_mut(), self.glow.data());
+            }
+            let soft = if self.mode.bloom_direct() { &self.glow } else { &self.scratch };
+            bilinear_behind(&mut self.pixmap, soft, &self.upscale_x, &self.upscale_y);
         }
         report("composite", &mut lap);
     }
@@ -722,6 +737,72 @@ impl VibeRenderer {
     }
 }
 
+/// Centre-aligned, edge-clamped bilinear coordinates. Computed on resize only.
+fn bilinear_axis(source: usize, target: usize) -> Vec<(usize, usize, u32)> {
+    (0..target).map(|i| {
+        let q = ((i as f64 + 0.5) * source as f64 / target as f64 - 0.5)
+            .clamp(0.0, (source - 1) as f64);
+        let lo = q.floor() as usize;
+        (lo, (lo + 1).min(source - 1), ((q - lo as f64) * 256.0).round() as u32)
+    }).collect()
+}
+
+#[inline]
+fn over_behind(dst: &mut [u8], src: &[u8]) {
+    let inv = 255 - dst[3] as u32;
+    for c in 0..4 {
+        dst[c] = dst[c].saturating_add(((src[c] as u32 * inv + 127) / 255) as u8);
+    }
+}
+
+fn blend_behind(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        over_behind(d, s);
+    }
+}
+
+fn resample_row(source: &[u8], target: &mut [[u8; 4]], xs: &[(usize, usize, u32)]) {
+    for (dst, &(x0, x1, fx)) in target.iter_mut().zip(xs) {
+        let a = &source[x0*4..x0*4+4];
+        let b = &source[x1*4..x1*4+4];
+        *dst = std::array::from_fn(|c|
+            ((a[c] as u32 * (256-fx) + b[c] as u32 * fx + 128) >> 8) as u8);
+    }
+}
+
+fn bilinear_behind(target: &mut Pixmap, source: &Pixmap,
+                   xs: &[(usize, usize, u32)], ys: &[(usize, usize, u32)]) {
+    let stride = source.width() as usize * 4;
+    let tw = target.width() as usize * 4;
+    let pixels = source.data();
+    // Upscale is separable. Consecutive output scanlines share the same
+    // source rows; cache only two horizontal rows instead of a texture.
+    let mut a = vec![[0u8;4]; xs.len()];
+    let mut b = a.clone();
+    let (mut cached0, mut cached1) = (usize::MAX, usize::MAX);
+    for (row, &(y0, y1, fy)) in target.data_mut().chunks_exact_mut(tw).zip(ys) {
+        if y0 != cached0 {
+            if y0 == cached1 {
+                std::mem::swap(&mut a, &mut b);
+                std::mem::swap(&mut cached0, &mut cached1);
+            } else {
+                resample_row(&pixels[y0*stride..(y0+1)*stride], &mut a, xs);
+                cached0 = y0;
+            }
+        }
+        if y1 != cached1 {
+            resample_row(&pixels[y1*stride..(y1+1)*stride], &mut b, xs);
+            cached1 = y1;
+        }
+        for ((dst, p), q) in row.chunks_exact_mut(4).zip(&a).zip(&b) {
+            if dst[3] == 255 { continue; }
+            let sample: [u8; 4] = std::array::from_fn(|c|
+                ((p[c] as u32 * (256-fy) + q[c] as u32 * fy + 128) >> 8) as u8);
+            over_behind(dst, &sample);
+        }
+    }
+}
+
 // The per-pixel lookup costs two bytes per texel, and is rebuilt only on
 // resize. Quantize the conic stop fraction to 1/256; colour error < 1 byte.
 fn conic_angles(width: u32, height: u32, scale: f32, cx: f32, cy: f32) -> Vec<u16> {
@@ -881,6 +962,30 @@ mod tests {
         for _ in 0..100 { renderer.tick(0.016, false, None); }
         let elapsed = renderer.phase() - initial_phase;
         assert!((1.58..=1.601).contains(&elapsed), "elapsed phase {elapsed}");
+    }
+
+    #[test]
+    fn fast_soft_composite_preserves_reference_frame() {
+        let mut reference = VibeRenderer::new();
+        reference.set_mode(VibeRenderMode::Native);
+        reference.resize(480.0, 350.0);
+        let mut fast = VibeRenderer::new();
+        fast.set_mode(VibeRenderMode::Retimed);
+        fast.resize(480.0, 350.0);
+        for pulse in [0.0, 0.8] {
+            reference.pulse = pulse;
+            fast.pulse = pulse;
+            reference.glow_age = 0;
+            fast.glow_age = 0;
+            reference.draw();
+            fast.draw();
+            let errors = reference.pixmap.data().iter().zip(fast.pixmap.data())
+                .map(|(a,b)| a.abs_diff(*b) as u64);
+            let sum = errors.sum::<u64>();
+            let mean = sum as f64 / fast.pixmap.data().len() as f64;
+            assert!(mean < 3.0, "mean channel error {mean}");
+            assert!(fast.pixmap.data().chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        }
     }
 
     #[test]

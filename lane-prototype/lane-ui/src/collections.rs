@@ -27,6 +27,12 @@ pub struct Collections {
     pending: Option<Receiver<Result<Collection, String>>>,
 }
 
+impl Collections {
+    pub(super) fn retain_track_indices(&self, keep: &mut HashSet<usize>) {
+        keep.extend(self.indices.iter().copied());
+    }
+}
+
 pub struct Collection {
     playlist_id: Option<String>,
     pub title: String,

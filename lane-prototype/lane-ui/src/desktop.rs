@@ -217,7 +217,7 @@ struct Prefetch {
 struct AudioDownload {
     session: u64,
     cancelled: Arc<AtomicBool>,
-    result: Receiver<Result<AudioFile, String>>,
+    result: Receiver<Result<Arc<AudioFile>, String>>,
 }
 
 // Blocking media requests cannot always be interrupted while waiting for
@@ -233,7 +233,17 @@ struct AudioDownloads {
 
 impl AudioDownloads {
     fn prune(&mut self) {
-        self.retired.retain(|download| matches!(download.result.try_recv(), Err(TryRecvError::Empty)));
+        self.retired.retain(|download| {
+            // A successful worker can still be writing the cache after
+            // delivering its file. The sender's lifetime bounds that work too.
+            loop {
+                match download.result.try_recv() {
+                    Ok(_) => continue,
+                    Err(TryRecvError::Empty) => return true,
+                    Err(TryRecvError::Disconnected) => return false,
+                }
+            }
+        });
     }
 
     fn retire(&mut self, download: AudioDownload) {
@@ -255,7 +265,7 @@ impl AudioDownloads {
         self.active.is_some() || !self.retired.is_empty()
     }
 
-    fn take_ready(&mut self) -> Option<(u64, Result<AudioFile, String>)> {
+    fn take_ready(&mut self) -> Option<(u64, Result<Arc<AudioFile>, String>)> {
         self.prune();
         let download = self.active.as_ref()?;
         let result = match download.result.try_recv() {
@@ -263,7 +273,10 @@ impl AudioDownloads {
             Err(TryRecvError::Disconnected) => Err("Audio download stopped".into()),
             Err(TryRecvError::Empty) => return None,
         };
-        let session = self.active.take()?.session;
+        let download = self.active.take()?;
+        let session = download.session;
+        self.retired.push(download);
+        self.prune();
         Some((session, result))
     }
 }
@@ -1057,29 +1070,44 @@ impl Desktop {
                 let _ = sender.send(Err("Audio load cancelled".into()));
                 return;
             }
+            let mut store_quality = None;
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    let result = catalog.download_track_audio_with_quality(&track, quality, &flag);
-                    if let (Ok((audio, retrieved_quality)), Some(cache), Some(generation)) = (&result, &cache, generation)
-                        && !flag.load(Ordering::Relaxed) {
-                        let _ = cache.put(&id, *retrieved_quality, audio, generation);
-                    }
-                    result.map(|(audio, _)| audio)
+                    catalog.download_track_audio_with_quality(&track, quality, &flag)
+                        .map(|(audio, retrieved_quality)| {
+                            store_quality = Some(retrieved_quality);
+                            audio
+                        })
                 }
                 (None, None) => Err("Audio is unavailable offline".into()),
             };
             let audio = audio.or_else(|error| {
                 use lane_core::player_state::AudioQuality;
-                let fallback = cache.filter(|_| !flag.load(Ordering::Relaxed)).and_then(|cache| {
+                let fallback = cache.as_ref().filter(|_| !flag.load(Ordering::Relaxed)).and_then(|cache| {
                     [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low].into_iter()
                         .filter(|candidate| *candidate != quality)
                         .find_map(|candidate| cache.get_playable(&id, candidate))
                 });
                 fallback.ok_or(error)
             });
-            let audio = if flag.load(Ordering::Relaxed) { Err("Audio load cancelled".into()) } else { audio };
-            let _ = sender.send(audio);
+            if flag.load(Ordering::Relaxed) {
+                let _ = sender.send(Err("Audio load cancelled".into()));
+                return;
+            }
+            match audio {
+                Ok(audio) => {
+                    let audio = Arc::new(audio);
+                    // Device preparation may start as soon as the validated
+                    // file is available; disk cache copying is not on its path.
+                    if sender.send(Ok(audio.clone())).is_ok()
+                        && let (Some(retrieved_quality), Some(cache), Some(generation)) = (store_quality, cache, generation)
+                        && !flag.load(Ordering::Relaxed) {
+                        let _ = cache.put(&id, retrieved_quality, &audio, generation);
+                    }
+                }
+                Err(error) => { let _ = sender.send(Err(error)); }
+            }
         }).map_err(|error| format!("Start audio download: {error}"))?;
         Ok(AudioDownload { session, cancelled, result })
     }
@@ -1091,7 +1119,7 @@ impl Desktop {
             match result {
                 Ok(file) => {
                     let path = file.path().to_path_buf();
-                    self.schedule_audio(session, self.player.position_ms, path, Some(Arc::new(file)), true);
+                    self.schedule_audio(session, self.player.position_ms, path, Some(file), true);
                 }
                 Err(ref error) if adopted && !rate_limited(error) => {
                     if let Some(track) = self.player.queue().current().cloned() {
@@ -1130,7 +1158,7 @@ mod audio_download_tests {
     use super::*;
     use std::sync::mpsc::SyncSender;
 
-    fn start(set: &mut AudioDownloads, session: u64) -> (SyncSender<Result<AudioFile, String>>, Arc<AtomicBool>) {
+    fn start(set: &mut AudioDownloads, session: u64) -> (SyncSender<Result<Arc<AudioFile>, String>>, Arc<AtomicBool>) {
         assert!(set.can_start());
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1148,11 +1176,26 @@ mod audio_download_tests {
         // must never be treated as the new active request.
         let (latest, _) = start(&mut set, 7);
         old.send(Err("stale result".into())).unwrap();
+        drop(old);
         assert!(set.take_ready().is_none());
         latest.send(Err("latest result".into())).unwrap();
+        drop(latest);
         let (session, result) = set.take_ready().unwrap();
         assert_eq!(session, 7);
         assert!(matches!(result, Err(error) if error == "latest result"));
+        assert!(!set.busy());
+    }
+
+    #[test]
+    fn delivered_worker_remains_counted_until_cache_copy_finishes() {
+        let mut set = AudioDownloads::default();
+        let (sender, _) = start(&mut set, 7);
+        sender.send(Err("test delivery".into())).unwrap();
+        assert!(set.take_ready().is_some());
+        assert!(set.busy());
+        assert_eq!(set.retired.len(), 1);
+        drop(sender);
+        assert!(set.can_start());
         assert!(!set.busy());
     }
 
