@@ -628,6 +628,29 @@ fn exercise_likes(ui: &MainWindow, state: &RefCell<State>, step: i32) -> Result<
             app.invoke_filter_likes();
             app.invoke_liked_action(1);
             require(app.get_shuffle() && ui.get_queue_model().row_count() == 1850, "shuffle lost tracks from the account queue")?;
+            // A background autoplay refill must be visible before advancing.
+            {
+                use lane_core::{client_track::Track, playback_queue::PlaybackAction};
+                let mut state = state.borrow_mut();
+                let session = state.desktop.player.queue().session();
+                let request = state.desktop.player.queue().refill_request(true).expect("refill seed");
+                let _ = state.desktop.player.edit_queue(0.0, |queue| {
+                    let added = queue.finish_refill(request, vec![Track {
+                        id: "synthetic-prefetch-only".into(),
+                        title: "Synthetic prefetch".into(),
+                        ..Track::default()
+                    }], true, |_| true);
+                    assert_eq!(added, 1);
+                    PlaybackAction::Unchanged
+                });
+                assert_eq!(state.desktop.player.queue().session(), session);
+                crate::publish_player(ui, &mut state);
+                let rows = ui.get_queue_model();
+                require(rows.row_count() == 1851, "prefetched track is missing from queue UI")?;
+                let row = rows.row_data(1850).expect("prefetched track row");
+                require(row.index >= 0 && row.title.as_str() == "Synthetic prefetch",
+                    "prefetched track did not register a playable UI index")?;
+            }
             println!("LIKED_SONGS_SMOKE_OK tracks=1850 pages=19 remote_indices=true");
             let _ = slint::quit_event_loop();
         }

@@ -1296,8 +1296,12 @@ fn print_window_final(stats: &Rc<RefCell<FrameStats>>, label: &str) {
 }
 
 fn publish_player(ui: &MainWindow, state: &mut State) {
+    // A speculative autoplay refill appends without changing the queue session.
+    // Rebuild the projection when its length changes as well as on selection.
+    let queue_changed = state.shown_queue_session != Some(state.desktop.player.queue().session())
+        || state.queue_model.row_count() != state.desktop.player.queue().entries().len();
     // Refill tracks are new catalog entries, not necessarily in the library.
-    if state.shown_queue_session != Some(state.desktop.player.queue().session()) {
+    if queue_changed {
         let missing: Vec<_> = state.desktop.player.queue().entries().iter()
             .filter(|track| state.index_of(&track.id).is_none()).map(|track| (**track).clone()).collect();
         if !missing.is_empty() { state.register_tracks(missing); }
@@ -1336,7 +1340,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             }
         }
     }
-    if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled() {
+    if queue_changed || app.get_shuffle() != queue.is_shuffled() {
         state.shown_queue_session = Some(queue.session());
         app.set_queue_context_position(-1);
         let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
