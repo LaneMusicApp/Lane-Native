@@ -1131,7 +1131,12 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
     }
     ui.global::<App>().invoke_nav(8);
     if !smoke {
-        ui.global::<crate::Theme>().set_preset(1);
+        let theme = match std::env::var("LANE_UI_PLAYLIST_FIXTURE_THEME").as_deref() {
+            Ok("light") => 8,
+            Ok("system") => 9,
+            _ => 1,
+        };
+        ui.global::<crate::Theme>().set_preset(theme);
         ui.set_sidebar_pins(slint::ModelRc::default());
         if let Ok(query) = std::env::var("LANE_UI_PLAYLIST_FIXTURE_QUERY") {
             ui.set_playlist_query(query.into());

@@ -630,7 +630,9 @@ component PlaylistToolbarButton inherits ChromeButton {
     height: 32px;
     radius: 11px;
     icon-size: 16px;
-    rest: Theme.light ? Theme.panel : Theme.panel.mix(Theme.ink, 0.055);
+    caption-color: self.primary ? (Theme.light ? #fff : #000) : Theme.foreground;
+    rest: Theme.panel;
+    hover-background: Theme.panel.mix(Theme.ink, 0.88);
 }
 
 component PlaylistMenuButton inherits PlaylistToolbarButton {
@@ -4318,7 +4320,7 @@ export component MainWindow inherits Window {
                                 border-radius: 12px;
                                 border-width: 1px;
                                 border-color: Theme.border.transparentize(playlist-search.has-focus ? 0.3 : 0.6);
-                                background: Theme.light ? Theme.panel : Theme.panel.mix(Theme.ink, 0.055);
+                                background: Theme.panel;
                                 Image {
                                     x: 12px; width: 14px; height: 14px;
                                     y: (parent.height - self.height) / 2;
