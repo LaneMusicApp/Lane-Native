@@ -293,6 +293,7 @@ impl State {
         self.vibe_launch = None;
         self.vibe.reset();
         ui.global::<App>().set_vibe_image(slint::Image::default());
+        ui.global::<App>().set_vibe_soft_image(slint::Image::default());
         self.charts = trends::Controller::default();
         self.releases = new_releases::Controller::default();
         ui.global::<App>().set_vibe_loading(false);
@@ -2791,10 +2792,16 @@ fn install_timers(
             let bass = state.desktop.audio.as_ref().map(|audio| audio.bass_level());
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
-            if let Some((image, phase)) = state.vibe.frame(width, height,
+            if let Some(frame) = state.vibe.frame(width, height,
                     playing, bass, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
-                app.set_vibe_image(image);
-                app.set_vibe_phase(phase);
+                if let Some(soft) = frame.soft { app.set_vibe_soft_image(soft); }
+                let [x, y, w, h] = frame.bounds;
+                app.set_vibe_silk_x(x);
+                app.set_vibe_silk_y(y);
+                app.set_vibe_silk_width(w);
+                app.set_vibe_silk_height(h);
+                app.set_vibe_image(frame.silk);
+                app.set_vibe_phase(frame.phase);
             }
         });
         state.borrow_mut().vibe_timer = Some(timer);

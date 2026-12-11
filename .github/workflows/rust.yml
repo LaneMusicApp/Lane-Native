@@ -162,12 +162,35 @@ jobs:
           set -euo pipefail
           export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-nav.XXXXXX")"
           trap 'rm -rf -- "$LANE_SLINT_DATA_DIR"' EXIT
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee nav-cycles.log
-          for page in 1 3 5 0; do grep -F "NAV_SWITCH page=$page " nav-cycles.log; done
-          grep -F 'VIBE_FRAME render_us=' nav-cycles.log
-          grep -F 'SCENARIO_DEADLINE scenario=nav-cycles' nav-cycles.log
-          # Runner GPU and load vary; report timings rather than enforcing a
-          # hardware-dependent FPS target on software-rendered CI.
+          for mode in retimed layered; do
+            export LANE_UI_VIBE_RENDER="$mode"
+            log="nav-cycles-$mode.log"
+            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee "$log"
+            for page in 1 3 5 0; do grep -F "NAV_SWITCH page=$page " "$log"; done
+            grep -F 'VIBE_FRAME render_us=' "$log"
+            grep -F 'SCENARIO_DEADLINE scenario=nav-cycles' "$log"
+          done
+          # Runner GPU and load vary; compare same-scale worker timings and
+          # transferred bytes rather than asserting hardware-specific FPS.
+          python3 - <<'PYPROFILE'
+          import collections, math, re, statistics
+          for mode in ("retimed", "layered"):
+              groups = collections.defaultdict(list)
+              with open(f"nav-cycles-{mode}.log") as log:
+                  for line in log:
+                      match = re.search(r"VIBE_FRAME render_us=(\d+) scale=([\d.]+) mode=(\w+) texture_bytes=(\d+)", line)
+                      if match:
+                          us, scale, actual_mode, size = match.groups()
+                          assert actual_mode == mode
+                          groups[scale].append((int(us) / 1000, int(size)))
+              assert groups, f"missing Vibe samples for {mode}"
+              for scale, samples in sorted(groups.items()):
+                  times = sorted(time for time, _ in samples)
+                  print(f"VIBE_AB mode={mode} scale={scale} frames={len(times)} "
+                        f"median_ms={statistics.median(times):.2f} "
+                        f"p95_ms={times[math.ceil(0.95 * len(times)) - 1]:.2f} "
+                        f"mean_texture_bytes={statistics.mean(size for _, size in samples):.0f}")
+          PYPROFILE
       - if: runner.os == 'macOS'
         name: Maximize and restore native macOS window (regression smoke)
         working-directory: lane-prototype
