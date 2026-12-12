@@ -658,6 +658,10 @@ impl Desktop {
     }
 
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: usize, context: &str) {
+        self.play_tracks_at(tracks, start, context, 0.0);
+    }
+
+    pub(crate) fn play_tracks_at(&mut self, tracks: Vec<Track>, start: usize, context: &str, position_ms: f64) {
         self.radio_refill = None;
         self.last_refill_session = None; self.refill_due = None;
         if start >= tracks.len() { return; }
@@ -670,7 +674,8 @@ impl Desktop {
             self.vibe_profile = None;
         }
         let Some(first) = tracks.get(start).cloned() else { return };
-        let effect = self.player.edit_queue(0.0, |queue| {
+        let position_ms = position_ms.max(0.0).min(if first.duration_ms > 0.0 { first.duration_ms } else { position_ms.max(0.0) });
+        let effect = self.player.edit_queue(position_ms, |queue| {
             queue.play_track(first, tracks, PlayOptions {
                 index: Some(start as i32),
                 context: ContextUpdate { context: Some(Some(context.into())), cover: None },
