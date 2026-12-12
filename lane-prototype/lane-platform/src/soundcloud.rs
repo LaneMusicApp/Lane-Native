@@ -138,8 +138,11 @@ fn allowed(url: &Url) -> bool {
 }
 
 fn api_url(raw: &str) -> Option<Url> {
-    let url = Url::parse(raw).ok()?;
-    (allowed(&url) && url.host_str() == Some("api-v2.soundcloud.com")).then_some(url)
+    // Electron resolves relative public transcoding paths against the API
+    // origin. Do the same, but keep the host allowlist and HTTPS checks.
+    if raw.trim().is_empty() { return None; }
+    let url = Url::parse(API).ok()?.join(raw).ok()?;
+    (allowed(&url) && matches!(url.host_str(), Some("api-v2.soundcloud.com" | "api.soundcloud.com"))).then_some(url)
 }
 
 // Match both HTML quote styles and optional cache-busting query strings.
@@ -293,8 +296,14 @@ impl SoundCloud {
 
     fn get(&self, url: Url, id: &str, auth: Option<&str>, deadline: Instant, cancelled: &AtomicBool)
         -> Result<Response, String> {
-        let mut request = self.client.get(url).query(&[("client_id", id)]);
-        if let Some(auth) = auth { request = request.query(&[("track_authorization", auth)]); }
+        // Match URLSearchParams.set in Electron: replace any stale public
+        // identifier instead of appending ambiguous duplicate parameters.
+        let mut url = url;
+        let pairs: Vec<_> = url.query_pairs().filter(|(key, _)| key.as_ref() != "client_id" &&
+            (auth.is_none() || key.as_ref() != "track_authorization")).map(|(key, value)| (key.into_owned(), value.into_owned())).collect();
+        url.query_pairs_mut().clear().extend_pairs(pairs).append_pair("client_id", id);
+        if let Some(auth) = auth { url.query_pairs_mut().append_pair("track_authorization", auth); }
+        let request = self.client.get(url);
         request.timeout(remaining(deadline, cancelled)?).send()
             .map_err(|_| "SoundCloud request failed".into())
     }
@@ -367,10 +376,18 @@ impl SoundCloud {
         for (transcoding, extension) in candidates {
             crate::catalog::playback_debug(format_args!("stage=sc_candidate track={raw} protocol={} suffix={extension}", transcoding.format.protocol));
             remaining(deadline, cancelled)?;
-            let Some(url) = api_url(&transcoding.url) else { continue };
+            let Some(url) = api_url(&transcoding.url) else {
+                last = "SoundCloud transcoding URL is invalid or outside the public API origin".into();
+                crate::catalog::playback_debug(format_args!("stage=sc_candidate_failed track={raw} protocol={} error={last}", transcoding.format.protocol));
+                continue;
+            };
             let response = match self.get(url, &client_id, track.track_authorization.as_deref(), deadline, cancelled) {
                 Ok(response) => response,
-                Err(error) => { last = error; continue; }
+                Err(error) => {
+                    last = error;
+                    crate::catalog::playback_debug(format_args!("stage=sc_candidate_failed track={raw} protocol={} error={last}", transcoding.format.protocol));
+                    continue;
+                }
             };
             if response.status() == StatusCode::TOO_MANY_REQUESTS {
                 self.observe_rate_limit(&response);
@@ -378,15 +395,26 @@ impl SoundCloud {
             }
             if !response.status().is_success() {
                 last = format!("SoundCloud transcoding HTTP {}", response.status());
+                crate::catalog::playback_debug(format_args!("stage=sc_candidate_failed track={raw} protocol={} error={last}", transcoding.format.protocol));
                 continue;
             }
             let parsed: Stream = match bounded_text(response, MAX_JSON).and_then(|body|
                 serde_json::from_str(&body).map_err(|_| "Invalid SoundCloud transcoding response".into())) {
                 Ok(stream) => stream,
-                Err(error) => { last = error; continue; }
+                Err(error) => {
+                    last = error;
+                    crate::catalog::playback_debug(format_args!("stage=sc_candidate_failed track={raw} protocol={} error={last}", transcoding.format.protocol));
+                    continue;
+                }
             };
-            let Ok(media) = Url::parse(&parsed.url) else { continue };
-            if !allowed(&media) { continue; }
+            let media = match Url::parse(&parsed.url) {
+                Ok(url) if allowed(&url) => url,
+                _ => {
+                    last = "SoundCloud returned an invalid or unsupported media origin".into();
+                    crate::catalog::playback_debug(format_args!("stage=sc_candidate_failed track={raw} protocol={} error={last}", transcoding.format.protocol));
+                    continue;
+                }
+            };
             remaining(deadline, cancelled)?;
             match save(self.client.clone(), media, extension, transcoding.format.protocol == "hls") {
                 Ok(audio) => return Ok(audio),
@@ -540,6 +568,16 @@ mod tests {
     fn item(protocol: &str, mime: &str, snipped: bool) -> serde_json::Value {
         json!({"url":"https://api-v2.soundcloud.com/media/test","snipped":snipped,
                "format":{"protocol":protocol,"mime_type":mime}})
+    }
+
+    #[test]
+    fn public_transcoding_paths_resolve_like_desktop_without_allowing_other_origins() {
+        assert_eq!(api_url("/media/example").unwrap().as_str(), "https://api-v2.soundcloud.com/media/example");
+        assert_eq!(api_url("https://api.soundcloud.com/media/example").unwrap().host_str(), Some("api.soundcloud.com"));
+        assert!(api_url("//example.test/media/example").is_none());
+        assert!(api_url("https://api-v2.soundcloud.com.example.test/media").is_none());
+        assert!(api_url("http://api-v2.soundcloud.com/media").is_none());
+        assert!(api_url("https://user@api-v2.soundcloud.com/media").is_none());
     }
 
     #[test]

@@ -10,6 +10,7 @@ use symphonia::core::io::MediaSource;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const BLOCK: u64 = 256 * 1024;
+const CACHE_FILL_BLOCK: u64 = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 static CACHE_FILL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -91,7 +92,12 @@ impl RemoteAudio {
         let deadline = Instant::now() + timeout;
         if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
         if length_hint.is_some_and(|len| len == 0 || len > MAX_BYTES) { return Err("Remote audio size is unsupported".into()); }
-        let end = length_hint.map_or(63, |len| 63.min(len.saturating_sub(1)));
+        // For known-length media, retain the first decoder block from the
+        // validation request instead of throwing it away and fetching it
+        // again on device open. Unknown lengths retain the 64-byte probe.
+        let end = length_hint.map_or(63, |len| {
+            if len > BLOCK { BLOCK - 1 } else { 63.min(len.saturating_sub(1)) }
+        });
         for mode in [RangeMode::Header, RangeMode::Query] {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
             // Do not retry a refusal or rate-limit via an alternate request
@@ -100,12 +106,18 @@ impl RemoteAudio {
             if remaining.is_zero() { return Err("Remote audio probe timed out".into()); }
             let mut response = range_request(&client, &url, user_agent, mode, 0, end, remaining)?;
             if let Some(length) = valid_range(&response, 0, end, length_hint, mode) {
-                let mut prefix = [0; 64];
-                response.read_exact(&mut prefix[..(end + 1) as usize])
+                let mut prefix = vec![0; (end + 1) as usize];
+                response.read_exact(&mut prefix)
                     .map_err(|_| "Remote audio probe did not return the promised bytes")?;
-                let prefix = &prefix[..(end + 1) as usize];
                 if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
-                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(RangeCache::new())) });
+                let mut cached = RangeCache::new();
+                // For short tracks leave the regular reader responsible for
+                // completing the cache, after the account target is attached.
+                if end + 1 == BLOCK && let Some(cache) = cached.as_mut() {
+                    if cache.record(0, &prefix).is_err() { cached = None; }
+                }
+                crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={}", prefix.len(), cached.as_ref().is_some_and(|cache| !cache.covered.is_empty())));
+                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(cached)) });
             }
         }
         Err("Remote audio source does not support verified byte ranges".into())
@@ -116,7 +128,7 @@ impl RemoteAudio {
     }
 
     pub(crate) fn open_with_seekability(&self, cancelled: Arc<AtomicBool>, seekable: Arc<AtomicBool>) -> RangeSource {
-        RangeSource { remote: self.clone(), pos: 0, active: Mutex::new(None), cancelled, seekable }
+        RangeSource { remote: self.clone(), pos: 0, active: Mutex::new(None), cancelled, seekable, block_bytes: BLOCK }
     }
 }
 
@@ -419,6 +431,9 @@ impl RemoteAudio {
             // Foreground starts first, then one bounded read-ahead worker.
             std::thread::sleep(Duration::from_millis(250));
             let mut reader = remote.open(cancelled.clone());
+            // Larger read-ahead ranges amortize high RTT without allocating
+            // a whole range in memory. Foreground reads remain small.
+            reader.block_bytes = CACHE_FILL_BLOCK;
             let mut buffer = [0u8; 32 * 1024];
             while !cancelled.load(Ordering::Relaxed) {
                 if seeking.load(Ordering::Relaxed) {
@@ -470,6 +485,7 @@ pub(crate) struct RangeSource {
     active: Mutex<Option<BlockResponse>>,
     cancelled: Arc<AtomicBool>,
     seekable: Arc<AtomicBool>,
+    block_bytes: u64,
 }
 
 impl Read for RangeSource {
@@ -484,7 +500,7 @@ impl Read for RangeSource {
         let active = self.active.get_mut().map_err(|_| io::Error::other("Remote audio reader unavailable"))?;
         if active.as_ref().is_some_and(|block| self.pos > block.end || self.pos != block.next) { *active = None; }
         if active.is_none() {
-            let end = (self.pos + BLOCK - 1).min(self.remote.length - 1);
+            let end = (self.pos + self.block_bytes - 1).min(self.remote.length - 1);
             let started = Instant::now();
             let response = range_request(&self.remote.client, &self.remote.url, self.remote.user_agent,
                 self.remote.mode, self.pos, end, READ_TIMEOUT).map_err(io::Error::other)?;
@@ -509,7 +525,7 @@ impl Read for RangeSource {
                 // A paused decoder can outlive an HTTP response's wall-clock
                 // timeout. Resume once at the exact unread byte, not at zero.
                 *active = None;
-                let end = (self.pos + BLOCK - 1).min(self.remote.length - 1);
+                let end = (self.pos + self.block_bytes - 1).min(self.remote.length - 1);
                 let mut response = range_request(&self.remote.client, &self.remote.url, self.remote.user_agent,
                     self.remote.mode, self.pos, end, READ_TIMEOUT).map_err(io::Error::other)?;
                 if valid_range(&response, self.pos, end, Some(self.remote.length), self.remote.mode).is_none() {
@@ -590,7 +606,9 @@ mod tests {
         let data: Vec<u8> = (0..(BLOCK as usize * 3)).map(|i| (i % 251) as u8).collect();
         let served = data.clone();
         let server = thread::spawn(move || {
-            for _ in 0..3 {
+            // The first validated range is reused by the decoder; only a
+            // later uncached seek should require a second request.
+            for _ in 0..2 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();

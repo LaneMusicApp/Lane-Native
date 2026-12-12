@@ -183,7 +183,8 @@ pub struct Desktop {
     audio_request: Option<(u64, Track)>,
     audio_downloads: AudioDownloads,
     prefetch: Option<Prefetch>,
-    adopted_prefetch: Option<u64>,
+    adopted_prefetch: Option<(u64, Instant)>,
+    play_requested: Option<(u64, Instant)>,
     radio_refill: Option<RadioRefill>,
     last_refill_session: Option<u64>,
     refill_due: Option<(u64, Instant)>,
@@ -272,6 +273,9 @@ struct AudioDownload {
 // headers or a socket read. Retire cancelled workers immediately, but retain
 // their receivers until completion to bound resource use during rapid skips.
 const MAX_AUDIO_WORKERS: usize = 3;
+// Ready prefetches are free; give an in-flight one a short chance to
+// finish, then retire it so a slow speculative request cannot stall Play.
+const PREFETCH_ADOPTION_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 struct AudioDownloads {
@@ -339,7 +343,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, consecutive_source_errors: 0, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, consecutive_source_errors: 0, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -398,6 +402,7 @@ impl Desktop {
             audio_downloads: Default::default(),
             prefetch: None,
             adopted_prefetch: None,
+            play_requested: None,
             radio_refill: None,
             last_refill_session: None,
             refill_due: None,
@@ -774,6 +779,10 @@ impl Desktop {
         if self.player.status == Status::Loading {
             if let Some(audio) = self.audio.as_ref() {
                 if audio.submitted_ms() > 0 {
+                    let session = self.player.queue().session();
+                    if let Some((_, requested)) = self.play_requested.take().filter(|(id, _)| *id == session) {
+                        playback_debug(format_args!("stage=startup_pcm session={session} elapsed_s={:.3}", requested.elapsed().as_secs_f64()));
+                    }
                     self.player.set_status(Status::Playing, None);
                     playback_debug(format_args!("stage=playing session={} duration_ms={:.0}", self.player.queue().session(), self.player.duration_ms));
                 } else if audio.finished() {
@@ -835,6 +844,7 @@ impl Desktop {
     fn apply(&mut self, effect: PlayerEffect) {
         match effect {
             PlayerEffect::Load { session, position_ms } => {
+                let requested = Instant::now();
                 self.reopen_output = false;
                 self.checkpoint_history(true, true, false);
                 if self.radio_refill.as_ref().is_some_and(|refill| refill.waiting ||
@@ -845,6 +855,7 @@ impl Desktop {
                 self.cancel_audio_request();
                 self.retire_audio();
                 let Some(track) = self.player.queue().current().cloned() else { return };
+                self.play_requested = Some((session, requested));
                 playback_debug(format_args!("stage=request session={session} track={:?} title={:?} position_ms={position_ms:.0}", track.id, track.title));
                 if self.prefetch.as_ref().is_some_and(|p| p.id != track.id || p.quality != self.player.preferences.audio_quality) {
                     self.cancel_prefetch();
@@ -1124,7 +1135,7 @@ impl Desktop {
             let mut download = self.prefetch.take().expect("checked prefetch").download;
             download.session = session;
             self.audio_downloads.active = Some(download);
-            self.adopted_prefetch = Some(session);
+            self.adopted_prefetch = Some((session, Instant::now() + PREFETCH_ADOPTION_GRACE));
             return;
         }
         self.cancel_prefetch();
@@ -1167,7 +1178,23 @@ impl Desktop {
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    let server = account.filter(|_| session != 0).and_then(|(commands, owner)| {
+                    // Try a directly playable public YouTube stream first,
+                    // just as look-ahead does. A healthy stream never waits
+                    // for the account worker's unrelated network queue.
+                    let direct = if session != 0 && account.is_some() && lane_platform::catalog::youtube_video_id(&id).is_some() {
+                        match catalog.prefetch_track_audio_with_quality(&track, quality, &flag) {
+                            Ok((audio, retrieved_quality)) => {
+                                store_quality = Some(retrieved_quality);
+                                Some(audio)
+                            }
+                            Err(error) => {
+                                playback_debug(format_args!("stage=foreground_direct_miss session={session} error={error}"));
+                                None
+                            }
+                        }
+                    } else { None };
+                    if let Some(audio) = direct { Ok(audio) } else {
+                    let server = account.filter(|_| session != 0 && !flag.load(Ordering::Relaxed)).and_then(|(commands, owner)| {
                         let video_id = lane_platform::catalog::youtube_video_id(&id)?;
                         let deadline = Instant::now() + Duration::from_secs(5);
                         let (result, response) = mpsc::sync_channel(1);
@@ -1216,6 +1243,7 @@ impl Desktop {
                             store_quality = Some(retrieved_quality);
                             audio
                         })
+                    }
                 }
                 (None, None) => Err("Audio is unavailable offline".into()),
             };
@@ -1260,7 +1288,7 @@ impl Desktop {
     fn poll_audio_download(&mut self) {
         if let Some((session, result)) = self.audio_downloads.take_ready()
             && self.player.status == Status::Loading && self.player.queue().session() == session {
-            let adopted = self.adopted_prefetch.take() == Some(session);
+            let adopted = self.adopted_prefetch.take().is_some_and(|(id, _)| id == session);
             match result {
                 Ok(file) => {
                     let path = file.path().to_path_buf();
@@ -1289,6 +1317,18 @@ impl Desktop {
                 }
             }
         }
+        // Poll the completed value above before expiring an adoption.
+        // Never retire an already-ready speculative result at the deadline.
+        if let Some((session, deadline)) = self.adopted_prefetch
+            && Instant::now() >= deadline && self.player.status == Status::Loading
+            && self.player.queue().session() == session {
+            self.adopted_prefetch = None;
+            self.audio_downloads.cancel();
+            playback_debug(format_args!("stage=prefetch_deadline session={session}"));
+            if let Some(track) = self.player.queue().current().cloned() {
+                self.audio_request = Some((session, track));
+            }
+        }
         self.start_audio_download();
     }
 
@@ -1296,6 +1336,7 @@ impl Desktop {
         if let Some(pending) = self.audio_opening.take() { self.audio_lifecycle.cancel(pending); }
         self.audio_request = None;
         self.adopted_prefetch = None;
+        self.play_requested = None;
         self.audio_downloads.cancel();
     }
 
@@ -1360,10 +1401,34 @@ mod audio_download_tests {
         desktop.audio_request = Some((99, track));
         desktop.start_audio_download();
         assert!(desktop.prefetch.is_none());
-        assert_eq!(desktop.adopted_prefetch, Some(99));
+        assert_eq!(desktop.adopted_prefetch.map(|(session, _)| session), Some(99));
         assert!(!cancelled.load(Ordering::Relaxed));
         sender.send(Err("prefetched result".into())).unwrap();
         assert!(matches!(desktop.audio_downloads.take_ready(), Some((99, Err(message))) if message == "prefetched result"));
+    }
+
+    #[test]
+    fn expired_adopted_prefetch_retires_pending_worker_without_waiting_for_it() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let track = Track { id: "next".into(), ..Track::default() };
+        desktop.play_tracks(vec![track.clone()], 0, "test");
+        desktop.player.set_status(Status::Loading, None);
+        let session = desktop.player.queue().session();
+        let (sender, cancelled) = start(&mut desktop.audio_downloads, 0);
+        desktop.prefetch = Some(Prefetch {
+            id: track.id.clone(),
+            quality: desktop.player.preferences.audio_quality,
+            download: desktop.audio_downloads.active.take().unwrap(),
+        });
+        desktop.audio_request = Some((session, track));
+        desktop.start_audio_download();
+        desktop.adopted_prefetch = Some((session, Instant::now()));
+        desktop.poll_audio_download();
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(desktop.adopted_prefetch.is_none());
+        assert_eq!(desktop.audio_downloads.active.as_ref().map(|download| download.session), Some(session));
+        // Retired worker still exists, but cannot delay or overwrite the new one.
+        sender.send(Err("late prefetch".into())).unwrap();
     }
 
     #[test]
