@@ -164,6 +164,16 @@ impl Error {
     }
 }
 
+/// Short-lived playback metadata from the authenticated Lane server.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinerAudioStream {
+    pub url: String,
+    pub mime_type: String,
+    pub codec: Option<String>,
+    pub size: u64,
+}
+
 pub struct AccountClient {
     http: Client,
     legacy_login: Client,
@@ -474,6 +484,19 @@ impl AccountClient {
                 .origin(),
             path,
         ))
+    }
+
+    /// Same endpoint as the Electron resolver. The token remains on the
+    /// account worker; the returned presigned media URL is used anonymously.
+    pub fn resolve_liner_audio(&mut self, video_id: &str) -> Result<Option<LinerAudioStream>, Error> {
+        if video_id.len() != 11 || !video_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Err(Error::InvalidResponse);
+        }
+        let url = self.api_url(&["v1", "tracks", video_id, "playback"])?;
+        match self.request(Method::POST, url, Some(json!({}))) {
+            Err(Error::Http { status: 404, .. }) => Ok(None),
+            result => result,
+        }
     }
 
     pub fn me(&mut self) -> Result<User, Error> {

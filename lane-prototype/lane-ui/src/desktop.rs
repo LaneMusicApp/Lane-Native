@@ -171,6 +171,7 @@ pub struct Desktop {
     indices: HashMap<String, usize>,
     session_storage: Option<SessionWriter>,
     player_owner: Option<String>,
+    pub(crate) account_commands: Option<mpsc::Sender<crate::account::Command>>,
     audio_fixture: Option<PathBuf>,
     audio_dir: Option<PathBuf>,
     catalog: Option<Catalog>,
@@ -336,7 +337,7 @@ impl Desktop {
             return Ok(Self {
                 last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
-                sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None,
+                sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
                 catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, consecutive_source_errors: 0, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
@@ -380,6 +381,7 @@ impl Desktop {
             library, indices, audio_fixture, sidebar_expanded, liked_view,
             session_storage: if remember_session { Some(SessionWriter::new(storage, saved.map(|entry| entry.version), None)?) } else { None },
             player_owner: None,
+            account_commands: None,
             audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
             audio: None,
             output_monitor: Default::default(),
@@ -1120,6 +1122,7 @@ impl Desktop {
     fn spawn_audio_download(&self, session: u64, track: Track) -> Result<AudioDownload, String> {
         let id = track.id.clone();
         let catalog = self.catalog.clone();
+        let account = self.account_commands.clone().zip(self.player_owner.clone());
         let cache = self.audio_cache.clone();
         let quality = self.player.preferences.audio_quality;
         // Capture at scheduling time: a clear/limit change before the worker
@@ -1141,7 +1144,48 @@ impl Desktop {
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    catalog.download_track_audio_with_quality(&track, quality, &flag)
+                    let server = account.and_then(|(commands, owner)| {
+                        let video_id = lane_platform::catalog::youtube_video_id(&id)?;
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let (result, response) = mpsc::sync_channel(1);
+                        let started = Instant::now();
+                        playback_debug(format_args!("stage=server_resolve session={session} track={id:?}"));
+                        commands.send(crate::account::Command::PlaybackUrl {
+                            owner, video_id: video_id.to_owned(), deadline,
+                            cancelled: flag.clone(), result,
+                        }).ok()?;
+                        loop {
+                            if flag.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                                playback_debug(format_args!("stage=server_timeout session={session} track={id:?} elapsed_ms={}", started.elapsed().as_millis()));
+                                return None;
+                            }
+                            match response.recv_timeout(Duration::from_millis(50)) {
+                                Ok(Ok(Some(stream))) => {
+                                    playback_debug(format_args!("stage=server_hit session={session} track={id:?} elapsed_ms={}", started.elapsed().as_millis()));
+                                    return Some(stream);
+                                }
+                                Ok(Ok(None)) => {
+                                    playback_debug(format_args!("stage=server_miss session={session} track={id:?}"));
+                                    return None;
+                                }
+                                Ok(Err(error)) => {
+                                    playback_debug(format_args!("stage=server_failed session={session} track={id:?} error={error}"));
+                                    return None;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                    }).and_then(|stream| {
+                        match catalog.download_liner_audio(&stream, track.duration_ms, &flag) {
+                            Ok(audio) => Some(audio),
+                            Err(error) => {
+                                playback_debug(format_args!("stage=server_media_failed session={session} track={id:?} error={error}"));
+                                None
+                            }
+                        }
+                    });
+                    server.map(Ok).unwrap_or_else(|| catalog.download_track_audio_with_quality(&track, quality, &flag))
                         .map(|(audio, retrieved_quality)| {
                             store_quality = Some(retrieved_quality);
                             audio

@@ -190,8 +190,8 @@ impl Catalog {
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() < 5
-                    && youtube_media_url(attempt.url())
-                    && attempt.previous().iter().all(youtube_media_url) {
+                    && ((youtube_media_url(attempt.url()) && attempt.previous().iter().all(youtube_media_url))
+                        || (liner_media_url(attempt.url()) && attempt.previous().iter().all(liner_media_url))) {
                     attempt.follow()
                 } else {
                     attempt.error("unexpected YouTube redirect")
@@ -758,6 +758,38 @@ impl Catalog {
         Ok(bytes)
     }
 
+    /// Download the authenticated server's presigned media without passing
+    /// account credentials into the catalog or following arbitrary redirects.
+    pub fn download_liner_audio(
+        &self, stream: &crate::account::LinerAudioStream, duration_ms: f64, cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        use lane_core::player_state::AudioQuality;
+        let url = Url::parse(&stream.url).ok().filter(liner_media_url)
+            .ok_or("Lane server returned an unsupported media URL")?;
+        if stream.size == 0 || stream.size > MAX_AUDIO_BYTES {
+            return Err("Lane server returned an unsupported media size".into());
+        }
+        let mime = stream.mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let codec = stream.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+        let suffix = match mime.as_str() {
+            "audio/mpeg" | "audio/mp3" => ".mp3",
+            "audio/mp4" | "audio/aac" | "audio/x-m4a" => ".m4a",
+            "audio/flac" | "audio/x-flac" => ".flac",
+            "audio/wav" | "audio/x-wav" => ".wav",
+            "audio/ogg" if codec == "vorbis" => ".ogg",
+            _ => return Err("Lane server audio codec is not supported by the native decoder".into()),
+        };
+        if codec.contains("opus") || mime.contains("webm") { return Err("Lane server audio codec is not supported by the native decoder".into()); }
+        let file = self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Lane server audio",
+            Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?;
+        let size = std::fs::metadata(file.path()).map_err(|_| "Could not inspect Lane server audio")?.len();
+        if size != stream.size { return Err("Lane server audio size mismatch".into()); }
+        let bitrate = if duration_ms.is_finite() && duration_ms > 0.0 { size as f64 * 8_000.0 / duration_ms } else { 128_000.0 };
+        let quality = if suffix == ".flac" || suffix == ".wav" || bitrate >= 192_000.0 { AudioQuality::High }
+            else if bitrate <= 80_000.0 { AudioQuality::Low } else { AudioQuality::Standard };
+        Ok((file, quality))
+    }
+
     pub fn download_audio(&self, id: &str, cancelled_flag: &AtomicBool) -> Result<AudioFile, String> {
         self.download_audio_with_quality(id, lane_core::player_state::AudioQuality::Standard, cancelled_flag)
             .map(|(audio, _)| audio)
@@ -1177,6 +1209,23 @@ const YOUTUBE_AUDIO_PROFILES: &[YoutubeAudioProfile] = &[
     },
 ];
 
+fn liner_media_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.host_str().is_some_and(|host| host == "r2.cloudflarestorage.com"
+            || host.ends_with(".r2.cloudflarestorage.com") || host == "lane-app.site"
+            || host == "lane-account-api.nidenseekn.workers.dev")
+}
+
+pub fn youtube_video_id(id: &str) -> Option<&str> {
+    match audio_source_id(id) {
+        Some(AudioSourceId::YouTube(video_id)) => Some(video_id),
+        _ => None,
+    }
+}
+
 fn youtube_media_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
@@ -1421,6 +1470,18 @@ mod audio_transport_tests {
 
     fn fixture() -> Vec<u8> {
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav")).unwrap()
+    }
+
+    #[test]
+    fn authenticated_media_urls_are_limited_to_known_https_services() {
+        for allowed in ["https://bucket.r2.cloudflarestorage.com/audio?fixture=1", "https://lane-app.site/media"] {
+            assert!(liner_media_url(&Url::parse(allowed).unwrap()));
+        }
+        for blocked in ["http://bucket.r2.cloudflarestorage.com/audio", "https://r2.cloudflarestorage.com.evil.invalid/audio", "https://user@lane-app.site/audio", "https://127.0.0.1/audio"] {
+            assert!(!liner_media_url(&Url::parse(blocked).unwrap()));
+        }
+        assert_eq!(youtube_video_id("yt:abcdefghijk"), Some("abcdefghijk"));
+        assert_eq!(youtube_video_id("12345678901"), None);
     }
 
     #[test]

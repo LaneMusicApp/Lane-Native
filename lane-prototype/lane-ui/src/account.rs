@@ -50,6 +50,11 @@ pub(crate) enum Command {
     UpdateProfile(serde_json::Value),
     SavePins(Vec<Pin>),
     Catalog(lane_core::catalog::DetailKind, String, mpsc::SyncSender<Result<lane_core::catalog::Details, String>>),
+    PlaybackUrl {
+        owner: String, video_id: String, deadline: Instant,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        result: mpsc::SyncSender<Result<Option<lane_platform::account::LinerAudioStream>, String>>,
+    },
 }
 
 enum Event {
@@ -214,6 +219,27 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         library = LikedLibrary::default();
                         let _ = events.send(Event::SignedOut(Error::Expired.message()));
                     }
+                }
+                continue;
+            }
+            Command::PlaybackUrl { owner, video_id, deadline, cancelled, result } => {
+                let current = || !cancelled.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline;
+                if !current() || owner != account_owner || !client.has_session() {
+                    let _ = result.send(Ok(None));
+                    continue;
+                }
+                let response = client.resolve_liner_audio(&video_id).map_err(|error| {
+                    match error {
+                        Error::Http { status, .. } => format!("Lane server playback: HTTP {status}"),
+                        _ => error.message().to_owned(),
+                    }
+                });
+                if current() && client.has_session() {
+                    let _ = result.send(response);
+                }
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
                 }
                 continue;
             }
@@ -596,7 +622,11 @@ pub fn install(
     profile_started: Option<Instant>,
 ) -> Timer {
     let (commands, rx) = mpsc::channel();
-    state.borrow_mut().account_commands = Some(commands.clone());
+    {
+        let mut state = state.borrow_mut();
+        state.account_commands = Some(commands.clone());
+        state.desktop.account_commands = Some(commands.clone());
+    }
     let (tx, events) = mpsc::channel();
     let responses = Events {
         sender: tx,
