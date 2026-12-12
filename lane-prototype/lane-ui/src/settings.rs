@@ -49,6 +49,8 @@ const GROUPS: &[(&str, &[SettingsPage])] = &[
     ),
 ];
 
+// Keep the renderer and preference IDs stable; only the popup follows AppearanceTab.
+const THEME_ORDER: [i32; 11] = [10, 9, 8, 1, 0, 2, 3, 4, 5, 6, 7];
 const THEMES: &[(&str, &str)] = &[
     ("amoled", "AMOLED"),
     ("dark", "Dark"),
@@ -94,6 +96,12 @@ const PLAYBACK: &[Entry] = &[
 
 const APPEARANCE: &[Entry] = &[
     (
+        SettingId::Language,
+        "Language",
+        "Select the interface language",
+        "",
+    ),
+    (
         SettingId::Theme,
         "Theme",
         "Choose the overall appearance of the app.",
@@ -101,9 +109,9 @@ const APPEARANCE: &[Entry] = &[
     ),
     (
         SettingId::CustomColor,
-        "Custom color",
-        "Set the color used by the Custom theme.",
-        "hex цвет",
+        "Theme color",
+        "Pick a color. Lane softens it and adapts the rest of the palette.",
+        "custom color hex цвет",
     ),
     (
         SettingId::Sidebar,
@@ -713,6 +721,12 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
         SettingId::OverlayGlobal => matches_settings_translation(OVERLAY_SEARCH, 7..9, query),
         SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
+        SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
+        | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory => {
+            matches(query, &[title, description, keywords])
+                || crate::locale::matches(title, query)
+                || crate::locale::matches(description, query)
+        }
         _ => matches(query, &[title, description, keywords]),
     }
 }
@@ -758,42 +772,42 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Youtube => (
             "YouTube",
-            "YouTube account and library synchronization.",
+            "Sign in to your YouTube account to prevent playback errors.",
             "sign in google import playback видео",
         ),
         SettingsPage::Yandex => (
             "Yandex Music",
-            "Yandex Music account and playlist import.",
+            "Import your liked tracks from Yandex Music.",
             "яндекс музыка импорт",
         ),
         SettingsPage::Spotify => (
             "Spotify",
-            "Spotify account and playlist import.",
+            "Sign in to import personal playlists.",
             "спотифай импорт",
         ),
         SettingsPage::Connect => (
             "Lane Connect",
-            "Sync playback and themes across devices.",
+            "Play on one device and control it from another signed in to the same account.",
             "devices sync remote устройства",
         ),
         SettingsPage::Discord => (
             "Discord RPC",
-            "Show your listening activity in Discord.",
+            "Show what you're listening to on Discord with album art, artist badge and progress bar.",
             "rich presence artwork timeline дискорд",
         ),
         SettingsPage::Profile => (
             "Profile",
-            "Manage your Lane account and privacy.",
+            "Your profile and appearance.",
             "avatar name email biography statistics public sign out privacy sync профиль приватность аккаунт",
         ),
         SettingsPage::Storage => (
             "Cache & Storage",
-            "Manage local music, downloads and cache.",
+            "Downloads, imported music and temporary files.",
             "disk folder files offline cache storage хранилище кэш загрузки",
         ),
         SettingsPage::About => (
             "About",
-            "Version and information about Lane.",
+            "Modern desktop music streaming player with syllable-synced lyrics",
             "updates version Telegram support GitHub о приложении обновления поддержка",
         ),
     }
@@ -868,7 +882,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
     settings.set_theme_entries(model(
         appearance
             .iter()
-            .filter(|row| matches!(row.id, SettingId::Theme | SettingId::Sidebar))
+            .filter(|row| matches!(row.id, SettingId::Language | SettingId::Theme | SettingId::Sidebar))
             .cloned()
             .collect(),
     ));
@@ -883,7 +897,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
             .filter(|row| {
                 !matches!(
                     row.id,
-                    SettingId::Theme | SettingId::Sidebar | SettingId::CustomColor
+                    SettingId::Language | SettingId::Theme | SettingId::Sidebar | SettingId::CustomColor
                 )
             })
             .collect(),
@@ -947,6 +961,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
         (crate::desktop::cache_limit_bytes(prefs.audio_cache_limit_gb) >> 30) as i32,
     );
     settings.set_theme(theme);
+    settings.set_theme_row(THEME_ORDER.iter().position(|&id| id == theme).unwrap() as i32);
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
     settings.set_global_enabled(prefs.global_shortcuts_enabled);
@@ -1134,7 +1149,8 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn parse_color(value: &str) -> Option<u32> {
-    let color = value.trim().strip_prefix('#')?;
+    let value = value.trim();
+    let color = value.strip_prefix('#').unwrap_or(value);
     (color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(color, 16).ok())
         .flatten()
@@ -1190,8 +1206,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             }
         }
     });
+    settings.set_theme_order(model(THEME_ORDER.to_vec()));
     settings.set_themes(model(
-        THEMES.iter().map(|&(_, label)| label.into()).collect(),
+        THEME_ORDER.iter().map(|&id| THEMES[id as usize].1.into()).collect(),
     ));
     settings.set_supported_quality_count(QUALITY_LABELS.len() as i32);
     settings.set_quality_modes(model(
@@ -1510,6 +1527,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             state.save_playback_preferences(&ui);
         }
     });
+    settings.on_parse_theme_color(|text| {
+        parse_color(&text).map_or_else(slint::Color::default, |rgb| {
+            slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+        })
+    });
+    settings.on_format_theme_color(|color| {
+        format!("#{:02X}{:02X}{:02X}", color.red(), color.green(), color.blue()).into()
+    });
     settings.on_set_custom_color({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -1764,6 +1789,8 @@ mod tests {
         assert_eq!(groups("queue behavior", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
         assert_eq!(matching_entries(APPEARANCE, "overall appearance").len(), 1);
         assert_eq!(matching_entries(APPEARANCE, "remember").len(), 2);
+        assert_eq!(matching_entries(APPEARANCE, "язык")[0].id, SettingId::Language);
+        assert_eq!(matching_entries(APPEARANCE, "idioma")[0].id, SettingId::Language);
         assert!(matching_entries(APPEARANCE, "youtube").is_empty());
         for query in ["volume step", "when holding a key", "шаг громкости"] {
             assert!(matches(query, VOLUME_KEYS));

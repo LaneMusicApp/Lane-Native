@@ -1,11 +1,13 @@
-import { LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
+import { LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import { ChromeButton, Shell, Theme } from "chrome.slint";
 import { Auth, AccountButton } from "login.slint";
 import { LaneMenu, MenuItem } from "menu.slint";
+import { Language } from "language.slint";
+import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
-export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Theme, CustomColor, Sidebar, Liked, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
+export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Sidebar, Liked, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
@@ -71,6 +73,8 @@ export global Settings {
     in property <bool> remember-category;
     in property <bool> remember-layout;
     in property <[string]> themes;
+    in property <[int]> theme-order;
+    in property <int> theme-row;
     in property <int> theme;
     in property <string> custom-color;
     in property <bool> show-custom-color;
@@ -99,6 +103,8 @@ export global Settings {
     callback open-diagnostics-folder();
     callback set-theme(int);
     callback set-custom-color(string) -> bool;
+    pure callback parse-theme-color(string) -> color;
+    pure callback format-theme-color(color) -> string;
     callback set-overlay-position(int);
     callback show-overlay();
     callback open-about-link(int);
@@ -235,11 +241,13 @@ component SettingSegments inherits Rectangle {
     in property <string> left;
     in property <string> right;
     in property <bool> checked;
-    in property <length> left-width: 106px;
-    in property <length> right-width: 106px;
+    in property <length> left-width: clamp(left-measure.preferred-width + 20px, 85px, 220px);
+    in property <length> right-width: clamp(right-measure.preferred-width + 20px, 85px, 215px);
     in property <bool> compact;
     callback selected(bool);
     width: left-width + right-width + (compact ? 12px : 6px); height: 34px;
+    left-measure := Text { visible: false; text: root.left; font-size: 13px; font-family: Settings.shortcut-font; font-weight: 500; }
+    right-measure := Text { visible: false; text: root.right; font-size: 13px; font-family: Settings.shortcut-font; font-weight: 500; }
     border-radius: compact ? 8px : 11px; background: Theme.ink.transparentize(!compact && Theme.light ? 0.95 : 0.93);
     Rectangle {
         x: root.checked ? root.left-width + (root.compact ? 8px : 3px) : (root.compact ? 4px : 3px);
@@ -300,7 +308,7 @@ component SettingSelect inherits Rectangle {
     border-radius: 10px; background: Theme.ink.transparentize(0.94);
     SettingButton {
         enabled: root.enabled;
-        label: root.selected >= 0 && root.options.length > root.selected ? root.options[root.selected] : "";
+        label: root.selected >= 0 && root.options.length > root.selected ? Language.t(root.options[root.selected]) : "";
         description: root.label + ": " + self.label;
         icon: @image-url("icons/down.svg");
         trailing-icon: true;
@@ -314,7 +322,7 @@ component SettingSelect inherits Rectangle {
         origin: root.absolute-position; anchor-x: 0px;
         anchor-y: root.height + 5px; trigger-height: root.height;
         for label[index] in root.options: MenuItem {
-            text: label;
+            text: Language.t(label);
             icon: index == root.selected ? @image-url("icons/check.svg") : root.empty-icon;
             clicked => { root.chosen(index); choices.close(); }
         }
@@ -393,28 +401,71 @@ component AudioQualitySelect inherits Rectangle {
     }
 }
 
-component CustomThemeColor inherits VerticalLayout {
-    property <bool> invalid;
-    spacing: 4px;
-    HorizontalLayout {
-        spacing: 8px;
-        Rectangle { width: 22px; height: 22px; border-radius: 5px; background: Theme.accent; }
-        color-input := LineEdit {
-            width: 94px;
-            text: Settings.custom-color;
-            accessible-label: "Custom color in hexadecimal";
-            edited => { root.invalid = false; }
-            accepted => { apply-color.clicked(); }
+component ThemeColorPicker inherits Rectangle {
+    callback dismiss();
+    private property <color> parsed: Settings.parse-theme-color(hex.text);
+    private property <color> preview: Colors.hsv(hue.value, saturation.value / 100, brightness.value / 100);
+    function sync-sliders() {
+        if root.parsed.alpha > 0 {
+            let hsv = root.parsed.to-hsv();
+            hue.value = hsv.hue;
+            saturation.value = hsv.saturation * 100;
+            brightness.value = hsv.value * 100;
         }
-        apply-color := SettingButton {
-            label: "Apply"; width: 54px;
-            clicked => {
-                root.invalid = !Settings.set-custom-color(color-input.text);
-                if !root.invalid { color-input.text = Settings.custom-color; }
+    }
+    function sync-hex() { hex.text = Settings.format-theme-color(root.preview); }
+    function save() {
+        if Settings.set-custom-color(hex.text) { root.dismiss(); }
+    }
+    init => { hex.text = Settings.custom-color; root.sync-sliders(); hex.focus(); }
+    width: 410px; height: 410px; background: Theme.surface; border-radius: 16px;
+    border-color: Theme.hover; border-width: 1px;
+    accessible-role: groupbox; accessible-label: Language.t("Theme color");
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.dismiss(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 20px; spacing: 8px;
+            Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
+            Rectangle {
+                height: 54px; border-radius: 12px; background: root.preview.mix(#111216, 0.08);
+                Rectangle { x: 12px; width: 32px; height: 32px; border-radius: 8px; background: root.preview.mix(#bfc0c9, 0.25); }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for swatch in [#9288ad, #567da4, #5d9c8e, #85a278, #bc9b6d, #b77986, #8b8b97]: SettingButton {
+                    description: Settings.format-theme-color(swatch);
+                    background: Theme.hover;
+                    border-width: self.focused || root.parsed == swatch ? 1px : 0px;
+                    border-color: Theme.foreground;
+                    Rectangle { width: 16px; height: 16px; border-radius: 8px; background: swatch; }
+                    clicked => { hex.text = self.description; root.sync-sliders(); }
+                }
+            }
+            Text { text: Language.t("Hue") + " · " + round(hue.value) + "°"; color: Theme.secondary; }
+            hue := Slider { accessible-label: Language.t("Hue"); maximum: 360; step: 1; changed => { root.sync-hex(); } }
+            Text { text: Language.t("Saturation") + " · " + round(saturation.value) + "%"; color: Theme.secondary; }
+            saturation := Slider { accessible-label: Language.t("Saturation"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
+            Text { text: Language.t("Brightness") + " · " + round(brightness.value) + "%"; color: Theme.secondary; }
+            brightness := Slider { accessible-label: Language.t("Brightness"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: "HEX"; color: Theme.secondary; vertical-alignment: center; }
+                hex := LineEdit {
+                    accessible-label: "Custom color in hexadecimal";
+                    edited => { root.sync-sliders(); }
+                    accepted => { root.save(); }
+                }
+            }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                SettingButton { width: 100px; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
+                SettingButton { width: 100px; label: Language.t("Save"); background: Theme.hover; enabled: root.parsed.alpha > 0; clicked => { root.save(); } }
             }
         }
     }
-    if root.invalid: Text { text: "Use #RRGGBB."; color: #e85d60; font-size: 12px; }
 }
 
 component ProfileField inherits VerticalLayout {
@@ -682,7 +733,7 @@ export component SettingsDialog inherits Rectangle {
                 border-radius: 10px; background: Theme.foreground.transparentize(0.94);
                 Image { x: 10px; width: 15px; height: 15px; source: @image-url("icons/settings-search.svg"); colorize: Theme.tertiary; }
                 Text {
-                    x: 30px; text: "Search settings..."; visible: search.text == "";
+                    x: 30px; text: Language.t("Search settings..."); visible: search.text == "";
                     color: Theme.tertiary; font-size: 13px; font-family: Settings.shortcut-font; vertical-alignment: center;
                 }
                 search := TextInput {
@@ -719,14 +770,14 @@ export component SettingsDialog inherits Rectangle {
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-top: 2px; padding-bottom: 6px;
-                            Text { height: 18px; text: group.title; color: Theme.tertiary; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; vertical-alignment: center; }
+                            Text { height: 18px; text: Language.t(group.title); color: Theme.tertiary; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; vertical-alignment: center; }
                         }
                         Rectangle {
                             border-radius: 14px; background: Theme.foreground.transparentize(0.94);
                             VerticalLayout {
                                 padding: 4px; spacing: 2px;
                                 for tab in group.tabs: SettingButton {
-                                    label: tab.title; selected: tab.page == Settings.page; left-aligned: true;
+                                    label: Language.t(tab.title); selected: tab.page == Settings.page; left-aligned: true;
                                     corner-radius: 10px; font-family: Settings.shortcut-font;
                                     height: self.icon-size + 16px;
                                     icon-size: tab.page == SettingsPage.Yandex ? 16px : 18px;
@@ -753,8 +804,8 @@ export component SettingsDialog inherits Rectangle {
                     spacing: 16px;
                     VerticalLayout {
                         spacing: 3px;
-                        Text { text: Settings.title; color: Theme.foreground; font-size: 20px; font-weight: 650; letter-spacing: -0.4px; height: 30px; vertical-alignment: center; font-family: Settings.shortcut-font; }
-                        Text { text: Settings.description; color: Theme.tertiary; font-size: 13px; wrap: word-wrap; min-height: 18px; font-family: Settings.shortcut-font; }
+                        Text { text: Language.t(Settings.title); color: Theme.foreground; font-size: 20px; font-weight: 650; letter-spacing: -0.4px; height: 30px; vertical-alignment: center; font-family: Settings.shortcut-font; }
+                        Text { text: Language.t(Settings.description); color: Theme.tertiary; font-size: 13px; wrap: word-wrap; min-height: 18px; font-family: Settings.shortcut-font; }
                     }
                     VerticalLayout {
                         alignment: start;
@@ -809,7 +860,7 @@ export component SettingsDialog inherits Rectangle {
                         spacing: 16px; alignment: start; padding-bottom: 16px;
                         if Settings.page == SettingsPage.Playback && Settings.playback-entries.length > 0: SettingCard {
                             for entry in Settings.playback-entries: SettingRow {
-                                title: entry.title; description: entry.description;
+                                title: Language.t(entry.title); description: Language.t(entry.description);
                                 font-family: Settings.shortcut-font;
                                 control-bottom-padding: entry.id == SettingId.Autoplay || entry.id == SettingId.PauseOnDeviceChange ? 4px : 0px;
                                 if entry.id == SettingId.Autoplay: SettingSwitch {
@@ -817,14 +868,14 @@ export component SettingsDialog inherits Rectangle {
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.Autoplay, value); }
                                 }
                                 if entry.id == SettingId.TrackClick: SettingSegments {
-                                    label: entry.title; left: "Play instantly"; right: "Add to queue";
-                                     left-width: 100.6px; right-width: 101.4px;
+                                    label: Language.t(entry.title); left: Language.t("Play instantly"); right: Language.t("Add to queue");
+                                    states [ english when Language.selected == 0: { left-width: 100.6px; right-width: 101.4px; } ]
                                     checked: root.double-click-queues;
                                     selected(value) => { root.changed-track-click(value); }
                                 }
                                 if entry.id == SettingId.Resume: SettingSegments {
-                                    label: entry.title; left: "Resume last queue"; right: "Start empty";
-                                     left-width: 136px; right-width: 90.5px;
+                                    label: Language.t(entry.title); left: Language.t("Resume last queue"); right: Language.t("Start empty");
+                                    states [ english when Language.selected == 0: { left-width: 136px; right-width: 90.5px; } ]
                                     checked: !Settings.resume; selected(value) => { Settings.set-toggle(SettingsToggle.Resume, !value); }
                                 }
                                 if entry.id == SettingId.PauseOnDeviceChange: SettingSwitch {
@@ -837,9 +888,11 @@ export component SettingsDialog inherits Rectangle {
                             spacing: 28px;
                             if Settings.theme-entries.length > 0 || (Settings.show-custom-color && Settings.theme == 10): SettingCard {
                                 for entry in Settings.theme-entries: SettingRow {
-                                    title: entry.title; description: entry.description;
-                                    if entry.id == SettingId.Theme: SettingSelect {
-                                        label: entry.title; options: Settings.themes; selected: Settings.theme;
+                                    title: Language.t(entry.title); description: Language.t(entry.description);
+                                    if entry.id == SettingId.Language: AppearancePicker {}
+                                    if entry.id == SettingId.Theme: AppearancePicker {
+                                        names: Settings.themes; selected: Settings.theme-row;
+                                        theme-order: Settings.theme-order;
                                         chosen(index) => { Settings.set-theme(index); }
                                     }
                                     if entry.id == SettingId.Sidebar: SettingSwitch {
@@ -848,16 +901,21 @@ export component SettingsDialog inherits Rectangle {
                                     }
                                 }
                                 if Settings.show-custom-color && Settings.theme == 10: SettingRow {
-                                    title: "Custom color"; description: "Set the color used by the Custom theme.";
-                                    CustomThemeColor {}
+                                    title: Language.t("Theme color"); description: Language.t("Pick a color. Lane softens it and adapts the rest of the palette.");
+                                    SettingButton {
+                                        width: 112px; label: Settings.custom-color; left-aligned: true;
+                                        description: "Custom color: " + self.label; background: Theme.hover;
+                                        Rectangle { x: 10px; width: 18px; height: 18px; border-radius: 5px; background: Theme.custom-seed; }
+                                        clicked => { color-dialog.show(); }
+                                    }
                                 }
                             }
                             if Settings.library-entries.length > 0: VerticalLayout {
                                 spacing: 8px;
-                                Text { text: "Library display"; font-size: 14px; font-weight: 600; height: 20px; vertical-alignment: center; color: Theme.foreground; }
+                                Text { text: Language.t("Library display"); font-size: 14px; font-weight: 600; height: 20px; vertical-alignment: center; color: Theme.foreground; }
                                 SettingCard {
                                     for entry in Settings.library-entries: SettingRow {
-                                        title: entry.title; description: entry.description;
+                                        title: Language.t(entry.title); description: Language.t(entry.description);
                                         SettingSwitch {
                                             property <SettingsToggle> setting: entry.id == SettingId.Liked ? SettingsToggle.Liked :
                                                 entry.id == SettingId.Local ? SettingsToggle.Local :
@@ -1102,7 +1160,7 @@ export component SettingsDialog inherits Rectangle {
                         }
                         if Settings.page == SettingsPage.Overlay && Settings.overlay-available: SettingCard {
                             for entry in Settings.overlay-entries: SettingRow {
-                                title: entry.title; description: entry.description;
+                                title: Language.t(entry.title); description: Language.t(entry.description);
                                 opacity: Settings.overlay-enabled || entry.id == SettingId.OverlayEnabled ? 1 : 0.4;
                                 animate opacity { duration: 200ms; }
                                 if entry.id == SettingId.OverlayEnabled: HorizontalLayout {
@@ -1125,7 +1183,7 @@ export component SettingsDialog inherits Rectangle {
                                         padding: 3px; spacing: 2px;
                                         for label[index] in ["Top Left", "Top Middle", "Top Right"]: SettingButton {
                                             width: 81px; height: 28px;
-                                            label: label; description: entry.title + ": " + label;
+                                            label: Language.t(label); description: Language.t(entry.title) + ": " + self.label;
                                             enabled: Settings.overlay-enabled;
                                             selected: Settings.overlay-position == index;
                                             clicked => { Settings.set-overlay-position(index); }
@@ -1281,6 +1339,12 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
         }
+    }
+
+    color-dialog := PopupWindow {
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: 410px; height: 410px; close-policy: close-on-click-outside;
+        ThemeColorPicker { dismiss => { color-dialog.close(); scope.focus(); } }
     }
 
     function shortcut-icon(action: ShortcutAction) -> image {

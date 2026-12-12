@@ -5,10 +5,12 @@
 import { Button, CheckBox, Slider, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 import { ChromeButton, LaneSidebar, ResizeEdges, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
 import { LaneMenu, MenuItem } from "menu.slint";
-import { Auth, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
+import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
-export { Auth, PrivacyOption }
+export { Auth, AuthStep, PrivacyOption }
+import { Language } from "language.slint";
+export { Language }
 export { OverlayWindow } from "overlay.slint";
 import "../assets/fonts/Inter-VariableFont.ttf";
 export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle }
@@ -274,6 +276,7 @@ export global App {
     in property <string> tag-status;
     in property <[TrackRow]> local-tracks;
     in property <int> local-count;
+    in property <bool> local-count-ready;
     in property <bool> local-dragging;
     in-out property <string> local-query;
     in-out property <bool> local-search-open;
@@ -291,7 +294,7 @@ export global App {
     callback remove-local(int);
     in property <int> visible-liked-count;
     in property <int> playable-liked-count;
-    in property <string> likes-duration;
+    in property <int> likes-duration;
     in property <string> likes-error;
     in-out property <int> playlist-picker-track: -1;
     in property <CollectionRow> detail;
@@ -1045,7 +1048,7 @@ component HistoryGroupCard inherits Rectangle {
             tint: self.hovered ? Theme.foreground : #a4a4a4;
             icon: @image-url("icons/down.svg");
             alternate-icon: @image-url("icons/chevron-up.svg"); show-alternate: root.group.expanded;
-            label: root.group.expanded ? "Hide tracks" : "Show tracks";
+            label: Language.t(root.group.expanded ? "Hide tracks" : "Show tracks");
             clicked => { root.activate(); }
         }
     }
@@ -1069,11 +1072,11 @@ component HistoryPage inherits Rectangle {
                 cross-axis-alignment: center;
                 ChromeButton {
                     width: 36px; height: 36px; icon-size: 20px; show-caption: false;
-                    icon: @image-url("icons/arrow-left.svg"); label: "Back";
+                    icon: @image-url("icons/arrow-left.svg"); label: Language.t("Back");
                     clicked => { App.nav(App.history-return-page); }
                 }
                 Text {
-                    height: 39px; text: "History"; color: Theme.foreground; font-size: 26px; font-weight: 700;
+                    height: 39px; text: Language.t("History"); color: Theme.foreground; font-size: 26px; font-weight: 700;
                     letter-spacing: -0.65px; vertical-alignment: center;
                 }
             }
@@ -1081,7 +1084,7 @@ component HistoryPage inherits Rectangle {
                 padding-left: 24px; padding-right: 24px; padding-top: 22px;
                 HorizontalLayout {
                     height: 27px; spacing: 10px; alignment: start; padding-left: 8px;
-                    Text { text: day.date; color: Theme.foreground; font-size: 18px; font-weight: 700; letter-spacing: -0.45px; vertical-alignment: center; }
+                    Text { text: Language.t(day.date); color: Theme.foreground; font-size: 18px; font-weight: 700; letter-spacing: -0.45px; vertical-alignment: center; }
                     if day.summary != "": Text { text: day.summary; color: Theme.tertiary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
                 }
                 Rectangle { height: 8px; }
@@ -1089,7 +1092,7 @@ component HistoryPage inherits Rectangle {
             }
             if !App.history-loading && App.history-days.length == 0 && App.history-error == "": Text {
                 height: 61px; vertical-alignment: bottom; horizontal-alignment: center;
-                text: "Everything you listen to will show up here"; color: Theme.tertiary; font-size: 14px;
+                text: Language.t("Everything you listen to will show up here"); color: Theme.tertiary; font-size: 14px;
             }
             if App.history-error != "": Text {
                 height: 42px; horizontal-alignment: center; vertical-alignment: bottom;
@@ -1099,9 +1102,10 @@ component HistoryPage inherits Rectangle {
                 padding-top: 18px; alignment: center;
                 ChromeButton {
                     enabled: !App.history-loading;
-                    label: App.history-loading ? "…" : App.history-error != "" ? "Retry" : "Show more";
+                    label: App.history-loading ? "…" : Language.t(App.history-error != "" ? "Retry" : "Show more");
                     caption: self.label; caption-size: 14px; show-caption: true; icon-size: 0px; caption-left: 16px;
-                    width: App.history-loading ? 48px : App.history-error != "" ? 66px : 104px;
+                    width: max(48px, more-label.preferred-width + 32px);
+                    more-label := Text { visible: false; text: parent.label; font-size: 14px; }
                     height: 36px; radius: 10px; rest: Theme.panel;
                     clicked => { App.load-more-history(); }
                 }
@@ -1112,6 +1116,10 @@ component HistoryPage inherits Rectangle {
 
 component LibraryPage inherits Rectangle {
     background: transparent;
+    private property <bool> empty: App.likes-ready && App.likes-error == "" && App.track-count == 0;
+    private property <string> duration: App.likes-duration >= 3600 ?
+        floor(App.likes-duration / 3600) + " " + Language.t("hr") + " " + mod(floor(App.likes-duration / 60), 60) + " " + Language.t("min") :
+        floor(App.likes-duration / 60) + " " + Language.t("min") + " " + mod(App.likes-duration, 60) + " " + Language.t("sec");
     VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
@@ -1121,37 +1129,45 @@ component LibraryPage inherits Rectangle {
             VerticalLayout {
                 spacing: 4px;
                 alignment: start;
-                Text { text: "Liked Songs"; color: Theme.foreground; font-size: 30px; font-weight: 750; letter-spacing: -0.6px; }
-                if Auth.name != "": Text { text: Auth.name; color: Theme.secondary; font-size: 15px; overflow: elide; }
+                Text { text: Language.t("Liked songs"); color: Theme.foreground; font-size: 30px; font-weight: 700; letter-spacing: -0.6px; }
+                if Auth.username != "" || Auth.name != "": Text { text: Auth.username != "" ? Auth.username : Auth.name; color: Theme.secondary; font-size: 15px; overflow: elide; }
                 HorizontalLayout {
                     alignment: start; spacing: 6px; padding-top: 8px;
                     Image { source: @image-url("icons/music.svg"); width: 13px; height: 13px; colorize: Theme.tertiary; }
-                    Text { text: App.track-count + " tracks · " + App.likes-duration + (App.tags-enabled && App.tag-status != "" ? " · " + App.tag-status : ""); color: Theme.tertiary; font-size: 12px; }
+                    Text { text: Language.track-count(Language.selected, App.track-count) + " · " + root.duration + (App.tags-enabled && App.tag-status != "" ? " · " + App.tag-status : ""); color: Theme.tertiary; font-size: 12px; }
                 }
                 HorizontalLayout {
                     spacing: 8px; height: 44px; padding-top: 12px; alignment: start;
-                    AccountButton {
-                        width: 140px; height: 32px; primary: true; label: "▶  Play all";
+                    ChromeButton {
+                        width: max(140px, play-caption.preferred-width + 56px); height: 32px; primary: true;
+                        label: Language.t("Play all"); icon: @image-url("icons/play.svg"); icon-size: 16px;
+                        icon-left: (self.width - play-caption.preferred-width - 24px) / 2;
+                        caption: self.label; caption-left: self.icon-left + 24px; show-caption: true; caption-size: 14px;
+                        play-caption := Text { visible: false; text: parent.label; font-size: 14px; }
+                        caption-color: Theme.surface; opacity: self.enabled ? 1 : 0.5; disabled-opacity: 1;
                         enabled: App.playable-liked-count > 0;
                         clicked => { App.liked-action(0); }
                     }
                     ChromeButton {
-                        width: 44px; icon: @image-url("icons/shuffle.svg"); label: "Shuffle"; rest: #ffffff14;
+                        width: 44px; height: 32px; icon: @image-url("icons/shuffle.svg"); label: Language.t("Shuffle"); rest: Theme.hover;
+                        opacity: self.enabled ? 1 : 0.5; disabled-opacity: 1;
                         enabled: App.playable-liked-count > 0;
                         clicked => { App.liked-action(1); }
                     }
-                    LineEdit {
-                        width: min(220px, max(98px, root.width - 548px)); placeholder-text: "Search Liked Songs";
+                    if !root.empty: LineEdit {
+                        width: min(220px, max(98px, root.width - 548px)); placeholder-text: Language.t("Search in playlist");
                         text <=> App.liked-query;
                         edited => { App.filter-likes(); }
                         accepted => { App.liked-action(3); }
                     }
-                    AccountButton {
-                        width: 120px; height: 32px; label: "+  Add to queue";
+                    if !root.empty: AccountButton {
+                        width: max(120px, queue-caption.preferred-width + 22px); height: 32px; label: "+  " + Language.t("Add to queue");
+                        queue-caption := Text { visible: false; text: parent.label; font-size: 13px; font-weight: 600; }
                         enabled: App.playable-liked-count > 0;
                         clicked => { App.liked-action(2); }
                     }
                     sort-button := ChromeButton {
+                        visible: !root.empty;
                         width: 44px; icon-size: 16px; icon: @image-url("icons/sort.svg"); label: "Sort by"; rest: #ffffff14;
                         clicked => { track-options.show(); }
                     }
@@ -1159,7 +1175,7 @@ component LibraryPage inherits Rectangle {
             }
         }
 
-        if App.tags-enabled: Flickable {
+        if App.tags-enabled && !root.empty: Flickable {
             height: 36px;
             content-width: max(self.width, 990px);
             content-height: 36px;
@@ -1172,14 +1188,22 @@ component LibraryPage inherits Rectangle {
                 clicked => { App.liked-tag = i; App.filter-likes(); }
             }
         }
-        if App.likes-error != "" || !App.likes-ready || App.visible-liked-count == 0: HorizontalLayout {
+        if root.empty: VerticalLayout {
+            height: Shell.window-height / 2; alignment: center; cross-axis-alignment: center; spacing: 4px;
+            Image { source: @image-url("icons/playlist-fill.svg"); width: 40px; height: 40px; colorize: Theme.foreground; }
+            Rectangle { height: 4px; }
+            Text { text: Language.t("This playlist is empty"); color: Theme.foreground; font-size: 15px; font-weight: 500; height: 22px; vertical-alignment: center; }
+            Text { text: Language.t("Search for songs to add"); color: Theme.tertiary; font-size: 13px; height: 20px; vertical-alignment: center; }
+        }
+        if !root.empty && (App.likes-error != "" || !App.likes-ready || App.visible-liked-count == 0): HorizontalLayout {
             height: 34px; alignment: center; spacing: 8px;
             Text {
-                text: App.likes-error != "" ? App.likes-error : !App.likes-ready ? "Loading Liked Songs…"
-                    : App.liked-query == "" && App.liked-tag == 0 ? "No liked songs yet" : "No matching songs";
+                text: App.likes-error != "" ? App.likes-error : !App.likes-ready ? Language.t("Loading") + "…"
+                    : App.liked-query != "" ? Language.format("No tracks match “{query}”", App.liked-query) : Language.t("No results found");
+                overflow: elide;
                 color: Theme.secondary; vertical-alignment: center;
             }
-            if App.likes-error != "" && Auth.enabled: Button { text: "Retry"; enabled: !Auth.busy; clicked => { Auth.retry(); } }
+            if App.likes-error != "" && Auth.enabled: Button { text: Language.t("Retry"); enabled: !Auth.busy; clicked => { Auth.retry(); } }
         }
 
         if App.visible-liked-count > 0: Rectangle {
@@ -1906,11 +1930,11 @@ component HomeShortcut inherits Rectangle {
             HorizontalLayout {
                 alignment: start;
                 spacing: 2px;
-                Text { text: root.likes ? "Liked Songs" : "History"; font-size: 15px; font-weight: 650; color: Theme.foreground; }
+                Text { text: Language.t(root.likes ? "Liked Songs" : "History"); font-size: 15px; font-weight: 650; color: Theme.foreground; }
                 Image { source: @image-url("icons/right.svg"); width: 16px; height: 16px; opacity: 0.45; }
             }
             if root.likes || root.history-artists != "": Text {
-                text: root.likes ? (!App.likes-ready ? "Loading · " : "") + App.track-count + (App.track-count == 1 ? " song" : " songs") : root.history-artists;
+                text: root.likes ? (!App.likes-ready ? Language.t("Loading") + " · " : "") + Language.song-count(Language.selected, App.track-count) : root.history-artists;
                 font-size: 12.5px; color: Theme.tertiary; overflow: elide;
             }
             if root.likes && !App.likes-ready: Rectangle {
@@ -1981,7 +2005,7 @@ component VisibleVibeHero inherits Rectangle {
                         }
                     }
                     Text {
-                        text: "My Vibe"; color: Theme.foreground; font-size: 34px; font-weight: 750;
+                        text: Language.t("My Vibe"); color: Theme.foreground; font-size: 34px; font-weight: 750;
                         vertical-alignment: center; letter-spacing: -0.85px;
                     }
                 }
@@ -2441,7 +2465,7 @@ component DailyMixSection inherits Rectangle {
         x: 32px;
         y: 8px;
         height: 24px;
-        title: "Daily Mixes";
+        title: Language.t("Daily Mixes");
         icon: @image-url("icons/sparkles.svg");
     }
     CarouselArrows {
@@ -2527,7 +2551,7 @@ component CountryMixSection inherits Rectangle {
         x: 32px;
         y: 8px;
         height: 30px;
-        title: "Country Mixes";
+        title: Language.t("Country Mixes");
         icon: @image-url("icons/globe.svg");
     }
     filters := Flickable {
@@ -3142,7 +3166,7 @@ component VisibleHome inherits Rectangle {
         }
         if !root.vibe-expanded: HomeShelf {
             bleed: root.sidebar-bleed;
-            title: "New releases";
+            title: Language.t("New releases");
             icon: @image-url("icons/album-fill.svg");
             icon-tint: #38bdf8;
             empty-text: App.release-status != "" ? App.release-status : "No releases this week from artists in your liked songs.";
@@ -3221,6 +3245,15 @@ component HomeMixCollection inherits Rectangle {
     }
 }
 
+component DeviceArtwork inherits Rectangle {
+    clip: true;
+    Image { width: 100%; height: 100%; source: @image-url("icons/local-backdrop.svg"); image-fit: cover; }
+    Image {
+        source: @image-url("icons/local.svg"); colorize: #c8cdd0;
+        width: parent.width * 0.458; height: self.width;
+    }
+}
+
 component CollectionTile inherits Rectangle {
     in property <CollectionRow> entry;
     in property <bool> list-layout;
@@ -3238,10 +3271,9 @@ component CollectionTile inherits Rectangle {
         x: root.list-layout ? 8px : 0px; y: self.x;
         width: root.tile-size; height: self.width; border-radius: 8px;
     }
-    if entry.kind == 7: Rectangle {
+    if entry.kind == 7: DeviceArtwork {
         x: root.list-layout ? 8px : 0px; y: self.x;
-        width: root.tile-size; height: self.width; border-radius: 8px; background: Theme.panel;
-        Image { source: @image-url("icons/music.svg"); width: parent.width * 0.4; height: self.width; colorize: Theme.secondary; }
+        width: root.tile-size; height: self.width; border-radius: 8px;
     }
     if entry.kind != 0 && entry.kind != 7: CoverArt {
         states [ search when root.search-row: { background: Theme.elevated; radius: 12px; } ]
@@ -3250,10 +3282,12 @@ component CollectionTile inherits Rectangle {
         cover-slot: root.entry.cover-slot;
         radius: root.entry.kind == 3 || root.entry.kind == 6 ? self.width / 2 : 8px;
     }
-    Text {
+    tile-name := Text {
         x: root.list-layout ? 72px : 0px; y: root.list-layout ? 12px : root.tile-size + 8px;
         width: parent.width - self.x - 8px; overflow: elide;
-        text: root.entry.title; color: Theme.foreground; font-size: root.list-layout ? 16px : 14px;
+        text: root.entry.kind == 7 && root.library-actions ? Language.t("On this device") :
+            root.entry.kind == 0 || root.entry.kind == 7 ? Language.t(root.entry.title) : root.entry.title;
+        color: Theme.foreground; font-size: root.list-layout ? 16px : 14px;
         font-weight: root.list-layout ? 400 : 500; height: 21px; vertical-alignment: center;
         states [ search when root.search-row: {
             font-family: "Inter"; font-weight: App.search-title-weight; line-height-factor: 1.2;
@@ -3262,7 +3296,10 @@ component CollectionTile inherits Rectangle {
     Text {
         x: root.list-layout ? 72px : 0px; y: root.list-layout ? 34px : root.tile-size + 34px;
         width: parent.width - self.x - 8px; overflow: elide;
-        text: root.entry.kind == 0 ? App.track-count + " songs" : root.entry.subtitle;
+        property <int> count: root.entry.kind == 0 ? App.track-count : App.local-count;
+        text: root.entry.kind == 7 && !root.library-actions ? Language.t(root.entry.subtitle) :
+            root.entry.kind == 7 && !App.local-count-ready ? "—" :
+            root.entry.kind == 0 || root.entry.kind == 7 ? Language.song-count(Language.selected, self.count) : root.entry.subtitle;
         color: Theme.tertiary; font-size: 13px;
         states [ search when root.search-row: {
             font-family: "Inter"; font-size: 15px; font-weight: App.search-artist-weight;
@@ -3270,7 +3307,7 @@ component CollectionTile inherits Rectangle {
         } ]
     }
     accessible-role: button;
-    accessible-label: entry.title;
+    accessible-label: tile-name.text;
     accessible-action-default => { App.open-collection(root.entry); }
     search-keys := FocusScope {
         enabled: root.search-row;
@@ -3427,7 +3464,7 @@ component LibraryIndex inherits Rectangle {
     property <[CollectionRow]> entries: App.library-rows;
     property <int> stride: self.list-layout ? 1 : self.columns;
     Text {
-        x: 32px; y: 20px; text: "Library"; color: Theme.foreground;
+        x: 32px; y: 20px; text: Language.t("Library"); color: Theme.foreground;
         font-size: 26px; font-weight: 700; letter-spacing: -0.65px;
     }
     HorizontalLayout {
@@ -3438,7 +3475,7 @@ component LibraryIndex inherits Rectangle {
             background: root.tab == i ? Theme.foreground : tab-pointer.has-hover ? Theme.active : #ffffff14;
             animate background { duration: 150ms; }
             tab-label := Text {
-                text: label; font-size: 13px; color: root.tab == i ? Theme.surface : Theme.secondary;
+                text: Language.t(label); font-size: 13px; color: root.tab == i ? Theme.surface : Theme.secondary;
                 vertical-alignment: center; horizontal-alignment: center;
             }
             tab-pointer := TouchArea {
@@ -3462,8 +3499,8 @@ component LibraryIndex inherits Rectangle {
             border-width: 1px; border-color: Theme.border;
             Image { x: 14px; width: 16px; height: 16px; source: @image-url("icons/search-library.svg"); opacity: 0.7; }
             Text {
-                x: 40px; text: root.tab == 0 ? "Library" : root.tab == 1 ? "Search playlists"
-                    : root.tab == 2 ? "Search albums" : "Search artists";
+                x: 40px; text: Language.t(root.tab == 0 ? "Library" : root.tab == 1 ? "Search playlists"
+                    : root.tab == 2 ? "Search albums" : "Search artists");
                 font-size: 14px; color: Theme.tertiary; visible: library-query.text == "";
                 vertical-alignment: center;
             }
@@ -3481,13 +3518,13 @@ component LibraryIndex inherits Rectangle {
                 y: 1px; height: 32px; spacing: 8px;
                 ChromeButton {
                     icon: root.list-layout ? @image-url("icons/grid.svg") : @image-url("icons/grid-fill.svg");
-                    label: "Grid view"; width: 36px; height: 32px; radius: 10px; icon-size: 16px;
+                    label: Language.t("Grid"); width: 36px; height: 32px; radius: 10px; icon-size: 16px;
                     rest: #ffffff14; primary: !root.list-layout;
                     clicked => { root.list-layout = false; Settings.save-library-display(root.tab, false); }
                 }
                 ChromeButton {
                     icon: root.list-layout ? @image-url("icons/list-check-fill.svg") : @image-url("icons/list-check.svg");
-                    label: "List view"; width: 36px; height: 32px; radius: 10px; icon-size: 16px;
+                    label: Language.t("List"); width: 36px; height: 32px; radius: 10px; icon-size: 16px;
                     rest: #ffffff14; primary: root.list-layout;
                     clicked => { root.list-layout = true; Settings.save-library-display(root.tab, true); }
                 }
@@ -3495,7 +3532,7 @@ component LibraryIndex inherits Rectangle {
         }
     }
     ListView {
-        x: 32px; y: 111px; width: parent.width - 56px; height: parent.height - self.y;
+        x: 32px; y: 104px; width: parent.width - 56px; height: parent.height - self.y;
         for line in ceil(root.entries.length / root.stride): Rectangle {
             height: root.list-layout ? 68px : root.tile-width + 68px;
             for column in min(root.stride, root.entries.length - line * root.stride): CollectionTile {
@@ -3509,8 +3546,8 @@ component LibraryIndex inherits Rectangle {
     }
     if root.entries.length == 0: Text {
         x: 32px; y: 196px; width: parent.width - 64px;
-        text: library-query.text != "" ? "No results" : root.tab == 1 ? "No playlists"
-            : root.tab == 2 ? "No albums" : root.tab == 3 ? "No artists" : "Your library is empty";
+        text: library-query.text != "" ? Language.t("No results found") : root.tab == 1 ? Language.t("No playlists yet")
+            : root.tab == 2 ? Language.t("No saved albums") : root.tab == 3 ? Language.t("No saved artists") : "Your library is empty";
         color: Theme.tertiary; horizontal-alignment: center;
     }
 }
@@ -3521,53 +3558,48 @@ component LocalTracksPage inherits Rectangle {
         padding-left: 14px; padding-right: 14px; spacing: 12px;
         HorizontalLayout {
             height: 168px; spacing: 22px;
-            Rectangle {
-                width: 168px; height: 168px; border-radius: 10px; clip: true;
-                Image {
-                    width: parent.width; height: parent.height;
-                    source: @image-url("icons/local-backdrop.svg"); image-fit: cover;
-                }
-                Image {
-                    source: @image-url("icons/local.svg"); colorize: #c8cdd0;
-                    width: 77px; height: 77px;
-                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                }
+            DeviceArtwork {
+                width: 168px; height: 168px; border-radius: 10px;
             }
             Rectangle {
                 horizontal-stretch: 1;
                 Text {
                     x: 0px; y: 4px; width: parent.width;
-                    text: "My tracks"; color: Theme.foreground; font-size: 30px; font-weight: 700;
+                    text: Language.t("My tracks"); color: Theme.foreground; font-size: 30px; font-weight: 700;
                     horizontal-alignment: left;
                 }
                 ChromeButton {
-                    x: 0px; y: 84px; width: 105px; height: 36px; radius: 10px; primary: true;
-                    label: "Play all"; icon: @image-url("icons/play.svg"); icon-left: 18px; icon-size: 16px;
-                    opacity: self.enabled ? 1 : 0.55;
+                    x: 0px; y: 84px; width: max(105px, play-label.preferred-width + 58px); height: 36px; radius: 10px; primary: true;
+                    label: Language.t("Play all"); icon: @image-url("icons/play.svg"); icon-left: 18px; icon-size: 16px;
+                    opacity: self.enabled ? 1 : 0.5; disabled-opacity: 1;
                     enabled: App.local-count > 0; clicked => { App.play-local(); }
                 }
-                Text {
-                    x: 42px; y: 84px; width: 60px; height: 36px;
-                    text: "Play all"; color: Theme.light ? #fff : #0a0a0a; font-size: 14px;
-                    opacity: App.local-count > 0 ? 1 : 0.65;
+                play-label := Text {
+                    x: 42px; y: 84px; height: 36px;
+                    text: Language.t("Play all"); color: Theme.light ? #fff : #0a0a0a; font-size: 14px;
+                    opacity: App.local-count > 0 ? 1 : 0.9;
                     vertical-alignment: center; horizontal-alignment: left;
                 }
                 HorizontalLayout {
                     y: 132px; height: 36px; spacing: 8px; alignment: start;
                     ChromeButton {
-                        width: 143px; height: 36px; radius: 10px; rest: Theme.hover;
-                        label: "Add to queue"; caption: self.label; show-caption: true;
-                        icon: @image-url("icons/add.svg"); icon-left: 11px; caption-left: 37px;
+                        width: max(143px, queue-label.preferred-width + 52px); height: 36px; radius: 10px; rest: Theme.hover;
+                        label: Language.t("Add to queue"); caption: self.label; show-caption: true; caption-size: 14px;
+                        opacity: self.enabled ? 1 : 0.5; disabled-opacity: 1;
+                        queue-label := Text { visible: false; text: parent.label; font-size: 14px; }
+                        icon: @image-url("icons/add.svg"); icon-left: 16px; caption-left: 43px;
                         enabled: App.local-count > 0; clicked => { App.queue-local(); }
                     }
                     ChromeButton {
                         width: 36px; height: 36px; radius: 10px; rest: Theme.hover;
-                        label: "Shuffle"; icon: @image-url("icons/shuffle.svg");
+                        label: Language.t("Shuffle"); icon: @image-url("icons/shuffle.svg");
+                        opacity: self.enabled ? 1 : 0.5; disabled-opacity: 1;
                         enabled: App.local-count > 0; clicked => { App.shuffle-local(); }
                     }
                     ChromeButton {
                         width: 36px; height: 36px; radius: 10px; rest: Theme.hover;
-                        label: App.local-search-open ? "Close search" : "Search"; icon: @image-url("icons/search.svg");
+                        label: Language.t(App.local-search-open ? "Close" : "Search"); icon: @image-url("icons/search.svg");
+                        opacity: self.enabled ? 1 : 0.5; disabled-opacity: 1;
                         selected: App.local-search-open; enabled: App.local-count > 0;
                         clicked => {
                             App.local-search-open = !App.local-search-open;
@@ -3576,7 +3608,7 @@ component LocalTracksPage inherits Rectangle {
                     }
                     ChromeButton {
                         width: 36px; height: 36px; radius: 10px; rest: Theme.hover;
-                        label: "Import audio"; icon: @image-url("icons/upload.svg");
+                        label: Language.t("Upload files"); icon: @image-url("icons/upload.svg");
                         enabled: !App.local-busy; clicked => { App.import-local(); }
                     }
                 }
@@ -3584,7 +3616,7 @@ component LocalTracksPage inherits Rectangle {
         }
         if App.local-search-open: LineEdit {
             property <int> find-request: App.local-find-request;
-            height: 44px; text <=> App.local-query; placeholder-text: "Search My tracks";
+            height: 44px; text <=> App.local-query; placeholder-text: Language.t("Search");
             init => { self.focus(); self.select-all(); }
             changed find-request => { self.focus(); self.select-all(); }
             edited => { App.filter-local(); }
@@ -3598,24 +3630,24 @@ component LocalTracksPage inherits Rectangle {
             }
             HorizontalLayout {
                 height: 32px; spacing: 8px; alignment: start;
-                AccountButton { width: 82px; label: "Cancel"; clicked => { App.local-remove-index = -1; } }
+                AccountButton { width: 82px; label: Language.t("Cancel"); clicked => { App.local-remove-index = -1; } }
                 AccountButton { width: 108px; label: "Remove track"; primary: true; enabled: !App.local-busy; clicked => { App.remove-local(App.local-remove-index); } }
             }
         }
         if App.local-count == 0 && !App.local-busy: Rectangle {
-            height: 236px; border-radius: 14px; background: Theme.light ? #00000008 : transparent;
+            height: 236px; border-radius: 14px; background: Theme.light ? #00000008 : #ffffff0a;
             Rectangle {
                 x: 16px; y: 8px; width: parent.width - 32px; height: 220px;
                 border-radius: 12px; border-width: 1px; border-color: Theme.hover;
                 background: import-hit.has-hover ? Theme.hover : transparent;
-                accessible-role: button; accessible-label: "Choose audio files";
+                accessible-role: button; accessible-label: Language.t("Upload files");
                 accessible-action-default => { App.import-local(); }
                 VerticalLayout {
                     alignment: center; cross-axis-alignment: center; spacing: 8px;
-                    Image { width: 32px; height: 32px; source: @image-url("icons/upload.svg"); colorize: Theme.tertiary; }
-                    Text { text: "Drop MP3 files here"; color: Theme.foreground; font-size: 15px; font-weight: 500; }
+                    Image { width: 32px; height: 32px; source: @image-url("icons/upload.svg"); colorize: Theme.foreground; }
+                    Text { text: Language.t("Drop MP3 files here"); color: Theme.foreground; font-size: 15px; font-weight: 500; }
                     Text {
-                        width: 360px; text: "or click to choose. Title, artist and cover are read from the file tags.";
+                        width: 360px; text: Language.t("or click to choose. Title, artist and cover are read from the file tags.");
                         color: Theme.tertiary; font-size: 13px; wrap: word-wrap; horizontal-alignment: center;
                     }
                 }
@@ -3623,7 +3655,7 @@ component LocalTracksPage inherits Rectangle {
             }
         }
         if App.local-count > 0 && App.local-tracks.length == 0: Text {
-            text: "No matching tracks"; color: Theme.secondary; font-size: 14px;
+            text: Language.format("No tracks match “{query}”", App.local-query); color: Theme.secondary; font-size: 14px; overflow: elide;
         }
         if App.local-tracks.length > 0: Rectangle {
             preferred-height: App.local-tracks.length * 64px + 16px; min-height: 0px;
@@ -3646,7 +3678,7 @@ component LocalTracksPage inherits Rectangle {
         VerticalLayout {
             alignment: center; cross-axis-alignment: center; spacing: 10px;
             Image { width: 40px; height: 40px; source: @image-url("icons/upload.svg"); colorize: Theme.foreground; }
-            Text { text: "Drop to add to My tracks"; color: Theme.foreground; font-size: 16px; font-weight: 500; }
+            Text { text: Language.t("Drop to add to My tracks"); color: Theme.foreground; font-size: 16px; font-weight: 500; }
         }
     }
 }
@@ -4092,7 +4124,7 @@ export component MainWindow inherits Window {
     in property <[TrackRow]> list-model;
     in property <[TrackRow]> search-model;
     in property <string> search-status: "No tracks found in your library";
-    pure callback search-display-rows([TrackRow], [CollectionRow], int) -> [SearchDisplayRow];
+    pure callback search-display-rows([TrackRow], [CollectionRow], int, int) -> [SearchDisplayRow];
     in property <[TrackRow]> history-model;
     in property <[SidebarPin]> sidebar-pins;
     in property <[string]> playlists;
@@ -4864,7 +4896,7 @@ export component MainWindow inherits Window {
                 accessible-label: root.search-status;
             }
             Text {
-                x: 51px; width: parent.width - 100px; text: "Search"; color: Theme.tertiary;
+                x: 51px; width: parent.width - 100px; text: Language.t("Search"); color: Theme.tertiary;
                 font-family: "Inter"; font-size: 16px; font-weight: 400;
                 letter-spacing: -0.4px; line-height-factor: 1.2;
                 vertical-alignment: center; visible: search-input.text == "";
@@ -4874,7 +4906,7 @@ export component MainWindow inherits Window {
                 font-family: "Inter"; font-size: 16px; font-weight: Theme.light ? 400 : App.search-query-weight;
                 letter-spacing: -0.4px; line-height-factor: 1.2;
                 color: Theme.foreground; vertical-alignment: center;
-                single-line: true; enabled: Shell.search-open; accessible-label: "Search";
+                single-line: true; enabled: Shell.search-open; accessible-label: Language.t("Search");
                 text <=> App.search-text;
                 edited => { Shell.search(self.text, false); }
                 accepted => { App.record-search-query(self.text); Shell.search(self.text, true); }
@@ -4885,16 +4917,16 @@ export component MainWindow inherits Window {
             }
             if search-input.text != "": ChromeButton {
                 x: parent.width - 44px; y: 11px; width: 32px; height: 32px;
-                icon: @image-url("icons/clear.svg"); icon-size: 18px; label: "Clear search";
+                icon: @image-url("icons/clear.svg"); icon-size: 18px; label: Language.t("Clear search");
                 clicked => { search-input.text = ""; Shell.search("", false); search-input.focus(); }
             }
             if search-input.text == "" && App.search-history.length > 0: Rectangle {
                 x: 0; y: 62px; width: parent.width;
                 height: min(search-box.space-below - self.y, 440px, 42px + App.search-history.length * 52px);
                 border-radius: 12px; background: Theme.panel; clip: true;
-                Text { x: 14px; y: 8px; height: 26px; text: "Recent searches"; color: Theme.foreground; font-size: 13px; font-weight: 600; }
+                Text { x: 14px; y: 8px; height: 26px; text: Language.t("Recent searches"); color: Theme.foreground; font-size: 13px; font-weight: 600; }
                 AccountButton { x: parent.width - 96px; y: 6px; width: 84px; height: 28px;
-                    label: "Clear all"; clicked => { App.clear-search-history(); }
+                    label: Language.t("Clear"); clicked => { App.clear-search-history(); }
                 }
                 ListView {
                     y: 40px; height: parent.height - self.y;
@@ -4919,7 +4951,7 @@ export component MainWindow inherits Window {
                             clicked => { App.open-search-item(item.key); if item.kind == 0 { search-input.focus(); } }
                         }
                         ChromeButton { x: parent.width - 39px; width: 32px; height: 32px;
-                            icon: @image-url("icons/close.svg"); label: "Remove search";
+                            icon: @image-url("icons/close.svg"); label: Language.t("Remove");
                             clicked => { App.remove-search-item(item.key); }
                         }
                     }
@@ -4948,7 +4980,7 @@ export component MainWindow inherits Window {
                             { label: "Albums", icon: @image-url("icons/album-fill.svg") },
                             { label: "Playlists", icon: @image-url("icons/playlists.svg") },
                         ]: SearchFilterButton {
-                            label: entry.label; icon: entry.icon;
+                            label: Language.t(entry.label); icon: entry.icon;
                             selected: App.search-active-filter == index;
                             clicked => { App.select-search-filter(index); }
                         }
@@ -4958,21 +4990,21 @@ export component MainWindow inherits Window {
                     y: 49px; height: max(0px, parent.height - self.y);
                     alignment: center; spacing: 6px;
                     Text {
-                        text: root.search-status == "No results" ? "No results found" : root.search-status;
+                        text: root.search-status == "No results" || root.search-status == "No library results" ? Language.t("No results found") : root.search-status;
                         font-family: "Inter"; font-size: 14px; font-weight: App.search-empty-weight;
                         line-height-factor: 1.5; color: Theme.foreground;
                         overflow: elide; horizontal-alignment: center;
                         accessible-live-region: polite;
                     }
                     if root.search-status == "No results" || root.search-status == "No library results": Text {
-                        text: "Try another search term."; font-family: "Inter"; font-size: 12px;
+                        text: Language.t("Try another search term."); font-family: "Inter"; font-size: 12px;
                         font-weight: 400; line-height-factor: 1.5; color: Theme.tertiary;
                         horizontal-alignment: center;
                     }
                 }
                 if App.search-collections.length + root.search-model.length > 0: SearchResults {
                     x: 15px; y: 57px; width: parent.width - 30px; height: max(0px, parent.height - self.y - 8px);
-                    rows: root.search-display-rows(root.search-model, App.search-collections, App.search-active-filter);
+                    rows: root.search-display-rows(root.search-model, App.search-collections, App.search-active-filter, Language.selected);
                     query: search-input.text;
                     active-filter: App.search-active-filter;
                 }

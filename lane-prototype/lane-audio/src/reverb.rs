@@ -4,8 +4,6 @@
 
 /// A simple feedback delay network reverb (prototype).
 pub struct Reverb {
-    sample_rate: f32,
-
     // Delay lines (different lengths for L/R to decorrelate stereo)
     delay_l: Vec<f32>,
     delay_r: Vec<f32>,
@@ -56,7 +54,6 @@ impl Reverb {
         let hp_a = 1.0 / (1.0 + fc);
 
         Self {
-            sample_rate,
             delay_l: vec![0.0f32; dl_len.max(1)],
             delay_r: vec![0.0f32; dr_len.max(1)],
             write_pos_l: 0,

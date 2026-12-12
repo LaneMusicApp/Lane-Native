@@ -293,15 +293,24 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
     rows
 }
 
-pub fn search_library_rows(state: &State, query: &str) -> Vec<CollectionRow> {
+fn matches_library(row: &CollectionRow, query: &str, language: usize) -> bool {
+    query.is_empty() || [&row.title, &row.subtitle].into_iter().any(|text| {
+        text.to_lowercase().contains(query)
+            || (matches!(row.kind, 0 | LOCAL) && language != 0
+                && crate::locale::lookup(language, text).to_lowercase().contains(query))
+    })
+}
+
+pub fn search_library_rows(state: &State, query: &str, language: usize) -> Vec<CollectionRow> {
     all_library_rows(state).into_iter().filter(|row| row.kind > 0
-        && (row.title.to_lowercase().contains(query) || row.subtitle.to_lowercase().contains(query))).take(20).collect()
+        && matches_library(row, query, language)).take(20).collect()
 }
 
 pub fn library_rows(ui: &MainWindow, state: &State) {
     let app = ui.global::<App>();
     let tab = app.get_library_tab();
     let query = app.get_library_query().trim().to_lowercase();
+    let language = ui.global::<crate::Language>().get_selected() as usize;
     let mut rows = all_library_rows(state);
     let prefs = &state.desktop.player.preferences;
     rows.retain(|row| {
@@ -316,7 +325,7 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
         (row.kind != 0 || prefs.show_liked_collection)
             && (row.kind != LOCAL || prefs.show_local_collection)
             && (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL))
-            && (row.title.to_lowercase().contains(&query) || row.subtitle.to_lowercase().contains(&query))
+            && matches_library(row, &query, language)
     });
     for row in &mut rows {
         row.pinned = is_pinned(state, row);

@@ -29,7 +29,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
         let top = (height - 700.0_f32.min(height * 0.92)) / 2.0;
         let right = left + dialog_width;
         match step {
-            0 => click(window, 35.0, height - 40.0),
+            0 => {
+                ui.global::<crate::Language>().invoke_select(0);
+                click(window, 35.0, height - 40.0);
+            }
             1 => {
                 assert!(shell.get_settings_open());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
@@ -55,7 +58,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             }
             4 => {
                 click(window, right - 110.0, top + 124.0);
-                click(window, right - 110.0, top + 240.0);
+                click(window, right - 110.0, top + 392.0);
                 assert_eq!(settings.get_theme(), 2, "theme menu did not select Violet");
             }
             5 => {
@@ -297,7 +300,42 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(restored.player.preferences.hide_yandex_imports && restored.player.preferences.hide_spotify_imports);
                 click(window, right - 64.0, top + 180.0);
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
-                println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true");
+                settings.invoke_set_theme(10);
+                settings.invoke_search("Custom color".into());
+                assert!(settings.get_show_custom_color());
+            }
+            16 => {
+                click(window, right - 94.0, top + 124.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(shell.get_settings_open());
+                assert_eq!(settings.get_custom_color(), "#1234AB");
+                click(window, right - 94.0, top + 124.0);
+                // Select the second suggested color, then save the draft.
+                click(window, width / 2.0 - 108.0, height / 2.0 - 80.0);
+                assert_eq!(settings.get_custom_color(), "#1234AB");
+                click(window, width / 2.0 + 145.0, height / 2.0 + 168.0);
+                assert_eq!(settings.get_custom_color(), "#567DA4");
+                settings.invoke_search("язык".into());
+            }
+            17 => {
+                let language = ui.global::<crate::Language>();
+                assert_eq!(settings.get_theme_entries().row_count(), 1);
+                click(window, right - 110.0, top + 124.0);
+                for key in [Key::DownArrow, Key::DownArrow, Key::Return] {
+                    window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                    window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                }
+                assert_eq!(language.get_selected(), 2);
+                assert_eq!(language.invoke_translate(2, "Language".into(), "".into()), "Язык");
+                let locale_path = crate::desktop::profile_dir().unwrap().join("locale");
+                assert_eq!(std::fs::read_to_string(&locale_path).unwrap(), "ru");
+                click(window, right - 110.0, top + 124.0);
+                click(window, right - 110.0, top + 178.0);
+                assert_eq!(language.get_selected(), 0);
+                assert_eq!(std::fs::read_to_string(locale_path).unwrap(), "en");
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
+                assert_eq!(restored.player.preferences.custom_color, "#567da4");
+                println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
                     settings.invoke_set_toggle(crate::SettingsToggle::GlobalShortcuts, true);
@@ -305,12 +343,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     let _ = slint::quit_event_loop();
                 }
             }
-            16 if global_smoke => {
+            18 if global_smoke => {
                 assert_eq!(settings.get_global_status(), "Shortcuts are registered with your operating system.");
                 println!("GLOBAL_SHORTCUT_READY");
                 global_wait = Some(Instant::now());
             }
-            17 if global_smoke => {
+            19 if global_smoke => {
                 assert!(global_wait.unwrap().elapsed() < Duration::from_secs(8), "global overlay hotkey did not reach the application");
                 if !settings.get_overlay_open() { return; }
                 println!("GLOBAL_SHORTCUT_SMOKE_OK");

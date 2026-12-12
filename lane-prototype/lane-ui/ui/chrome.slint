@@ -1,4 +1,5 @@
 import { Palette } from "std-widgets.slint";
+import { Language } from "language.slint";
 
 export global Shell {
     in-out property <length> window-width;
@@ -21,7 +22,7 @@ struct LanePalette { canvas: color, surface: color, elevated: color, panel: colo
 export global Theme {
     in property <int> preset: 0;
     in property <color> custom-seed: #9288ad;
-    out property <bool> light: preset == 8 || (preset == 9 && Palette.color-scheme == ColorScheme.light);
+    out property <bool> light: preset == 8 || (preset == 9 && Palette.color-scheme != ColorScheme.dark);
     private property <bool> custom: preset == 10;
     out property <color> accent: custom ? custom-seed.mix(#bfc0c9, 0.25) : foreground;
     private property <color> custom-surface: custom-seed.mix(#111216, 0.08);
@@ -204,7 +205,7 @@ export component LaneSidebar inherits Rectangle {
         selected: true; nav: true;
         caption: "Lane"; caption-left: 43px;
         caption-size: 14px; caption-weight: 600;
-        label: Shell.expanded ? "Collapse sidebar" : "Expand sidebar";
+        label: Language.t(Shell.expanded ? "Collapse sidebar" : "Expand sidebar");
         property <bool> tooltip-active: self.hovered || self.focused;
         changed tooltip-active => { root.track-tooltip(self.tooltip-active, self.label, self.y + self.height / 2); }
         changed label => { if self.tooltip-active { root.track-tooltip(true, self.label, self.y + self.height / 2); } }
@@ -229,7 +230,7 @@ export component LaneSidebar inherits Rectangle {
         { label: "Liked Songs", icon: @image-url("icons/liked.svg"), page: 1 },
     ]: ChromeButton {
         x: 11px; y: 80px + i * 48px; width: parent.width - 22px; height: 36px;
-        label: entry.label; caption: entry.label; icon: entry.icon; icon-size: 26px; icon-left: 5px;
+        label: Language.t(entry.label); caption: self.label; icon: entry.icon; icon-size: 26px; icon-left: 5px;
         nav: true;
         property <bool> tooltip-active: self.hovered || self.focused;
         changed tooltip-active => { root.track-tooltip(self.tooltip-active, self.label, self.y + self.height / 2); }
@@ -314,7 +315,7 @@ export component LaneSidebar inherits Rectangle {
     }
     ChromeButton {
         x: 11px; y: parent.height - 52px; width: parent.width - 22px; height: 36px;
-        label: "Settings"; caption: "Settings"; icon: @image-url("icons/settings.svg");
+        label: Language.t("Settings"); caption: self.label; icon: @image-url("icons/settings.svg");
         icon-size: 26px; icon-left: 5px; nav: true; selected: Shell.settings-open;
         property <bool> tooltip-active: self.hovered || self.focused;
         changed tooltip-active => { root.track-tooltip(self.tooltip-active, self.label, self.y + self.height / 2); }

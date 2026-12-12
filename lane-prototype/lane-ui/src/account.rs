@@ -20,6 +20,8 @@ use lane_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
+mod signup;
+
 use crate::{
     App, Auth, MainWindow, PlaylistTextMatch, PlaylistTrackMatches, PrivacyOption, Shell, State, home::MixCard,
     collections, liked_thumbs, publish_player, refresh_likes, track_search,
@@ -28,6 +30,7 @@ use crate::{
 pub(crate) enum Command {
     Restore,
     Login(String, Zeroizing<String>),
+    Signup(signup::Action),
     Sync,
     HistoryMore(Option<String>),
     RefreshHistory,
@@ -53,6 +56,7 @@ pub(crate) enum Command {
 }
 
 enum Event {
+    Signup(signup::Response),
     User(User, String),
     Likes(Vec<Arc<Track>>, bool),
     LikesFailed(&'static str, bool),
@@ -173,8 +177,19 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
     let mut playback_delivery = crate::playback_history::DeliveryState::default();
     while let Ok(command) = commands.recv() {
         let had_session = client.has_session();
+        let restoring = matches!(command, Command::Restore);
         let user = match command {
             Command::Restore => client.restore(),
+            Command::Signup(action) => {
+                if had_session { continue; }
+                match signup::execute(&mut client, action) {
+                    Ok(user) => Ok(Some(user)),
+                    Err(response) => {
+                        let _ = events.send(Event::Signup(response));
+                        continue;
+                    }
+                }
+            }
             Command::Login(email, password) => {
                 let result = client.login(&email, &password).map(Some);
                 drop(password);
@@ -413,8 +428,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             Err(error) => {
                 let _ = events.send(Event::Failed(
-                    error.message(),
-                    client.has_session() || matches!(error, Error::Vault | Error::InvalidResponse),
+                    if !had_session && !restoring { signup::auth_message(&error) } else { error.message() },
+                    client.has_session() || (restoring && matches!(error, Error::Vault | Error::InvalidResponse)),
                 ));
                 continue;
             }
@@ -760,6 +775,7 @@ pub fn install(
     } else {
         auth.set_message("The account service could not start. Reopen Lane and try again.".into());
     }
+    signup::install(ui, commands.clone());
     auth.on_login({
         let weak = ui.as_weak();
         let commands = commands.clone();
@@ -767,8 +783,9 @@ pub fn install(
             let Some(ui) = weak.upgrade() else { return };
             let auth = ui.global::<Auth>();
             let email = email.trim().to_lowercase();
-            if !email.contains('@') || password.is_empty() {
-                auth.set_message("Enter your email and password.".into());
+            if !auth.get_locked() || auth.get_busy() { return; }
+            if let Err(message) = signup::validate_credentials(&email, &password) {
+                auth.set_message(message.into());
                 return;
             }
             begin(
@@ -1172,6 +1189,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     let auth = ui.global::<Auth>();
     let app = ui.global::<App>();
     match event {
+        Event::Signup(response) => signup::apply(&auth, response),
         Event::User(user, owner) => {
             if state.fetches.is_none() {
                 state.fetches = state.catalog.clone().map(crate::remote::Fetches::new);
@@ -1482,6 +1500,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 publish_player(ui, state);
             }
             auth.set_locked(true);
+            auth.invoke_initialize_form();
             auth.set_recoverable(false);
             auth.set_busy(false);
             auth.set_message(message.into());

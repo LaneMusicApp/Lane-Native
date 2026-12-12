@@ -464,6 +464,8 @@ impl Desktop {
             self.sidebar_expanded = false;
             self.liked_view = 0;
             self.player = PlayerState::default();
+            // Electron starts new profiles on System. Saved accounts retain their own preset.
+            self.player.preferences.theme_preset = "system".into();
         }
         self.audio_cache = Some(AudioCache::new(
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),

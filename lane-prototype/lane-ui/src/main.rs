@@ -37,6 +37,7 @@ mod vibe_taste;
 mod vibe_blur;
 mod visible_smoke;
 mod settings;
+mod locale;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod overlay;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -285,6 +286,7 @@ impl State {
         self.local_media.invalidate();
         ui.global::<App>().set_local_tracks(ModelRc::default());
         ui.global::<App>().set_local_count(0);
+        ui.global::<App>().set_local_count_ready(false);
         ui.global::<App>().set_local_dragging(false);
         ui.global::<App>().set_local_query("".into());
         ui.global::<App>().set_local_search_open(false);
@@ -867,11 +869,7 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
     app.set_playable_liked_count(playable.len() as i32);
     let duration = state.liked_rows().filter_map(|index| state.track(index))
         .map(|track| track.duration_ms).sum::<f64>() as u64 / 1000;
-    app.set_likes_duration(if duration >= 3600 {
-        format!("{} hr {} min", duration / 3600, duration / 60 % 60)
-    } else {
-        format!("{} min {} sec", duration / 60, duration % 60)
-    }.into());
+    app.set_likes_duration(duration.min(i32::MAX as u64) as i32);
     let grid_changed = rows_changed || state.visible_likes != visible;
     state.visible_likes = visible;
     state.playable_likes = playable;
@@ -1123,6 +1121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let ui = MainWindow::new()?;
+    locale::install(&ui);
     if let Some((width, height)) = std::env::var("LANE_UI_WINDOW_SIZE").ok()
         .and_then(|value| {
             let (width, height) = value.split_once('x')?;
@@ -1582,6 +1581,7 @@ fn search_display_rows(
     tracks: ModelRc<TrackRow>,
     collections: ModelRc<CollectionRow>,
     filter: i32,
+    language: i32,
 ) -> ModelRc<SearchDisplayRow> {
     use collections::{ALBUM, ARTIST, COUNTRY, LOCAL, OWNED, PLAYLIST, USER};
     let track_rows = || tracks.iter().map(|track| SearchDisplayRow {
@@ -1594,15 +1594,16 @@ fn search_display_rows(
     if matches!(filter, 0 | 2 | 4) {
         let mut group = |title: &str, entries: Vec<SearchDisplayRow>| {
             if entries.is_empty() { return; }
+            let title = locale::lookup(language as usize, title).to_uppercase();
             rows.push(SearchDisplayRow { kind: SearchDisplayKind::Section, title: title.into(), ..Default::default() });
             rows.extend(entries);
         };
-        group("PEOPLE", collections.iter().filter(|row| row.kind == USER).map(collection_row).collect());
-        group("SONGS", track_rows().collect());
-        group("ARTISTS", collections.iter().filter(|row| row.kind == ARTIST).map(collection_row).collect());
-        group("ALBUMS", collections.iter().filter(|row| row.kind == ALBUM).map(collection_row).collect());
-        group("PLAYLISTS", collections.iter().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect());
-        group("IN YOUR LIBRARY", collections.iter().filter(|row| matches!(row.kind, 0 | LOCAL)).map(collection_row).collect());
+        group("People", collections.iter().filter(|row| row.kind == USER).map(collection_row).collect());
+        group("Songs", track_rows().collect());
+        group("Artists", collections.iter().filter(|row| row.kind == ARTIST).map(collection_row).collect());
+        group("Albums", collections.iter().filter(|row| row.kind == ALBUM).map(collection_row).collect());
+        group("Playlists", collections.iter().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect());
+        group("In your library", collections.iter().filter(|row| matches!(row.kind, 0 | LOCAL)).map(collection_row).collect());
     } else {
         rows.extend(collections.iter().map(collection_row));
         rows.extend(track_rows());
@@ -2111,7 +2112,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     .take(100).collect()
             } else { Vec::new() };
             let local_collections = if filter.local() && normalized.chars().count() >= 2 {
-                collections::search_library_rows(&state, &normalized)
+                collections::search_library_rows(&state, &normalized, ui.global::<Language>().get_selected() as usize)
             } else { Vec::new() };
             let rows = local.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
             state.search_results = local;

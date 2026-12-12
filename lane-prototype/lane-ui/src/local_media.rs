@@ -143,7 +143,9 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
                 state.local_media.indices = state.register_tracks(result.records.into_iter().map(|record| record.track).collect());
                 state.local_media.loaded = true;
                 state.local_media.failed = false;
-                refresh_rows(ui, state);
+                app.set_local_count(state.local_media.indices.len() as i32);
+                app.set_local_count_ready(true);
+                if visible { refresh_rows(ui, state); }
                 app.set_local_status(result.message.into());
             }
             Err(_) => {
@@ -165,10 +167,14 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
             app.set_local_status("Device storage is unavailable".into());
         }
     }
-    if visible && !state.local_media.loaded && state.local_media.pending.is_none() && state.local_media.dropped.is_none() && !state.local_media.picking {
+    // Reuse the same asynchronous scan for the Library tile and My tracks.
+    // Do not register any device content before sign-in or for a hidden tile.
+    if !state.local_media.loaded && state.local_media.pending.is_none() && state.local_media.dropped.is_none() && !state.local_media.picking
+        && (visible || (app.get_page() == 3 && !ui.global::<Auth>().get_locked()
+            && app.get_library_rows().iter().take(2).any(|row| row.kind == crate::collections::LOCAL))) {
         if let Some(root) = root() {
             state.local_media.start(root, Vec::new());
-            app.set_local_busy(true);
+            app.set_local_busy(visible);
             app.set_local_status("Loading this device…".into());
         } else {
             state.local_media.loaded = true;
