@@ -1176,14 +1176,17 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_vibe_character(), 3);
                 click(ui.window(), 1115.0, 260.0);
                 assert_eq!(app.get_vibe_mood(), 4);
-                click(ui.window(), 1025.0, 406.0);
+                // The compact language row moved up and now has two trailing
+                // buttons. Click the center of the Other languages segment,
+                // not its former bottom edge.
+                click(ui.window(), 1025.0, 386.0);
             }
             2 => {
                 assert!(app.get_vibe_language_picker_open());
                 click(ui.window(), 242.0, 205.0);
                 assert_eq!(app.get_vibe_language(), 7, "first European flag selects German");
                 assert!(!app.get_vibe_language_picker_open());
-                click(ui.window(), 1025.0, 406.0);
+                click(ui.window(), 1025.0, 386.0);
                 assert!(app.get_vibe_language_picker_open());
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_vibe_language_picker_open());
