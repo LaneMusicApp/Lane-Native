@@ -73,7 +73,7 @@ impl AudioCache {
             return None;
         }
         let _ = input.set_modified(SystemTime::now());
-        Some(AudioFile(output))
+        Some(AudioFile(output, None))
     }
 
     /// Legacy entries may have been accepted only by HTTP headers. Validate
@@ -92,6 +92,8 @@ impl AudioCache {
         audio: &AudioFile,
         generation: u64,
     ) -> io::Result<()> {
+        // A remote source's temporary path is only an identity, not bytes.
+        if audio.is_streaming() { return Ok(()); }
         let config = self.config.lock().expect("cache lock");
         if generation != config.generation || config.limit == 0 {
             return Ok(());
@@ -214,12 +216,12 @@ mod tests {
     fn invalid_cached_audio_is_a_miss_and_a_valid_replacement_works() {
         let profile = tempfile::tempdir().unwrap();
         let cache = AudioCache::new(profile.path(), "account", 1024 * 1024);
-        let mut invalid = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        let mut invalid = AudioFile(tempfile::NamedTempFile::new().unwrap(), None);
         invalid.0.write_all(b"not audio").unwrap();
         let generation = cache.generation();
         cache.put("track", AudioQuality::Standard, &invalid, generation).unwrap();
         assert!(cache.get_playable("track", AudioQuality::Standard).is_none());
-        let mut valid = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        let mut valid = AudioFile(tempfile::NamedTempFile::new().unwrap(), None);
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
         valid.0.write_all(&fs::read(fixture).unwrap()).unwrap();
         cache.put("track", AudioQuality::Standard, &valid, generation).unwrap();
@@ -230,9 +232,9 @@ mod tests {
     fn replacing_an_entry_does_not_evict_unrelated_audio() {
         let profile = tempfile::tempdir().unwrap();
         let cache = AudioCache::new(profile.path(), "account", 10);
-        let mut old = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        let mut old = AudioFile(tempfile::NamedTempFile::new().unwrap(), None);
         old.0.write_all(b"12345").unwrap();
-        let mut new = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        let mut new = AudioFile(tempfile::NamedTempFile::new().unwrap(), None);
         new.0.write_all(b"67890").unwrap();
         let generation = cache.generation();
         cache.put("a", AudioQuality::High, &old, generation).unwrap();
@@ -248,7 +250,7 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let first = AudioCache::new(profile.path(), "account-a", 512);
         let second = AudioCache::new(profile.path(), "account-b", 512);
-        let mut audio = AudioFile(tempfile::NamedTempFile::new().unwrap());
+        let mut audio = AudioFile(tempfile::NamedTempFile::new().unwrap(), None);
         audio.0.write_all(b"synthetic audio").unwrap();
         let generation = first.generation();
 

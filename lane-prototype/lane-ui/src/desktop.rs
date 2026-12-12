@@ -1185,9 +1185,9 @@ impl Desktop {
                             }
                         }
                     });
-                    server.map(Ok).unwrap_or_else(|| catalog.download_track_audio_with_quality(&track, quality, &flag))
+                    server.map(Ok).unwrap_or_else(|| catalog.playable_track_audio_with_quality(&track, quality, &flag))
                         .map(|(audio, retrieved_quality)| {
-                            store_quality = Some(retrieved_quality);
+                            if !audio.is_streaming() { store_quality = Some(retrieved_quality); }
                             audio
                         })
                 }

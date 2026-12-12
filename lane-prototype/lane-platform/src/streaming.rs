@@ -23,7 +23,7 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
@@ -76,9 +76,13 @@ struct AudioSource {
 /// container (which may be video or another unsupported stream).
 fn open_source(path: &Path) -> Result<AudioSource, String> {
     let file = File::open(path).map_err(|error| format!("open audio: {error}"))?;
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    open_media_source(Box::new(file), path.extension().and_then(|value| value.to_str()))
+}
+
+fn open_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<AudioSource, String> {
+    let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+    if let Some(extension) = extension {
         hint.with_extension(extension);
     }
     let format = symphonia::default::get_probe()
@@ -122,6 +126,7 @@ pub struct StreamingPlayer {
     thread: Option<JoinHandle<()>>,
     path: Option<PathBuf>,
     duration: Duration,
+    remote_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl StreamingPlayer {
@@ -132,6 +137,7 @@ impl StreamingPlayer {
             thread: None,
             path: None,
             duration: Duration::ZERO,
+            remote_cancel: None,
         })
     }
 
@@ -152,9 +158,24 @@ impl StreamingPlayer {
         self.open_file_at(path, position_ms, false)
     }
 
+    /// Open a range-backed media source without waiting for the whole track.
+    pub fn prepare_audio_file_at(&mut self, file: &crate::catalog::AudioFile, position_ms: u64) -> Result<(), String> {
+        let Some(remote) = &file.1 else { return self.prepare_file_at(file.path(), position_ms); };
+        self.stop_thread();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let source = open_media_source(Box::new(remote.open(cancelled.clone())), Some("m4a"))?;
+        self.remote_cancel = Some(cancelled);
+        self.start_source(file.path(), position_ms, false, source)
+    }
+
     fn open_file_at(&mut self, path: &Path, position_ms: u64, playing: bool) -> Result<(), String> {
         self.stop_thread();
-        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = open_source(path)?;
+        let source = open_source(path)?;
+        self.start_source(path, position_ms, playing, source)
+    }
+
+    fn start_source(&mut self, path: &Path, position_ms: u64, playing: bool, source: AudioSource) -> Result<(), String> {
+        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = source;
         let child = Arc::new(Mutex::new(None));
         let worker_child = child.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -230,6 +251,7 @@ impl StreamingPlayer {
     /// Signal cancellation immediately; the blocking device teardown belongs
     /// on the audio lifecycle worker, never in the window event loop.
     pub fn request_stop(&self) {
+        if let Some(cancelled) = &self.remote_cancel { cancelled.store(true, Ordering::Relaxed); }
         self.shared.playing.store(false, Ordering::SeqCst);
         self.shared.stop.store(true, Ordering::SeqCst);
     }
@@ -248,6 +270,7 @@ impl StreamingPlayer {
             let _ = thread.join();
         }
         self.child = None;
+        self.remote_cancel = None;
         self.path = None;
         self.duration = Duration::ZERO;
         self.shared.position_ms.store(0, Ordering::SeqCst);

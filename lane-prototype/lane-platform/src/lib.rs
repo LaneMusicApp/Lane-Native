@@ -22,6 +22,7 @@ pub mod local_media;
 pub mod output_device;
 mod soundcloud;
 mod chart_match;
+mod remote_audio;
 
 use serde::{Deserialize, Serialize};
 use lane_audio::AudioBackend;

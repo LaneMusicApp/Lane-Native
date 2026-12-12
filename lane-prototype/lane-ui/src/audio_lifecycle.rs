@@ -65,7 +65,11 @@ impl Lifecycle {
                             audio.set_volume(config.volume);
                             audio.set_effects(config.eq_enabled, &config.gains, config.reverb, config.reverb_level);
                             audio.set_rate(config.rate, config.pitch, config.linked);
-                            audio.prepare_file_at(&source.path, position)?;
+                            if let Some(file) = &source.file {
+                                audio.prepare_audio_file_at(file, position)?;
+                            } else {
+                                audio.prepare_file_at(&source.path, position)?;
+                            }
                             Ok(Ready { audio, file: source.file })
                         });
                         let mut target = slot.lock().unwrap_or_else(|e| e.into_inner());

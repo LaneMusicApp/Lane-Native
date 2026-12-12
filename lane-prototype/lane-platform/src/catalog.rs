@@ -142,11 +142,18 @@ struct RawChartEntry {
     played_duration_ms: Option<f64>,
 }
 
-pub struct AudioFile(pub(crate) tempfile::NamedTempFile);
+pub struct AudioFile(pub(crate) tempfile::NamedTempFile, pub(crate) Option<crate::remote_audio::RemoteAudio>);
 
 impl AudioFile {
     pub fn path(&self) -> &Path {
         self.0.path()
+    }
+    pub fn is_streaming(&self) -> bool { self.1.is_some() }
+    fn streaming(remote: crate::remote_audio::RemoteAudio) -> Result<Self, String> {
+        // Keep a unique path identity for repeat/reopen; this is not a cache file.
+        let identity = tempfile::Builder::new().prefix("lane-stream-").suffix(".m4a")
+            .tempfile().map_err(|_| "Could not create stream identity")?;
+        Ok(Self(identity, Some(remote)))
     }
 }
 
@@ -801,8 +808,24 @@ impl Catalog {
         &self, track: &Track, quality: lane_core::player_state::AudioQuality,
         cancelled: &AtomicBool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        self.retrieve_track_audio(track, quality, cancelled, false)
+    }
+
+    /// Interactive playback may use a validated seekable remote media source;
+    /// explicit download callers retain the complete-file contract.
+    pub fn playable_track_audio_with_quality(
+        &self, track: &Track, quality: lane_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        self.retrieve_track_audio(track, quality, cancelled, true)
+    }
+
+    fn retrieve_track_audio(
+        &self, track: &Track, quality: lane_core::player_state::AudioQuality,
+        cancelled: &AtomicBool, progressive: bool,
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         playback_debug(format_args!("stage=resolve track={:?} quality={quality:?}", track.id));
-        let direct = self.download_audio_with_quality(&track.id, quality, cancelled);
+        let direct = self.retrieve_audio(&track.id, quality, cancelled, progressive);
         let Err(primary_error) = direct else { return direct; };
         playback_debug(format_args!("stage=primary_failed track={:?} error={primary_error}", track.id));
         if cancelled.load(Ordering::Relaxed) || is_rate_limited(&primary_error) {
@@ -828,7 +851,7 @@ impl Catalog {
         for candidate in chart_match::playback_candidates(track, candidates) {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
             playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
-            match self.download_audio_with_quality(&candidate.id, quality, cancelled) {
+            match self.retrieve_audio(&candidate.id, quality, cancelled, progressive) {
                 Ok(audio) => return Ok(audio),
                 Err(error) if is_rate_limited(&error) => return Err(error),
                 Err(_) => {}
@@ -872,7 +895,7 @@ impl Catalog {
     /// signature deciphering, access-gate overrides or token minting.
     fn download_direct_youtube(
         &self, id: &str, quality: lane_core::player_state::AudioQuality,
-        cancelled: &AtomicBool,
+        cancelled: &AtomicBool, progressive: bool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         let visitor = self.youtube_visitor(cancelled);
         let deadline = Instant::now() + Duration::from_secs(40);
@@ -945,6 +968,26 @@ impl Catalog {
             };
             let timeout = deadline.saturating_duration_since(Instant::now());
             playback_debug(format_args!("stage=direct_selected track={id} profile={} quality={actual_quality:?}", profile.name));
+            if progressive {
+                let length_hint = body.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array())
+                    .and_then(|formats| formats.iter().find(|f| f.get("url").and_then(|v| v.as_str()).and_then(|raw| Url::parse(raw).ok()).as_ref() == Some(&url)))
+                    .and_then(|f| f.get("contentLength")).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+                match crate::remote_audio::RemoteAudio::probe(self.youtube_direct.clone(), url.clone(),
+                    profile.user_agent, length_hint, cancelled) {
+                    Ok(remote) => {
+                        playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={}", profile.name, remote.len()));
+                        return AudioFile::streaming(remote).map(|audio| (audio, actual_quality));
+                    }
+                    Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
+                    Err(error) => {
+                        playback_debug(format_args!("stage=stream_probe_failed track={id} error={error}"));
+                        last_error = error;
+                        // Try the other direct profile rather than downloading a
+                        // throttled complete file before the user hears audio.
+                        continue;
+                    }
+                }
+            }
             let request = self.youtube_direct.get(url).header("User-Agent", profile.user_agent);
             match self.save_audio_with_timeout(request, ".m4a", "YouTube direct audio",
                 timeout.min(Duration::from_secs(30)), || cancelled.load(Ordering::Relaxed)) {
@@ -958,6 +1001,13 @@ impl Catalog {
 
     pub fn download_audio_with_quality(
         &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        self.retrieve_audio(id, quality, cancelled_flag, false)
+    }
+
+    fn retrieve_audio(
+        &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
+        progressive: bool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         use lane_core::player_state::AudioQuality;
         let cancelled = || cancelled_flag.load(Ordering::Relaxed);
@@ -982,7 +1032,7 @@ impl Catalog {
             // catalog overrides (including loopback tests) isolated from it.
             let mut direct_error = None;
             if matches!(self.lane.as_str().trim_end_matches('/'), LANE_API | "https://lane-app.site") {
-                match self.download_direct_youtube(id, quality, cancelled_flag) {
+                match self.download_direct_youtube(id, quality, cancelled_flag, progressive) {
                     Ok(audio) => return Ok(audio),
                     Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                     Err(error) => direct_error = Some(error),
@@ -1125,7 +1175,7 @@ impl Catalog {
             .map_err(|error| format!("{service}: invalid audio: {error}"))?;
         if cancelled() { return Err("Audio load cancelled".into()); }
         playback_debug(format_args!("stage=media_ready source={service:?} bytes={total} elapsed_ms={}", started.elapsed().as_millis()));
-        Ok(AudioFile(file))
+        Ok(AudioFile(file, None))
     }
 }
 
