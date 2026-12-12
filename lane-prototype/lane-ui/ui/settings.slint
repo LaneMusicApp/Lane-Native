@@ -1137,7 +1137,8 @@ export component SettingsDialog inherits Rectangle {
         scope.focus();
     }
     public function outside-click() {
-        if root.confirm-shortcut-reset { root.confirm-shortcut-reset = false; scope.focus(); }
+        if Auth.crop.width > 0 { Auth.crop = @image-url(""); scope.focus(); }
+        else if root.confirm-shortcut-reset { root.confirm-shortcut-reset = false; scope.focus(); }
         else if body.confirm-cache-clear { body.confirm-cache-clear = false; scope.focus(); }
         else { root.dismiss(); }
     }
@@ -1297,6 +1298,7 @@ export component SettingsDialog inherits Rectangle {
                         triggered => { root.entering-page = false; self.stop(); }
                     }
                     changed page => {
+                        if self.page != SettingsPage.Profile { Auth.crop = @image-url(""); }
                         self.content-y = 0px;
                         self.confirm-cache-clear = false;
                         root.entering-page = true;

@@ -396,6 +396,20 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 if settings.get_cache_busy() { return; }
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, crate::desktop::UNLIMITED_CACHE);
+                settings.invoke_search("Playback Timeline".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Discord);
+                assert_eq!(settings.get_discord_display().row_count(), 1);
+                assert_eq!(settings.get_discord_buttons().row_count(), 0);
+                settings.invoke_change_option(crate::IntegrationOption::Timeline, false);
+                settings.invoke_set_discord_format(4);
+                settings.invoke_rename_device("  Fixture  ".into());
+                settings.invoke_pair("invalid".into());
+                assert!(settings.get_pairing_code().is_empty());
+                assert!(!settings.get_pairing_status().is_empty());
+                settings.invoke_set_download_limit(20);
+                settings.invoke_change_option(crate::IntegrationOption::AlsoLike, true);
+                settings.invoke_change_option(crate::IntegrationOption::SyncLibrary, false);
+                settings.invoke_search("".into());
                 settings.invoke_set_cache_limit(0);
                 assert_eq!(settings.get_cache_limit(), 0);
             }
@@ -403,6 +417,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 if settings.get_cache_busy() { return; }
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, 0);
+                let prefs = &restored.player.preferences;
+                assert!(!prefs.discord.timeline && prefs.discord.artwork);
+                assert_eq!(prefs.discord.format, 4);
+                assert_eq!(prefs.device_name, "Fixture");
+                assert_eq!(prefs.download_limit_gb, 20);
+                assert!(prefs.yandex_also_like && !prefs.youtube_library);
                 println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true cache_limit=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");

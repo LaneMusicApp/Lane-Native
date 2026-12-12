@@ -72,14 +72,24 @@ impl HlsAudio {
             duration,
             progress: Arc::new(Mutex::new(Progress {
                 bytes,
-                pending: Some(Tail { client, parts, cache: None }),
+                pending: Some(Tail {
+                    client,
+                    parts,
+                    cache: None,
+                }),
                 updates: None,
                 stop: Arc::new(AtomicBool::new(false)),
             })),
         }
     }
 
-    pub(crate) fn attach_cache(&self, cache: AudioCache, id: &str, quality: AudioQuality, generation: u64) {
+    pub(crate) fn attach_cache(
+        &self,
+        cache: AudioCache,
+        id: &str,
+        quality: AudioQuality,
+        generation: u64,
+    ) {
         if let Ok(mut progress) = self.progress.lock()
             && let Some(tail) = progress.pending.as_mut()
         {
@@ -98,7 +108,9 @@ impl HlsAudio {
         if progress.pending.is_some() {
             let mut writer = file.reopen().map_err(|_| "Cannot append HLS audio")?;
             let start = progress.bytes;
-            writer.seek(SeekFrom::Start(start)).map_err(|_| "Cannot seek HLS audio")?;
+            writer
+                .seek(SeekFrom::Start(start))
+                .map_err(|_| "Cannot seek HLS audio")?;
             let stop = progress.stop.clone();
             let (send, receive) = mpsc::channel();
             progress.updates = Some(receive);
@@ -108,16 +120,37 @@ impl HlsAudio {
                 .spawn(move || tail.transfer(writer, start, stop, send))
                 .map_err(|_| "Cannot start HLS transfer")?;
         }
-        Ok(HlsReader { file: reader, pos: 0, progress: self.progress.clone(), cancelled, seekable })
+        Ok(HlsReader {
+            file: reader,
+            pos: 0,
+            progress: self.progress.clone(),
+            cancelled,
+            seekable,
+        })
     }
 }
 
 impl Tail {
-    fn transfer(self, mut writer: File, start: u64, stop: Arc<AtomicBool>, send: mpsc::Sender<Update>) {
+    fn transfer(
+        self,
+        mut writer: File,
+        start: u64,
+        stop: Arc<AtomicBool>,
+        send: mpsc::Sender<Update>,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        let result = append_hls(&self.client, &self.parts, &mut writer, start, deadline, &stop, |bytes| {
-            send.send(Update::Appended(bytes)).map_err(|_| "HLS playback stopped".into())
-        });
+        let result = append_hls(
+            &self.client,
+            &self.parts,
+            &mut writer,
+            start,
+            deadline,
+            &stop,
+            |bytes| {
+                send.send(Update::Appended(bytes))
+                    .map_err(|_| "HLS playback stopped".into())
+            },
+        );
         match result {
             Ok(size) => {
                 let _ = send.send(Update::Complete);
@@ -148,7 +181,10 @@ impl Read for HlsReader {
         if out.is_empty() {
             return Ok(0);
         }
-        let mut progress = self.progress.lock().map_err(|_| io::Error::other("HLS stream unavailable"))?;
+        let mut progress = self
+            .progress
+            .lock()
+            .map_err(|_| io::Error::other("HLS stream unavailable"))?;
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err(io::Error::other("HLS playback stopped"));
@@ -163,13 +199,17 @@ impl Read for HlsReader {
                 Ok(Update::Appended(end)) => progress.bytes = end,
                 Ok(Update::Complete) => progress.updates = None,
                 Ok(Update::Failed(error)) => return Err(io::Error::other(error)),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("HLS transfer stopped")),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("HLS transfer stopped"));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         }
         let size = out.len().min((progress.bytes - self.pos) as usize);
         drop(progress);
-        self.file.read_exact(&mut out[..size]).map_err(|_| io::Error::other("Incomplete HLS file"))?;
+        self.file
+            .read_exact(&mut out[..size])
+            .map_err(|_| io::Error::other("Incomplete HLS file"))?;
         self.pos += size as u64;
         Ok(size)
     }
@@ -209,7 +249,10 @@ mod tests {
         assert!(reader.read(&mut buf).is_err());
         cancelled.store(false, Ordering::Relaxed);
         finish(Err("segment failed".into()));
-        assert_eq!(reader.read(&mut buf).unwrap_err().to_string(), "segment failed");
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().to_string(),
+            "segment failed"
+        );
         assert_eq!(reader.byte_len(), None);
     }
 }

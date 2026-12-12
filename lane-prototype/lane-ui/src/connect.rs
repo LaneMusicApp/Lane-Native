@@ -26,27 +26,50 @@ struct Session {
 
 fn theme(state: &State) -> (bool, String, String) {
     let prefs = &state.desktop.player.preferences;
-    (prefs.sync_theme, prefs.theme_preset.clone(), prefs.custom_color.clone())
+    (
+        prefs.sync_theme,
+        prefs.theme_preset.clone(),
+        prefs.custom_color.clone(),
+    )
 }
 
 fn wire(track: &Track) -> Option<Value> {
-    if track.id.starts_with("local:") || track.only_on_device.is_some() { return None; }
-    let cover = if track.cover_url.starts_with("https://") && !track.cover_url.contains(['?', '@']) {
+    if track.id.starts_with("local:") || track.only_on_device.is_some() {
+        return None;
+    }
+    let cover = if track.cover_url.starts_with("https://") && !track.cover_url.contains(['?', '@'])
+    {
         &track.cover_url
-    } else { "" };
-    Some(json!({"id":track.id,"title":track.title,"artists":track.artists,"coverUrl":cover,"durationMs":track.duration_ms}))
+    } else {
+        ""
+    };
+    Some(
+        json!({"id":track.id,"title":track.title,"artists":track.artists,"coverUrl":cover,"durationMs":track.duration_ms}),
+    )
 }
 
 fn remote_track(value: &Value) -> Option<Track> {
     let id = value["id"].as_str()?;
-    if id.is_empty() || id.len() > 200 || id.starts_with("local:") ||
-        !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b)) { return None; }
+    if id.is_empty()
+        || id.len() > 200
+        || id.starts_with("local:")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+    {
+        return None;
+    }
     let duration_ms = value["durationMs"].as_f64()?;
-    if !(0.0..=86_400_000.).contains(&duration_ms) { return None; }
+    if !(0.0..=86_400_000.).contains(&duration_ms) {
+        return None;
+    }
     // Never use a peer-provided URL for file or network access.
     Some(Track {
-        id: id.into(), title: value["title"].as_str()?.into(), artists: value["artists"].as_str()?.into(),
-        duration_ms, ..Default::default()
+        id: id.into(),
+        title: value["title"].as_str()?.into(),
+        artists: value["artists"].as_str()?.into(),
+        duration_ms,
+        ..Default::default()
     })
 }
 
@@ -61,9 +84,18 @@ impl Session {
     fn broadcast(&self, settings: &Settings, state: &State) {
         let p = &state.desktop.player;
         let track = p.queue().current().and_then(wire);
-        let status = if track.is_none() { "idle" } else if p.status == Status::Playing { "playing" } else { "paused" };
-        self.send(settings, json!({"t":"state","state":{"track":track,"status":status,
-            "positionMs":p.position_ms,"at":now(),"volume":p.preferences.volume,"seq":now()}}));
+        let status = if track.is_none() {
+            "idle"
+        } else if p.status == Status::Playing {
+            "playing"
+        } else {
+            "paused"
+        };
+        self.send(
+            settings,
+            json!({"t":"state","state":{"track":track,"status":status,
+            "positionMs":p.position_ms,"at":now(),"volume":p.preferences.volume,"seq":now()}}),
+        );
     }
 
     fn transfer(&mut self, settings: &Settings, state: &State, target: &str) {
@@ -73,12 +105,26 @@ impl Session {
             return;
         }
         let mut queue = vec![];
-        for track in p.queue().entries().iter().skip(p.queue().cursor().max(0) as usize).filter_map(|t| wire(t)) {
+        for track in p
+            .queue()
+            .entries()
+            .iter()
+            .skip(p.queue().cursor().max(0) as usize)
+            .filter_map(|t| wire(t))
+        {
             queue.push(track);
-            if serde_json::to_vec(&queue).map_or(true, |v| v.len() > 2400) { queue.pop(); break; }
+            if serde_json::to_vec(&queue).map_or(true, |v| v.len() > 2400) {
+                queue.pop();
+                break;
+            }
         }
-        if !queue.is_empty() && self.send(settings, json!({"t":"takeover","to":target,"queue":queue,
-            "index":0,"positionMs":p.position_ms,"at":now(),"playing":true,"context":null})) {
+        if !queue.is_empty()
+            && self.send(
+                settings,
+                json!({"t":"takeover","to":target,"queue":queue,
+            "index":0,"positionMs":p.position_ms,"at":now(),"playing":true,"context":null}),
+            )
+        {
             self.pending = Some((target.to_owned(), p.queue().session(), now()));
         } else {
             settings.set_pairing_status("Could not transfer playback.".into());
@@ -88,30 +134,62 @@ impl Session {
     fn receive(&mut self, ui: &MainWindow, state: &mut State, value: Value) {
         let settings = ui.global::<Settings>();
         let from = &value["from"];
-        let (Some(id), Some(name), Some(sent)) = (from["id"].as_str(), from["name"].as_str(), from["lastSeen"].as_u64()) else { return };
-        if id == self.id || id.is_empty() || id.len() > 100 || sent.abs_diff(now()) > 60_000 { return; }
+        let (Some(id), Some(name), Some(sent)) = (
+            from["id"].as_str(),
+            from["name"].as_str(),
+            from["lastSeen"].as_u64(),
+        ) else {
+            return;
+        };
+        if id == self.id || id.is_empty() || id.len() > 100 || sent.abs_diff(now()) > 60_000 {
+            return;
+        }
         if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
-            if sent < peer.last_message { return; }
+            if sent < peer.last_message {
+                return;
+            }
             peer.seen = now();
             peer.last_message = sent;
             peer.name = name.chars().take(40).collect();
         } else if self.peers.len() < 32 {
-            self.peers.push(Peer { id:id.into(), name:name.chars().take(40).collect(), seen:now(), last_message:sent });
-        } else { return; }
+            self.peers.push(Peer {
+                id: id.into(),
+                name: name.chars().take(40).collect(),
+                seen: now(),
+                last_message: sent,
+            });
+        } else {
+            return;
+        }
         let addressed = value["to"] == self.id;
-        let playing = matches!(state.desktop.player.status, Status::Playing | Status::Loading);
+        let playing = matches!(
+            state.desktop.player.status,
+            Status::Playing | Status::Loading
+        );
         match value["t"].as_str().unwrap_or("") {
             "hello" => {
                 self.broadcast(&settings, state);
-                if self.theme.0 { self.send_theme(&settings); }
+                if self.theme.0 {
+                    self.send_theme(&settings);
+                }
             }
             "bye" => self.peers.retain(|p| p.id != id),
             "state" if value["state"]["status"] == "playing" => {
                 if let Some((target, session, start)) = &self.pending
-                    && target == id && *session == state.desktop.player.queue().session()
-                    && sent >= *start && now().saturating_sub(*start) < 20_000
-                    && state.desktop.player.queue().current().is_some_and(|t| value["state"]["track"]["id"] == t.id) {
-                    if playing { state.desktop.toggle(); }
+                    && target == id
+                    && *session == state.desktop.player.queue().session()
+                    && sent >= *start
+                    && now().saturating_sub(*start) < 20_000
+                    && state
+                        .desktop
+                        .player
+                        .queue()
+                        .current()
+                        .is_some_and(|t| value["state"]["track"]["id"] == t.id)
+                {
+                    if playing {
+                        state.desktop.toggle();
+                    }
                     self.pending = None;
                     publish_player(ui, state);
                 }
@@ -119,34 +197,56 @@ impl Session {
             "theme-settings" => {
                 let incoming = &value["settings"];
                 let version = incoming["themeVersion"].as_u64().unwrap_or(0);
-                if !self.theme.0 || version <= self.version || version > now() + 60_000 { return; }
+                if !self.theme.0 || version <= self.version || version > now() + 60_000 {
+                    return;
+                }
                 let prefs = &mut state.desktop.player.preferences;
                 if incoming["syncEnabled"] == false {
                     prefs.sync_theme = false;
-                } else if incoming["syncEnabled"] == true && let Some(preset) = incoming["preset"].as_str()
-                    && crate::settings::theme_index(preset).is_some() {
-                    if preset == "custom" && let Some(color) = incoming["customColor"].as_str()
-                        && color.len() == 7 && color.starts_with('#') && color[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
+                } else if incoming["syncEnabled"] == true
+                    && let Some(preset) = incoming["preset"].as_str()
+                    && crate::settings::theme_index(preset).is_some()
+                {
+                    if preset == "custom"
+                        && let Some(color) = incoming["customColor"].as_str()
+                        && color.len() == 7
+                        && color.starts_with('#')
+                        && color[1..].bytes().all(|c| c.is_ascii_hexdigit())
+                    {
                         prefs.custom_color = color.to_owned();
                     }
                     prefs.theme_preset = preset.to_owned();
-                } else { return; }
+                } else {
+                    return;
+                }
                 crate::settings::publish(ui, prefs);
                 state.save_playback_preferences(ui);
                 self.theme = theme(state);
                 self.version = version;
             }
             "takeover" if addressed => {
-                let Some(tracks) = value["queue"].as_array() else { return };
+                let Some(tracks) = value["queue"].as_array() else {
+                    return;
+                };
                 let index = value["index"].as_u64().unwrap_or_default() as usize;
-                let Some(queue) = tracks.iter().map(remote_track).collect::<Option<Vec<_>>>() else { return };
-                if index >= queue.len() { return; }
+                let Some(queue) = tracks.iter().map(remote_track).collect::<Option<Vec<_>>>()
+                else {
+                    return;
+                };
+                if index >= queue.len() {
+                    return;
+                }
                 state.desktop.play_tracks(queue, index, "connect");
                 let duration = state.desktop.player.duration_ms;
-                if let Some(pos) = value["positionMs"].as_f64() && duration > 0. && pos > 0. {
+                if let Some(pos) = value["positionMs"].as_f64()
+                    && duration > 0.
+                    && pos > 0.
+                {
                     state.desktop.seek((pos / duration).clamp(0., 1.) as f32);
                 }
-                if value["playing"] == false { state.desktop.toggle(); }
+                if value["playing"] == false {
+                    state.desktop.toggle();
+                }
                 publish_player(ui, state);
                 self.heartbeat = 0;
             }
@@ -158,11 +258,17 @@ impl Session {
                     "pause" if playing => state.desktop.toggle(),
                     "next" => state.desktop.skip(true, false),
                     "prev" => state.desktop.skip(false, false),
-                    "seek" => if let Some(ms) = action["positionMs"].as_f64() {
-                        let fraction = ms / state.desktop.player.duration_ms.max(1.);
-                        state.desktop.seek(fraction.clamp(0., 1.) as f32);
+                    "seek" => {
+                        if let Some(ms) = action["positionMs"].as_f64() {
+                            let fraction = ms / state.desktop.player.duration_ms.max(1.);
+                            state.desktop.seek(fraction.clamp(0., 1.) as f32);
+                        }
                     }
-                    "volume" => if let Some(v) = action["volume"].as_f64() { state.desktop.set_volume(v.clamp(0.,1.) as f32); }
+                    "volume" => {
+                        if let Some(v) = action["volume"].as_f64() {
+                            state.desktop.set_volume(v.clamp(0., 1.) as f32);
+                        }
+                    }
                     "transfer" if action["to"] == id => self.transfer(&settings, state, id),
                     _ => return,
                 }
@@ -196,7 +302,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             let Some(ui) = weak.upgrade() else { return };
             let settings = ui.global::<Settings>();
             if input.is_empty() {
-                if let Some(session) = active.borrow_mut().take() { session.send(&settings, json!({"t":"bye"})); }
+                if let Some(session) = active.borrow_mut().take() {
+                    session.send(&settings, json!({"t":"bye"}));
+                }
                 clear(&settings);
                 return;
             }
@@ -204,10 +312,22 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 settings.set_pairing_status("That code doesn't look right".into());
                 return;
             };
-            let Ok(link) = connect::start(&code) else { settings.set_pairing_status("Connection failed".into()); return };
+            let Ok(link) = connect::start(&code) else {
+                settings.set_pairing_status("Connection failed".into());
+                return;
+            };
             let state = state.borrow();
-            let session = Session { owner:state.desktop.account_owner().map(str::to_owned), link, id:format!("native-{:032x}", fastrand::u128(..)),
-                peers:vec![], online:false, heartbeat:0, theme:theme(&state), version:now(), pending:None };
+            let session = Session {
+                owner: state.desktop.account_owner().map(str::to_owned),
+                link,
+                id: format!("native-{:032x}", fastrand::u128(..)),
+                peers: vec![],
+                online: false,
+                heartbeat: 0,
+                theme: theme(&state),
+                version: now(),
+                pending: None,
+            };
             settings.set_pairing_code(code.into());
             settings.set_pairing_status("Connecting…".into());
             session.send(&settings, json!({"t":"hello","requestState":true}));
@@ -220,9 +340,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         let weak = ui.as_weak();
         move |index| {
             let mut active = active.borrow_mut();
-            if let Some(session) = active.as_mut() && let Some(ui) = weak.upgrade()
+            if let Some(session) = active.as_mut()
+                && let Some(ui) = weak.upgrade()
                 && let Some(id) = session.peers.get(index as usize).map(|p| p.id.clone())
-                && session.owner.as_deref() == state.borrow().desktop.account_owner() {
+                && session.owner.as_deref() == state.borrow().desktop.account_owner()
+            {
                 session.transfer(&ui.global::<Settings>(), &state.borrow(), &id);
             }
         }

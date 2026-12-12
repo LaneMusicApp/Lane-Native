@@ -1469,6 +1469,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     OptionId::Format => return,
                 } = value;
             });
+            if option == OptionId::SyncLibrary {
+                let settings = ui.global::<Settings>();
+                crate::collections::library_rows(&ui, &state.borrow());
+                if value && settings.get_youtube_connected() && state.borrow().youtube_playlists.is_empty() {
+                    settings.set_youtube_connected(false);
+                    settings.invoke_youtube_link();
+                }
+            }
         }
     });
     options.on_set_discord_format({

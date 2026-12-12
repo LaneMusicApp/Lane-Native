@@ -5135,6 +5135,7 @@ export component MainWindow inherits Window {
     animate queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     callback drag-window(bool);
     function close-settings() {
+        Auth.crop = @image-url("");
         Shell.settings-open = false;
         Settings.shortcut-query = "";
         Settings.shortcut-scope = ShortcutScope.Main;

@@ -302,14 +302,6 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
     rows
 }
 
-fn matches_library(row: &CollectionRow, query: &str, language: usize) -> bool {
-    query.is_empty() || [&row.title, &row.subtitle].into_iter().any(|text| {
-        text.to_lowercase().contains(query)
-            || (matches!(row.kind, 0 | LOCAL | CACHED) && language != 0
-                && crate::locale::lookup(language, text).to_lowercase().contains(query))
-    })
-}
-
 pub fn search_library_rows(state: &State, query: &crate::track_search::Query, limit: usize) -> Vec<CollectionRow> {
     // The global popup prioritizes owned playlists, independently of the Library grid's sort.
     let mut seen = HashSet::new();
@@ -332,7 +324,6 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
     let app = ui.global::<App>();
     let tab = app.get_library_tab();
     let query = app.get_library_query().trim().to_lowercase();
-    let language = ui.global::<crate::Language>().get_selected() as usize;
     let mut rows = all_library_rows(state);
     let prefs = &state.desktop.player.preferences;
     rows.retain(|row| {
@@ -347,7 +338,8 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
         (row.kind != 0 || prefs.show_liked_collection)
             && (row.kind != LOCAL || prefs.show_local_collection)
             && (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL | CACHED))
-            && matches_library(row, &query, language)
+            && (query.is_empty() || (!matches!(row.kind, 0 | LOCAL | CACHED)
+                && format!("{} {}", row.title, row.subtitle).to_lowercase().contains(&query)))
     });
     for row in &mut rows {
         row.pinned = is_pinned(state, row);
@@ -440,12 +432,6 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
         let result = if let Some(access) = youtube {
             access.tracks(&target_id).map_err(str::to_owned)
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
-        } else if target_kind == COUNTRY {
-            let Some((backend, username)) = target_id.split_once(':') else {
-                let _ = sender.send(Err("Invalid public profile".into())); return;
-            };
-            catalog.public_profile(username, backend, true).and_then(|profile|
-                profile.map(|profile| profile_collection(&catalog, profile)).ok_or_else(|| "Profile unavailable".into()))
         } else if target_kind == COUNTRY {
             catalog.country_mix(&target_id, title.split_once(" · ").map_or(title.as_str(), |(_, name)| name))
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
