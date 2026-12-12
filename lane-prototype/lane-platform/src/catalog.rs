@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 use crate::chart_match;
@@ -16,6 +16,7 @@ use reqwest::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const LANE_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
+const LANE_PUBLIC_API: &str = "https://lane-app.site";
 const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
@@ -100,6 +101,7 @@ fn valid_profile_query(username: &str, exact: bool) -> bool {
 pub struct Catalog {
     client: Client,
     youtube_direct: Client,
+    youtube_visitor: Arc<Mutex<YoutubeVisitor>>,
     lane: Url,
     soundcloud: crate::soundcloud::SoundCloud,
 }
@@ -196,7 +198,8 @@ impl Catalog {
                 }
             }))
             .build().map_err(|_| "Could not initialize direct audio HTTP client")?;
-        Ok(Self { client, youtube_direct, lane, soundcloud: crate::soundcloud::SoundCloud::new()? })
+        Ok(Self { client, youtube_direct, youtube_visitor: Arc::new(Mutex::new(YoutubeVisitor::default())),
+            lane, soundcloud: crate::soundcloud::SoundCloud::new()? })
     }
 
     pub fn check_connectivity(&self) -> Result<Vec<ConnectivityCheck>, String> {
@@ -802,6 +805,36 @@ impl Catalog {
         Err(primary_error)
     }
 
+    /// Acquire the same genuine anonymous visitor context as the desktop
+    /// client. Keep it in memory only, never an account token or signed URL.
+    fn youtube_visitor(&self, cancelled: &AtomicBool) -> Option<String> {
+        let mut session = self.youtube_visitor.lock().ok()?;
+        let now = Instant::now();
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        if session.expires.is_some_and(|until| now < until) {
+            return session.id.clone();
+        }
+        let started = Instant::now();
+        let request = self.youtube_direct.get("https://www.youtube.com/sw.js_data")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .timeout(Duration::from_secs(6));
+        let result = send(request, "YouTube visitor session").ok().and_then(|response| {
+            let mut raw = String::new();
+            response.take(2 * 1024 * 1024).read_to_string(&mut raw).ok()?;
+            parse_youtube_visitor(&raw)
+        });
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        playback_debug(format_args!("stage=visitor_context available={} elapsed_ms={}", result.is_some(), started.elapsed().as_millis()));
+        if let Some(id) = result {
+            session.id = Some(id);
+            session.expires = Some(Instant::now() + Duration::from_secs(19800));
+        } else {
+            // Avoid repeatedly requesting a broken session endpoint.
+            session.expires = Some(Instant::now() + Duration::from_secs(15));
+        }
+        session.id.clone()
+    }
+
     /// Desktop parity: use the existing Lane client's anonymous direct player
     /// profiles. Only already-available AAC URLs are accepted; no authentication,
     /// signature deciphering, access-gate overrides or token minting.
@@ -809,6 +842,7 @@ impl Catalog {
         &self, id: &str, quality: lane_core::player_state::AudioQuality,
         cancelled: &AtomicBool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        let visitor = self.youtube_visitor(cancelled);
         let deadline = Instant::now() + Duration::from_secs(40);
         let mut last_error = "YouTube direct audio unavailable".to_owned();
         for profile in YOUTUBE_AUDIO_PROFILES {
@@ -840,17 +874,24 @@ impl Catalog {
             if let (Some(client), Some(extra)) = (context.as_object_mut(), extra.as_object()) {
                 client.extend(extra.clone());
             }
-            let request = self.youtube_direct
+            if let Some(visitor) = &visitor {
+                context["visitorData"] = serde_json::json!(visitor);
+            }
+            let mut request = self.youtube_direct
                 .post(format!("{}/youtubei/v1/player?prettyPrint=false", profile.origin))
                 .header("User-Agent", profile.user_agent)
                 .header("X-YouTube-Client-Name", profile.header_id)
                 .header("X-YouTube-Client-Version", profile.version)
                 .header("X-Origin", profile.origin)
+                .header("Origin", profile.origin)
                 .timeout(remaining.min(Duration::from_secs(8)))
                 .json(&serde_json::json!({
                     "videoId": id,
                     "context": { "client": context }
                 }));
+            if let Some(visitor) = &visitor {
+                request = request.header("X-Goog-Visitor-Id", visitor.as_str());
+            }
             let started = Instant::now();
             playback_debug(format_args!("stage=direct_resolve track={id} profile={}", profile.name));
             let response = json::<serde_json::Value>(request, "YouTube direct player");
@@ -862,9 +903,12 @@ impl Catalog {
                 Err(error) if is_rate_limited(&error) => return Err(error),
                 Err(error) => { last_error = error; continue; }
             };
+            let summary = youtube_player_summary(&body);
+            playback_debug(format_args!("stage=direct_formats track={id} profile={} status={} audio_itags={:?} aac_direct={} aac_cipher={} opus_direct={}",
+                profile.name, summary.status, summary.itags, summary.aac_direct, summary.aac_cipher, summary.opus_direct));
             let Some((url, actual_quality)) = direct_aac_format(&body, quality) else {
                 playback_debug(format_args!("stage=direct_no_aac track={id} profile={}", profile.name));
-                last_error = "YouTube direct player returned no available AAC audio".into();
+                last_error = format!("YouTube direct player: {} (no available AAC URL)", summary.status);
                 continue;
             };
             let timeout = deadline.saturating_duration_since(Instant::now());
@@ -912,32 +956,34 @@ impl Catalog {
                     Err(error) => direct_error = Some(error),
                 }
             }
-            // Retain the public AAC proxy and anonymous Invidious fallbacks.
-            playback_debug(format_args!("stage=provider track={id} source=LaneRelay"));
-            let proxy = self
-                .lane
-                .join(&format!("/v1/public/youtube/stream/{id}"))
-                .expect("valid endpoint");
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let remaining = || deadline.saturating_duration_since(Instant::now());
-            let preferred = match quality {
-                AudioQuality::Low => Some("139"),
-                AudioQuality::Standard => None,
-                AudioQuality::High => Some("141"),
-            };
-            if let Some(itag) = preferred {
-                let request = self.client.get(proxy.clone()).query(&[("itag", itag)]);
-                let audio = self.save_audio_with_timeout(
-                    request, ".m4a", "Lane YouTube audio", Duration::from_secs(8).min(remaining()), cancelled,
-                );
-                if audio.is_ok() || cancelled() || audio.as_ref().is_err_and(|e| is_rate_limited(e)) {
-                    return audio.map(|audio| (audio, quality));
-                }
+            // The browser reference uses lane-app.site for its public relay,
+            // not the account-worker origin. Keep configured overrides intact.
+            let mut relays = vec![self.lane.clone()];
+            if self.lane.as_str().trim_end_matches('/') == LANE_API {
+                relays.insert(0, Url::parse(LANE_PUBLIC_API).expect("valid public origin"));
             }
-            let request = self.client.get(proxy).query(&[("itag", "140")]);
-            let primary = self.save_audio_with_timeout(request, ".m4a", "Lane YouTube audio", remaining().min(Duration::from_secs(10)), cancelled);
-            if primary.is_ok() || cancelled() || primary.as_ref().is_err_and(|e| is_rate_limited(e)) {
-                return primary.map(|audio| (audio, AudioQuality::Standard));
+            let mut relay_error = "Lane audio relay unavailable".to_owned();
+            for relay in relays {
+                playback_debug(format_args!("stage=provider track={id} source=LaneRelay host={}", relay.host_str().unwrap_or("unknown")));
+                let proxy = relay.join(&format!("/v1/public/youtube/stream/{id}")).expect("valid endpoint");
+                // 141 is not offered by Electron's supported Invidious relay
+                // formats. High falls back to actual standard AAC, not 141.
+                let itags: &[(&str, AudioQuality)] = if quality == AudioQuality::Low {
+                    &[("139", AudioQuality::Low), ("140", AudioQuality::Standard)]
+                } else {
+                    &[("140", AudioQuality::Standard)]
+                };
+                for &(itag, actual_quality) in itags {
+                    if cancelled() { return Err("Audio load cancelled".into()); }
+                    let request = self.client.get(proxy.clone()).query(&[("itag", itag)]);
+                    playback_debug(format_args!("stage=relay_format track={id} itag={itag} quality={actual_quality:?}"));
+                    match self.save_audio_with_timeout(request, ".m4a", "Lane YouTube audio",
+                        Duration::from_secs(12), cancelled) {
+                        Ok(audio) => return Ok((audio, actual_quality)),
+                        Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
+                        Err(error) => relay_error = error,
+                    }
+                }
             }
             playback_debug(format_args!("stage=provider track={id} source=Invidious"));
             let request = self
@@ -945,10 +991,9 @@ impl Catalog {
                 .get(format!("{INVIDIOUS}/latest_version"))
                 .query(&[("id", id), ("itag", "140"), ("local", "true")]);
             return self
-                .save_audio_with_timeout(request, ".m4a", "Invidious audio", remaining(), cancelled)
+                .save_audio_with_timeout(request, ".m4a", "Invidious audio", Duration::from_secs(45), cancelled)
                 .map(|audio| (audio, AudioQuality::Standard))
                 .map_err(|fallback| {
-                    let relay_error = primary.err().unwrap_or_default();
                     match direct_error {
                         Some(error) => format!("{error}; {relay_error}; {fallback}"),
                         None => format!("{relay_error}; {fallback}"),
@@ -1012,13 +1057,19 @@ impl Catalog {
             .map_err(|error| format!("Create temporary audio: {error}"))?;
         let mut buffer = [0; 32 * 1024];
         let mut total = 0;
+        let mut next_progress = started + Duration::from_secs(2);
         loop {
             if cancelled() {
                 return Err("Audio load cancelled".into());
             }
-            let read = response
-                .read(&mut buffer)
-                .map_err(|_| format!("{service}: audio transfer failed"))?;
+            let read = match response.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) => {
+                    playback_debug(format_args!("stage=transfer_failed source={service:?} bytes={total} expected={content_length:?} elapsed_ms={} kind={:?}",
+                        started.elapsed().as_millis(), error.kind()));
+                    return Err(format!("{service}: audio transfer failed ({total} bytes received)"));
+                }
+            };
             if read == 0 {
                 break;
             }
@@ -1028,6 +1079,10 @@ impl Catalog {
             }
             file.write_all(&buffer[..read])
                 .map_err(|error| format!("Write temporary audio: {error}"))?;
+            if Instant::now() >= next_progress {
+                playback_debug(format_args!("stage=transfer_progress source={service:?} bytes={total} expected={content_length:?} elapsed_ms={}", started.elapsed().as_millis()));
+                next_progress = Instant::now() + Duration::from_secs(2);
+            }
         }
         if cancelled() { return Err("Audio load cancelled".into()); }
         if total == 0 || content_length.is_some_and(|length| length != total) {
@@ -1040,6 +1095,63 @@ impl Catalog {
         playback_debug(format_args!("stage=media_ready source={service:?} bytes={total} elapsed_ms={}", started.elapsed().as_millis()));
         Ok(AudioFile(file))
     }
+}
+
+#[derive(Default)]
+struct YoutubeVisitor {
+    id: Option<String>,
+    expires: Option<Instant>,
+}
+
+fn parse_youtube_visitor(raw: &str) -> Option<String> {
+    // The guest bootstrap is JSON with an anti-XSSI prefix. Match only the
+    // expected identifier alphabet; never return a complete response or URL.
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let regex = PATTERN.get_or_init(|| regex::Regex::new(r"Cg[s-v][A-Za-z0-9_-]{20,}(?:%3D|=){0,2}").expect("valid visitor regex"));
+    let json = if raw.starts_with(")]}'") { raw.split_once('\n').map_or("", |(_, body)| body) } else { raw };
+    let parsed = serde_json::from_str::<serde_json::Value>(json).ok();
+    let candidate = parsed.as_ref().and_then(|body| body.pointer("/0/2/0/0/13")).and_then(|value| value.as_str());
+    candidate.and_then(|id| regex.find(id).filter(|m| m.as_str() == id))
+        .or_else(|| regex.find(raw))
+        .filter(|m| m.as_str().len() <= 2048)
+        .map(|m| m.as_str().to_owned())
+}
+
+struct YoutubePlayerSummary {
+    status: &'static str,
+    itags: Vec<u64>,
+    aac_direct: usize,
+    aac_cipher: usize,
+    opus_direct: usize,
+}
+
+fn youtube_player_summary(body: &serde_json::Value) -> YoutubePlayerSummary {
+    let status = match body.pointer("/playabilityStatus/status").and_then(|v| v.as_str()) {
+        Some("OK") => "OK",
+        Some("LOGIN_REQUIRED") => "LOGIN_REQUIRED",
+        Some("UNPLAYABLE") => "UNPLAYABLE",
+        Some("ERROR") => "ERROR",
+        Some("AGE_CHECK_REQUIRED") => "AGE_CHECK_REQUIRED",
+        Some("CONTENT_CHECK_REQUIRED") => "CONTENT_CHECK_REQUIRED",
+        _ => "UNKNOWN",
+    };
+    let mut summary = YoutubePlayerSummary { status, itags: Vec::new(), aac_direct: 0, aac_cipher: 0, opus_direct: 0 };
+    if let Some(formats) = body.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array()) {
+        for format in formats {
+            let mime = format.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            if !mime.starts_with("audio/") { continue; }
+            if summary.itags.len() < 24 {
+                if let Some(itag) = format.get("itag").and_then(|v| v.as_u64()) { summary.itags.push(itag); }
+            }
+            let direct = format.get("url").and_then(|v| v.as_str())
+                .and_then(|url| Url::parse(url).ok()).is_some_and(|url| youtube_media_url(&url));
+            if mime.split(';').next() == Some("audio/mp4") {
+                if direct { summary.aac_direct += 1; }
+                if format.get("signatureCipher").and_then(|v| v.as_str()).is_some() { summary.aac_cipher += 1; }
+            } else if mime.contains("opus") && direct { summary.opus_direct += 1; }
+        }
+    }
+    summary
 }
 
 struct YoutubeAudioProfile {
@@ -1361,12 +1473,44 @@ mod audio_transport_tests {
             ("200 OK", "Audio/WAV; charset=binary", bytes.clone()),
         ]);
         let catalog = Catalog::with_origin(&origin).unwrap();
-        let (file, quality) = catalog.download_audio_with_quality("yt:abcdefghijk", AudioQuality::High, &AtomicBool::new(false)).unwrap();
+        let (file, quality) = catalog.download_audio_with_quality("yt:abcdefghijk", AudioQuality::Low, &AtomicBool::new(false)).unwrap();
         assert_eq!(quality, AudioQuality::Standard);
         assert_eq!(std::fs::read(file.path()).unwrap(), bytes);
         let requests = server.join().unwrap();
-        assert!(requests[0].contains("/v1/public/youtube/stream/abcdefghijk?itag=141"));
+        assert!(requests[0].contains("/v1/public/youtube/stream/abcdefghijk?itag=139"));
         assert!(requests[1].contains("/v1/public/youtube/stream/abcdefghijk?itag=140"));
+    }
+
+    #[test]
+    fn guest_context_and_player_summary_are_bounded_and_do_not_expose_urls() {
+        let visitor = "CgsABCDEFGHIJKLMNOPQRSTUV1234567890%3D";
+        assert_eq!(parse_youtube_visitor(&format!(")]}}'\n[\"{visitor}\"]")).as_deref(), Some(visitor));
+        assert!(parse_youtube_visitor("invalid guest bootstrap").is_none());
+        let body = serde_json::json!({
+            "playabilityStatus": { "status": "LOGIN_REQUIRED" },
+            "streamingData": { "adaptiveFormats": [
+                {"itag": 140, "mimeType": "audio/mp4", "signatureCipher": "private-fixture"},
+                {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "url": "https://rr1.googlevideo.com/videoplayback"}
+            ]}
+        });
+        let summary = youtube_player_summary(&body);
+        assert_eq!(summary.status, "LOGIN_REQUIRED");
+        assert_eq!(summary.itags, vec![140, 251]);
+        assert_eq!(summary.aac_cipher, 1);
+        assert_eq!(summary.opus_direct, 1);
+        assert!(direct_aac_format(&body, lane_core::player_state::AudioQuality::Standard).is_none());
+    }
+
+    #[test]
+    fn high_quality_relay_uses_supported_aac_and_reports_actual_quality() {
+        use lane_core::player_state::AudioQuality;
+        let (origin, server) = serve(vec![("200 OK", "audio/wav", fixture())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let (_, actual) = catalog.download_audio_with_quality("yt:abcdefghijk", AudioQuality::High, &AtomicBool::new(false)).unwrap();
+        assert_eq!(actual, AudioQuality::Standard);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("itag=140"));
     }
 
     #[test]
