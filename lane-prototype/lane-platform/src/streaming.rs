@@ -172,11 +172,26 @@ impl StreamingPlayer {
         self.open_file_at(path, position_ms, false)
     }
 
-    /// Open a range-backed media source without waiting for the whole track.
+    /// Open remote media without waiting for the whole track.
     pub fn prepare_audio_file_at(&mut self, file: &crate::catalog::AudioFile, position_ms: u64) -> Result<(), String> {
-        let Some(remote) = &file.1 else { return self.prepare_file_at(file.path(), position_ms); };
-        self.stop_thread();
+        use crate::catalog::AudioStream;
         let cancelled = Arc::new(AtomicBool::new(false));
+        let remote = match &file.1 {
+            None => return self.prepare_file_at(file.path(), position_ms),
+            Some(AudioStream::Hls(hls)) => {
+                self.stop_thread();
+                let seekable = Arc::new(AtomicBool::new(false));
+                let reader = hls.open(&file.0, cancelled.clone(), seekable.clone())?;
+                let mut source = open_media_source(Box::new(reader), Some("m4a"))?;
+                seekable.store(true, Ordering::Relaxed);
+                // Fragmented initialization often has a zero-length sample table.
+                source.duration = hls.duration;
+                self.remote_cancel = Some(cancelled);
+                return self.start_source(file.path(), position_ms, false, source, None);
+            }
+            Some(AudioStream::Ranges(remote)) => remote,
+        };
+        self.stop_thread();
         let extension = file.path().extension().and_then(|value| value.to_str());
         // Symphonia 0.5's ISO MP4 reader scans every top-level atom if the
         // source advertises seekability during construction. For fragmented
@@ -970,15 +985,54 @@ mod tests {
     }
 
 
-    #[test]
-    fn fragmented_mp4_incremental_probe_decodes_and_seeks() {
+    fn fragmented_aac_fixture() -> Vec<u8> {
         use base64::Engine;
-        use std::io::{Cursor, Read, Seek, SeekFrom};
         // 250 ms of synthetic stereo silence, generated with ffmpeg's
         // empty_moov + default_base_moof + fragmented MP4 muxer.
-        let mut bytes = base64::engine::general_purpose::STANDARD.decode(
+        base64::engine::general_purpose::STANDARD.decode(
             "AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAArxtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABv3RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVttZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAKxEAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEGbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADKc3RibAAAAH5zdHNkAAAAAAAAAAEAAABubXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAAKxEAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAPoAAAD6AAWAgIAFEhBW5QAGgICAAQIAAAAUYnRydAAAAAAAAPoAAAD6AAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDMAAAB4bW9vZgAAABBtZmhkAAAAAAAAAAEAAABgdHJhZgAAABx0ZmhkAAIAOAAAAAEAAAQAAAAAFwIAAAAAAAAUdGZkdAEAAAAAAAAAAAAAAAAAACh0cnVuAAACAQAAAAUAAACAAAAAFwAAAAYAAAAGAAAABgAAAAYAAAA3bWRhdN4CAExhdmM2MS4xOS4xMDEAQiAIwRg4IRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcAAAAZG1vb2YAAAAQbWZoZAAAAAAAAAACAAAATHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAFAAAAAAUdHJ1bgAAAAEAAAAFAAAAbAAAACZtZGF0IRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcAAAAbG1vb2YAAAAQbWZoZAAAAAAAAAADAAAAVHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAKAAAAAAcdHJ1bgAAAQEAAAACAAAAdAAABAAAAAMRAAAAFG1kYXQhEARgjBwhEARgjBwAAABpbWZyYQAAAFF0ZnJhAQAAAAAAAAEAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAtgBAQEAAAAAAAAUAAAAAAAAAAOHAQEBAAAAAAAAKAAAAAAAAAAEEQEBAQAAABBtZnJvAAAAAAAAAGk="
-        ).unwrap();
+        ).unwrap()
+    }
+
+    #[test]
+    fn hls_decodes_before_tail_arrives_then_seeks_across_fragments() {
+        let bytes = fragmented_aac_fixture();
+        let split = bytes.windows(4).enumerate().filter(|(_, s)| *s == b"moof").nth(1).unwrap().0 - 4;
+        let mut file = tempfile::Builder::new().suffix(".m4a").tempfile().unwrap();
+        file.write_all(&bytes[..split]).unwrap();
+        validate_audio_file(file.path()).unwrap();
+        let (hls, finish) = crate::soundcloud::HlsAudio::fixture(split as u64);
+        let seekable = Arc::new(AtomicBool::new(false));
+        let reader = hls.open(&file, Arc::default(), seekable.clone()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(3)).expect("decoder waited for the tail");
+            file.write_all(&bytes[split..]).unwrap();
+            finish(Ok(bytes.len() as u64));
+            file
+        });
+        let mut source = open_media_source(Box::new(reader), Some("m4a")).unwrap();
+        seekable.store(true, Ordering::Relaxed);
+        let packet = source.format.next_packet().unwrap();
+        assert!(source.decoder.decode(&packet).unwrap().frames() > 0);
+        tx.send(()).unwrap();
+        for millis in [150, 0] {
+            source.format.seek(symphonia::core::formats::SeekMode::Accurate,
+                symphonia::core::formats::SeekTo::Time {
+                    time: Time::new(0, millis as f64 / 1000.0), track_id: Some(source.track_id),
+                }).unwrap();
+            source.decoder.reset();
+            let packet = source.format.next_packet().unwrap();
+            assert!(source.decoder.decode(&packet).unwrap().frames() > 0);
+        }
+        let file = producer.join().unwrap();
+        validate_audio_file(file.path()).unwrap();
+    }
+
+    #[test]
+    fn fragmented_mp4_incremental_probe_decodes_and_seeks() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        let mut bytes = fragmented_aac_fixture();
         // A trailing free atom makes a complete-file metadata scan observable.
         bytes.extend_from_slice(&(512_u32 * 1024).to_be_bytes());
         bytes.extend_from_slice(b"free");

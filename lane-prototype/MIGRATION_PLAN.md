@@ -120,8 +120,8 @@ Lane, уменьшив потребление ресурсов, не измен�
   feedback now records departures, ignores backwards navigation and normal ends,
   recognizes early (<25s) skips away from the last 5s, uses confirmed current
   likes, and excludes played tracks on refill. Remaining:
-  account-persistent verdict/seed caches, original settings
-  layout, fuller refill budgets/retry, and physical A/B.
+  account-persistent verdict/seed caches, settings animation A/B,
+  fuller refill budgets/retry, and physical A/B.
 - [ ] B2 (21–25): search tracks/artists/albums/playlists/users, search history,
   collection details, artist bio/discography, exact provider contracts. Нативная
   история запросов: 30 записей, dedupe, reuse/remove/clear, account snapshot;
@@ -143,7 +143,10 @@ Lane, уменьшив потребление ресурсов, не измен�
   support Enter or Space. Playing a song keeps search open, and Escape closes
   it. The desktop popup uses the original 660 px input and shared 500 px
   result panel when space permits, with grouped results and the bundled Inter
-  family for Latin and Cyrillic text. The offline desktop CI scenario `global-search-smoke` uses
+  family for Latin and Cyrillic text. The backdrop uses 2 px blur and 12%
+  black. The input, history and results each use 40 px blur and a 90% theme
+  panel tint. The history header uses a secondary label and a flat Clear link.
+  The offline desktop CI scenario `global-search-smoke` uses
   `lane-ui/assets/home-fixture` to exercise input focus, submission, result
   activation and stale-row removal. Live catalog ranking and metadata parity
   and playback on physical audio devices remain separate checks.
@@ -280,15 +283,22 @@ The public repository contains a clean source snapshot of the latest stacked des
 
 ## Home parity follow-up (10 Dec 2026)
 
-- Desktop My Vibe controls now use the original right-side 440 px settings panel geometry, character selectors, mood swatches, quick language controls, full existing language list, reset and toggle-to-clear. Settings changes immediately restart an active station; in-flight work is superseded with one worker and stale results discarded. Renderer pauses under the settings panel. The separate flag-grid language picker, exact animation and visual A/B remain open.
+- Desktop My Vibe controls now use the original right-side 440 px settings panel geometry, character selectors, mood swatches, quick language controls, full existing language list, reset and toggle-to-clear. Settings changes immediately restart an active station; in-flight work is superseded with one worker and stale results discarded. Renderer pauses under the settings panel. Exact animation and visual A/B remain open.
 - Home sections keep showing loaded independent content while charts/releases load; release shelves and trend rows display bounded placeholders. Extended chart view resolves all displayed rows, not just the first ten. Weekly release cards display dates and verify candidate album identity before playing a single; multi-track releases open album detail. The original direct-provider fallback and live provider tests remain open.
 - The synthetic Home smoke exercises all sections, right panel/escape and navigation on desktop CI; Linux runner captures a Home PNG. Screenshot comparison against the same Electron state and physical audio/provider tests are still required before describing Home as fully equivalent.
 
 ## Desktop menu and layout follow-up
 
 - Track, release, queue, Daily Mix, Liked Songs sort and sidebar menus share the desktop popover styling and keep their anchors inside the window. Sidebar pins have separate cover and caption space and use the existing pin synchronization path for unpinning.
-- My Vibe distributes controls across the drawer and uses bundled images for the quick-language flags. The regional picker uses country codes; it does not yet reproduce Electron's full flag artwork.
+- My Vibe distributes controls across the drawer. The 12 December follow-up replaces country codes and the quick-language placeholders with the Electron flag artwork.
 - Owned playlist actions have a dedicated row between the hero and the tracks. The fixture smokes exercise My Vibe hit targets, track menu routing, sidebar unpin targeting and playlist controls. Visual A/B, live account synchronization and cross-platform acceptance are separate checks.
+
+## Home and collection screens (12 Dec 2026)
+
+- Compared the desktop code with Lane Electron 1.8.19 (`HomePage`, `MyVibeHero`, `TrendsSection`, `CollectionPage`, `EntitySidebar`). The drawer and region picker share the original 85 flag images and globe, independent of OS emoji fonts. Selected languages, character icons, removable chips, loading states and the channel shortcut use the corresponding desktop controls.
+- Daily and country mixes share the 280 px cover sidebar. Albums and catalog playlists use the horizontal 168 px cover layout. Search keeps the original track positions; play/pause, shuffle and queue use the full collection. Mix likes follow updates to the open snapshot. Trending remembers the selected region in the scoped preferences and starts the queue at the selected rank.
+- Linux: `cargo test --locked --workspace -j 2` (176 passed, 6 ignored) and `cargo build --locked --release -p lane-ui -j 2` passed. Verified all 85 flags and the globe against the resized Electron assets, including language indices and regional order.
+- Headless Weston: `home-smoke` (1200×780) and `home-lower-smoke` (1920×1164) passed. Inspected synthetic Home, drawer, flag grid, history, Liked Songs, country and daily mixes, and Trending. The fixtures exercise flag selection, both kinds of mix, queue buttons, like updates, history, scroll restoration and release/chart menus with intercepted playback actions. Full visual A/B, live releases, account actions, physical playback and CI on the exact commit remain open.
 
 ## Home, Search and Library layout follow-up
 
@@ -486,6 +496,12 @@ The public repository contains a clean source snapshot of the latest stacked des
   repeated page switches, verifying both scroll offsets actually change and
   recording rendering-notifier frame intervals. Exact-head desktop CI and
   physical Fedora scroll/animation FPS and appearance remain acceptance gates.
+- Modal follow-up (12 Dec): the default backdrop uses one 10 px blur pass.
+  The backdrop consumes wheel events not handled by the dialog. On Linux
+  Wayland the offline smoke reproduced a 120 px Home scroll before the fix.
+  At 1200×780 it now verifies Home stays still when scrolling the backdrop or
+  navigation and scrolls again after dismissal. A synthetic capture confirmed
+  the blur and the 1100×705 profile verified scrolling in both settings panes.
 
 
 ### My Vibe layered rendering (11 Dec 2026)
@@ -534,3 +550,22 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Fedora live log on ee31a11: 34/38 selections reached PCM (34/35 YouTube, 0/3 SoundCloud); six foreground fetches plus decoder probes took 0.750–2.416 s excluding pending look-ahead; one adopted prefetch waited 6.467 s before foreground retry; ten seeks measured 0–2.390 s. Follow-up: measure load intent to first submitted PCM in seconds, cap in-flight prefetch adoption grace at 0.150 s, prefer direct public YouTube ranges before account resolver while retaining fallback, reuse a validated first 256 KiB block for known-length media and enlarge only sequential background cache ranges to 1 MiB (streamed in bounded chunks). SoundCloud relative transcoding paths and query replacement now match Electron, with explicit safe-origin validation and per-candidate errors. Regression fixtures updated; exact-head CI and live audio performance/availability still required before promotion.
 
 - Fedora live log on ec49efb: 53 PCM starts, two SoundCloud format failures and one superseded selection. Median 0.646 s, 44/53 within 1.5 s, 40 look-ahead starts within 0.872 s, two cached seeks 0–0.001 s. SoundCloud: accept HLS playlist MIME with supported codec preset only with clear validated playlist (never encrypted/preview/unsupported protocol); log bounded format metadata; search exact recordings using clean title and leading artist, with bounded YouTube catalog/video and independent SoundCloud alternatives, strict full credit/version/duration matching. Terminal failure keeps selection and exposes retry/error rather than auto-skipping. Warm SoundCloud sessions may prefetch direct media under a 3 s deadline, with cold client discovery deferred until foreground. Added output device/config/build/start and lifecycle timing to identify remaining ~0.6 s initialization overhead. Added regressions for clear HLS vs encrypted protocol, search query and queue error behavior. Real SoundCloud availability and exact-head CI still need verification.
+
+### Splash screen and profile port (12 Dec 2026)
+
+- Startup splash: fullscreen window with the Lane logo, percent counter and micro status text ("Starting Lane…", "Loading liked songs…", "Loading artwork…", "Preparing player…"). Progress is bound to real readiness — session restore, liked songs, catalog/chart polling, then CoverCache artwork decoding (4 parallel decoder threads instead of 2). A hard 8 s cap prevents hanging on slow networks; once the cover queue settles the main Home window opens.
+- Profile: `f1f32b5` documented more than it implemented. The follow-up adds a shared card for Settings → Profile and People results: banner, overlapping 96 px avatar, handle, display name, bio, four statistics, favorite artist and playable tracks. Own fields use `Auth.update-profile`; privacy, profile sharing and sign-out use the account worker. Public lookup uses the share service and same-backend `client.profile(id)`; Follow/Unfollow requires another user on the same backend. Customization, follow and share use the existing Electron 1.8.19 API contracts. The 1.8.19 pins service only accepts artist, album and playlist pins, so user pins live in the account-scoped player snapshot and open via the same collection callback as People. Existing `interface.tsv` translations are used where available, with English fallback.
+- Console: `cargo build --locked --release -p lane-ui -j 2` builds `lane-native` and the compatibility entry point `lane-ui` from one UI library. The Linux launcher (`scripts/launch`, installation in README) now resolves local `refs/heads/main` through the common Git directory. `lane-native --which` identifies the selected release and `--version` reports the built revision and executable path.
+- Local Linux verification: locked workspace tests (301 passed including both UI targets, 6 ignored), locked release build, timed offline launch, clean sign-in screen with an isolated empty keyring, and `global-search-smoke` passed. Checked synthetic splash, Home, `profile-screenshot` and `public-profile-screenshot` at 1200×780. Authenticated reads/writes, slow live networks, real audio and exact-commit Linux/Windows/macOS CI remain separate acceptance checks.
+- SoundCloud follow-up to 2c19128 (12 Dec): public search, track lookup and AAC playlist resolution confirmed that the provider uses `playback.media-streaming.soundcloud.cloud`, previously rejected by the media allowlist. Accept that exact HTTPS media host and stop treating `audio/mpegurl` as MP3. For clear mapped AAC VOD with known durations, stage only init + first fragment for interactive playback, start the bounded tail transfer on open, and commit only completed files to the generation-scoped account cache. Explicit downloads still stage all segments. A forward seek into missing data waits for sequential assembly.
+  Linux synthetic loopback smoke: 45 s AAC, 650 ms artificial delay on each subsequent fragment, first decoded PCM at 30 ms (202,685 bytes) vs 1.32 s for complete staging. All 1,939 packets decoded; cached bytes matched the complete download. These are local decoder timings, not live device latency. Locked workspace tests: 184 passed, 5 ignored, including new coverage for CDN boundaries, cancellation, tail failure and seeking across fragments. Live SoundCloud audio, real devices, authenticated parity and exact-head three-OS CI remain pending.
+
+### Local main integration (12 Dec 2026)
+
+- Combined the startup/profile and glass search work with the in-progress playlist, Vibe, library, player, settings and streaming changes. The two search implementations share the localized headings and the local result prefix; playlist actions keep duplicate occurrences distinct. The fullscreen renderer runs off the UI thread. Avatar and banner cropping use the existing profile card and account worker.
+- Cached songs are indexed only for completed audio in the active account's cache. Legacy cache hits acquire metadata on playback. Clearing or trimming audio removes associated metadata, and the generation check rejects stale commits. Explicit downloads have separate storage and limits.
+- Linked YouTube and Yandex sessions require prior authorization; Spotify imports use Exportify CSV. Discord presence is opt-in. Lane Connect uses session-only manual pairing. See `docs/PAGE_PARITY_AUDIT.md` for remaining provider, social list, favorite music editing and device checks.
+- The Linux command caches a matching executable and assets per commit, builds from a Git archive under a lock, and publishes only a successful build. An isolated launcher exercise covered a dirty non-main branch, arguments, working directory, reuse, advancing main and rollback. `LANE_NATIVE_CHECKOUT` is the explicit development override. Uncommitted work and remote-only commits are not selected.
+- Integration checks on Linux: 222 workspace tests passed, 6 ignored (UI tests counted once), including cache isolation, stale writes and fullscreen queue interaction. These are development results. Live provider sessions, profile changes, paired devices, real audio and exact-commit Linux, Windows and macOS CI remain separate gates before promotion.
+
+- Repository integration follow-up: PR #15's search-glass patch is already present in #16; reconcile the original branch history while retaining the newer grouped-search/whitespace behavior. The first #16 CI attempt compiled and passed workspace tests on Linux, Windows and macOS, but the Home smoke targeted the former bottom edge of the redesigned My Vibe language row. Move both real pointer clicks into the new row; retain the selection and Escape assertions. Re-run the exact-head desktop matrix before merging.

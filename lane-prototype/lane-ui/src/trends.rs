@@ -178,11 +178,12 @@ fn publish(ui: &MainWindow, state: &mut State, charts: &Controller, region: usiz
 }
 
 fn play_resolved(ui: &MainWindow, state: &mut State, charts: &Controller, region: usize, id: &str) -> bool {
-    let Some(&target) = charts.resolved.get(id) else { return false };
-    let queue: Vec<_> = charts.regions[region].songs.iter()
+    if !charts.resolved.contains_key(id) { return false; }
+    let songs = &charts.regions[region].songs;
+    let Some(position) = songs.iter().position(|song| song.id == id) else { return false };
+    let queue: Vec<_> = songs[position..].iter()
         .filter_map(|song| charts.resolved.get(&song.id).copied()).collect();
-    let Some(position) = queue.iter().position(|index| *index == target) else { return false };
-    state.play_catalog(&queue, position, if region == 0 { "trends:russia" } else { "trends:world" });
+    state.play_catalog(&queue, 0, if region == 0 { "trends:russia" } else { "trends:world" });
     crate::publish_player(ui, state);
     true
 }
@@ -193,6 +194,7 @@ pub(crate) fn play(ui: &MainWindow, state: &mut State, world: bool, position: i3
     let handled = if let Some(song) = charts.regions[region].songs.get(position as usize) {
         let id = song.id.clone();
         charts.failed_at = None;
+        charts.play = None;
         charts.match_retry.remove(&id);
         if !play_resolved(ui, state, &charts, region, &id) {
             charts.play = Some((region, id, state.desktop.player.queue().session()));
@@ -303,7 +305,10 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     if save { charts.cache.as_mut().unwrap().save(); }
     let r = &charts.regions[selected];
     app.set_trends_loading(r.songs.is_empty() && r.pending.is_some());
-    let status = if charts.failed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) { "This chart recording could not be matched." } else if charts.play.is_some() { "Finding chart recording…" }
+    let opening = charts.play.as_ref().filter(|(region, _, _)| *region == selected)
+        .and_then(|(_, id, _)| r.songs.iter().position(|song| song.id == *id));
+    app.set_trend_opening(opening.map_or(-1, |position| position as i32));
+    let status = if charts.failed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) { "This chart recording could not be matched." }
         else if r.songs.is_empty() && r.pending.is_some() { "Loading daily charts…" }
         else if r.songs.is_empty() && r.last.is_some() { "Chart unavailable; retrying shortly." }
         else if selected == 1 && r.markets > 0 && r.markets < MARKETS.len() { "Some markets are unavailable." }

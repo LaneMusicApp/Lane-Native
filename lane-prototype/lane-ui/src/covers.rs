@@ -44,6 +44,7 @@ pub enum CoverSource {
     File(PathBuf),
     Local(PathBuf, String),
     Remote(std::sync::Arc<str>),
+    Banner(std::sync::Arc<str>),
 }
 
 struct Response {
@@ -57,6 +58,7 @@ pub struct CoverCache {
     entries: HashMap<CoverKey, Entry>,
     lru: VecDeque<CoverKey>,
     pending: HashSet<CoverKey>,
+    requested: usize,
     failed: HashMap<(usize, bool), Instant>,
     decoded_covers: Option<HashSet<usize>>,
     peak_used: usize,
@@ -76,7 +78,7 @@ impl CoverCache {
         let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Response>(2);
         let request_rx = std::sync::Arc::new(std::sync::Mutex::new(request_rx));
 
-        for _ in 0..2 {
+        for _ in 0..4 {
             let request_rx = request_rx.clone();
             let result_tx = result_tx.clone();
             let notify = notify.clone();
@@ -110,6 +112,7 @@ impl CoverCache {
             entries: HashMap::new(),
             lru: VecDeque::new(),
             pending: HashSet::new(),
+            requested: 0,
             failed: HashMap::new(),
             decoded_covers: profile.then(HashSet::new),
             request_tx,
@@ -135,6 +138,7 @@ impl CoverCache {
             match self.request_tx.try_send(Request { key, source: source(), target }) {
                 Ok(()) => {
                     self.pending.insert(key);
+                    self.requested += 1;
                 }
                 Err(TrySendError::Full(_)) => self.queue_full = true,
                 Err(TrySendError::Disconnected(_)) => {}
@@ -185,6 +189,10 @@ impl CoverCache {
         before != self.failed.len()
     }
 
+    pub fn progress(&self) -> (usize, usize) {
+        (self.requested, self.pending.len())
+    }
+
     pub fn used_bytes(&self) -> usize {
         self.used
     }
@@ -218,6 +226,10 @@ fn decode(request: Request, catalog: Option<&Catalog>) -> Response {
         CoverSource::Remote(url) => catalog.ok_or_else(|| "Catalog is offline".to_owned())
             .and_then(|catalog| catalog.cover(&url))
             .and_then(|bytes| decode_image(Cursor::new(bytes), request.target)),
+        CoverSource::Banner(url) => catalog.ok_or_else(|| "Catalog is offline".to_owned())
+            .and_then(|catalog| catalog.cover(&url))
+            .and_then(|bytes| read_image(Cursor::new(bytes)))
+            .map(|image| image.thumbnail(request.target, request.target).into_rgba8()),
     }.map(|mut rgba| {
         if request.key.blurred {
             // CSS blur(24px) on a 1260px square at the reference window size.
@@ -233,15 +245,19 @@ fn decode(request: Request, catalog: Option<&Catalog>) -> Response {
     Response { key: request.key, decoded }
 }
 
-fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Result<image::RgbaImage, String> {
-    use image::{GenericImageView, imageops};
+fn read_image(reader: impl Read + Seek + std::io::BufRead) -> Result<image::DynamicImage, String> {
     let mut reader = image::ImageReader::new(reader).with_guessed_format().map_err(|error| error.to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(2048);
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().map_err(|error| error.to_string())?;
+    reader.decode().map_err(|error| error.to_string())
+}
+
+fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Result<image::RgbaImage, String> {
+    use image::{GenericImageView, imageops};
+    let image = read_image(reader)?;
     let (width, height) = image.dimensions();
     if width == height {
         return Ok(if width == target { image.into_rgba8() } else {
