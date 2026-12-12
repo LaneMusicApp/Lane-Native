@@ -697,6 +697,9 @@ fn decode_loop(
                 if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { continue; }
                 output_started = true;
                 if !output.write(samples, shared)? { continue; }
+                if submitted_frames == 0 {
+                    crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
+                }
                 written_frames += frames as u64;
                 submitted_frames += output_frames as u64;
                 pace_frames += output_frames as u64;

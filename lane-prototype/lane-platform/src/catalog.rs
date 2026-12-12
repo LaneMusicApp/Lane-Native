@@ -21,6 +21,14 @@ const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
 
+/// Opt-in local diagnostics. Never emit request URLs, headers, tokens or bodies.
+pub fn playback_debug(args: std::fmt::Arguments<'_>) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var("LANE_PLAYBACK_DEBUG").as_deref() == Ok("1")) {
+        eprintln!("LANE_PLAYBACK {args}");
+    }
+}
+
 pub fn encode_id(id: &str) -> String {
     let mut url = Url::parse("https://example.invalid").expect("valid base URL");
     url.query_pairs_mut().append_pair("id", id);
@@ -758,8 +766,10 @@ impl Catalog {
         &self, track: &Track, quality: lane_core::player_state::AudioQuality,
         cancelled: &AtomicBool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        playback_debug(format_args!("stage=resolve track={:?} quality={quality:?}", track.id));
         let direct = self.download_audio_with_quality(&track.id, quality, cancelled);
         let Err(primary_error) = direct else { return direct; };
+        playback_debug(format_args!("stage=primary_failed track={:?} error={primary_error}", track.id));
         if cancelled.load(Ordering::Relaxed) || is_rate_limited(&primary_error) {
             return Err(primary_error);
         }
@@ -782,6 +792,7 @@ impl Catalog {
         };
         for candidate in chart_match::playback_candidates(track, candidates) {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+            playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
             match self.download_audio_with_quality(&candidate.id, quality, cancelled) {
                 Ok(audio) => return Ok(audio),
                 Err(error) if is_rate_limited(&error) => return Err(error),
@@ -840,17 +851,24 @@ impl Catalog {
                     "videoId": id,
                     "context": { "client": context }
                 }));
+            let started = Instant::now();
+            playback_debug(format_args!("stage=direct_resolve track={id} profile={}", profile.name));
             let response = json::<serde_json::Value>(request, "YouTube direct player");
+            playback_debug(format_args!("stage=direct_response track={id} profile={} elapsed_ms={} result={}",
+                profile.name, started.elapsed().as_millis(),
+                match &response { Ok(_) => "ok", Err(error) => error.as_str() }));
             let body = match response {
                 Ok(body) => body,
                 Err(error) if is_rate_limited(&error) => return Err(error),
                 Err(error) => { last_error = error; continue; }
             };
             let Some((url, actual_quality)) = direct_aac_format(&body, quality) else {
+                playback_debug(format_args!("stage=direct_no_aac track={id} profile={}", profile.name));
                 last_error = "YouTube direct player returned no available AAC audio".into();
                 continue;
             };
             let timeout = deadline.saturating_duration_since(Instant::now());
+            playback_debug(format_args!("stage=direct_selected track={id} profile={} quality={actual_quality:?}", profile.name));
             let request = self.youtube_direct.get(url).header("User-Agent", profile.user_agent);
             match self.save_audio_with_timeout(request, ".m4a", "YouTube direct audio",
                 timeout.min(Duration::from_secs(30)), || cancelled.load(Ordering::Relaxed)) {
@@ -872,11 +890,13 @@ impl Catalog {
         }
         let source = audio_source_id(id).ok_or("No native playback source for this provider")?;
         if let AudioSourceId::Audius(raw) = source {
+            playback_debug(format_args!("stage=provider track={id} source=Audius"));
             let url = format!("{AUDIUS_API}/tracks/{raw}/stream");
             let request = self.client.get(url).query(&[("app_name", "Lane")]);
             return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
         }
         if let AudioSourceId::SoundCloud(raw) = source {
+            playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
             return self.soundcloud.download(raw, cancelled_flag, |request, suffix| {
                 self.save_audio(request, suffix, "SoundCloud audio", cancelled)
             }).map(|audio| (audio, quality));
@@ -893,6 +913,7 @@ impl Catalog {
                 }
             }
             // Retain the public AAC proxy and anonymous Invidious fallbacks.
+            playback_debug(format_args!("stage=provider track={id} source=LaneRelay"));
             let proxy = self
                 .lane
                 .join(&format!("/v1/public/youtube/stream/{id}"))
@@ -918,6 +939,7 @@ impl Catalog {
             if primary.is_ok() || cancelled() || primary.as_ref().is_err_and(|e| is_rate_limited(e)) {
                 return primary.map(|audio| (audio, AudioQuality::Standard));
             }
+            playback_debug(format_args!("stage=provider track={id} source=Invidious"));
             let request = self
                 .client
                 .get(format!("{INVIDIOUS}/latest_version"))
@@ -953,7 +975,17 @@ impl Catalog {
         if cancelled() { return Err("Audio load cancelled".into()); }
         if timeout.is_zero() { return Err(format!("{service}: request timed out")); }
         let request = request.timeout(timeout);
-        let mut response = send(request, service)?;
+        let started = Instant::now();
+        playback_debug(format_args!("stage=http_start source={service:?} timeout_ms={}", timeout.as_millis()));
+        let mut response = match send(request, service) {
+            Ok(response) => response,
+            Err(error) => {
+                playback_debug(format_args!("stage=http_failed source={service:?} elapsed_ms={} error={error}", started.elapsed().as_millis()));
+                return Err(error);
+            }
+        };
+        playback_debug(format_args!("stage=http_headers source={service:?} status={} elapsed_ms={} bytes={:?}",
+            response.status().as_u16(), started.elapsed().as_millis(), response.content_length()));
         if cancelled() { return Err("Audio load cancelled".into()); }
         let mime = response
             .headers()
@@ -1005,6 +1037,7 @@ impl Catalog {
         crate::streaming::validate_audio_file(file.path())
             .map_err(|error| format!("{service}: invalid audio: {error}"))?;
         if cancelled() { return Err("Audio load cancelled".into()); }
+        playback_debug(format_args!("stage=media_ready source={service:?} bytes={total} elapsed_ms={}", started.elapsed().as_millis()));
         Ok(AudioFile(file))
     }
 }

@@ -13,6 +13,7 @@ use lane_core::{
 };
 use lane_platform::catalog::{AudioFile, Catalog};
 use lane_platform::audio_cache::AudioCache;
+use lane_platform::catalog::playback_debug;
 use lane_platform::streaming::StreamingPlayer;
 use lane_storage::SqliteStorage;
 use crate::audio_lifecycle::{Lifecycle, Pending as AudioOpening, Ready as AudioReady, Source as AudioSource};
@@ -838,6 +839,7 @@ impl Desktop {
                 self.cancel_audio_request();
                 self.retire_audio();
                 let Some(track) = self.player.queue().current().cloned() else { return };
+                playback_debug(format_args!("stage=request session={session} track={:?} title={:?} position_ms={position_ms:.0}", track.id, track.title));
                 if self.prefetch.as_ref().is_some_and(|p| p.id != track.id || p.quality != self.player.preferences.audio_quality) {
                     self.cancel_prefetch();
                 }
@@ -1024,6 +1026,7 @@ impl Desktop {
     }
 
     fn schedule_audio(&mut self, session: u64, position_ms: f64, path: PathBuf, file: Option<Arc<AudioFile>>, new_history: bool) {
+        playback_debug(format_args!("stage=device_open session={session} position_ms={position_ms:.0} remote={}", file.is_some()));
         if let Some(pending) = self.audio_opening.take() { self.audio_lifecycle.cancel(pending); }
         self.audio_opening = Some(self.audio_lifecycle.open(
             AudioSource { path, file }, &self.player.preferences, session, position_ms, new_history,
@@ -1071,9 +1074,12 @@ impl Desktop {
                 self.audio = Some(audio);
                 self.remote_file = file;
                 self.player.update_from_audio(session, Status::Playing, None);
+                playback_debug(format_args!("stage=playing session={session} duration_ms={duration:.0}"));
+
             }
             Err(error) => {
                 self.history.update(0, true, true, false);
+                playback_debug(format_args!("stage=device_failed session={session} error={error}"));
                 self.player.update_from_audio(session, Status::Error, Some(error));
             }
         }
@@ -1132,7 +1138,10 @@ impl Desktop {
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
         std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
+            let started = Instant::now();
+            playback_debug(format_args!("stage=fetch session={session} track={id:?} quality={quality:?}"));
             let cached = cache.as_ref().and_then(|cache| cache.get_playable(&id, quality));
+            playback_debug(format_args!("stage=cache session={session} track={id:?} hit={} elapsed_ms={}", cached.is_some(), started.elapsed().as_millis()));
             if flag.load(Ordering::Relaxed) {
                 let _ = sender.send(Err("Audio load cancelled".into()));
                 return;
@@ -1164,6 +1173,7 @@ impl Desktop {
             }
             match audio {
                 Ok(audio) => {
+                    playback_debug(format_args!("stage=fetch_ready session={session} track={id:?} elapsed_ms={}", started.elapsed().as_millis()));
                     let audio = Arc::new(audio);
                     // Device preparation may start as soon as the validated
                     // file is available; disk cache copying is not on its path.
@@ -1173,7 +1183,10 @@ impl Desktop {
                         let _ = cache.put(&id, retrieved_quality, &audio, generation);
                     }
                 }
-                Err(error) => { let _ = sender.send(Err(error)); }
+                Err(error) => {
+                    playback_debug(format_args!("stage=fetch_failed session={session} track={id:?} elapsed_ms={} error={error}", started.elapsed().as_millis()));
+                    let _ = sender.send(Err(error));
+                }
             }
         }).map_err(|error| format!("Start audio download: {error}"))?;
         Ok(AudioDownload { session, cancelled, result })
