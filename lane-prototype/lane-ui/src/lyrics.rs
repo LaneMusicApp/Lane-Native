@@ -103,7 +103,7 @@ impl View {
         let queue_open = if app.get_fullscreen_player() { app.get_fullscreen_queue_open() }
             else { ui.global::<Shell>().get_queue_open() };
         if !queue_open { app.set_lyrics_tab(false); }
-        let visible = app.get_lyrics_open() || (queue_open && app.get_lyrics_tab());
+        let visible = app.get_fullscreen_player() || app.get_lyrics_open() || (queue_open && app.get_lyrics_tab());
         let target = visible.then(|| track.map(|track| track.id.clone())).flatten();
         if self.target != target {
             self.clear(ui, target);
@@ -142,6 +142,8 @@ impl View {
                 self.start_provider_request(ui, track);
             }
         }
+        app.set_lyrics_pending(self.target.is_some() && (self.needs_provider || self.pending.as_ref()
+            .is_some_and(|request| !request.cancelled.load(Ordering::Relaxed))));
         let active = self.loaded.as_ref().filter(|lyrics| lyrics.synced).map_or(-1, |lyrics| {
             let time = position - f64::from(self.offset_ms);
             lyrics.lines.partition_point(|line| line.at_ms.is_some_and(|at| at as f64 <= time)) as i32 - 1

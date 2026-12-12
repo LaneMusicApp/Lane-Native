@@ -57,12 +57,20 @@ mod synthetic_fixture_tests {
         desktop.player.preferences.volume = 0.25;
         writer.save(desktop.session_snapshot(false), false).unwrap();
         desktop.player.preferences.volume = 0.75;
+        desktop.player.preferences.profile_pins.push(crate::collections::to_pin(&crate::CollectionRow {
+            kind: crate::collections::USER, id: "liner:fixture".into(), title: "Test listener".into(),
+            ..Default::default()
+        }).unwrap());
         writer.save(desktop.session_snapshot(true), true).unwrap();
         let storage = SqliteStorage::open(&db_path).unwrap();
         let saved = storage.load(SnapshotKey::AccountPlayer { owner: "test:owner" }).unwrap().unwrap();
         let session: NativeSession = serde_json::from_slice(&saved.bytes).unwrap();
         assert!(session.sidebar_expanded);
-        assert_eq!(PlayerState::restore(session.player).preferences.volume, 0.75);
+        let preferences = PlayerState::restore(session.player).preferences;
+        assert_eq!(preferences.volume, 0.75);
+        let target = crate::collections::from_pin(&preferences.profile_pins[0]);
+        assert_eq!(target.kind, crate::collections::USER);
+        assert_eq!(target.id, "liner:fixture");
         assert!(storage.load(SnapshotKey::AccountPlayer { owner: "other:owner" }).unwrap().is_none());
         drop(storage);
         drop(writer);
@@ -176,6 +184,8 @@ pub struct Desktop {
     audio_dir: Option<PathBuf>,
     catalog: Option<Catalog>,
     pub(crate) audio_cache: Option<AudioCache>,
+    pub(crate) downloads: Option<AudioCache>,
+    pub(crate) youtube: Option<Arc<lane_platform::integrations::Access>>,
     remote_file: Option<Arc<AudioFile>>,
     audio_lifecycle: Lifecycle,
     audio_opening: Option<AudioOpening>,
@@ -340,9 +350,9 @@ impl Desktop {
             return Ok(Self {
                 last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
-                sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
+                sidebar_expanded: false, liked_view: 1, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, downloads: None, youtube: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -370,7 +380,7 @@ impl Desktop {
         let saved = if remember_session { storage.load(SnapshotKey::Player)? } else { None };
         let mut player = PlayerState::default();
         let mut sidebar_expanded = false;
-        let mut liked_view = 0;
+        let mut liked_view = 1;
         if let Some(snapshot) = &saved {
             let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
             sidebar_expanded = stored.sidebar_expanded;
@@ -394,6 +404,8 @@ impl Desktop {
             player,
             catalog,
             audio_cache: None,
+            downloads: None,
+            youtube: None,
             remote_file: None,
             audio_lifecycle: Lifecycle::new(),
             audio_opening: None,
@@ -468,7 +480,7 @@ impl Desktop {
             crate::local_media::discard_missing(&mut self.player);
         } else {
             self.sidebar_expanded = false;
-            self.liked_view = 0;
+            self.liked_view = 1;
             self.player = PlayerState::default();
             // Electron starts new profiles on System. Saved accounts retain their own preset.
             self.player.preferences.theme_preset = "system".into();
@@ -476,6 +488,8 @@ impl Desktop {
         self.audio_cache = Some(AudioCache::new(
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
         ));
+        self.downloads = crate::downloads::storage(&owner);
+        self.youtube = None;
         self.session_storage = Some(SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.clone()))?);
         self.player_owner = Some(owner);
         self.last_unmuted_volume = None;
@@ -487,11 +501,13 @@ impl Desktop {
         self.session_storage = None;
         self.player_owner = None;
         self.audio_cache = None;
+        self.downloads = None;
+        self.youtube = None;
         self.clear_playback();
         self.player = PlayerState::default();
         self.last_unmuted_volume = None;
         self.sidebar_expanded = false;
-        self.liked_view = 0;
+        self.liked_view = 1;
         saved
     }
 
@@ -1152,7 +1168,9 @@ impl Desktop {
         let id = track.id.clone();
         let catalog = self.catalog.clone();
         let account = self.account_commands.clone().zip(self.player_owner.clone());
-        let cache = self.audio_cache.clone();
+        let cache = self.audio_cache.as_ref().map(|cache| cache.for_track(&track));
+        let downloads = self.downloads.clone();
+        let youtube = self.youtube.clone().filter(|_| self.player.preferences.youtube_account_playback);
         let quality = self.player.preferences.audio_quality;
         // Capture at scheduling time: a clear/limit change before the worker
         // starts must invalidate this request too.
@@ -1163,7 +1181,8 @@ impl Desktop {
         std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
             let started = Instant::now();
             playback_debug(format_args!("stage=fetch session={session} track={id:?} quality={quality:?}"));
-            let cached = cache.as_ref().and_then(|cache| {
+            let cached = downloads.as_ref().and_then(|files| crate::downloads::get(files, &id, quality))
+                .or_else(|| cache.as_ref().and_then(|cache| {
                 cache.get_playable(&id, quality).or_else(|| {
                     // The direct YouTube AAC path currently falls back from
                     // High to Standard. Reuse that actual-quality cache entry.
@@ -1171,7 +1190,7 @@ impl Desktop {
                         cache.get_playable(&id, lane_core::player_state::AudioQuality::Standard)
                     } else { None }
                 })
-            });
+            }));
             playback_debug(format_args!("stage=cache session={session} track={id:?} hit={} elapsed_ms={}", cached.is_some(), started.elapsed().as_millis()));
             if flag.load(Ordering::Relaxed) {
                 let _ = sender.send(Err("Audio load cancelled".into()));
@@ -1184,7 +1203,10 @@ impl Desktop {
                     // Try a directly playable public YouTube stream first,
                     // just as look-ahead does. A healthy stream never waits
                     // for the account worker's unrelated network queue.
-                    let direct = if session != 0 && account.is_some() && lane_platform::catalog::youtube_video_id(&id).is_some() {
+                    let linked = youtube.as_ref().and_then(|access| catalog.linked_youtube_audio(access, &id, quality, &flag));
+                    let direct = if let Some((audio, _)) = linked {
+                        Some(audio)
+                    } else if session != 0 && account.is_some() && lane_platform::catalog::youtube_video_id(&id).is_some() {
                         match catalog.prefetch_track_audio_with_quality(&track, quality, &flag) {
                             Ok((audio, retrieved_quality)) => {
                                 store_quality = Some(retrieved_quality);
@@ -1272,11 +1294,14 @@ impl Desktop {
                     }
                     // Device preparation may start as soon as the validated
                     // file is available; disk cache copying is not on its path.
-                    if sender.send(Ok(audio.clone())).is_ok()
-                        && !audio.is_streaming()
-                        && let (Some(retrieved_quality), Some(cache), Some(generation)) = (store_quality, cache, generation)
+                    if sender.send(Ok(audio.clone())).is_ok() && !audio.is_streaming()
+                        && let (Some(cache), Some(generation)) = (cache, generation)
                         && !flag.load(Ordering::Relaxed) {
-                        let _ = cache.put(&id, retrieved_quality, &audio, generation);
+                        if let Some(retrieved_quality) = store_quality {
+                            let _ = cache.put(&id, retrieved_quality, &audio, generation);
+                        } else {
+                            let _ = cache.index_existing(generation);
+                        }
                     }
                 }
                 Err(error) => {

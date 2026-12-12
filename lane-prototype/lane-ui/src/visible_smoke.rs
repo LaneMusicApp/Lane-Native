@@ -8,6 +8,43 @@ use slint::{
 
 use crate::{App, Auth, MainWindow, Shell, ShortcutAction, ShortcutScope, State};
 
+/// Exercise both layouts without a session or calls to the account service.
+pub fn seed_profile(ui: &MainWindow, state: &State, own: bool) {
+    let app = ui.global::<App>();
+    let mut card = crate::ProfileCard {
+        owner: "liner:fixture".into(), display_name: "Test listener".into(),
+        username: "test_listener".into(), bio: "Music for a rainy afternoon.".into(),
+        can_share: true, can_follow: !own,
+        avatar_slot: state.track_cover_slots.row_data(0).unwrap_or_default(),
+        banner_slot: state.track_cover_slots.row_data(1).unwrap_or_default(),
+        artist: crate::CollectionRow { kind: crate::collections::ARTIST, id: "fixture".into(),
+            title: "Test artist".into(), cover_slot: state.track_cover_slots.row_data(2).unwrap_or_default(),
+            ..Default::default() },
+        tracks: slint::ModelRc::new(slint::VecModel::from(state.liked_rows().take(3)
+            .map(|index| state.track_row(index)).collect::<Vec<_>>())),
+        ..Default::default()
+    };
+    crate::profile::stats(&mut card, &lane_core::account::Profile {
+        listened_duration_ms: Some(5_400_000.0), liked_tracks_count: Some(112),
+        followers_count: Some(12), following_count: Some(9), ..Default::default()
+    });
+    if own {
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_privacy(slint::ModelRc::new(slint::VecModel::from(vec![crate::PrivacyOption {
+            key: 0, checked: true, title: "Public profile".into(),
+        }])));
+        app.set_account_profile(card);
+        app.invoke_nav(4);
+        ui.global::<crate::Settings>().invoke_select_page(crate::SettingsPage::Profile);
+    } else {
+        app.set_detail(crate::CollectionRow { kind: crate::collections::USER, ..Default::default() });
+        app.set_public_profile(card);
+        app.set_detail_ready(true);
+        app.invoke_nav(9);
+    }
+}
+
 pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::path::PathBuf) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
@@ -28,6 +65,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
         let left = (width - dialog_width) / 2.0;
         let top = (height - 700.0_f32.min(height * 0.92)) / 2.0;
         let right = left + dialog_width;
+        let scroll_backdrop = || window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(right + 20.0, top + 110.0),
+            delta_x: 0.0, delta_y: -120.0,
+        });
         match step {
             0 => {
                 ui.global::<crate::Language>().invoke_select(0);
@@ -38,11 +79,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
                 drag(window, right + 20.0, top + 110.0, top + 140.0);
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
+                scroll_backdrop();
                 assert!(settings.get_autoplay());
                 click(window, right - 64.0, top + 124.0);
                 assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
             }
             2 => {
+                assert_eq!(app.get_scroll_offset(), 0.0, "scrolling the backdrop moved Home");
                 click(window, right - 85.0, top + 183.0);
                 assert!(app.get_double_click_queues(), "track click mode did not change");
                 click(window, right - 85.0, top + 241.0);
@@ -96,6 +139,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 });
             }
             8 => {
+                assert_eq!(app.get_scroll_offset(), 0.0, "scrolling settings moved Home");
                 click(window, left + 100.0, height - top - 40.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::About, "settings navigation did not scroll");
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
@@ -171,8 +215,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
                 assert_eq!(app.get_volume(), 0.0, "new shortcut did not mute");
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
+                scroll_backdrop();
             }
             11 => {
+                assert!(app.get_scroll_offset() < 0.0, "Home should scroll again after closing settings");
                 click(window, 35.0, height - 40.0);
                 click(window, left + 106.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Switch to main window".into() });
@@ -285,20 +331,20 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_select_page(crate::SettingsPage::Spotify);
             }
             14 => {
-                click(window, right - 64.0, top + 180.0);
+                click(window, right - 64.0, top + 271.0);
                 assert!(settings.get_hide_spotify_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "spotify"));
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 settings.invoke_select_page(crate::SettingsPage::Yandex);
             }
             15 => {
-                click(window, right - 64.0, top + 180.0);
+                click(window, right - 64.0, top + 329.0);
                 assert!(settings.get_hide_yandex_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 assert!(app.get_library_rows().iter().any(|r| r.id == "unmarked"));
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert!(restored.player.preferences.hide_yandex_imports && restored.player.preferences.hide_spotify_imports);
-                click(window, right - 64.0, top + 180.0);
+                click(window, right - 64.0, top + 329.0);
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 settings.invoke_set_theme(10);
                 settings.invoke_search("Custom color".into());
@@ -350,6 +396,20 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 if settings.get_cache_busy() { return; }
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, crate::desktop::UNLIMITED_CACHE);
+                settings.invoke_search("Playback Timeline".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Discord);
+                assert_eq!(settings.get_discord_display().row_count(), 1);
+                assert_eq!(settings.get_discord_buttons().row_count(), 0);
+                settings.invoke_change_option(crate::IntegrationOption::Timeline, false);
+                settings.invoke_set_discord_format(4);
+                settings.invoke_rename_device("  Fixture  ".into());
+                settings.invoke_pair("invalid".into());
+                assert!(settings.get_pairing_code().is_empty());
+                assert!(!settings.get_pairing_status().is_empty());
+                settings.invoke_set_download_limit(20);
+                settings.invoke_change_option(crate::IntegrationOption::AlsoLike, true);
+                settings.invoke_change_option(crate::IntegrationOption::SyncLibrary, false);
+                settings.invoke_search("".into());
                 settings.invoke_set_cache_limit(0);
                 assert_eq!(settings.get_cache_limit(), 0);
             }
@@ -357,6 +417,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 if settings.get_cache_busy() { return; }
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, 0);
+                let prefs = &restored.player.preferences;
+                assert!(!prefs.discord.timeline && prefs.discord.artwork);
+                assert_eq!(prefs.discord.format, 4);
+                assert_eq!(prefs.device_name, "Fixture");
+                assert_eq!(prefs.download_limit_gb, 20);
+                assert!(prefs.yandex_also_like && !prefs.youtube_library);
                 println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true cache_limit=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
@@ -786,6 +852,63 @@ fn click(window: &Window, x: f32, y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
 }
 
+// Locate a real visible hit target with pointer moves instead of assuming
+// variable-height ListView rows have identical pixel offsets on every OS.
+// No callbacks are invoked and no data are mutated by the probe.
+fn find_smoke_target_y(
+    ui: &MainWindow,
+    x: f32,
+    range: std::ops::Range<i32>,
+    collection: &str,
+    track: i32,
+) -> Option<f32> {
+    let app = ui.global::<App>();
+    app.set_smoke_collection_target(collection.into());
+    app.set_smoke_track_target(track);
+    let mut first = None;
+    let mut last = None;
+    for y in range.step_by(4) {
+        app.set_smoke_target_hit(false);
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y as f32),
+        });
+        if app.get_smoke_target_hit() {
+            first.get_or_insert(y);
+            last = Some(y);
+        } else if first.is_some() {
+            break;
+        }
+    }
+    app.set_smoke_collection_target("".into());
+    app.set_smoke_track_target(-1);
+    app.set_smoke_target_hit(false);
+    match (first, last) {
+        (Some(first), Some(last)) => {
+            let y = (first + last) as f32 / 2.0;
+            eprintln!("visible hit target: collection={collection:?} track={track} x={x} y={y}");
+            Some(y)
+        },
+        _ => None,
+    }
+}
+
+fn smoke_target_y(ui: &MainWindow, x: f32, range: std::ops::Range<i32>, collection: &str, track: i32) -> f32 {
+    find_smoke_target_y(ui, x, range, collection, track)
+        .unwrap_or_else(|| panic!("missing visible hit target: collection={collection:?} track={track} x={x}"))
+}
+
+// Scroll within the actual search panel and let the next timer tick
+// observe the settled viewport instead of assuming every row is visible.
+fn scroll_search_smoke(ui: &MainWindow, attempts: &mut usize, down: bool) {
+    *attempts += 1;
+    assert!(*attempts <= 8, "search result did not become visible after scrolling");
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(450.0, 450.0),
+        delta_x: 0.0,
+        delta_y: if down { -192.0 } else { 192.0 },
+    });
+}
+
 fn double_click(window: &Window, x: f32, y: f32) {
     // Keep the synthetic gesture in one event loop turn. A timer can be delivered
     // after Winit's platform double-click interval on a busy runner.
@@ -941,21 +1064,50 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
         let window = ui.window();
         let press = |text: slint::SharedString| window.dispatch_event(WindowEvent::KeyPressed { text });
         match step {
-            0 => app.invoke_nav(2),
+            0 => {
+                app.invoke_nav(3);
+                app.set_library_query("liked songs".into());
+                app.invoke_filter_library();
+                assert!(!app.get_library_rows().iter().any(|row| row.id == "likes"),
+                    "built-in tiles are shortcuts, not matching playlists");
+                app.invoke_select_library_tab(2);
+                assert!(app.get_library_query().is_empty(), "category inherited the All query");
+                app.set_library_query("album".into());
+                app.invoke_select_library_tab(0);
+                assert_eq!(app.get_library_query(), "liked songs");
+                app.invoke_select_library_tab(2);
+                assert_eq!(app.get_library_query(), "album");
+                app.invoke_nav(0);
+                app.invoke_nav(3);
+                assert_eq!(app.get_library_tab(), 0);
+                assert!(app.get_library_query().is_empty());
+                app.invoke_nav(2);
+            }
             1 => {
                 assert!(shell.get_search_open());
+                app.invoke_select_search_filter(2);
+                shell.invoke_search("tr".into(), false);
+                shell.invoke_search("tra".into(), false);
+                assert_eq!(app.get_search_history().row_count(), 0, "typing must not save prefixes");
+                shell.invoke_search("".into(), false);
+                app.invoke_select_search_filter(0);
                 press(query.clone());
                 press(Key::Return.into());
             }
             2 => {
                 assert_eq!(app.get_search_text(), query);
+                assert_eq!(app.get_search_history().row_count(), 1);
+                assert_eq!(app.get_search_history().row_data(0).unwrap().title, query);
                 let result = ui.get_search_model().row_data(0).expect("offline music result");
                 assert!(result.title.to_lowercase().contains(&query.to_lowercase()));
                 expected_index = result.index;
                 assert_eq!(app.get_search_collections().row_count(), 0);
-                click(window, 450.0, 247.0);
+                let y = smoke_target_y(&ui, 450.0, 185..635, "", expected_index);
+                click(window, 450.0, y);
                 press(Key::Return.into());
                 assert_eq!(app.get_now_index(), expected_index, "Return on a result must play immediately");
+                assert_eq!(ui.get_queue_model().row_count(), 1850, "a Library hit must play the full likes list");
+                assert_eq!(app.get_playing_context(), "likes");
             }
             3 => {
                 assert!(shell.get_search_open(), "playing keeps the search results open");
@@ -977,7 +1129,8 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
                 assert_eq!(ui.get_search_model().row_count(), 0, "editing must immediately discard old rows");
                 assert_eq!(app.get_search_collections().row_count(), 0);
                 assert_eq!(app.get_now_index(), expected_index);
-                println!("GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false");
+                assert_eq!(app.get_search_history().row_count(), 2, "one submitted query and one track");
+                println!("GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false library_queue=true history=true category_queries=true");
                 slint::quit_event_loop().expect("quit global search smoke");
             }
             _ => {}
@@ -989,7 +1142,7 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
 
 pub fn start_home(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
-    let mut step = 0;
+    let mut step = -3;
     let queued_mix = Rc::new(Cell::new(0));
     let played_mix = Rc::new(Cell::new(0));
     let opened_mix = Rc::new(Cell::new(0));
@@ -998,13 +1151,53 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     let history_position = Rc::new(Cell::new(-1));
     let played_search_track = Rc::new(Cell::new(0));
     let queued_search_track = Rc::new(Cell::new(0));
-    let opened_collection = Rc::new(Cell::new(false));
+    let opened_collection = Rc::new(RefCell::new(String::new()));
+    let mut search_phase = 0;
+    let mut search_scroll_attempts = 0;
     let pinned_collection = Rc::new(Cell::new(false));
+    let collection_enqueues = Rc::new(Cell::new(0));
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(650), move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         match step {
+            -3 => {
+                app.on_collection_enqueue({
+                    let enqueues = collection_enqueues.clone();
+                    move || enqueues.set(enqueues.get() + 1)
+                });
+                app.invoke_open_mix(1);
+                assert_eq!(app.get_page(), 6);
+                assert_eq!(app.get_mix_context(), "playlist:daily-mix-1");
+                assert!(!app.get_mix_duration().is_empty());
+            }
+            -2 => {
+                let tracks = app.get_mix_tracks();
+                let last = tracks.row_count().checked_sub(1).expect("daily mix tracks");
+                let row = tracks.row_data(last).unwrap();
+                let matches = app.invoke_collection_matches(tracks.clone(), row.title);
+                assert!(matches.iter().any(|position| position == last as i32));
+                let liked = row.liked;
+                app.invoke_toggle_like(row.index);
+                assert_eq!(tracks.row_data(last).unwrap().liked, !liked);
+                app.invoke_toggle_like(row.index);
+                click(ui.window(), 165.0, 495.0);
+                assert_eq!(collection_enqueues.get(), 1, "Daily Mix queue action");
+                app.invoke_nav(0);
+                app.invoke_open_collection(crate::CollectionRow {
+                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 25 · Russia".into(),
+                    ..Default::default()
+                });
+            }
+            -1 => {
+                assert_eq!(app.get_page(), 9);
+                assert_eq!(app.get_detail_context(), "playlist:country-mix-RU");
+                assert_eq!(app.get_detail_country(), "Russia");
+                assert!(app.get_detail_tracks().row_count() > 0);
+                click(ui.window(), 165.0, 495.0);
+                assert_eq!(collection_enqueues.get(), 2, "Country Mix queue action");
+                app.invoke_detail_back();
+            }
             0 => {
                 assert_eq!(app.get_page(), 0);
                 assert_eq!(app.get_track_count(), 1850);
@@ -1027,6 +1220,10 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     let weak = ui.as_weak();
                     move |index| if let Some(ui) = weak.upgrade() { ui.global::<App>().set_vibe_mood(index); }
                 });
+                app.on_set_vibe_language({
+                    let weak = ui.as_weak();
+                    move |index| if let Some(ui) = weak.upgrade() { ui.global::<App>().set_vibe_language(index); }
+                });
                 app.set_vibe_character(0);
                 app.set_vibe_mood(0);
                 app.set_vibe_settings_open(true);
@@ -1039,9 +1236,17 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_vibe_character(), 3);
                 click(ui.window(), 1115.0, 260.0);
                 assert_eq!(app.get_vibe_mood(), 4);
-                click(ui.window(), 1060.0, 406.0);
+                // The compact language row moved up and now has two trailing
+                // buttons. Click the center of the Other languages segment,
+                // not its former bottom edge.
+                click(ui.window(), 1025.0, 386.0);
             }
             2 => {
+                assert!(app.get_vibe_language_picker_open());
+                click(ui.window(), 242.0, 205.0);
+                assert_eq!(app.get_vibe_language(), 7, "first European flag selects German");
+                assert!(!app.get_vibe_language_picker_open());
+                click(ui.window(), 1025.0, 386.0);
                 assert!(app.get_vibe_language_picker_open());
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_vibe_language_picker_open());
@@ -1050,6 +1255,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert!(!app.get_vibe_settings_open());
                 app.set_vibe_character(0);
                 app.set_vibe_mood(0);
+                app.set_vibe_language(0);
                 app.set_trends_worldwide(true);
                 app.set_trends_expanded(true);
             }
@@ -1137,6 +1343,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     ui.get_list_model().iter().take(2).collect::<Vec<_>>(),
                 )));
                 ui.set_playlist_first_playable(0);
+                ui.set_playlist_matches(slint::ModelRc::new(slint::VecModel::from(vec![0, 1])));
+                app.set_view_mode(1);
                 app.set_page(8);
             }
             16 => {
@@ -1195,6 +1403,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     kind: crate::collections::ALBUM, id: id.into(), title: "Fixture album".into(),
                     ..Default::default()
                 };
+                app.set_search_filter(0);
+                app.set_search_active_filter(0);
+                app.set_search_prefix(Default::default());
                 app.set_search_collections(slint::ModelRc::new(slint::VecModel::from(
                     vec![collection("first"), collection("second")],
                 )));
@@ -1202,7 +1413,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![track])));
                 app.on_open_collection({
                     let action = opened_collection.clone();
-                    move |entry| action.set(entry.id.as_str() == "second")
+                    move |entry| *action.borrow_mut() = entry.id.to_string()
                 });
                 app.on_play_index({
                     let played = played_search_track.clone();
@@ -1223,9 +1434,42 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 ui.global::<Shell>().set_search_open(true);
             }
             24 => {
-                click(ui.window(), 385.0, 420.0);
-                assert!(opened_collection.get(), "search collections must have their own vertical rows");
-                double_click(ui.window(), 385.0, 247.0);
+                let visible = ui.invoke_search_display_rows(ui.get_search_model(), app.get_search_collections(),
+                    app.get_search_active_filter(), ui.global::<crate::Language>().get_selected(), app.get_search_prefix());
+                let ids: Vec<_> = visible.iter().filter(|row| row.kind == crate::SearchDisplayKind::Collection)
+                    .map(|row| row.collection.id.to_string()).collect();
+                assert_eq!(ids, ["first", "second"], "grouped collections must have distinct rows in catalog order");
+                if search_phase == 0 {
+                    eprintln!("grouped search: {} tracks, {} display rows, window={:?}",
+                        ui.get_search_model().row_count(), visible.row_count(), ui.window().size());
+                    let Some(first_y) = find_smoke_target_y(&ui, 385.0, 185..635, "first", -1) else {
+                        scroll_search_smoke(&ui, &mut search_scroll_attempts, true);
+                        return;
+                    };
+                    if let Some(second_y) = find_smoke_target_y(&ui, 385.0, 185..635, "second", -1) {
+                        assert!(first_y < second_y, "collection rows must be vertically distinct");
+                    }
+                    click(ui.window(), 385.0, first_y);
+                    assert_eq!(&*opened_collection.borrow(), "first", "first collection must open itself");
+                    search_phase = 1;
+                    search_scroll_attempts = 0;
+                }
+                if search_phase == 1 {
+                    let Some(second_y) = find_smoke_target_y(&ui, 385.0, 185..635, "second", -1) else {
+                        scroll_search_smoke(&ui, &mut search_scroll_attempts, true);
+                        return;
+                    };
+                    click(ui.window(), 385.0, second_y);
+                    assert_eq!(&*opened_collection.borrow(), "second", "second collection must open itself");
+                    search_phase = 2;
+                    search_scroll_attempts = 0;
+                }
+                let track = ui.get_search_model().row_data(0).expect("fixture search track").index;
+                let Some(y) = find_smoke_target_y(&ui, 385.0, 185..635, "", track) else {
+                    scroll_search_smoke(&ui, &mut search_scroll_attempts, false);
+                    return;
+                };
+                double_click(ui.window(), 385.0, y);
             }
             25 => {
                 assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");
@@ -1233,12 +1477,16 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.invoke_set_double_click_queues(true);
             }
             26 => {
-                double_click(ui.window(), 430.0, 247.0);
+                let track = ui.get_search_model().row_data(0).expect("fixture search track").index;
+                let y = smoke_target_y(&ui, 430.0, 185..635, "", track);
+                double_click(ui.window(), 430.0, y);
             }
             27 => {
                 assert_eq!(queued_search_track.get(), 1, "double-click must queue one occurrence");
                 assert_eq!(played_search_track.get(), 1, "double-click to queue must not start playback");
-                click(ui.window(), 475.0, 247.0);
+                let track = ui.get_search_model().row_data(0).expect("fixture search track").index;
+                let y = smoke_target_y(&ui, 475.0, 185..635, "", track);
+                click(ui.window(), 475.0, y);
             }
             28 => {
                 assert_eq!(played_search_track.get(), 2, "single click must still play in queue mode");
@@ -1252,11 +1500,16 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 });
             }
             29 => {
-                right_click(ui.window(), 145.0, 150.0);
+                let y = smoke_target_y(&ui, 145.0, 120..350, "first", -1);
+                right_click(ui.window(), 145.0, y);
+                assert!(app.get_library_context_open(), "Library right-click must open its window-level menu");
+                assert_eq!(app.get_library_context_entry().id, "first");
             }
             30 => {
-                click(ui.window(), 205.0, 204.0);
+                assert!(app.get_library_context_open());
+                click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 58.0);
                 assert!(pinned_collection.get(), "Library context menu must pin the selected collection");
+                assert!(!app.get_library_context_open(), "Library context menu must dismiss after pinning");
                 app.invoke_nav(1);
                 app.invoke_set_view(0);
                 app.invoke_set_double_click_queues(true);
@@ -1312,7 +1565,7 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
         ("fixture-4", repeated),
     ];
     let tracks = tracks.into_iter().map(|(id, track)| (id.to_owned(), track)).collect();
-    crate::account::install_playlist_page(ui, state.clone());
+    ui.global::<App>().set_view_mode(1);
     ui.set_playlist_identity("playlist-fixture".into());
     ui.set_playlist_title("Late Night Routes".into());
     ui.set_playlist_description("A synthetic playlist for desktop testing.".into());
@@ -1641,6 +1894,16 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             app.invoke_play_index(row.index);
             assert_eq!(state.borrow().desktop.player.queue().current().unwrap().id, removed_id);
             assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
+            let shell = ui.global::<Shell>();
+            shell.invoke_open_search();
+            app.invoke_select_search_filter(2);
+            shell.invoke_search("track artist smoke".into(), false);
+            assert_eq!(ui.get_search_model().row_count(), 1);
+            assert_eq!(ui.get_search_model().row_data(0).unwrap().index, row.index);
+            app.invoke_play_index(row.index);
+            assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
+            assert_eq!(app.get_playing_context(), "local");
+            shell.set_search_open(false);
             app.invoke_confirm_local_removal(row.index);
             assert_eq!(app.get_local_remove_index(), row.index);
             app.set_local_remove_index(-1);
@@ -1653,6 +1916,8 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
         } else if step == 1 {
             assert_eq!(app.get_local_count(), 1);
             assert_eq!(app.get_local_tracks().row_count(), 0);
+            assert_eq!(ui.get_search_model().row_count(), 0, "deleted track remained in search");
+            assert!(!app.get_search_history().iter().any(|item| item.key == format!("track:{removed_id}").as_str()));
             assert!(lane_platform::local_media::audio_path(&root, &removed_id).is_none());
             assert!(source.is_file() && other.is_file());
             assert!(state.borrow().desktop.player.queue().entries().iter().all(|track| track.id != removed_id));
@@ -1832,6 +2097,62 @@ mod menu_tests {
     }
 
     #[test]
+    fn grouped_search_pointer_targets_and_library_menu_are_clickable() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        ui.global::<Auth>().set_locked(false);
+        app.set_page(5);
+        app.on_has_query(|text| !text.trim().is_empty());
+        ui.on_search_display_rows(crate::search_display_rows);
+        let collection = |id: &str| crate::CollectionRow {
+            kind: crate::collections::ALBUM, id: id.into(), title: "Fixture album".into(),
+            ..Default::default()
+        };
+        app.set_search_collections(slint::ModelRc::new(slint::VecModel::from(vec![
+            collection("first"), collection("second"),
+        ])));
+        ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            index: 42, title: "Fixture song".into(), ..Default::default()
+        }])));
+        app.set_search_text("fixture".into());
+        let opened = Rc::new(RefCell::new(String::new()));
+        app.on_open_collection({ let opened = opened.clone(); move |row| *opened.borrow_mut() = row.id.to_string() });
+        let pinned = Rc::new(RefCell::new(String::new()));
+        app.on_pin_collection({ let pinned = pinned.clone(); move |row| *pinned.borrow_mut() = row.id.to_string() });
+        ui.show().unwrap();
+        shell.set_search_open(true);
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+
+        let first = smoke_target_y(&ui, 385.0, 185..635, "first", -1);
+        let second = smoke_target_y(&ui, 385.0, 185..635, "second", -1);
+        let track = smoke_target_y(&ui, 385.0, 185..635, "", 42);
+        assert!(track < first && first < second);
+        click(ui.window(), 385.0, second);
+        assert_eq!(&*opened.borrow(), "second");
+
+        shell.set_search_open(false);
+        app.set_page(3);
+        app.set_library_list(true);
+        app.set_library_rows(slint::ModelRc::new(slint::VecModel::from(vec![collection("first")])));
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+        let y = smoke_target_y(&ui, 145.0, 120..350, "first", -1);
+        right_click(ui.window(), 145.0, y);
+        assert!(app.get_library_context_open());
+        click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 58.0);
+        assert_eq!(&*pinned.borrow(), "first");
+        assert!(!app.get_library_context_open());
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn player_buttons_and_fullscreen_queue_are_clickable() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -1924,7 +2245,8 @@ mod menu_tests {
         assert!(app.get_speed_open(), "fullscreen speed button");
         click(ui.window(), 100.0, 100.0);
         assert!(!app.get_speed_open());
-        click(ui.window(), controls_x + 452.0, top + 186.0);
+        // Queue is the second 35px tool from the right, outside the volume strip.
+        click(ui.window(), controls_x + 544.0 - 1.5 * 35.0, top + 186.0);
         assert!(app.get_fullscreen_queue_open(), "fullscreen queue button");
         assert!(app.get_fullscreen_player(), "opening queue must not close fullscreen");
         click(ui.window(), 820.0, 135.0);

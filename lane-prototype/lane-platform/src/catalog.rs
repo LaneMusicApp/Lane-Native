@@ -57,23 +57,23 @@ pub fn public_playlist_target(input: &str) -> Option<String> {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicProfile {
-    pub id: String,
-    pub username: String,
-    #[serde(default)]
-    pub display_name: String,
-    #[serde(default)]
-    pub bio: String,
-    #[serde(default)]
-    pub avatar_url: String,
-    pub followers_count: Option<f64>,
-    pub following_count: Option<f64>,
-    pub listened_duration_ms: Option<f64>,
-    pub liked_tracks_count: Option<f64>,
+    #[serde(flatten)]
+    pub social: lane_core::account::Profile,
+    pub display_name: Option<String>,
+    pub bio: Option<String>,
+    pub avatar_url: Option<String>,
+    #[serde(flatten)]
+    pub customization: ProfileCustomization,
+    #[serde(skip)]
+    pub backend: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileCustomization {
+    pub banner: Option<String>,
     pub artist: Option<PublicProfileArtist>,
     #[serde(default)]
     tracks: Vec<serde_json::Value>,
-    #[serde(skip)]
-    pub backend: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -85,7 +85,7 @@ pub struct PublicProfileArtist {
     pub cover_url: String,
 }
 
-impl PublicProfile {
+impl ProfileCustomization {
     pub fn tracks(&self) -> Vec<Track> {
         self.tracks.iter().filter_map(|item| {
             serde_json::from_value::<Track>(item.clone()).ok().or_else(||
@@ -145,7 +145,12 @@ struct RawChartEntry {
     played_duration_ms: Option<f64>,
 }
 
-pub struct AudioFile(pub(crate) tempfile::NamedTempFile, pub(crate) Option<crate::remote_audio::RemoteAudio>);
+pub(crate) enum AudioStream {
+    Ranges(crate::remote_audio::RemoteAudio),
+    Hls(crate::soundcloud::HlsAudio),
+}
+
+pub struct AudioFile(pub(crate) tempfile::NamedTempFile, pub(crate) Option<AudioStream>);
 
 impl AudioFile {
     pub fn path(&self) -> &Path {
@@ -156,7 +161,7 @@ impl AudioFile {
         // Keep a unique path identity for repeat/reopen; this is not a cache file.
         let identity = tempfile::Builder::new().prefix("lane-stream-").suffix(suffix)
             .tempfile().map_err(|_| "Could not create stream identity")?;
-        Ok(Self(identity, Some(remote)))
+        Ok(Self(identity, Some(AudioStream::Ranges(remote))))
     }
 }
 
@@ -433,9 +438,10 @@ impl Catalog {
         let share: Share = serde_json::from_reader(response.take(2 * 1024 * 1024))
             .map_err(|_| "Invalid public profile response".to_owned())?;
         if share.kind != "profile" { return Ok(None); }
-        Ok(share.profile.filter(|profile| !profile.id.is_empty() && valid_profile_query(&profile.username, true)).map(|mut profile| {
+        Ok(share.profile.filter(|profile| !profile.social.id.is_empty() && valid_profile_query(&profile.social.username, true)
+            && profile.social.is_public != Some(false) && profile.social.privacy.as_ref().and_then(|p| p.is_public) != Some(false)).map(|mut profile| {
             profile.backend = backend.to_owned();
-            profile.avatar_url = self.media_url(&profile.avatar_url);
+            profile.avatar_url = profile.avatar_url.map(|url| self.profile_media_url(&url));
             profile
         }))
     }
@@ -740,6 +746,13 @@ impl Catalog {
         Ok(json::<Response<T>>(request, "Audius catalog")?.data)
     }
 
+    pub fn profile_media_url(&self, value: &str) -> String {
+        if value.starts_with("data:image/") && value.len() <= 2 * 1024 * 1024 {
+            return value.to_owned();
+        }
+        self.media_url(value)
+    }
+
     pub fn media_url(&self, value: &str) -> String {
         if value.is_empty() { return String::new(); }
         self.lane.join(value).ok()
@@ -781,7 +794,7 @@ impl Catalog {
         use base64::{Engine, engine::general_purpose};
         if let Some((kind, data)) = url.split_once(',')
             && matches!(kind, "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64")
-            && data.len() <= 2_000
+            && data.len() <= 2 * 1024 * 1024
         {
             return general_purpose::STANDARD.decode(data)
                 .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(data))
@@ -1005,6 +1018,19 @@ impl Catalog {
     /// Desktop parity: use the existing Lane client's anonymous direct player
     /// profiles. Only already-available AAC URLs are accepted; no authentication,
     /// signature deciphering, access-gate overrides or token minting.
+    pub fn linked_youtube_audio(
+        &self, access: &crate::integrations::Access, id: &str, quality: lane_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Option<(AudioFile, lane_core::player_state::AudioQuality)> {
+        let video = youtube_video_id(id)?;
+        let data = access.youtube("player", serde_json::json!({"videoId":video})).ok()?;
+        let (url, quality) = direct_aac_format(&data, quality)?;
+        let remote = crate::remote_audio::RemoteAudio::probe_with_timeout(
+            self.youtube_direct.clone(), url, "Lane", None, cancelled, Duration::from_secs(5),
+        ).ok()?;
+        Some((AudioFile::streaming(remote, ".m4a").ok()?, quality))
+    }
+
     fn download_direct_youtube(
         &self, id: &str, quality: lane_core::player_state::AudioQuality,
         cancelled: &AtomicBool, progressive: bool, prefetch: bool, limit: Option<Instant>,
@@ -1149,7 +1175,7 @@ impl Catalog {
             playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
             return self.soundcloud.download(raw, cancelled_flag, alternate_deadline, |client, url, suffix, hls| {
                 if hls {
-                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline);
+                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline, progressive);
                 }
                 if progressive {
                     let probe = if let Some(deadline) = alternate_deadline {
@@ -1867,6 +1893,24 @@ mod chart_tests {
 
 #[cfg(test)]
 mod public_profile_tests {
+    #[test]
+    fn public_card_keeps_music_and_nullable_statistics() {
+        let profile: super::PublicProfile = serde_json::from_value(serde_json::json!({
+            "id": "test", "username": "listener", "displayName": null,
+            "followersCount": 17, "listenedDurationMs": null, "banner": "cover.jpg",
+            "artist": {"id": "artist", "name": "Artist"},
+            "tracks": [
+                {"id": "example", "title": "Title", "artists": "Artist", "coverUrl": "", "playCount": 0, "durationMs": 40000},
+                {"id": "unavailable"}
+            ]
+        })).unwrap();
+        assert_eq!(profile.social.followers_count, Some(17));
+        assert_eq!(profile.social.listened_duration_ms, None);
+        assert_eq!(profile.customization.banner.as_deref(), Some("cover.jpg"));
+        assert_eq!(profile.customization.tracks().len(), 1);
+        assert_eq!(profile.customization.artist.unwrap().name, "Artist");
+    }
+
     use super::*;
     #[test]
     fn original_username_search_validates_exact_and_partial_queries() {

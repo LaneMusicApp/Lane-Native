@@ -12,9 +12,53 @@ use lane_core::player_state::{AudioQuality, DefaultPlaybackContext, Preferences,
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
-    App, MainWindow, SettingEntry, SettingId, Settings, SettingsGroup, SettingsPage, SettingsTab,
+    App, MainWindow, IntegrationOption as OptionId, IntegrationRow, SettingEntry, SettingId, Settings, SettingsGroup, SettingsPage, SettingsTab,
     ShortcutAction, ShortcutEntry, ShortcutRow, ShortcutScope, State, Theme,
 };
+
+fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
+    let d = &prefs.discord;
+    let rows = |entries: &[(OptionId, &str, &str, bool)]| model(entries.iter()
+        .filter(|(_, title, description, _)| query.is_empty() || matches(query, &[title, description])
+            || crate::locale::matches(title, query) || crate::locale::matches(description, query))
+        .map(|&(option, title, description, checked)| IntegrationRow {
+            option, title: title.into(), description: description.into(), checked,
+        }).collect());
+    settings.set_youtube_rows(rows(&[
+        (OptionId::AccountPlayback, "Play through your account", "Request YouTube audio with your signed-in account so streams are not blocked.", prefs.youtube_account_playback),
+        (OptionId::Prompt, "Ask to sign in", "Show the sign-in card when YouTube blocks playback instead of skipping the track.", prefs.youtube_prompt),
+        (OptionId::SyncLibrary, "Sync library", "Show playlists from your YouTube account in the library next to Liner playlists.", prefs.youtube_library),
+    ]));
+    settings.set_discord_display(rows(&[
+        (OptionId::Format, "Status Format", "Choose what appears in Discord's 'Listening to...' status header.", false),
+        (OptionId::Timeline, "Playback Timeline", "Display interactive progress bar with elapsed and remaining track time.", d.timeline),
+        (OptionId::Artwork, "Track Artwork", "Show track or album cover in the Discord activity card.", d.artwork),
+        (OptionId::ArtistBadge, "Artist Photo Badge", "Display the artist photo in a small circular badge on the bottom corner.", d.artist_badge),
+        (OptionId::Paused, "Show when Paused", "Keep status visible on Discord with a paused indicator when music is paused.", d.paused),
+    ]));
+    settings.set_discord_buttons(rows(&[
+        (OptionId::ListenButton, "'Listen on Lane' Button", "Add an interactive button linking to the song on Lane.", d.listen_button),
+        (OptionId::DownloadButton, "'Get Lane' Button", "Add a button inviting people to the Lane Discord server.", d.download_button),
+    ]));
+    settings.set_show_presence(query.is_empty() || crate::locale::matches("Discord Rich Presence", query));
+    settings.set_presence(d.enabled && settings.get_presence_available());
+    settings.set_discord_format(i32::from(d.format.min(4)));
+    settings.set_also_like(prefs.yandex_also_like);
+    settings.set_sync_theme(prefs.sync_theme);
+    settings.set_device_name(if prefs.device_name.is_empty() {
+        if cfg!(target_os = "windows") { "PC (Windows)" } else if cfg!(target_os = "macos") { "Mac" } else { "PC (Linux)" }
+    } else { &prefs.device_name }.into());
+    settings.set_download_likes(prefs.download_likes);
+    settings.set_download_limit(match prefs.download_limit_gb { n @ (2 | 5 | 20 | 255) => n.into(), _ => 5 });
+}
+
+fn change_options(ui: &MainWindow, state: &mut State, change: impl FnOnce(&mut Preferences)) {
+    let settings = ui.global::<Settings>();
+    let prefs = &mut state.desktop.player.preferences;
+    change(prefs);
+    integration_rows(&settings, prefs, &settings.get_query().trim().to_lowercase());
+    state.save_playback_preferences(ui);
+}
 
 const GROUPS: &[(&str, &[SettingsPage])] = &[
     (
@@ -66,6 +110,10 @@ const THEMES: &[(&str, &str)] = &[
 ];
 
 type Entry = (SettingId, &'static str, &'static str, &'static str);
+
+pub(super) fn theme_index(preset: &str) -> Option<i32> {
+    THEMES.iter().position(|(id, _)| *id == preset).map(|n| n as i32)
+}
 
 const PLAYBACK: &[Entry] = &[
     (
@@ -124,6 +172,12 @@ const APPEARANCE: &[Entry] = &[
         "Liked Songs",
         "",
         "любимые треки нравится",
+    ),
+    (
+        SettingId::Cached,
+        "Cached songs",
+        "",
+        "кэш кэшированные треки cache",
     ),
     (
         SettingId::Local,
@@ -849,8 +903,9 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
         SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
         | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
-        | SettingId::CacheLimit | SettingId::LocalFiles => {
+        | SettingId::Cached | SettingId::CacheLimit | SettingId::LocalFiles | SettingId::AudioCache => {
             matches(query, &[title, description, keywords])
+                || (id == SettingId::LocalFiles && crate::locale::matches("Open folder", query))
                 || crate::locale::matches(title, query)
                 || crate::locale::matches(description, query)
         }
@@ -1000,6 +1055,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
         .any(|scope| matching_shortcuts(scope, prefs, &query).next().is_some());
     let groups = groups(text, has_shortcuts);
     settings.set_query(text.into());
+    integration_rows(settings, prefs, &query);
     settings.set_playback_entries(model(matching_entries(PLAYBACK, &query)));
     settings.set_overlay_entries(model(matching_entries(OVERLAY, &query)));
     settings.set_storage_entries(model(matching_entries(STORAGE, &query)));
@@ -1044,6 +1100,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
 
 pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     let settings = ui.global::<Settings>();
+    integration_rows(&settings, prefs, &settings.get_query().trim().to_lowercase());
     publish_overlay_binding(&settings, prefs);
     settings.set_autoplay(prefs.autoplay_similar);
     settings.set_resume(prefs.default_playback_context == DefaultPlaybackContext::Resume);
@@ -1055,6 +1112,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
             .unwrap_or(2) as i32,
     );
     settings.set_show_liked(prefs.show_liked_collection);
+    settings.set_show_cached(prefs.show_cached_collection);
     settings.set_show_local(prefs.show_local_collection);
     settings.set_hide_yandex_imports(prefs.hide_yandex_imports);
     settings.set_hide_spotify_imports(prefs.hide_spotify_imports);
@@ -1097,11 +1155,14 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
 enum StorageAction {
     Refresh,
     Clear,
+    RemoveDownloads,
     Limit(u8),
 }
 
 struct StorageUsage {
     local: (usize, u64),
+    downloads: (usize, u64),
+    free: Option<u64>,
     cache: Option<(usize, u64)>,
     cleared: Option<u64>,
 }
@@ -1114,6 +1175,53 @@ struct StorageJob {
 pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let task = Rc::new(RefCell::new(None::<StorageJob>));
     let settings = ui.global::<Settings>();
+    settings.on_set_download_limit({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |limit| {
+            if let Some(ui) = weak.upgrade() && matches!(limit, 2 | 5 | 20 | 255) {
+                change_options(&ui, &mut state.borrow_mut(), |p| p.download_limit_gb = limit as u8);
+            }
+        }
+    });
+    settings.on_remove_downloads({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let task = task.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() && task.borrow().is_none() {
+                let mut state = state.borrow_mut();
+                change_options(&ui, &mut state, |p| p.download_likes = false);
+                start_storage_job(&ui, &mut state, &mut task.borrow_mut(), StorageAction::RemoveDownloads);
+            }
+        }
+    });
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    settings.on_open_local_folder({
+        let weak = ui.as_weak();
+        move || {
+            let weak = weak.clone();
+            let _ = std::thread::Builder::new().name("lane-local-folder".into()).spawn(move || {
+                if !crate::local_media::root().is_some_and(|path| open_music_folder(&path)) {
+                    let _ = weak.upgrade_in_event_loop(|ui| ui.global::<Settings>().set_local_usage("Could not open the music folder.".into()));
+                }
+            });
+        }
+    });
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    settings.on_open_cache_folder({
+        let state = state.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(cache) = state.borrow().desktop.audio_cache.clone() else { return };
+            let weak = weak.clone();
+            let _ = std::thread::Builder::new().name("lane-cache-folder".into()).spawn(move || {
+                if !open_music_folder(cache.directory()) {
+                    let _ = weak.upgrade_in_event_loop(|ui| ui.global::<Settings>().set_cache_usage("Could not open the cache folder.".into()));
+                }
+            });
+        }
+    });
     settings.on_clear_cache({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -1163,6 +1271,10 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
             settings.set_cache_usage("".into());
             settings.set_cache_size("".into());
             settings.set_local_usage("".into());
+            settings.set_download_size("".into());
+            settings.set_local_size("".into());
+            settings.set_total_size("".into());
+            settings.set_music_fraction(0.);
             settings.set_cache_has_files(false);
             last_update = None;
         }
@@ -1175,6 +1287,13 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
             };
             if job.owner.as_deref() == owner {
                 if let Some(usage) = result {
+                    let music = usage.local.1.saturating_add(usage.downloads.1);
+                    let total = music.saturating_add(usage.cache.unwrap_or_default().1);
+                    settings.set_local_size(format_bytes(music).into());
+                    settings.set_download_size(format_bytes(usage.downloads.1).into());
+                    settings.set_total_size(format_bytes(total).into());
+                    settings.set_music_fraction(music as f32 / total.max(1) as f32);
+                    settings.set_free_space(usage.free.map(format_bytes).unwrap_or_default().into());
                     settings.set_local_usage(
                         format!("{} tracks · {}", usage.local.0, format_bytes(usage.local.1))
                             .into(),
@@ -1215,6 +1334,13 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
     timer
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn open_music_folder(dir: &std::path::Path) -> bool {
+    let manager = if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::fs::create_dir_all(dir).and_then(|_| std::process::Command::new(manager).arg(dir).status())
+        .is_ok_and(|s| cfg!(windows) || s.success())
+}
+
 fn start_storage_job(
     ui: &MainWindow,
     state: &mut State,
@@ -1226,6 +1352,7 @@ fn start_storage_job(
     }
     let settings = ui.global::<Settings>();
     let cache = state.desktop.audio_cache.clone();
+    let downloads = state.desktop.downloads.clone();
     if !matches!(action, StorageAction::Refresh) && cache.is_none() {
         return;
     }
@@ -1236,9 +1363,14 @@ fn start_storage_job(
         .spawn(move || {
             let usage = (|| {
                 let mut before_clear = None;
+                let downloads = if let Some(files) = downloads {
+                    if matches!(action, StorageAction::RemoveDownloads) { files.clear()?; }
+                    files.usage()?
+                } else { (0, 0) };
+                let free = crate::desktop::profile_dir().ok().and_then(|dir| fs2::available_space(dir).ok());
                 let cache = if let Some(cache) = cache {
                     match action {
-                        StorageAction::Refresh => {}
+                        StorageAction::Refresh | StorageAction::RemoveDownloads => {}
                         StorageAction::Clear => {
                             before_clear = cache.usage().ok().map(|(_, bytes)| bytes);
                             cache.clear()?;
@@ -1255,6 +1387,8 @@ fn start_storage_job(
                 let local = crate::local_media::root()
                     .map_or_else(Vec::new, |root| lane_platform::local_media::records(&root));
                 Ok(StorageUsage {
+                    downloads,
+                    free,
                     local: (local.len(), local.iter().map(|record| record.size).sum()),
                     cleared: before_clear.zip(cache).map(|(before, (_, after))| before.saturating_sub(after)),
                     cache,
@@ -1299,6 +1433,7 @@ fn parse_color(value: &str) -> Option<u32> {
 pub(super) fn restore_library(ui: &MainWindow, state: &State) {
     let prefs = &state.desktop.player.preferences;
     let app = ui.global::<App>();
+    app.set_trends_worldwide(prefs.trends_worldwide);
     app.set_library_tab(if prefs.remember_library_category {
         prefs.library_category.clamp(0, 3)
     } else {
@@ -1309,6 +1444,58 @@ pub(super) fn restore_library(ui: &MainWindow, state: &State) {
 }
 
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    let options = ui.global::<Settings>();
+    options.set_presence_available(cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")));
+    options.on_change_option({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |option, value| {
+            let Some(ui) = weak.upgrade() else { return };
+            change_options(&ui, &mut state.borrow_mut(), |prefs| {
+                *match option {
+                    OptionId::AccountPlayback => &mut prefs.youtube_account_playback,
+                    OptionId::Prompt => &mut prefs.youtube_prompt,
+                    OptionId::SyncLibrary => &mut prefs.youtube_library,
+                    OptionId::AlsoLike => &mut prefs.yandex_also_like,
+                    OptionId::SyncTheme => &mut prefs.sync_theme,
+                    OptionId::DownloadLikes => &mut prefs.download_likes,
+                    OptionId::Presence => &mut prefs.discord.enabled,
+                    OptionId::Timeline => &mut prefs.discord.timeline,
+                    OptionId::Artwork => &mut prefs.discord.artwork,
+                    OptionId::ArtistBadge => &mut prefs.discord.artist_badge,
+                    OptionId::Paused => &mut prefs.discord.paused,
+                    OptionId::ListenButton => &mut prefs.discord.listen_button,
+                    OptionId::DownloadButton => &mut prefs.discord.download_button,
+                    OptionId::Format => return,
+                } = value;
+            });
+            if option == OptionId::SyncLibrary {
+                let settings = ui.global::<Settings>();
+                crate::collections::library_rows(&ui, &state.borrow());
+                if value && settings.get_youtube_connected() && state.borrow().youtube_playlists.is_empty() {
+                    settings.set_youtube_connected(false);
+                    settings.invoke_youtube_link();
+                }
+            }
+        }
+    });
+    options.on_set_discord_format({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            if let Some(ui) = weak.upgrade() && (0..5).contains(&index) {
+                change_options(&ui, &mut state.borrow_mut(), |p| p.discord.format = index as u8);
+            }
+        }
+    });
+    options.on_rename_device({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |name| {
+            let Some(ui) = weak.upgrade() else { return };
+            change_options(&ui, &mut state.borrow_mut(), |p| p.device_name = name.trim().chars().take(40).collect());
+        }
+    });
     let settings = ui.global::<Settings>();
     let shortcut_feedback = Rc::new(Timer::default());
     settings.set_legacy_effects(std::env::var("LANE_UI_SETTINGS_RENDER").as_deref() == Ok("legacy"));
@@ -1379,6 +1566,13 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     0 => "https://t.me/therikky_ls",
                     1 => "https://discord.gg/D5saRWxcUx",
                     2 => "https://github.com/therikky-lk/lanes-app",
+                    3 => "https://exportify.app/",
+                    4 => {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.global::<Settings>().set_about_message("This development build has no automatic update channel.".into());
+                        }
+                        return;
+                    }
                     _ => return,
                 };
                 let weak = weak.clone();
@@ -1572,6 +1766,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports != value,
                 crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports != value,
                 crate::SettingsToggle::Liked => prefs.show_liked_collection != value,
+                crate::SettingsToggle::Cached => prefs.show_cached_collection != value,
                 crate::SettingsToggle::Local => prefs.show_local_collection != value,
                 crate::SettingsToggle::RememberCategory => prefs.remember_library_category != value,
                 crate::SettingsToggle::RememberLayout => prefs.remember_library_layout != value,
@@ -1590,6 +1785,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     }
                 }
                 crate::SettingsToggle::Liked => prefs.show_liked_collection = value,
+                crate::SettingsToggle::Cached => prefs.show_cached_collection = value,
                 crate::SettingsToggle::Local => prefs.show_local_collection = value,
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports = value,
                 crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports = value,
@@ -1611,7 +1807,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             if changed { state.save_playback_preferences(&ui); }
             if matches!(
                 setting,
-                crate::SettingsToggle::Liked | crate::SettingsToggle::Local
+                crate::SettingsToggle::Liked | crate::SettingsToggle::Local | crate::SettingsToggle::Cached
                 | crate::SettingsToggle::HideYandexImports | crate::SettingsToggle::HideSpotifyImports
             ) {
                 crate::collections::library_rows(&ui, &state);

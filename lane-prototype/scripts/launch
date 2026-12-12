@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve the shared Git database, never the caller's working tree or HEAD.
+base=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+if [[ -n ${LANE_NATIVE_CHECKOUT:-} ]]; then
+    # Explicit override for testing a prebuilt worktree or rolling back.
+    repo=$(realpath "$LANE_NATIVE_CHECKOUT")
+    if [[ -d "$repo/lane-prototype" ]]; then repo="$repo/lane-prototype"; fi
+    binary="$repo/target/release/lane-native"
+else
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+    git_dir=$(realpath -e "$base/repository")
+    main_revision() { git --git-dir="$git_dir" rev-parse --verify 'refs/heads/main^{commit}'; }
+    revision=$(main_revision)
+    release="$base/releases/$revision"
+    binary="$release/lane-native"
+    if [[ ! -x "$binary" ]]; then
+        (
+            # Only serialize builds. Concurrent app instances never hold this lock.
+            flock 9
+            if [[ -x "$binary" ]]; then exit 0; fi
+            mkdir -p "$base/releases" "$base/build"
+            stage=$(mktemp -d "$base/build/stage.XXXXXXXX")
+            trap 'rm -rf -- "$stage"' EXIT
+            git --git-dir="$git_dir" archive "$revision" lane-prototype native/lane-queue |
+                tar -xm -C "$stage"
+            cd "$stage/lane-prototype"
+            export CARGO_TARGET_DIR="$base/build/target" LANE_BUILD_REVISION="${revision:0:12}"
+            echo "Lane Native: building main @ $LANE_BUILD_REVISION" >&2
+            cargo build --locked --release -p lane-ui -j 2 >&2
+            mkdir "$stage/app"
+            install -m 755 "$CARGO_TARGET_DIR/release/lane-native" "$stage/app/lane-native"
+            mv lane-ui/assets "$stage/app/assets"
+            mv -T "$stage/app" "$release"
+        ) 9>"$base/build.lock"
+        # main may have advanced during a long first build.
+        if [[ $(main_revision) != "$revision" ]]; then exec "$base/launch" "$@"; fi
+    fi
+fi
+if [[ ! -x "$binary" ]]; then
+    echo "Lane Native executable unavailable: $binary" >&2
+    exit 1
+fi
+if [[ ${1:-} == --which ]]; then
+    echo "$binary"
+    exit 0
+fi
+exec "$binary" "$@"

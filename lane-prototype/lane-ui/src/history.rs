@@ -338,16 +338,17 @@ pub(super) fn publish_account(ui: &MainWindow, state: &mut State, page: Page<His
 /// Update cached history row models directly. A Slint binding must not try to
 /// borrow State while account events already hold its mutable borrow.
 pub(super) fn refresh_likes(ui: &MainWindow, state: &State) {
-    for day in ui.global::<App>().get_history_days().iter() {
-        for group in day.groups.iter() {
-            for (position, mut row) in group.tracks.iter().enumerate() {
-                let liked = usize::try_from(row.index).ok()
-                    .and_then(|index| state.track(index))
-                    .is_some_and(|track| state.liked_ids.contains(&track.id));
-                if row.liked != liked {
-                    row.liked = liked;
-                    group.tracks.set_row_data(position, row);
-                }
+    let app = ui.global::<App>();
+    let history = app.get_history_days();
+    let groups = history.iter().flat_map(|day| day.groups.iter().map(|group| group.tracks).collect::<Vec<_>>());
+    for tracks in groups.chain([app.get_mix_tracks(), app.get_detail_tracks()]) {
+        for (position, mut row) in tracks.iter().enumerate() {
+            let liked = usize::try_from(row.index).ok()
+                .and_then(|index| state.track(index))
+                .is_some_and(|track| state.liked_ids.contains(&track.id));
+            if row.liked != liked {
+                row.liked = liked;
+                tracks.set_row_data(position, row);
             }
         }
     }

@@ -63,9 +63,47 @@ impl SearchHistoryItem {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiscordPreferences {
+    pub enabled: bool,
+    pub format: u8,
+    pub timeline: bool,
+    pub artwork: bool,
+    pub artist_badge: bool,
+    pub paused: bool,
+    pub listen_button: bool,
+    pub download_button: bool,
+}
+
+impl Default for DiscordPreferences {
+    fn default() -> Self {
+        Self {
+            // Upgrading an existing native profile must not start broadcasting.
+            enabled: false,
+            format: 0,
+            timeline: true,
+            artwork: true,
+            artist_badge: true,
+            paused: true,
+            listen_button: true,
+            download_button: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default = "legacy_preferences", rename_all = "camelCase")]
 pub struct Preferences {
+    pub discord: DiscordPreferences,
+    pub youtube_account_playback: bool,
+    pub youtube_prompt: bool,
+    pub youtube_library: bool,
+    pub yandex_also_like: bool,
+    pub device_name: String,
+    pub sync_theme: bool,
+    pub download_likes: bool,
+    pub download_limit_gb: u8,
     pub volume: f64,
     pub volume_shortcut_step: u8,
     pub volume_shortcut_repeats: bool,
@@ -76,6 +114,8 @@ pub struct Preferences {
     pub pause_on_device_change: bool,
     pub audio_output_id: String,
     pub audio_quality: AudioQuality,
+    /// Fullscreen artwork: all effects, balanced, lite, or static blur.
+    pub fullscreen_visual_quality: u8,
     /// Native settings: 0 disables caching, u8::MAX explicitly removes the size limit.
     pub audio_cache_limit_gb: u8,
     pub autoplay_similar: bool,
@@ -91,17 +131,22 @@ pub struct Preferences {
     pub eq_custom_presets: Vec<serde_json::Value>,
     pub search_history: Vec<String>,
     pub search_items: Vec<SearchHistoryItem>,
+    /// The sidebar service only accepts playlists, albums and artists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profile_pins: Vec<crate::account::Pin>,
     pub tags_enabled: bool,
     pub track_tags: std::collections::HashMap<String, Vec<crate::track_tags::TrackTag>>,
     pub vibe_character: i32,
     pub vibe_mood: i32,
     pub vibe_language: String,
+    pub trends_worldwide: bool,
     pub track_double_click_behavior: String,
     pub default_playback_context: DefaultPlaybackContext,
     pub theme_preset: String,
     pub custom_color: String,
     pub overlay: OverlayPreferences,
     pub show_liked_collection: bool,
+    pub show_cached_collection: bool,
     pub show_local_collection: bool,
     pub hide_yandex_imports: bool,
     pub hide_spotify_imports: bool,
@@ -126,6 +171,7 @@ impl Default for Preferences {
             pause_on_device_change: true,
             audio_output_id: String::new(),
             audio_quality: AudioQuality::High,
+            fullscreen_visual_quality: 0,
             audio_cache_limit_gb: 1,
             autoplay_similar: true,
             playback_rate: 1.0,
@@ -139,20 +185,32 @@ impl Default for Preferences {
             eq_custom_presets: Vec::new(),
             search_history: Vec::new(),
             search_items: Vec::new(),
+            profile_pins: Vec::new(),
             tags_enabled: false,
             track_tags: std::collections::HashMap::new(),
             vibe_character: 0,
             vibe_mood: 0,
             vibe_language: "-".into(),
+            trends_worldwide: false,
             track_double_click_behavior: "play".into(),
             default_playback_context: DefaultPlaybackContext::Resume,
             theme_preset: "amoled".into(),
             custom_color: "#9288ad".into(),
             overlay: OverlayPreferences::default(),
             show_liked_collection: true,
+            show_cached_collection: true,
             show_local_collection: true,
             hide_yandex_imports: false,
             hide_spotify_imports: false,
+            discord: DiscordPreferences::default(),
+            youtube_account_playback: true,
+            youtube_prompt: true,
+            youtube_library: true,
+            yandex_also_like: false,
+            device_name: String::new(),
+            sync_theme: false,
+            download_likes: false,
+            download_limit_gb: 5,
             remember_library_category: false,
             remember_library_layout: false,
             library_category: 0,
@@ -266,7 +324,7 @@ impl Preferences {
 
     pub fn record_search_query(&mut self, query: &str) {
         let title: String = query.trim().chars().take(200).collect();
-        if title.chars().count() < 2 { return; }
+        if title.is_empty() { return; }
         self.record_search_item(SearchHistoryItem::Query { title });
     }
 

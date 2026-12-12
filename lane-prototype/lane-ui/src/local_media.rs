@@ -146,6 +146,7 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
                 app.set_local_count(state.local_media.indices.len() as i32);
                 app.set_local_count_ready(true);
                 if visible { refresh_rows(ui, state); }
+                crate::refresh_search_library(ui, state, false);
                 app.set_local_status(result.message.into());
             }
             Err(_) => {
@@ -170,8 +171,8 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
     // Reuse the same asynchronous scan for the Library tile and My tracks.
     // Do not register any device content before sign-in or for a hidden tile.
     if !state.local_media.loaded && state.local_media.pending.is_none() && state.local_media.dropped.is_none() && !state.local_media.picking
-        && (visible || (app.get_page() == 3 && !ui.global::<Auth>().get_locked()
-            && app.get_library_rows().iter().take(2).any(|row| row.kind == crate::collections::LOCAL))) {
+        && (visible || (!ui.global::<Auth>().get_locked() && state.desktop.player.preferences.show_local_collection
+            && (app.get_page() == 3 || ui.global::<crate::Shell>().get_search_open()))) {
         if let Some(root) = root() {
             state.local_media.start(root, Vec::new());
             app.set_local_busy(visible);
@@ -198,6 +199,7 @@ pub(crate) fn refresh_rows(ui: &MainWindow, state: &State) {
 fn finish_removal(ui: &MainWindow, state: &mut State, removal: Removal) {
     let app = ui.global::<App>();
     state.lyrics_view.forget_local(ui, &removal.id);
+    state.desktop.player.preferences.remove_search_item(&format!("track:{}", removal.id));
     state.desktop.remove_local_from_queue(&removal.id);
     if let Some(index) = state.index_of(&removal.id) {
         let source_device = "the original device";

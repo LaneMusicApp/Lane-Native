@@ -19,9 +19,32 @@ web client; the UI renders the fixture-based mixes in offline mode.
 ## Build and run
 
 ```bash
-cargo build --release -p lane-ui -j 1
-./target/release/lane-ui
+cargo build --locked --release -p lane-ui -j 2
+./target/release/lane-native
 ```
+
+`lane-ui` is still built for existing scripts. To use the same release from
+any directory on Linux, run these commands from `lane-prototype/` with
+`~/.local/bin` on `PATH`:
+
+```sh
+mkdir -p ~/.local/bin ~/.local/opt/lane-native
+install -m 755 scripts/launch ~/.local/opt/lane-native/launch
+ln -sfn "$(git rev-parse --path-format=absolute --git-common-dir)" ~/.local/opt/lane-native/repository
+ln -sfn ../opt/lane-native/launch ~/.local/bin/lane-native
+lane-native --which
+lane-native --version
+```
+
+`lane-native` resolves the **local `main` commit** in that repository, even
+from another branch or outside Git. It builds each new revision once from
+a clean archive, then runs the cached executable with its matching assets.
+It forwards arguments and preserves the caller's directory. It does not
+fetch, switch branches, include uncommitted changes or fall back silently
+after a build error. Update local `main` to pick up upstream changes.
+`lane-native --version` prints the revision and `lane-native --which` the path.
+For an explicit rollback or development build use
+`LANE_NATIVE_CHECKOUT=/path/to/checkout lane-native`.
 
 Or launch the already-built binary without recompiling:
 

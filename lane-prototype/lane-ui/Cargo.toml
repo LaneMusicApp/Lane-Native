@@ -4,6 +4,22 @@ description = "Lane UI prototype: Slint-based native shell"
 publish = false
 edition = "2024"
 build = "build.rs"
+default-run = "lane-native"
+autobins = false
+
+[lib]
+path = "src/main.rs"
+doctest = false
+
+[[bin]]
+name = "lane-native"
+path = "src/bin/lane-native.rs"
+test = false
+
+[[bin]]
+name = "lane-ui"
+path = "src/bin/lane-ui.rs"
+test = false
 
 [dependencies]
 chrono = "0.4"
@@ -20,6 +36,7 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 zeroize = "1"
 sys-locale = "0.3"
+fs2 = "0.4"
 
 [dependencies.lane-core]
 path = "../lane-core"

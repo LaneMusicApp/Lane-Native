@@ -185,7 +185,7 @@ impl Fetches {
                 text.chars().take(200).collect(),
                 backend.to_owned(),
                 filter,
-                Instant::now() + Duration::from_millis(if immediate { 0 } else { 280 }),
+                Instant::now() + Duration::from_millis(if immediate { 0 } else { 320 }),
             )
         });
     }

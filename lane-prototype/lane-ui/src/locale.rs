@@ -76,7 +76,7 @@ pub(super) fn install(ui: &MainWindow) {
             return text.into();
         }
         // Never interpret placeholders inside an address or search query.
-        let token = ["{step}", "{seconds}", "{email}", "{query}", "{size}"]
+        let token = ["{step}", "{seconds}", "{email}", "{query}", "{size}", "{count}", "{name}"]
             .into_iter()
             .find(|token| source.contains(token));
         match token {

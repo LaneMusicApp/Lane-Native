@@ -41,9 +41,15 @@ pub struct Privacy {
     pub participate_leaderboards: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    pub is_public: Option<bool>,
+    pub is_following: Option<bool>,
     pub followers_count: Option<u64>,
     pub following_count: Option<u64>,
     pub listened_duration_ms: Option<f64>,
@@ -272,6 +278,7 @@ pub enum PinKind {
     Playlist,
     Album,
     Artist,
+    User,
 }
 
 #[cfg(test)]
