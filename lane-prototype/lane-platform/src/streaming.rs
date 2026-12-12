@@ -28,7 +28,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-type RemoteSeek = (crate::remote_audio::RemoteAudio, Arc<AtomicBool>);
+type RemoteSeek = (crate::remote_audio::RemoteAudio, Arc<AtomicBool>, bool);
 
 const SEEK_NONE: u64 = u64::MAX;
 const ACTIVE: u32 = 0;
@@ -42,7 +42,7 @@ struct Shared {
     effects: Mutex<PcmEffectsConfig>,
     rate: Mutex<RateConfig>,
     seek_ms: AtomicU64,
-    seeking: AtomicBool,
+    seeking: Arc<AtomicBool>,
     position_ms: AtomicU64,
     submitted_ms: AtomicU64,
     stop: AtomicBool,
@@ -58,7 +58,7 @@ impl Shared {
             effects: Mutex::new(PcmEffectsConfig::default()),
             rate: Mutex::new(RateConfig::default()),
             seek_ms: AtomicU64::new(SEEK_NONE),
-            seeking: AtomicBool::new(false),
+            seeking: Arc::new(AtomicBool::new(false)),
             position_ms: AtomicU64::new(0),
             submitted_ms: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -83,6 +83,16 @@ fn open_source(path: &Path) -> Result<AudioSource, String> {
     open_media_source(Box::new(file), path.extension().and_then(|value| value.to_str()))
 }
 
+fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
+    static REGISTRY: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = symphonia::core::codecs::CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_all::<symphonia_adapter_libopus::OpusDecoder>();
+        registry
+    })
+}
+
 fn open_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<AudioSource, String> {
     let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
@@ -94,7 +104,7 @@ fn open_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> R
         .map_err(|error| format!("probe audio: {error}"))?.format;
     let (track, decoder) = format.tracks().iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
         .find_map(|track| {
-            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+            codecs().make(&track.codec_params, &DecoderOptions::default())
                 .ok().map(|decoder| (track, decoder))
         }).ok_or("no supported audio track")?;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
@@ -191,7 +201,7 @@ impl StreamingPlayer {
             open_media_source(Box::new(remote.open(cancelled.clone())), extension)?
         };
         self.remote_cancel = Some(cancelled.clone());
-        let remote_seek = (extension == Some("m4a")).then(|| (remote.clone(), cancelled));
+        let remote_seek = Some((remote.clone(), cancelled, extension == Some("m4a")));
         self.start_source(file.path(), position_ms, false, source, remote_seek)
     }
 
@@ -605,7 +615,8 @@ impl PcmEffects {
 // to this segment, so translate the requested timestamp before accurate seek.
 fn indexed_seek(remote: &RemoteSeek, target_ms: u64, track_id: u32, sample_rate: u64)
     -> Result<Option<(AudioSource, u64, u64)>, String> {
-    let (remote, cancelled) = remote;
+    let (remote, cancelled, mp4) = remote;
+    if !*mp4 { return Ok(None); }
     let seekable = Arc::new(AtomicBool::new(false));
     let Some((source, base_ms)) = remote.indexed_mp4_at(target_ms, cancelled.clone(), seekable.clone())? else { return Ok(None); };
     let mut source = open_media_source(Box::new(source), Some("m4a"))?;
@@ -679,7 +690,7 @@ fn decode_loop(
                 if using_index {
                     // The current reader's timestamps are fragment-relative.
                     // Restore the full timeline before a normal fallback seek.
-                    if let Some((remote, cancelled)) = &remote_seek {
+                    if let Some((remote, cancelled, _)) = &remote_seek {
                         let seekable = Arc::new(AtomicBool::new(false));
                         let source = open_media_source(Box::new(remote.open_with_seekability(cancelled.clone(), seekable.clone())), Some("m4a"))
                             .or_else(|_| open_media_source(Box::new(remote.open(cancelled.clone())), Some("m4a")))?;
@@ -823,6 +834,9 @@ fn decode_loop(
                     crate::catalog::playback_debug(format_args!("stage=seek_pcm elapsed_ms={}", seek_start.elapsed().as_millis()));
                 }
                 if submitted_frames == 0 {
+                    if let Some((remote, cancelled, _)) = &remote_seek {
+                        remote.fill_in_background(cancelled.clone(), shared.seeking.clone());
+                    }
                     crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
                 }
                 written_frames += frames as u64;
@@ -883,6 +897,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_decoder_accepts_synthetic_ogg_opus() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode("T2dnUwACAAAAAAAAAAA0F4I/AAAAAIvomloBE09wdXNIZWFkAQI4AYC7AAAAAABPZ2dTAAAAAAAAAAAAADQXgj8BAAAAO2D4bQE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MABPgTAAAAAAAANBeCPwIAAADuSsr3BgMDAwMDA/z//vz//vz//vz//vz//vz//g==").unwrap();
+        let mut file = tempfile::Builder::new().suffix(".ogg").tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.flush().unwrap();
+        validate_audio_file(file.path()).unwrap();
+    }
+
+
+    #[test]
     fn indexed_mp4_seeks_directly_to_fragment_and_back() {
         use base64::Engine;
         use std::{io::{BufRead, BufReader}, net::TcpListener};
@@ -931,7 +956,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let remote = crate::remote_audio::RemoteAudio::probe(reqwest::blocking::Client::new(),
             reqwest::Url::parse(&format!("http://{address}/synthetic")).unwrap(), "Lane test", Some(size), &cancel).unwrap();
-        let remote = (remote, cancel);
+        let remote = (remote, cancel, true);
         for (ms, expected_base) in [(500, 464), (50, 0)] {
             let (mut source, _, base) = indexed_seek(&remote, ms, 0, 44100).unwrap().unwrap();
             assert_eq!(base, expected_base);
@@ -1047,7 +1072,7 @@ mod tests {
         let format = symphonia::default::get_probe().format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default()).unwrap().format;
         let track = format.default_track().unwrap();
         let track_id = track.id;
-        let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).unwrap();
+        let decoder = codecs().make(&track.codec_params, &DecoderOptions::default()).unwrap();
         let shared = Arc::new(Shared::new());
         shared.playing.store(false, Ordering::SeqCst);
         shared.seek_ms.store(100, Ordering::SeqCst);

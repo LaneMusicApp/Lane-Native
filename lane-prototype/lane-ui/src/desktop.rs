@@ -1149,7 +1149,15 @@ impl Desktop {
         std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
             let started = Instant::now();
             playback_debug(format_args!("stage=fetch session={session} track={id:?} quality={quality:?}"));
-            let cached = cache.as_ref().and_then(|cache| cache.get_playable(&id, quality));
+            let cached = cache.as_ref().and_then(|cache| {
+                cache.get_playable(&id, quality).or_else(|| {
+                    // The direct YouTube AAC path currently falls back from
+                    // High to Standard. Reuse that actual-quality cache entry.
+                    if quality == lane_core::player_state::AudioQuality::High && lane_platform::catalog::youtube_video_id(&id).is_some() {
+                        cache.get_playable(&id, lane_core::player_state::AudioQuality::Standard)
+                    } else { None }
+                })
+            });
             playback_debug(format_args!("stage=cache session={session} track={id:?} hit={} elapsed_ms={}", cached.is_some(), started.elapsed().as_millis()));
             if flag.load(Ordering::Relaxed) {
                 let _ = sender.send(Err("Audio load cancelled".into()));
@@ -1202,7 +1210,7 @@ impl Desktop {
                     });
                     server.map(Ok).unwrap_or_else(|| catalog.playable_track_audio_with_quality(&track, quality, &flag))
                         .map(|(audio, retrieved_quality)| {
-                            if !audio.is_streaming() { store_quality = Some(retrieved_quality); }
+                            store_quality = Some(retrieved_quality);
                             audio
                         })
                 }
@@ -1225,9 +1233,13 @@ impl Desktop {
                 Ok(audio) => {
                     playback_debug(format_args!("stage=fetch_ready session={session} track={id:?} elapsed_ms={}", started.elapsed().as_millis()));
                     let audio = Arc::new(audio);
+                    if let (Some(retrieved_quality), Some(cache), Some(generation)) = (store_quality, cache.as_ref(), generation) {
+                        if audio.is_streaming() { cache.watch_stream(&id, retrieved_quality, &audio, generation); }
+                    }
                     // Device preparation may start as soon as the validated
                     // file is available; disk cache copying is not on its path.
                     if sender.send(Ok(audio.clone())).is_ok()
+                        && !audio.is_streaming()
                         && let (Some(retrieved_quality), Some(cache), Some(generation)) = (store_quality, cache, generation)
                         && !flag.load(Ordering::Relaxed) {
                         let _ = cache.put(&id, retrieved_quality, &audio, generation);

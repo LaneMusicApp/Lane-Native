@@ -1,8 +1,9 @@
 //! Progressive SoundCloud playback using the same public track/transcoding
 //! contract as the Electron resolver. No Lane credentials are sent to SoundCloud.
-//! HLS/Opus are intentionally excluded until the streaming decoder supports them.
+//! Clear HLS VOD segments are assembled into a bounded temporary file; Opus
+//! uses the same native PCM/effects pipeline as other supported formats.
 use std::{
-    io::Read,
+    io::{Read, Write, Seek, SeekFrom},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
@@ -159,10 +160,11 @@ fn public_client_id(script: &str) -> Option<String> {
 }
 
 fn suffix(format: &Transcoding) -> Option<&'static str> {
-    if format.snipped || format.format.protocol != "progressive" { return None; }
+    if format.snipped || !matches!(format.format.protocol.as_str(), "progressive" | "hls") { return None; }
     let mime = format.format.mime_type.to_ascii_lowercase();
     let preset = format.preset.to_ascii_lowercase();
-    if mime.contains("opus") || preset.starts_with("opus") { return None; }
+    if mime.contains("mpegurl") { return None; }
+    if mime.contains("opus") || preset.starts_with("opus") { return Some(".ogg"); }
     if mime.starts_with("audio/mpeg") || preset.starts_with("mp3") { Some(".mp3") }
     else if mime.starts_with("audio/mp4") || mime.starts_with("audio/aac") || preset.starts_with("aac") { Some(".m4a") }
     else { None }
@@ -178,8 +180,11 @@ fn candidates(track: &Track) -> Result<Vec<(&Transcoding, &'static str)>, String
     if !track.streamable { return Err("SoundCloud track is not streamable".into()); }
     let mut result: Vec<_> = track.media.transcodings.iter()
         .filter_map(|item| suffix(item).map(|extension| (item, extension))).collect();
-    result.sort_by_key(|(_, extension)| if *extension == ".mp3" { 0 } else { 1 });
-    if result.is_empty() { return Err("SoundCloud has no supported clear progressive MP3/AAC stream (HLS and Opus not yet supported)".into()); }
+    result.sort_by_key(|(item, extension)| match (item.format.protocol.as_str(), *extension) {
+        ("progressive", ".mp3") => 0, ("progressive", _) => 1,
+        ("hls", ".mp3") => 2, ("hls", ".m4a") => 3, _ => 4,
+    });
+    if result.is_empty() { return Err("SoundCloud has no supported clear MP3/AAC/Opus stream".into()); }
     Ok(result)
 }
 
@@ -329,7 +334,7 @@ impl SoundCloud {
     }
 
     pub(crate) fn download<R>(&self, raw: &str, cancelled: &AtomicBool,
-        mut save: impl FnMut(Client, Url, &str) -> Result<R, String>) -> Result<R, String> {
+        mut save: impl FnMut(Client, Url, &str, bool) -> Result<R, String>) -> Result<R, String> {
         if self.cache.lock().map_err(|_| "SoundCloud cache unavailable")?.blocked_until.is_some_and(|at| Instant::now() < at) {
             return Err("SoundCloud rate limited playback; retry later".into());
         }
@@ -352,7 +357,7 @@ impl SoundCloud {
         let track: Track = serde_json::from_str(&bounded_text(response, MAX_JSON)?)
             .map_err(|_| "Invalid SoundCloud track response")?;
         if raw.parse::<u64>().ok() != Some(track.id) { return Err("SoundCloud track ID mismatch".into()); }
-        let mut last = "SoundCloud progressive playback unavailable".to_owned();
+        let mut last = "SoundCloud playback unavailable".to_owned();
         for (transcoding, extension) in candidates(&track)? {
             remaining(deadline, cancelled)?;
             let Some(url) = api_url(&transcoding.url) else { continue };
@@ -376,7 +381,7 @@ impl SoundCloud {
             let Ok(media) = Url::parse(&parsed.url) else { continue };
             if !allowed(&media) { continue; }
             remaining(deadline, cancelled)?;
-            match save(self.client.clone(), media, extension) {
+            match save(self.client.clone(), media, extension, transcoding.format.protocol == "hls") {
                 Ok(audio) => return Ok(audio),
                 Err(error) if error.contains("HTTP 429") => return Err(error),
                 Err(error) => last = error,
@@ -384,6 +389,137 @@ impl SoundCloud {
         }
         Err(last)
     }
+}
+
+const MAX_HLS_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HLS_SEGMENT: u64 = 8 * 1024 * 1024;
+const MAX_HLS_SEGMENTS: usize = 4096;
+
+enum HlsPlaylist { Variant(Url), Media(Vec<Url>) }
+
+fn hls_url(base: &Url, raw: &str) -> Result<Url, String> {
+    let url = base.join(raw).map_err(|_| "Invalid SoundCloud HLS URL")?;
+    if !allowed(&url) { return Err("Unsafe SoundCloud HLS URL".into()); }
+    Ok(url)
+}
+
+fn parse_hls(text: &str, base: &Url) -> Result<HlsPlaylist, String> {
+    let lines: Vec<_> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if lines.first() != Some(&"#EXTM3U") { return Err("Invalid SoundCloud HLS playlist".into()); }
+    // Never fetch or decrypt restricted, discontinuous, or unsupported range
+    // playlists as if they were ordinary clear segments.
+    for line in &lines {
+        if line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-SESSION-KEY:") {
+            if !line.split_once(':').is_some_and(|(_, attrs)| attrs.split(',').any(|attr| attr.trim() == "METHOD=NONE")) {
+                return Err("SoundCloud HLS encrypted media is unsupported".into());
+            }
+        }
+        if line.starts_with("#EXT-X-BYTERANGE") || line.starts_with("#EXT-X-DISCONTINUITY")
+            || line.starts_with("#EXT-X-GAP") || line.starts_with("#EXT-X-MAP:") && line.contains("BYTERANGE") {
+            return Err("SoundCloud HLS segment layout is unsupported".into());
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            let raw = lines.get(i + 1).filter(|line| !line.starts_with('#')).ok_or("SoundCloud HLS has no variant")?;
+            return Ok(HlsPlaylist::Variant(hls_url(base, raw)?));
+        }
+    }
+    if !lines.contains(&"#EXT-X-ENDLIST") { return Err("SoundCloud HLS requires a complete VOD playlist".into()); }
+    let mut parts = Vec::new();
+    let mut map = false;
+    for line in lines {
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
+            if map || !parts.is_empty() { return Err("SoundCloud HLS changes initialization segments".into()); }
+            let uri = attrs.split("URI=\"").nth(1).and_then(|value| value.split('"').next()).ok_or("Invalid HLS initialization segment")?;
+            parts.push(hls_url(base, uri)?);
+            map = true;
+        } else if !line.starts_with('#') {
+            parts.push(hls_url(base, line)?);
+        }
+        if parts.len() > MAX_HLS_SEGMENTS { return Err("SoundCloud HLS has too many segments".into()); }
+    }
+    if parts.len() <= (if map { 1 } else { 0 }) { return Err("SoundCloud HLS has no media segments".into()); }
+    Ok(HlsPlaylist::Media(parts))
+}
+
+fn hls_response(client: &Client, url: Url, deadline: Instant, cancelled: &AtomicBool) -> Result<Response, String> {
+    if !allowed(&url) { return Err("Unsafe SoundCloud HLS URL".into()); }
+    let response = client.get(url).timeout(remaining(deadline, cancelled)?.min(Duration::from_secs(12))).send()
+        .map_err(|_| "SoundCloud HLS request failed")?;
+    if !response.status().is_success() {
+        return Err(format!("SoundCloud HLS HTTP {}", response.status().as_u16()));
+    }
+    Ok(response)
+}
+
+fn fetch_hls_part(client: &Client, url: Url, deadline: Instant, cancelled: &AtomicBool)
+    -> Result<(tempfile::NamedTempFile, u64), String> {
+    let mut response = hls_response(client, url, deadline, cancelled)?;
+    let expected = response.content_length();
+    if expected.is_some_and(|size| size == 0 || size > MAX_HLS_SEGMENT) {
+        return Err("SoundCloud HLS segment exceeds limit".into());
+    }
+    let mut part = tempfile::NamedTempFile::new().map_err(|_| "Cannot create HLS segment")?;
+    let mut buffer = [0; 32 * 1024];
+    let mut size = 0u64;
+    loop {
+        remaining(deadline, cancelled)?;
+        let read = response.read(&mut buffer).map_err(|_| "SoundCloud HLS segment transfer failed")?;
+        if read == 0 { break; }
+        size += read as u64;
+        if size > MAX_HLS_SEGMENT { return Err("SoundCloud HLS segment exceeds limit".into()); }
+        part.write_all(&buffer[..read]).map_err(|_| "Cannot write HLS segment")?;
+    }
+    if size == 0 || expected.is_some_and(|expected| expected != size) { return Err("Incomplete SoundCloud HLS segment".into()); }
+    part.as_file_mut().seek(SeekFrom::Start(0)).map_err(|_| "Cannot rewind HLS segment")?;
+    Ok((part, size))
+}
+
+pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool)
+    -> Result<crate::catalog::AudioFile, String> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60);
+    let mut media = None;
+    for _ in 0..3 {
+        let response = hls_response(&client, url, deadline, cancelled)?;
+        let base = response.url().clone();
+        let body = bounded_text(response, MAX_JSON)?;
+        match parse_hls(&body, &base)? {
+            HlsPlaylist::Variant(next) => url = next,
+            HlsPlaylist::Media(parts) => { media = Some(parts); break; }
+        }
+    }
+    let media = media.ok_or("SoundCloud HLS playlist nests too deep")?;
+    crate::catalog::playback_debug(format_args!("stage=sc_hls_playlist segments={}", media.len()));
+    let mut output = tempfile::Builder::new().prefix("lane-hls-").suffix(suffix).tempfile()
+        .map_err(|_| "Cannot create SoundCloud HLS audio")?;
+    let mut total = 0u64;
+    // Bounded parallel fetches like desktop Electron, but use temporary
+    // segment files rather than buffering an entire recording in memory.
+    for batch in media.chunks(4) {
+        remaining(deadline, cancelled)?;
+        let parts = std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch.iter().map(|url| {
+                let client = &client;
+                scope.spawn(move || fetch_hls_part(client, url.clone(), deadline, cancelled))
+            }).collect();
+            jobs.into_iter().map(|job| job.join().map_err(|_| "SoundCloud HLS worker failed".to_owned())?)
+                .collect::<Result<Vec<_>, String>>()
+        })?;
+        for (mut part, size) in parts {
+            total += size;
+            if total > MAX_HLS_BYTES { return Err("SoundCloud HLS audio exceeds limit".into()); }
+            if std::io::copy(part.as_file_mut(), &mut output).map_err(|_| "Cannot assemble SoundCloud HLS audio")? != size {
+                return Err("Incomplete SoundCloud HLS assembly".into());
+            }
+        }
+    }
+    remaining(deadline, cancelled)?;
+    output.flush().map_err(|_| "Cannot flush SoundCloud HLS audio")?;
+    crate::streaming::validate_audio_file(output.path()).map_err(|error| format!("SoundCloud HLS unsupported audio: {error}"))?;
+    crate::catalog::playback_debug(format_args!("stage=sc_hls_ready bytes={total} elapsed_ms={}", started.elapsed().as_millis()));
+    Ok(crate::catalog::AudioFile(output, None))
 }
 
 #[cfg(test)]
@@ -435,13 +571,26 @@ mod tests {
     }
 
     #[test]
-    fn progressive_mp3_before_aac_and_no_snipped_hls_or_opus() {
+    fn progressive_before_clear_hls_and_opus() {
         let track: Track = serde_json::from_value(json!({"id":123,"media":{"transcodings":[
             item("hls","audio/mpeg",false), item("progressive","audio/mp4",false),
             item("progressive","audio/mpeg",true), item("progressive","audio/ogg; codecs=opus",false),
             item("progressive","audio/mpeg",false)]}})).unwrap();
         let formats: Vec<_> = candidates(&track).unwrap().iter().map(|(_, ext)| *ext).collect();
-        assert_eq!(formats, [".mp3",".m4a"]);
+        assert_eq!(formats, [".mp3",".m4a",".ogg",".mp3"]);
+    }
+
+    #[test]
+    fn clear_hls_playlist_preserves_order_and_rejects_restricted_layouts() {
+        let base = Url::parse("https://cf-media.sndcdn.com/path/playlist.m3u8").unwrap();
+        let list = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5,\npart1.m4a\n#EXTINF:5,\npart2.m4a\n#EXT-X-ENDLIST";
+        let HlsPlaylist::Media(parts) = parse_hls(list, &base).unwrap() else { panic!("expected media"); };
+        assert_eq!(parts.iter().map(|url| url.path()).collect::<Vec<_>>(), ["/path/init.mp4", "/path/part1.m4a", "/path/part2.m4a"]);
+        for line in ["#EXT-X-KEY:METHOD=AES-128,URI=\"key\"", "#EXT-X-BYTERANGE:10@0", "#EXT-X-DISCONTINUITY"] {
+            assert!(parse_hls(&format!("#EXTM3U\n{line}\npart.mp3\n#EXT-X-ENDLIST"), &base).is_err());
+        }
+        assert!(parse_hls("#EXTM3U\nhttps://unsafe.example/audio\n#EXT-X-ENDLIST", &base).is_err());
+        assert!(parse_hls("#EXTM3U\npart.mp3", &base).is_err());
     }
 
     #[test]

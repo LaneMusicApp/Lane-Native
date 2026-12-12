@@ -1023,7 +1023,8 @@ impl Catalog {
         }
         if let AudioSourceId::SoundCloud(raw) = source {
             playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
-            return self.soundcloud.download(raw, cancelled_flag, |client, url, suffix| {
+            return self.soundcloud.download(raw, cancelled_flag, |client, url, suffix, hls| {
+                if hls { return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag); }
                 if progressive {
                     match crate::remote_audio::RemoteAudio::probe(client.clone(), url.clone(),
                         crate::soundcloud::USER_AGENT, None, cancelled_flag) {

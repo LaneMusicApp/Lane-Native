@@ -94,12 +94,26 @@ impl AudioCache {
     ) -> io::Result<()> {
         // A remote source's temporary path is only an identity, not bytes.
         if audio.is_streaming() { return Ok(()); }
+        let input = File::open(audio.path())?;
+        let size = input.metadata()?.len();
+        self.put_complete_reader(id, quality, input, size, generation)
+    }
+
+    pub fn watch_stream(&self, id: &str, quality: AudioQuality, audio: &AudioFile, generation: u64) {
+        if let Some(remote) = &audio.1 {
+            remote.attach_cache(self.clone(), id, quality, generation);
+        }
+    }
+
+    pub(crate) fn can_store(&self, size: u64, generation: u64) -> bool {
+        self.config.lock().is_ok_and(|config| generation == config.generation && size > 0 && size <= config.limit)
+    }
+
+    pub(crate) fn put_complete_reader(&self, id: &str, quality: AudioQuality, mut input: File, size: u64, generation: u64) -> io::Result<()> {
         let config = self.config.lock().expect("cache lock");
         if generation != config.generation || config.limit == 0 {
             return Ok(());
         }
-        let mut input = File::open(audio.path())?;
-        let size = input.metadata()?.len();
         if size == 0 || size > config.limit {
             return Ok(());
         }

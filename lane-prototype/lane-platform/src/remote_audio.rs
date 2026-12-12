@@ -1,7 +1,7 @@
 //! Bounded, seekable HTTP byte-range source for interactive AAC playback.
 //! One response at a time; no complete-track staging or parallel range fetches.
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
@@ -11,6 +11,7 @@ use symphonia::core::io::MediaSource;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const BLOCK: u64 = 256 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
+static CACHE_FILL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 enum RangeMode { Header, Query }
@@ -23,6 +24,7 @@ pub(crate) struct RemoteAudio {
     length: u64,
     mode: RangeMode,
     mp4_index: Arc<Mutex<Option<Option<Arc<Mp4Index>>>>>,
+    cached: Arc<Mutex<Option<RangeCache>>>,
 }
 
 fn content_range(response: &Response) -> Option<(u64, u64, u64)> {
@@ -95,7 +97,7 @@ impl RemoteAudio {
                     .map_err(|_| "Remote audio probe did not return the promised bytes")?;
                 let prefix = &prefix[..(end + 1) as usize];
                 if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
-                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)) });
+                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(RangeCache::new())) });
             }
         }
         Err("Remote audio source does not support verified byte ranges".into())
@@ -310,9 +312,139 @@ impl MediaSource for IndexedSource {
     fn byte_len(&self) -> Option<u64> { Some(self.real.remote.length) }
 }
 
+// Sparse temporary storage; never keep full audio payloads in RAM. A hole
+// is not data. Only exact received byte intervals may be served or persisted.
+struct CacheTarget {
+    cache: crate::audio_cache::AudioCache,
+    id: String,
+    quality: lane_core::player_state::AudioQuality,
+    generation: u64,
+}
+struct RangeCache {
+    file: tempfile::NamedTempFile,
+    covered: Vec<(u64, u64)>, // sorted half-open intervals
+    target: Option<CacheTarget>,
+    fill_started: bool,
+}
+impl RangeCache {
+    fn new() -> Option<Self> {
+        Some(Self { file: tempfile::Builder::new().prefix("lane-range-").tempfile().ok()?,
+            covered: Vec::new(), target: None, fill_started: false })
+    }
+    fn read_at(&mut self, pos: u64, out: &mut [u8]) -> io::Result<usize> {
+        let Some((_, end)) = self.covered.iter().find(|(start, end)| *start <= pos && pos < *end) else { return Ok(0); };
+        let size = out.len().min((*end - pos) as usize);
+        self.file.as_file_mut().seek(SeekFrom::Start(pos))?;
+        self.file.as_file_mut().read_exact(&mut out[..size])?;
+        Ok(size)
+    }
+    fn record(&mut self, start: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() { return Ok(()); }
+        if self.covered.len() >= 4096 { return Err(io::Error::other("Too many sparse audio ranges")); }
+        self.file.as_file_mut().seek(SeekFrom::Start(start))?;
+        self.file.as_file_mut().write_all(data)?;
+        let mut a = start;
+        let mut b = start + data.len() as u64;
+        let first = self.covered.partition_point(|&(_, end)| end < a);
+        let mut last = first;
+        while last < self.covered.len() && self.covered[last].0 <= b {
+            a = a.min(self.covered[last].0);
+            b = b.max(self.covered[last].1);
+            last += 1;
+        }
+        self.covered.splice(first..last, [(a, b)]);
+        Ok(())
+    }
+    fn complete(&self, len: u64) -> bool { self.covered.as_slice() == [(0, len)] }
+}
+impl RemoteAudio {
+    pub(crate) fn attach_cache(&self, cache: crate::audio_cache::AudioCache, id: &str,
+        quality: lane_core::player_state::AudioQuality, generation: u64) {
+        if !cache.can_store(self.length, generation) { return; }
+        if let Ok(mut slot) = self.cached.lock() {
+            if let Some(state) = slot.as_mut() {
+                state.target = Some(CacheTarget { cache, id: id.into(), quality, generation });
+            }
+        }
+    }
+    fn cached_read(&self, pos: u64, out: &mut [u8]) -> usize {
+        let Ok(mut slot) = self.cached.lock() else { return 0; };
+        let Some(state) = slot.as_mut() else { return 0; };
+        match state.read_at(pos, out) {
+            Ok(n) => n,
+            Err(_) => { *slot = None; 0 }
+        }
+    }
+    fn record_bytes(&self, pos: u64, bytes: &[u8]) {
+        let Ok(mut slot) = self.cached.lock() else { return; };
+        let Some(state) = slot.as_mut() else { return; };
+        if state.record(pos, bytes).is_err() { *slot = None; return; }
+        if state.complete(self.length) {
+            if let Some(target) = state.target.take() {
+                let Ok(input) = state.file.reopen() else { return; };
+                let len = self.length;
+                // Copy and trim off the decoder thread. Generation checks
+                // prevent clear/logout or limit changes from restoring data.
+                let _ = std::thread::Builder::new().name("lane-cache-commit".into()).spawn(move || {
+                    if target.cache.put_complete_reader(&target.id, target.quality, input, len, target.generation).is_ok() {
+                        crate::catalog::playback_debug(format_args!("stage=stream_cache_complete bytes={len}"));
+                    }
+                });
+            }
+        }
+    }
+    pub(crate) fn fill_in_background(&self, cancelled: Arc<AtomicBool>, seeking: Arc<AtomicBool>) {
+        {
+            let Ok(mut slot) = self.cached.lock() else { return; };
+            let Some(state) = slot.as_mut() else { return; };
+            if state.fill_started || state.target.is_none() || state.complete(self.length) { return; }
+            if CACHE_FILL_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+            state.fill_started = true;
+        }
+        let remote = self.clone();
+        let spawned = std::thread::Builder::new().name("lane-cache-fill".into()).spawn(move || {
+            struct Release;
+            impl Drop for Release {
+                fn drop(&mut self) { CACHE_FILL_ACTIVE.store(false, Ordering::Release); }
+            }
+            let _release = Release;
+            // Foreground starts first, then one bounded read-ahead worker.
+            std::thread::sleep(Duration::from_millis(250));
+            let mut reader = remote.open(cancelled.clone());
+            let mut buffer = [0u8; 32 * 1024];
+            while !cancelled.load(Ordering::Relaxed) {
+                if seeking.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(30));
+                    continue;
+                }
+                let missing = {
+                    let Ok(slot) = remote.cached.lock() else { return; };
+                    let Some(state) = slot.as_ref() else { return; };
+                    let Some(target) = state.target.as_ref() else { return; };
+                    if !target.cache.can_store(remote.length, target.generation) { return; }
+                    let mut pos = 0;
+                    for &(start, end) in &state.covered {
+                        if start > pos { break; }
+                        pos = pos.max(end);
+                    }
+                    pos
+                };
+                if missing >= remote.length { return; }
+                if reader.pos != missing && reader.seek(SeekFrom::Start(missing)).is_err() { return; }
+                match reader.read(&mut buffer) {
+                    Ok(n) if n > 0 => {},
+                    _ => return,
+                }
+            }
+        });
+        if spawned.is_err() { CACHE_FILL_ACTIVE.store(false, Ordering::Release); }
+    }
+}
+
 struct BlockResponse {
     response: Response,
     end: u64,
+    next: u64,
 }
 
 pub(crate) struct RangeSource {
@@ -329,8 +461,13 @@ impl Read for RangeSource {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
         if out.is_empty() || self.pos >= self.remote.length { return Ok(0); }
+        let cached = self.remote.cached_read(self.pos, out);
+        if cached > 0 {
+            self.pos += cached as u64;
+            return Ok(cached);
+        }
         let active = self.active.get_mut().map_err(|_| io::Error::other("Remote audio reader unavailable"))?;
-        if active.as_ref().is_some_and(|block| self.pos > block.end) { *active = None; }
+        if active.as_ref().is_some_and(|block| self.pos > block.end || self.pos != block.next) { *active = None; }
         if active.is_none() {
             let end = (self.pos + BLOCK - 1).min(self.remote.length - 1);
             let started = Instant::now();
@@ -340,13 +477,18 @@ impl Read for RangeSource {
                 return Err(io::Error::other("Remote audio response returned an invalid range"));
             }
             crate::catalog::playback_debug(format_args!("stage=stream_range start={} end={end} elapsed_ms={}", self.pos, started.elapsed().as_millis()));
-            *active = Some(BlockResponse { response, end });
+            *active = Some(BlockResponse { response, end, next: self.pos });
         }
         let block = active.as_mut().expect("range just opened");
         let size = out.len().min((block.end - self.pos + 1) as usize);
         let result = block.response.read(&mut out[..size]);
         match result {
-            Ok(read) if read > 0 => { self.pos += read as u64; Ok(read) }
+            Ok(read) if read > 0 => {
+                self.remote.record_bytes(self.pos, &out[..read]);
+                self.pos += read as u64;
+                block.next = self.pos;
+                Ok(read)
+            }
             _ if self.cancelled.load(Ordering::Relaxed) => Err(io::Error::other("Audio stream cancelled")),
             _ => {
                 // A paused decoder can outlive an HTTP response's wall-clock
@@ -361,8 +503,9 @@ impl Read for RangeSource {
                 let size = out.len().min((end - self.pos + 1) as usize);
                 let read = response.read(&mut out[..size]).map_err(|_| io::Error::other("Remote audio range transfer failed"))?;
                 if read == 0 { return Err(io::Error::other("Remote audio range ended prematurely")); }
+                self.remote.record_bytes(self.pos, &out[..read]);
                 self.pos += read as u64;
-                *active = Some(BlockResponse { response, end });
+                *active = Some(BlockResponse { response, end, next: self.pos });
                 Ok(read)
             }
         }
@@ -394,6 +537,21 @@ impl MediaSource for RangeSource {
 mod tests {
     use super::*;
     use std::{io::{BufRead, BufReader, Write}, net::TcpListener, thread};
+
+    #[test]
+    fn sparse_cache_only_returns_received_bytes_and_merges_holes() {
+        let mut cache = RangeCache::new().unwrap();
+        cache.record(4, b"efgh").unwrap();
+        let mut out = [0; 8];
+        assert_eq!(cache.read_at(0, &mut out).unwrap(), 0);
+        assert_eq!(cache.read_at(4, &mut out).unwrap(), 4);
+        assert_eq!(&out[..4], b"efgh");
+        assert!(!cache.complete(8));
+        cache.record(0, b"abcd").unwrap();
+        assert!(cache.complete(8));
+        assert_eq!(cache.read_at(0, &mut out).unwrap(), 8);
+        assert_eq!(&out, b"abcdefgh");
+    }
 
     #[test]
     fn sidx_rejects_hierarchical_and_invalid_ranges() {
