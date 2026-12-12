@@ -413,3 +413,9 @@ The public repository contains a clean source snapshot of the latest stacked des
   CI and physical Fedora on-screen/off-screen FPS, visual comparison and
   GPU/CPU/RAM measurements remain acceptance gates; do not infer 60 FPS from
   worker timing alone.
+
+### Network playback regression follow-up (12 Dec 2026)
+
+- Reported Fedora failure: Lane audio relay HTTP 502, Invidious HTTP 503; cover requests also timed out. The current CI PCM smoke uses a synthetic offline file, and authenticated smoke was skipped on the observed main run.
+- Restore an independent anonymous direct AAC player route using the existing Electron profile contract. Accept only directly supplied, playable AAC formats on HTTPS Google media hosts; keep cancellation, HTTP 429 handling, quality accounting, validation and the previous relay fallbacks. Explicit catalog overrides remain isolated.
+- Add synthetic format-selection and URL-boundary regression coverage. Live provider and physical playback on the user's actual network remain unverified; this is not full WEB_REMIX/Opus parity. Cover failures and recommendations remain separate acceptance items.
