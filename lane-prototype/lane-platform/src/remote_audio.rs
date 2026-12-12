@@ -101,7 +101,11 @@ impl RemoteAudio {
     }
 
     pub(crate) fn open(&self, cancelled: Arc<AtomicBool>) -> RangeSource {
-        RangeSource { remote: self.clone(), pos: 0, active: Mutex::new(None), cancelled }
+        self.open_with_seekability(cancelled, Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(crate) fn open_with_seekability(&self, cancelled: Arc<AtomicBool>, seekable: Arc<AtomicBool>) -> RangeSource {
+        RangeSource { remote: self.clone(), pos: 0, active: Mutex::new(None), cancelled, seekable }
     }
 }
 
@@ -117,6 +121,7 @@ pub(crate) struct RangeSource {
     // Symphonia's MediaSource Sync contract without sharing read cursors.
     active: Mutex<Option<BlockResponse>>,
     cancelled: Arc<AtomicBool>,
+    seekable: Arc<AtomicBool>,
 }
 
 impl Read for RangeSource {
@@ -180,7 +185,7 @@ impl Seek for RangeSource {
 }
 
 impl MediaSource for RangeSource {
-    fn is_seekable(&self) -> bool { true }
+    fn is_seekable(&self) -> bool { self.seekable.load(Ordering::Relaxed) }
     fn byte_len(&self) -> Option<u64> { Some(self.remote.length) }
 }
 
@@ -219,7 +224,11 @@ mod tests {
         });
         let remote = RemoteAudio::probe(Client::new(), Url::parse(&format!("http://{address}/fixture")).unwrap(),
             "Lane test", Some(data.len() as u64), &AtomicBool::new(false)).unwrap();
-        let mut reader = remote.open(Arc::new(AtomicBool::new(false)));
+        let seekable = Arc::new(AtomicBool::new(false));
+        let mut reader = remote.open_with_seekability(Arc::new(AtomicBool::new(false)), seekable.clone());
+        assert!(!reader.is_seekable());
+        seekable.store(true, Ordering::Relaxed);
+        assert!(reader.is_seekable());
         assert_eq!(reader.byte_len(), Some(data.len() as u64));
         let mut sample = [0u8; 16];
         reader.read_exact(&mut sample).unwrap();

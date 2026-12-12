@@ -1448,8 +1448,8 @@ component FullscreenPlayer inherits Rectangle {
                 }
                 ChromeButton {
                     width: 56px; height: 56px; icon-size: 38px; selected: true; nav: true; expand-on-hover: true;
-                    icon: @image-url("icons/transport-play.svg"); alternate-icon: @image-url("icons/transport-pause.svg");
-                    label: self.show-alternate ? "Pause" : "Play"; show-alternate: App.playing || App.player-loading;
+                    icon: App.player-loading ? @image-url("icons/transport-loading.svg") : @image-url("icons/transport-play.svg"); alternate-icon: @image-url("icons/transport-pause.svg");
+                    label: App.player-loading ? "Cancel loading" : App.playing ? "Pause" : "Play"; show-alternate: App.playing;
                     hover-background: transparent; clicked => { App.play-pause(); }
                 }
                 ChromeButton {
@@ -3228,10 +3228,10 @@ component LaneMiniPlayer inherits Rectangle {
         spacing: 8px; alignment: center;
         ChromeButton { label: "Previous"; icon: @image-url("icons/previous.svg"); clicked => { App.prev-track(); } }
         ChromeButton {
-            label: App.playing || App.player-loading ? "Pause" : "Play";
+            label: App.player-loading ? "Cancel loading" : App.playing ? "Pause" : "Play";
             width: 34px; height: 34px; radius: 17px; primary: true; expand-on-hover: true; icon-size: 16px;
-            icon: @image-url("icons/transport-play.svg");
-            alternate-icon: @image-url("icons/transport-pause.svg"); show-alternate: App.playing || App.player-loading;
+            icon: App.player-loading ? @image-url("icons/transport-loading.svg") : @image-url("icons/transport-play.svg");
+            alternate-icon: @image-url("icons/transport-pause.svg"); show-alternate: App.playing;
             clicked => { App.play-pause(); }
         }
         ChromeButton { label: "Next"; icon: @image-url("icons/next.svg"); clicked => { App.next-track(); } }

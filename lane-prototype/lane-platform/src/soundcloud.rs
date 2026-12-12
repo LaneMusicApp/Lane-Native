@@ -7,15 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 use regex::Regex;
-use reqwest::{Url, StatusCode, blocking::{Client, RequestBuilder, Response}, redirect::Policy};
+use reqwest::{Url, StatusCode, blocking::{Client, Response}, redirect::Policy};
 use serde::Deserialize;
 
 const MAX_JSON: usize = 2 * 1024 * 1024;
 const MAX_SCRIPT: usize = 8 * 1024 * 1024;
-const DISCOVERY_BUDGET: Duration = Duration::from_secs(10);
-const RESOLVE_BUDGET: Duration = Duration::from_secs(20);
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(15);
+const RESOLVE_BUDGET: Duration = Duration::from_secs(25);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
 const API: &str = "https://api-v2.soundcloud.com";
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 #[derive(Clone)]
 pub(crate) struct SoundCloud {
@@ -27,6 +28,7 @@ pub(crate) struct SoundCloud {
 struct Cache {
     id: Option<String>,
     retry_at: Option<Instant>,
+    discovery_error: Option<String>,
     blocked_until: Option<Instant>,
 }
 
@@ -139,6 +141,23 @@ fn api_url(raw: &str) -> Option<Url> {
     (allowed(&url) && url.host_str() == Some("api-v2.soundcloud.com")).then_some(url)
 }
 
+// Match both HTML quote styles and optional cache-busting query strings.
+// Only the provider's known public script origin is accepted.
+fn script_urls(html: &str) -> Vec<Url> {
+    let pattern = Regex::new(r#"(?i)\bsrc\s*=\s*["']((?:https:)?//a-v2\.sndcdn\.com/assets/[^"'\s]+?\.js(?:\?[^"'\s]*)?)["']"#).expect("constant regex");
+    pattern.captures_iter(html).filter_map(|capture| {
+        let raw = capture.get(1)?.as_str();
+        let raw = if raw.starts_with("//") { format!("https:{raw}") } else { raw.to_owned() };
+        let url = Url::parse(&raw).ok()?;
+        (allowed(&url) && url.host_str() == Some("a-v2.sndcdn.com")).then_some(url)
+    }).collect()
+}
+
+fn public_client_id(script: &str) -> Option<String> {
+    let pattern = Regex::new(r#"\bclient_id["']?\s*[:=]\s*["']([a-zA-Z0-9]{32})["']"#).expect("constant regex");
+    Some(pattern.captures(script)?.get(1)?.as_str().to_owned())
+}
+
 fn suffix(format: &Transcoding) -> Option<&'static str> {
     if format.snipped || format.format.protocol != "progressive" { return None; }
     let mime = format.format.mime_type.to_ascii_lowercase();
@@ -183,7 +202,7 @@ impl SoundCloud {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(6))
-            .user_agent("Mozilla/5.0 Lane/1.8 (native)")
+            .user_agent(USER_AGENT)
             .redirect(Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 || !allowed(attempt.url()) {
                     attempt.error("unsafe SoundCloud redirect")
@@ -197,39 +216,56 @@ impl SoundCloud {
         let mut cache = self.cache.lock().map_err(|_| "SoundCloud cache unavailable")?;
         if let Some(id) = &cache.id { return Ok(id.clone()); }
         if cache.retry_at.is_some_and(|at| Instant::now() < at) {
-            return Err("SoundCloud discovery is cooling down".into());
+            return Err(cache.discovery_error.clone().unwrap_or_else(|| "SoundCloud discovery is cooling down".into()));
         }
         let deadline = deadline.min(Instant::now() + DISCOVERY_BUDGET);
         let result = self.discover_uncached(deadline, cancelled);
         match &result {
-            Ok(id) => { cache.id = Some(id.clone()); cache.retry_at = None; }
-            Err(_) if !cancelled.load(Ordering::Relaxed) => cache.retry_at = Some(Instant::now() + RETRY_DELAY),
+            Ok(id) => { cache.id = Some(id.clone()); cache.retry_at = None; cache.discovery_error = None; }
+            Err(error) if !cancelled.load(Ordering::Relaxed) => {
+                cache.retry_at = Some(Instant::now() + RETRY_DELAY);
+                cache.discovery_error = Some(error.clone());
+            },
             Err(_) => {}
         }
         result
     }
 
     fn discover_uncached(&self, deadline: Instant, cancelled: &AtomicBool) -> Result<String, String> {
+        let start = Instant::now();
         let home = self.client.get("https://soundcloud.com")
             .header("accept", "text/html,application/xhtml+xml")
+            .header("accept-encoding", "identity")
             .timeout(remaining(deadline, cancelled)?).send()
-            .map_err(|_| "SoundCloud home unavailable")?;
-        if !home.status().is_success() { return Err("SoundCloud home unavailable".into()); }
+            .map_err(|error| if error.is_timeout() { "SoundCloud home timed out" } else { "SoundCloud home network failure" })?;
+        let status = home.status();
+        crate::catalog::playback_debug(format_args!("stage=sc_home status={} elapsed_ms={}", status.as_u16(), start.elapsed().as_millis()));
+        if !status.is_success() { return Err(format!("SoundCloud home HTTP {}", status.as_u16())); }
         let html = bounded_text(home, MAX_JSON)?;
-        let scripts = Regex::new(r#"src="((?:https:)?//a-v2\.sndcdn\.com/assets/[^"]+\.js)""#).expect("constant regex");
-        let ids = Regex::new(r#"client_id\s*[:=]\s*"([a-zA-Z0-9]{32})""#).expect("constant regex");
-        let matches: Vec<_> = scripts.captures_iter(&html).filter_map(|m| m.get(1)).collect();
-        for matched in matches.into_iter().rev().take(12) {
+        let scripts = script_urls(&html);
+        crate::catalog::playback_debug(format_args!("stage=sc_discovery_scripts count={}", scripts.len()));
+        if scripts.is_empty() { return Err("SoundCloud home contained no recognized public scripts".into()); }
+        for (index, url) in scripts.into_iter().rev().take(24).enumerate() {
             let time = remaining(deadline, cancelled)?;
-            let raw = matched.as_str();
-            let url = if raw.starts_with("//") { format!("https:{raw}") } else { raw.to_owned() };
-            let Ok(url) = Url::parse(&url) else { continue };
-            if !allowed(&url) || url.host_str() != Some("a-v2.sndcdn.com") { continue; }
-            let Ok(response) = self.client.get(url).timeout(time).send() else { continue };
-            if !response.status().is_success() { continue; }
+            let started = Instant::now();
+            let response = match self.client.get(url).header("accept", "*/*")
+                .header("accept-encoding", "identity").timeout(time.min(Duration::from_secs(4))).send() {
+                Ok(response) => response,
+                Err(_) => {
+                    crate::catalog::playback_debug(format_args!("stage=sc_script_failed index={index} elapsed_ms={}", started.elapsed().as_millis()));
+                    continue;
+                }
+            };
+            let status = response.status();
+            crate::catalog::playback_debug(format_args!("stage=sc_script index={index} status={} elapsed_ms={}", status.as_u16(), started.elapsed().as_millis()));
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err("SoundCloud discovery HTTP 429".into());
+            }
+            if !status.is_success() { continue; }
             let Ok(script) = bounded_text(response, MAX_SCRIPT) else { continue };
-            if let Some(id) = ids.captures(&script).and_then(|capture| capture.get(1)) {
-                return Ok(id.as_str().to_owned());
+            if let Some(id) = public_client_id(&script) {
+                crate::catalog::playback_debug(format_args!("stage=sc_discovery_ready elapsed_ms={}", start.elapsed().as_millis()));
+                return Ok(id);
             }
         }
         Err("SoundCloud public client identifier unavailable".into())
@@ -293,7 +329,7 @@ impl SoundCloud {
     }
 
     pub(crate) fn download<R>(&self, raw: &str, cancelled: &AtomicBool,
-        mut save: impl FnMut(RequestBuilder, &str) -> Result<R, String>) -> Result<R, String> {
+        mut save: impl FnMut(Client, Url, &str) -> Result<R, String>) -> Result<R, String> {
         if self.cache.lock().map_err(|_| "SoundCloud cache unavailable")?.blocked_until.is_some_and(|at| Instant::now() < at) {
             return Err("SoundCloud rate limited playback; retry later".into());
         }
@@ -340,7 +376,7 @@ impl SoundCloud {
             let Ok(media) = Url::parse(&parsed.url) else { continue };
             if !allowed(&media) { continue; }
             remaining(deadline, cancelled)?;
-            match save(self.client.get(media), extension) {
+            match save(self.client.clone(), media, extension) {
                 Ok(audio) => return Ok(audio),
                 Err(error) if error.contains("HTTP 429") => return Err(error),
                 Err(error) => last = error,
@@ -372,6 +408,16 @@ mod tests {
         raw["policy"] = json!("SNIP");
         assert!(serde_json::from_value::<SearchTrack>(raw).unwrap().into_client().is_none());
     }
+    #[test]
+    fn public_discovery_accepts_quote_styles_and_rejects_other_hosts() {
+        let html = r#"<script src='//a-v2.sndcdn.com/assets/a.js?v=1'></script><script src="https://a-v2.sndcdn.com/assets/b.js"></script><script src="https://elsewhere.test/assets/fake.js"></script>"#;
+        assert_eq!(script_urls(html).len(), 2);
+        // Synthetic identifier only.
+        let id = "abcdefghijklmnopqrstuvwxyz012345";
+        assert_eq!(public_client_id(&format!("client_id:'{id}'")).as_deref(), Some(id));
+        assert_eq!(public_client_id(&format!(r#""client_id":"{id}""#)).as_deref(), Some(id));
+    }
+
     #[test]
     fn original_id_contract_and_host_boundaries() {
         for input in ["123", "sc:123", "soundcloud:123", "soundcloud:track:123", "soundcloud:tracks:123"] {

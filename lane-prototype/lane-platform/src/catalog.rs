@@ -149,9 +149,9 @@ impl AudioFile {
         self.0.path()
     }
     pub fn is_streaming(&self) -> bool { self.1.is_some() }
-    fn streaming(remote: crate::remote_audio::RemoteAudio) -> Result<Self, String> {
+    fn streaming(remote: crate::remote_audio::RemoteAudio, suffix: &str) -> Result<Self, String> {
         // Keep a unique path identity for repeat/reopen; this is not a cache file.
-        let identity = tempfile::Builder::new().prefix("lane-stream-").suffix(".m4a")
+        let identity = tempfile::Builder::new().prefix("lane-stream-").suffix(suffix)
             .tempfile().map_err(|_| "Could not create stream identity")?;
         Ok(Self(identity, Some(remote)))
     }
@@ -976,7 +976,7 @@ impl Catalog {
                     profile.user_agent, length_hint, cancelled) {
                     Ok(remote) => {
                         playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={}", profile.name, remote.len()));
-                        return AudioFile::streaming(remote).map(|audio| (audio, actual_quality));
+                        return AudioFile::streaming(remote, ".m4a").map(|audio| (audio, actual_quality));
                     }
                     Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                     Err(error) => {
@@ -1023,8 +1023,19 @@ impl Catalog {
         }
         if let AudioSourceId::SoundCloud(raw) = source {
             playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
-            return self.soundcloud.download(raw, cancelled_flag, |request, suffix| {
-                self.save_audio(request, suffix, "SoundCloud audio", cancelled)
+            return self.soundcloud.download(raw, cancelled_flag, |client, url, suffix| {
+                if progressive {
+                    match crate::remote_audio::RemoteAudio::probe(client.clone(), url.clone(),
+                        crate::soundcloud::USER_AGENT, None, cancelled_flag) {
+                        Ok(remote) => {
+                            playback_debug(format_args!("stage=sc_stream_ready track={id} bytes={}", remote.len()));
+                            return AudioFile::streaming(remote, suffix);
+                        }
+                        Err(error) if is_rate_limited(&error) || cancelled() => return Err(error),
+                        Err(error) => playback_debug(format_args!("stage=sc_stream_probe_failed track={id} error={error}")),
+                    }
+                }
+                self.save_audio(client.get(url), suffix, "SoundCloud audio", cancelled)
             }).map(|audio| (audio, quality));
         }
         if let AudioSourceId::YouTube(id) = source {

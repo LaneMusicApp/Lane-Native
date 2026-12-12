@@ -163,7 +163,29 @@ impl StreamingPlayer {
         let Some(remote) = &file.1 else { return self.prepare_file_at(file.path(), position_ms); };
         self.stop_thread();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let source = open_media_source(Box::new(remote.open(cancelled.clone())), Some("m4a"))?;
+        let extension = file.path().extension().and_then(|value| value.to_str());
+        // Symphonia 0.5's ISO MP4 reader scans every top-level atom if the
+        // source advertises seekability during construction. For fragmented
+        // fast-start MP4, open incrementally and then enable random access
+        // for its normal packet/seek path. Non-fast-start files still use
+        // the ordinary seekable probe if the incremental probe fails.
+        let started = std::time::Instant::now();
+        let source = if extension == Some("m4a") {
+            let seekable = Arc::new(AtomicBool::new(false));
+            match open_media_source(Box::new(remote.open_with_seekability(cancelled.clone(), seekable.clone())), extension) {
+                Ok(source) => {
+                    seekable.store(true, Ordering::Relaxed);
+                    crate::catalog::playback_debug(format_args!("stage=stream_probe_incremental elapsed_ms={}", started.elapsed().as_millis()));
+                    source
+                }
+                Err(error) => {
+                    crate::catalog::playback_debug(format_args!("stage=stream_probe_seekable_fallback error={error}"));
+                    open_media_source(Box::new(remote.open(cancelled.clone())), extension)?
+                }
+            }
+        } else {
+            open_media_source(Box::new(remote.open(cancelled.clone())), extension)?
+        };
         self.remote_cancel = Some(cancelled);
         self.start_source(file.path(), position_ms, false, source)
     }
@@ -779,6 +801,62 @@ fn bytemuck_i16(samples: &[i16]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_mp4_incremental_probe_decodes_and_seeks() {
+        use base64::Engine;
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        // 250 ms of synthetic stereo silence, generated with ffmpeg's
+        // empty_moov + default_base_moof + fragmented MP4 muxer.
+        let mut bytes = base64::engine::general_purpose::STANDARD.decode(
+            "AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAArxtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABv3RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVttZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAKxEAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEGbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADKc3RibAAAAH5zdHNkAAAAAAAAAAEAAABubXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAAKxEAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAPoAAAD6AAWAgIAFEhBW5QAGgICAAQIAAAAUYnRydAAAAAAAAPoAAAD6AAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDMAAAB4bW9vZgAAABBtZmhkAAAAAAAAAAEAAABgdHJhZgAAABx0ZmhkAAIAOAAAAAEAAAQAAAAAFwIAAAAAAAAUdGZkdAEAAAAAAAAAAAAAAAAAACh0cnVuAAACAQAAAAUAAACAAAAAFwAAAAYAAAAGAAAABgAAAAYAAAA3bWRhdN4CAExhdmM2MS4xOS4xMDEAQiAIwRg4IRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcAAAAZG1vb2YAAAAQbWZoZAAAAAAAAAACAAAATHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAFAAAAAAUdHJ1bgAAAAEAAAAFAAAAbAAAACZtZGF0IRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcAAAAbG1vb2YAAAAQbWZoZAAAAAAAAAADAAAAVHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAKAAAAAAcdHJ1bgAAAQEAAAACAAAAdAAABAAAAAMRAAAAFG1kYXQhEARgjBwhEARgjBwAAABpbWZyYQAAAFF0ZnJhAQAAAAAAAAEAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAtgBAQEAAAAAAAAUAAAAAAAAAAOHAQEBAAAAAAAAKAAAAAAAAAAEEQEBAQAAABBtZnJvAAAAAAAAAGk="
+        ).unwrap();
+        // A trailing free atom makes a complete-file metadata scan observable.
+        bytes.extend_from_slice(&(512_u32 * 1024).to_be_bytes());
+        bytes.extend_from_slice(b"free");
+        bytes.resize(bytes.len() + 512 * 1024 - 8, 0);
+        struct ProbeSource {
+            data: Cursor<Vec<u8>>,
+            seekable: Arc<AtomicBool>,
+            furthest: Arc<AtomicU64>,
+        }
+        impl Read for ProbeSource {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.data.read(out)?;
+                self.furthest.fetch_max(self.data.position(), Ordering::Relaxed);
+                Ok(read)
+            }
+        }
+        impl Seek for ProbeSource {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                let pos = self.data.seek(to)?;
+                self.furthest.fetch_max(pos, Ordering::Relaxed);
+                Ok(pos)
+            }
+        }
+        impl MediaSource for ProbeSource {
+            fn is_seekable(&self) -> bool { self.seekable.load(Ordering::Relaxed) }
+            fn byte_len(&self) -> Option<u64> { Some(self.data.get_ref().len() as u64) }
+        }
+        let seekable = Arc::new(AtomicBool::new(false));
+        let furthest = Arc::new(AtomicU64::new(0));
+        let source = ProbeSource { data: Cursor::new(bytes), seekable: seekable.clone(), furthest: furthest.clone() };
+        let mut opened = open_media_source(Box::new(source), Some("m4a")).unwrap();
+        assert!(furthest.load(Ordering::Relaxed) < 128 * 1024, "probe must not scan the tail");
+        seekable.store(true, Ordering::Relaxed);
+        let packet = opened.format.next_packet().unwrap();
+        assert!(opened.decoder.decode(&packet).unwrap().frames() > 0);
+        for millis in [150, 0] {
+            opened.format.seek(symphonia::core::formats::SeekMode::Accurate,
+                symphonia::core::formats::SeekTo::Time {
+                    time: Time::new(0, millis as f64 / 1000.0), track_id: Some(opened.track_id),
+                }).unwrap();
+            opened.decoder.reset();
+            let packet = opened.format.next_packet().unwrap();
+            assert!(opened.decoder.decode(&packet).unwrap().frames() > 0);
+        }
+    }
+
 
     #[test]
     fn preflight_requires_decodable_pcm_not_just_a_mime_type() {

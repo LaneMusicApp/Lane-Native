@@ -768,6 +768,19 @@ impl Desktop {
         }
         self.poll_audio_download();
         self.poll_audio_open();
+        // Device initialization is not playback: the decoder can still be
+        // waiting for its first network packet. Publish Playing only once
+        // PCM has actually been accepted by the output sink.
+        if self.player.status == Status::Loading {
+            if let Some(audio) = self.audio.as_ref() {
+                if audio.submitted_ms() > 0 {
+                    self.player.set_status(Status::Playing, None);
+                    playback_debug(format_args!("stage=playing session={} duration_ms={:.0}", self.player.queue().session(), self.player.duration_ms));
+                } else if audio.finished() {
+                    self.player.set_status(Status::Error, Some("Audio ended before the first samples".into()));
+                }
+            }
+        }
         self.poll_radio_refill();
         self.maybe_refill_early();
         self.maybe_prefetch_audio();
@@ -884,7 +897,10 @@ impl Desktop {
                             self.player.set_status(Status::Error, Some("Audio source unavailable".into()));
                         }
                     }
-                } else if let Some(audio) = &self.audio { audio.play(); }
+                } else if let Some(audio) = &self.audio {
+                    if audio.submitted_ms() == 0 { self.player.set_status(Status::Loading, None); }
+                    audio.play();
+                }
             }
             PlayerEffect::Seek(position) => {
                 if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
@@ -1066,8 +1082,7 @@ impl Desktop {
                 audio.play();
                 self.audio = Some(audio);
                 self.remote_file = file;
-                self.player.update_from_audio(session, Status::Playing, None);
-                playback_debug(format_args!("stage=playing session={session} duration_ms={duration:.0}"));
+                playback_debug(format_args!("stage=device_ready session={session} duration_ms={duration:.0}"));
 
             }
             Err(error) => {
