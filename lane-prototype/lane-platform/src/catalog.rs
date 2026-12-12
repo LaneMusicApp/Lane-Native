@@ -820,44 +820,74 @@ impl Catalog {
         self.retrieve_track_audio(track, quality, cancelled, true)
     }
 
+    /// Look-ahead is opportunistic: resolve only directly playable ranges.
+    /// Full fallback/retry chains belong to foreground selections, never a
+    /// pending queue entry that can make Next wait for an unrelated timeout.
+    pub fn prefetch_track_audio_with_quality(
+        &self, track: &Track, quality: lane_core::player_state::AudioQuality, cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        self.retrieve_audio(&track.id, quality, cancelled, true, true, None)
+    }
+
     fn retrieve_track_audio(
         &self, track: &Track, quality: lane_core::player_state::AudioQuality,
         cancelled: &AtomicBool, progressive: bool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         playback_debug(format_args!("stage=resolve track={:?} quality={quality:?}", track.id));
-        let direct = self.retrieve_audio(&track.id, quality, cancelled, progressive);
+        let direct = self.retrieve_audio(&track.id, quality, cancelled, progressive, false, None);
         let Err(primary_error) = direct else { return direct; };
         playback_debug(format_args!("stage=primary_failed track={:?} error={primary_error}", track.id));
         if cancelled.load(Ordering::Relaxed) || is_rate_limited(&primary_error) {
             return Err(primary_error);
         }
+        let fallback = || {
+            // Leave the slow public proxy until after independent catalog
+            // alternatives. Do not retry explicit YouTube restrictions.
+            if progressive && !youtube_unavailable(&primary_error)
+                && let Some(AudioSourceId::YouTube(id)) = audio_source_id(&track.id)
+                && !cancelled.load(Ordering::Relaxed) {
+                playback_debug(format_args!("stage=provider track={id} source=Invidious"));
+                let request = self.client.get(format!("{INVIDIOUS}/latest_version"))
+                    .query(&[("id", id), ("itag", "140"), ("local", "true")]);
+                return self.save_audio_with_timeout(request, ".m4a", "Invidious audio",
+                    Duration::from_secs(6), || cancelled.load(Ordering::Relaxed))
+                    .map(|audio| (audio, lane_core::player_state::AudioQuality::Standard))
+                    .map_err(|error| format!("{primary_error}; {error}"));
+            }
+            Err(primary_error.clone())
+        };
         let query = format!("{} {}", track.artists.trim(), track.title.trim());
         if track.title.trim().is_empty() || track.artists.trim().is_empty() {
-            return Err(primary_error);
+            return fallback();
         }
+        let alternate_deadline = progressive.then(|| Instant::now() + Duration::from_secs(12));
         let candidates = match audio_source_id(&track.id) {
-            Some(AudioSourceId::YouTube(_)) => match self.soundcloud.search_cancellable(&query, cancelled) {
+            Some(AudioSourceId::YouTube(_)) => match self.soundcloud.search_until(&query, cancelled, alternate_deadline) {
                 Ok(tracks) => tracks,
                 Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
-                Err(_) => Vec::new(),
+                Err(error) => {
+                    playback_debug(format_args!("stage=alternate_search_failed track={:?} error={error}", track.id));
+                    Vec::new()
+                },
             }.into_iter().filter(|t| matches!(audio_source_id(&t.id), Some(AudioSourceId::SoundCloud(_)))).collect(),
             Some(AudioSourceId::SoundCloud(_)) => self.search_lane(&query, "track").unwrap_or_default()
                 .into_iter().filter_map(|item| match item {
                     catalog::SearchResult::Track { track, .. } if matches!(audio_source_id(&track.id), Some(AudioSourceId::YouTube(_))) => Some(self.lane_track(track)),
                     _ => None,
                 }).collect::<Vec<_>>(),
-            _ => return Err(primary_error),
+            _ => return fallback(),
         };
         for candidate in chart_match::playback_candidates(track, candidates) {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+            if alternate_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
             playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
-            match self.retrieve_audio(&candidate.id, quality, cancelled, progressive) {
+            match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, alternate_deadline) {
                 Ok(audio) => return Ok(audio),
                 Err(error) if is_rate_limited(&error) => return Err(error),
-                Err(_) => {}
+                Err(error) => playback_debug(format_args!("stage=alternate_failed original={:?} candidate={:?} error={error}", track.id, candidate.id)),
             }
         }
-        Err(primary_error)
+        fallback()
     }
 
     /// Acquire the same genuine anonymous visitor context as the desktop
@@ -895,10 +925,10 @@ impl Catalog {
     /// signature deciphering, access-gate overrides or token minting.
     fn download_direct_youtube(
         &self, id: &str, quality: lane_core::player_state::AudioQuality,
-        cancelled: &AtomicBool, progressive: bool,
+        cancelled: &AtomicBool, progressive: bool, prefetch: bool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         let visitor = self.youtube_visitor(cancelled);
-        let deadline = Instant::now() + Duration::from_secs(40);
+        let deadline = Instant::now() + Duration::from_secs(if prefetch { 8 } else if progressive { 18 } else { 40 });
         let mut last_error = "YouTube direct audio unavailable".to_owned();
         for profile in YOUTUBE_AUDIO_PROFILES {
             if cancelled.load(Ordering::Relaxed) {
@@ -939,7 +969,7 @@ impl Catalog {
                 .header("X-YouTube-Client-Version", profile.version)
                 .header("X-Origin", profile.origin)
                 .header("Origin", profile.origin)
-                .timeout(remaining.min(Duration::from_secs(8)))
+                .timeout(remaining.min(Duration::from_secs(if prefetch { 3 } else { 8 })))
                 .json(&serde_json::json!({
                     "videoId": id,
                     "context": { "client": context }
@@ -972,8 +1002,10 @@ impl Catalog {
                 let length_hint = body.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array())
                     .and_then(|formats| formats.iter().find(|f| f.get("url").and_then(|v| v.as_str()).and_then(|raw| Url::parse(raw).ok()).as_ref() == Some(&url)))
                     .and_then(|f| f.get("contentLength")).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
-                match crate::remote_audio::RemoteAudio::probe(self.youtube_direct.clone(), url.clone(),
-                    profile.user_agent, length_hint, cancelled) {
+                let probe_timeout = deadline.saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(if prefetch { 3 } else { 8 }));
+                match crate::remote_audio::RemoteAudio::probe_with_timeout(self.youtube_direct.clone(), url.clone(),
+                    profile.user_agent, length_hint, cancelled, probe_timeout) {
                     Ok(remote) => {
                         playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={}", profile.name, remote.len()));
                         return AudioFile::streaming(remote, ".m4a").map(|audio| (audio, actual_quality));
@@ -1002,12 +1034,12 @@ impl Catalog {
     pub fn download_audio_with_quality(
         &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
-        self.retrieve_audio(id, quality, cancelled_flag, false)
+        self.retrieve_audio(id, quality, cancelled_flag, false, false, None)
     }
 
     fn retrieve_audio(
         &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
-        progressive: bool,
+        progressive: bool, prefetch: bool, alternate_deadline: Option<Instant>,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         use lane_core::player_state::AudioQuality;
         let cancelled = || cancelled_flag.load(Ordering::Relaxed);
@@ -1016,18 +1048,29 @@ impl Catalog {
         }
         let source = audio_source_id(id).ok_or("No native playback source for this provider")?;
         if let AudioSourceId::Audius(raw) = source {
+            if prefetch { return Err("Audius deferred to foreground".into()); }
             playback_debug(format_args!("stage=provider track={id} source=Audius"));
             let url = format!("{AUDIUS_API}/tracks/{raw}/stream");
             let request = self.client.get(url).query(&[("app_name", "Lane")]);
             return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
         }
         if let AudioSourceId::SoundCloud(raw) = source {
+            if prefetch { return Err("SoundCloud resolution deferred to foreground".into()); }
             playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
-            return self.soundcloud.download(raw, cancelled_flag, |client, url, suffix, hls| {
-                if hls { return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag); }
+            return self.soundcloud.download(raw, cancelled_flag, alternate_deadline, |client, url, suffix, hls| {
+                if hls {
+                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline);
+                }
                 if progressive {
-                    match crate::remote_audio::RemoteAudio::probe(client.clone(), url.clone(),
-                        crate::soundcloud::USER_AGENT, None, cancelled_flag) {
+                    let probe = if let Some(deadline) = alternate_deadline {
+                        crate::remote_audio::RemoteAudio::probe_with_timeout(client.clone(), url.clone(),
+                            crate::soundcloud::USER_AGENT, None, cancelled_flag,
+                            deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(8)))
+                    } else {
+                        crate::remote_audio::RemoteAudio::probe(client.clone(), url.clone(),
+                            crate::soundcloud::USER_AGENT, None, cancelled_flag)
+                    };
+                    match probe {
                         Ok(remote) => {
                             playback_debug(format_args!("stage=sc_stream_ready track={id} bytes={}", remote.len()));
                             return AudioFile::streaming(remote, suffix);
@@ -1036,7 +1079,8 @@ impl Catalog {
                         Err(error) => playback_debug(format_args!("stage=sc_stream_probe_failed track={id} error={error}")),
                     }
                 }
-                self.save_audio(client.get(url), suffix, "SoundCloud audio", cancelled)
+                let timeout = alternate_deadline.map_or(Duration::from_secs(35), |deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(35)));
+                self.save_audio_with_timeout(client.get(url), suffix, "SoundCloud audio", timeout, cancelled)
             }).map(|audio| (audio, quality));
         }
         if let AudioSourceId::YouTube(id) = source {
@@ -1044,11 +1088,20 @@ impl Catalog {
             // catalog overrides (including loopback tests) isolated from it.
             let mut direct_error = None;
             if matches!(self.lane.as_str().trim_end_matches('/'), LANE_API | "https://lane-app.site") {
-                match self.download_direct_youtube(id, quality, cancelled_flag, progressive) {
+                match self.download_direct_youtube(id, quality, cancelled_flag, progressive, prefetch) {
                     Ok(audio) => return Ok(audio),
                     Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                     Err(error) => direct_error = Some(error),
                 }
+            }
+            if prefetch {
+                return Err(direct_error.unwrap_or_else(|| "YouTube look-ahead unavailable".into()));
+            }
+            // An explicit player restriction/unavailability is not resolved by
+            // retrying the same recording against every proxy. The caller
+            // may still find an independently available matched recording.
+            if progressive && direct_error.as_deref().is_some_and(youtube_unavailable) {
+                return Err(direct_error.expect("checked direct error"));
             }
             // The browser reference uses lane-app.site for its public relay,
             // not the account-worker origin. Keep configured overrides intact.
@@ -1072,12 +1125,18 @@ impl Catalog {
                     let request = self.client.get(proxy.clone()).query(&[("itag", itag)]);
                     playback_debug(format_args!("stage=relay_format track={id} itag={itag} quality={actual_quality:?}"));
                     match self.save_audio_with_timeout(request, ".m4a", "Lane YouTube audio",
-                        Duration::from_secs(12), cancelled) {
+                        Duration::from_secs(if progressive { 6 } else { 12 }), cancelled) {
                         Ok(audio) => return Ok((audio, actual_quality)),
                         Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                         Err(error) => relay_error = error,
                     }
                 }
+            }
+            if progressive {
+                return Err(match direct_error {
+                    Some(error) => format!("{error}; {relay_error}"),
+                    None => relay_error,
+                });
             }
             playback_debug(format_args!("stage=provider track={id} source=Invidious"));
             let request = self
@@ -1352,6 +1411,11 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn youtube_unavailable(error: &str) -> bool {
+    matches!(error.strip_prefix("YouTube direct player: ").and_then(|rest| rest.split_whitespace().next()),
+        Some("LOGIN_REQUIRED" | "UNPLAYABLE" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED"))
 }
 
 fn is_rate_limited(error: &str) -> bool {

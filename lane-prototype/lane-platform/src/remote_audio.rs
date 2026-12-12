@@ -83,6 +83,12 @@ impl RemoteAudio {
 
     pub(crate) fn probe(client: Client, url: Url, user_agent: &'static str,
         length_hint: Option<u64>, cancelled: &AtomicBool) -> Result<Self, String> {
+        Self::probe_with_timeout(client, url, user_agent, length_hint, cancelled, Duration::from_secs(8))
+    }
+
+    pub(crate) fn probe_with_timeout(client: Client, url: Url, user_agent: &'static str,
+        length_hint: Option<u64>, cancelled: &AtomicBool, timeout: Duration) -> Result<Self, String> {
+        let deadline = Instant::now() + timeout;
         if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
         if length_hint.is_some_and(|len| len == 0 || len > MAX_BYTES) { return Err("Remote audio size is unsupported".into()); }
         let end = length_hint.map_or(63, |len| 63.min(len.saturating_sub(1)));
@@ -90,7 +96,9 @@ impl RemoteAudio {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
             // Do not retry a refusal or rate-limit via an alternate request
             // style. Only fall back when a successful response ignored Range.
-            let mut response = range_request(&client, &url, user_agent, mode, 0, end, Duration::from_secs(8))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err("Remote audio probe timed out".into()); }
+            let mut response = range_request(&client, &url, user_agent, mode, 0, end, remaining)?;
             if let Some(length) = valid_range(&response, 0, end, length_hint, mode) {
                 let mut prefix = [0; 64];
                 response.read_exact(&mut prefix[..(end + 1) as usize])
@@ -422,12 +430,19 @@ impl RemoteAudio {
                     let Some(state) = slot.as_ref() else { return; };
                     let Some(target) = state.target.as_ref() else { return; };
                     if !target.cache.can_store(remote.length, target.generation) { return; }
-                    let mut pos = 0;
-                    for &(start, end) in &state.covered {
-                        if start > pos { break; }
-                        pos = pos.max(end);
-                    }
-                    pos
+                    // Fill ahead of the decoder's initial active range,
+                    // instead of competing for the same first bytes. Close
+                    // remaining prefix holes only after the tail is covered.
+                    let first_missing = |mut pos: u64| {
+                        for &(start, end) in &state.covered {
+                            if end <= pos { continue; }
+                            if start > pos { break; }
+                            pos = pos.max(end);
+                        }
+                        pos
+                    };
+                    let ahead = first_missing(BLOCK.min(remote.length));
+                    if ahead < remote.length { ahead } else { first_missing(0) }
                 };
                 if missing >= remote.length { return; }
                 if reader.pos != missing && reader.seek(SeekFrom::Start(missing)).is_err() { return; }

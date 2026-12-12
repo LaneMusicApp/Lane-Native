@@ -1167,7 +1167,7 @@ impl Desktop {
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    let server = account.and_then(|(commands, owner)| {
+                    let server = account.filter(|_| session != 0).and_then(|(commands, owner)| {
                         let video_id = lane_platform::catalog::youtube_video_id(&id)?;
                         let deadline = Instant::now() + Duration::from_secs(5);
                         let (result, response) = mpsc::sync_channel(1);
@@ -1208,7 +1208,10 @@ impl Desktop {
                             }
                         }
                     });
-                    server.map(Ok).unwrap_or_else(|| catalog.playable_track_audio_with_quality(&track, quality, &flag))
+                    server.map(Ok).unwrap_or_else(|| {
+                        if session == 0 { catalog.prefetch_track_audio_with_quality(&track, quality, &flag) }
+                        else { catalog.playable_track_audio_with_quality(&track, quality, &flag) }
+                    })
                         .map(|(audio, retrieved_quality)| {
                             store_quality = Some(retrieved_quality);
                             audio
@@ -1263,7 +1266,10 @@ impl Desktop {
                     let path = file.path().to_path_buf();
                     self.schedule_audio(session, self.player.position_ms, path, Some(file), true);
                 }
+                // A look-ahead only attempts directly playable ranges, so
+                // a miss resumes the full foreground chain exactly once.
                 Err(ref error) if adopted && !rate_limited(error) => {
+                    playback_debug(format_args!("stage=prefetch_miss session={session} error={error}"));
                     if let Some(track) = self.player.queue().current().cloned() {
                         self.audio_request = Some((session, track));
                     }

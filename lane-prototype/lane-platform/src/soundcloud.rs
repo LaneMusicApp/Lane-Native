@@ -307,8 +307,12 @@ impl SoundCloud {
     }
 
     pub(crate) fn search_cancellable(&self, query: &str, cancelled: &AtomicBool) -> Result<Vec<lane_core::client_track::Track>, String> {
-        remaining(Instant::now() + RESOLVE_BUDGET, cancelled)?;
-        let deadline = Instant::now() + RESOLVE_BUDGET;
+        self.search_until(query, cancelled, None)
+    }
+
+    pub(crate) fn search_until(&self, query: &str, cancelled: &AtomicBool, limit: Option<Instant>) -> Result<Vec<lane_core::client_track::Track>, String> {
+        let deadline = (Instant::now() + RESOLVE_BUDGET).min(limit.unwrap_or_else(|| Instant::now() + RESOLVE_BUDGET));
+        remaining(deadline, cancelled)?;
         let mut url = api_url(&format!("{API}/search/tracks")).ok_or("Invalid SoundCloud search URL")?;
         url.query_pairs_mut().append_pair("q", query).append_pair("limit", "20");
         let mut client_id = self.discover(deadline, cancelled)?;
@@ -333,12 +337,12 @@ impl SoundCloud {
             .filter_map(SearchTrack::into_client).take(20).collect())
     }
 
-    pub(crate) fn download<R>(&self, raw: &str, cancelled: &AtomicBool,
+    pub(crate) fn download<R>(&self, raw: &str, cancelled: &AtomicBool, limit: Option<Instant>,
         mut save: impl FnMut(Client, Url, &str, bool) -> Result<R, String>) -> Result<R, String> {
         if self.cache.lock().map_err(|_| "SoundCloud cache unavailable")?.blocked_until.is_some_and(|at| Instant::now() < at) {
             return Err("SoundCloud rate limited playback; retry later".into());
         }
-        let deadline = Instant::now() + RESOLVE_BUDGET;
+        let deadline = (Instant::now() + RESOLVE_BUDGET).min(limit.unwrap_or_else(|| Instant::now() + RESOLVE_BUDGET));
         let url = api_url(&format!("{API}/tracks/{raw}")).ok_or("Invalid SoundCloud track URL")?;
         let mut client_id = self.discover(deadline, cancelled)?;
         let mut response = self.get(url.clone(), &client_id, None, deadline, cancelled)?;
@@ -358,7 +362,10 @@ impl SoundCloud {
             .map_err(|_| "Invalid SoundCloud track response")?;
         if raw.parse::<u64>().ok() != Some(track.id) { return Err("SoundCloud track ID mismatch".into()); }
         let mut last = "SoundCloud playback unavailable".to_owned();
-        for (transcoding, extension) in candidates(&track)? {
+        let candidates = candidates(&track)?;
+        crate::catalog::playback_debug(format_args!("stage=sc_formats track={raw} count={}", candidates.len()));
+        for (transcoding, extension) in candidates {
+            crate::catalog::playback_debug(format_args!("stage=sc_candidate track={raw} protocol={} suffix={extension}", transcoding.format.protocol));
             remaining(deadline, cancelled)?;
             let Some(url) = api_url(&transcoding.url) else { continue };
             let response = match self.get(url, &client_id, track.track_authorization.as_deref(), deadline, cancelled) {
@@ -384,7 +391,10 @@ impl SoundCloud {
             match save(self.client.clone(), media, extension, transcoding.format.protocol == "hls") {
                 Ok(audio) => return Ok(audio),
                 Err(error) if error.contains("HTTP 429") => return Err(error),
-                Err(error) => last = error,
+                Err(error) => {
+                    crate::catalog::playback_debug(format_args!("stage=sc_candidate_failed track={raw} protocol={} error={error}", transcoding.format.protocol));
+                    last = error;
+                }
             }
         }
         Err(last)
@@ -476,10 +486,10 @@ fn fetch_hls_part(client: &Client, url: Url, deadline: Instant, cancelled: &Atom
     Ok((part, size))
 }
 
-pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool)
+pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool, limit: Option<Instant>)
     -> Result<crate::catalog::AudioFile, String> {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(60);
+    let deadline = (started + Duration::from_secs(60)).min(limit.unwrap_or(started + Duration::from_secs(60)));
     let mut media = None;
     for _ in 0..3 {
         let response = hls_response(&client, url, deadline, cancelled)?;
