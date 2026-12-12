@@ -852,6 +852,63 @@ fn click(window: &Window, x: f32, y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
 }
 
+// Locate a real visible hit target with pointer moves instead of assuming
+// variable-height ListView rows have identical pixel offsets on every OS.
+// No callbacks are invoked and no data are mutated by the probe.
+fn find_smoke_target_y(
+    ui: &MainWindow,
+    x: f32,
+    range: std::ops::Range<i32>,
+    collection: &str,
+    track: i32,
+) -> Option<f32> {
+    let app = ui.global::<App>();
+    app.set_smoke_collection_target(collection.into());
+    app.set_smoke_track_target(track);
+    let mut first = None;
+    let mut last = None;
+    for y in range.step_by(4) {
+        app.set_smoke_target_hit(false);
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y as f32),
+        });
+        if app.get_smoke_target_hit() {
+            first.get_or_insert(y);
+            last = Some(y);
+        } else if first.is_some() {
+            break;
+        }
+    }
+    app.set_smoke_collection_target("".into());
+    app.set_smoke_track_target(-1);
+    app.set_smoke_target_hit(false);
+    match (first, last) {
+        (Some(first), Some(last)) => {
+            let y = (first + last) as f32 / 2.0;
+            eprintln!("visible hit target: collection={collection:?} track={track} x={x} y={y}");
+            Some(y)
+        },
+        _ => None,
+    }
+}
+
+fn smoke_target_y(ui: &MainWindow, x: f32, range: std::ops::Range<i32>, collection: &str, track: i32) -> f32 {
+    find_smoke_target_y(ui, x, range, collection, track)
+        .unwrap_or_else(|| panic!("missing visible hit target: collection={collection:?} track={track} x={x}"))
+}
+
+// Scroll within the actual search panel and let the next timer tick
+// observe the settled viewport instead of assuming every row is visible.
+fn scroll_search_smoke(ui: &MainWindow, attempts: &mut usize, down: bool) {
+    *attempts += 1;
+    assert!(*attempts <= 8, "search result did not become visible after scrolling");
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(450.0, 450.0),
+        delta_x: 0.0,
+        delta_y: if down { -192.0 } else { 192.0 },
+    });
+}
+
 fn double_click(window: &Window, x: f32, y: f32) {
     // Keep the synthetic gesture in one event loop turn. A timer can be delivered
     // after Winit's platform double-click interval on a busy runner.
@@ -1045,7 +1102,8 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
                 assert!(result.title.to_lowercase().contains(&query.to_lowercase()));
                 expected_index = result.index;
                 assert_eq!(app.get_search_collections().row_count(), 0);
-                click(window, 450.0, 247.0);
+                let y = smoke_target_y(&ui, 450.0, 185..635, "", expected_index);
+                click(window, 450.0, y);
                 press(Key::Return.into());
                 assert_eq!(app.get_now_index(), expected_index, "Return on a result must play immediately");
                 assert_eq!(ui.get_queue_model().row_count(), 1850, "a Library hit must play the full likes list");
@@ -1093,7 +1151,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     let history_position = Rc::new(Cell::new(-1));
     let played_search_track = Rc::new(Cell::new(0));
     let queued_search_track = Rc::new(Cell::new(0));
-    let opened_collection = Rc::new(Cell::new(false));
+    let opened_collection = Rc::new(RefCell::new(String::new()));
+    let mut search_phase = 0;
+    let mut search_scroll_attempts = 0;
     let pinned_collection = Rc::new(Cell::new(false));
     let collection_enqueues = Rc::new(Cell::new(0));
     let timer = Timer::default();
@@ -1343,6 +1403,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     kind: crate::collections::ALBUM, id: id.into(), title: "Fixture album".into(),
                     ..Default::default()
                 };
+                app.set_search_filter(0);
+                app.set_search_active_filter(0);
+                app.set_search_prefix(Default::default());
                 app.set_search_collections(slint::ModelRc::new(slint::VecModel::from(
                     vec![collection("first"), collection("second")],
                 )));
@@ -1350,7 +1413,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![track])));
                 app.on_open_collection({
                     let action = opened_collection.clone();
-                    move |entry| action.set(entry.id.as_str() == "second")
+                    move |entry| *action.borrow_mut() = entry.id.to_string()
                 });
                 app.on_play_index({
                     let played = played_search_track.clone();
@@ -1371,9 +1434,42 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 ui.global::<Shell>().set_search_open(true);
             }
             24 => {
-                click(ui.window(), 385.0, 420.0);
-                assert!(opened_collection.get(), "search collections must have their own vertical rows");
-                double_click(ui.window(), 385.0, 247.0);
+                let visible = ui.invoke_search_display_rows(ui.get_search_model(), app.get_search_collections(),
+                    app.get_search_active_filter(), ui.global::<crate::Language>().get_selected(), app.get_search_prefix());
+                let ids: Vec<_> = visible.iter().filter(|row| row.kind == crate::SearchDisplayKind::Collection)
+                    .map(|row| row.collection.id.to_string()).collect();
+                assert_eq!(ids, ["first", "second"], "grouped collections must have distinct rows in catalog order");
+                if search_phase == 0 {
+                    eprintln!("grouped search: {} tracks, {} display rows, window={:?}",
+                        ui.get_search_model().row_count(), visible.row_count(), ui.window().size());
+                    let Some(first_y) = find_smoke_target_y(&ui, 385.0, 185..635, "first", -1) else {
+                        scroll_search_smoke(&ui, &mut search_scroll_attempts, true);
+                        return;
+                    };
+                    if let Some(second_y) = find_smoke_target_y(&ui, 385.0, 185..635, "second", -1) {
+                        assert!(first_y < second_y, "collection rows must be vertically distinct");
+                    }
+                    click(ui.window(), 385.0, first_y);
+                    assert_eq!(&*opened_collection.borrow(), "first", "first collection must open itself");
+                    search_phase = 1;
+                    search_scroll_attempts = 0;
+                }
+                if search_phase == 1 {
+                    let Some(second_y) = find_smoke_target_y(&ui, 385.0, 185..635, "second", -1) else {
+                        scroll_search_smoke(&ui, &mut search_scroll_attempts, true);
+                        return;
+                    };
+                    click(ui.window(), 385.0, second_y);
+                    assert_eq!(&*opened_collection.borrow(), "second", "second collection must open itself");
+                    search_phase = 2;
+                    search_scroll_attempts = 0;
+                }
+                let track = ui.get_search_model().row_data(0).expect("fixture search track").index;
+                let Some(y) = find_smoke_target_y(&ui, 385.0, 185..635, "", track) else {
+                    scroll_search_smoke(&ui, &mut search_scroll_attempts, false);
+                    return;
+                };
+                double_click(ui.window(), 385.0, y);
             }
             25 => {
                 assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");
@@ -1381,12 +1477,16 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.invoke_set_double_click_queues(true);
             }
             26 => {
-                double_click(ui.window(), 430.0, 247.0);
+                let track = ui.get_search_model().row_data(0).expect("fixture search track").index;
+                let y = smoke_target_y(&ui, 430.0, 185..635, "", track);
+                double_click(ui.window(), 430.0, y);
             }
             27 => {
                 assert_eq!(queued_search_track.get(), 1, "double-click must queue one occurrence");
                 assert_eq!(played_search_track.get(), 1, "double-click to queue must not start playback");
-                click(ui.window(), 475.0, 247.0);
+                let track = ui.get_search_model().row_data(0).expect("fixture search track").index;
+                let y = smoke_target_y(&ui, 475.0, 185..635, "", track);
+                click(ui.window(), 475.0, y);
             }
             28 => {
                 assert_eq!(played_search_track.get(), 2, "single click must still play in queue mode");
@@ -1400,11 +1500,16 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 });
             }
             29 => {
-                right_click(ui.window(), 145.0, 150.0);
+                let y = smoke_target_y(&ui, 145.0, 120..350, "first", -1);
+                right_click(ui.window(), 145.0, y);
+                assert!(app.get_library_context_open(), "Library right-click must open its window-level menu");
+                assert_eq!(app.get_library_context_entry().id, "first");
             }
             30 => {
-                click(ui.window(), 205.0, 204.0);
+                assert!(app.get_library_context_open());
+                click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 58.0);
                 assert!(pinned_collection.get(), "Library context menu must pin the selected collection");
+                assert!(!app.get_library_context_open(), "Library context menu must dismiss after pinning");
                 app.invoke_nav(1);
                 app.invoke_set_view(0);
                 app.invoke_set_double_click_queues(true);
@@ -1988,6 +2093,62 @@ mod menu_tests {
         click(ui.window(), 500.0, 500.0);
         assert_eq!(app.get_daily_context_mix(), -1);
         assert_eq!(queued.get(), 1);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn grouped_search_pointer_targets_and_library_menu_are_clickable() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        ui.global::<Auth>().set_locked(false);
+        app.set_page(5);
+        app.on_has_query(|text| !text.trim().is_empty());
+        ui.on_search_display_rows(crate::search_display_rows);
+        let collection = |id: &str| crate::CollectionRow {
+            kind: crate::collections::ALBUM, id: id.into(), title: "Fixture album".into(),
+            ..Default::default()
+        };
+        app.set_search_collections(slint::ModelRc::new(slint::VecModel::from(vec![
+            collection("first"), collection("second"),
+        ])));
+        ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            index: 42, title: "Fixture song".into(), ..Default::default()
+        }])));
+        app.set_search_text("fixture".into());
+        let opened = Rc::new(RefCell::new(String::new()));
+        app.on_open_collection({ let opened = opened.clone(); move |row| *opened.borrow_mut() = row.id.to_string() });
+        let pinned = Rc::new(RefCell::new(String::new()));
+        app.on_pin_collection({ let pinned = pinned.clone(); move |row| *pinned.borrow_mut() = row.id.to_string() });
+        ui.show().unwrap();
+        shell.set_search_open(true);
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+
+        let first = smoke_target_y(&ui, 385.0, 185..635, "first", -1);
+        let second = smoke_target_y(&ui, 385.0, 185..635, "second", -1);
+        let track = smoke_target_y(&ui, 385.0, 185..635, "", 42);
+        assert!(track < first && first < second);
+        click(ui.window(), 385.0, second);
+        assert_eq!(&*opened.borrow(), "second");
+
+        shell.set_search_open(false);
+        app.set_page(3);
+        app.set_library_list(true);
+        app.set_library_rows(slint::ModelRc::new(slint::VecModel::from(vec![collection("first")])));
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+        let y = smoke_target_y(&ui, 145.0, 120..350, "first", -1);
+        right_click(ui.window(), 145.0, y);
+        assert!(app.get_library_context_open());
+        click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 58.0);
+        assert_eq!(&*pinned.borrow(), "first");
+        assert!(!app.get_library_context_open());
         ui.hide().unwrap();
     }
 
