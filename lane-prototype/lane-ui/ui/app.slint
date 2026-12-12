@@ -1084,11 +1084,6 @@ component TrackListRow inherits Rectangle {
     row-hit := TouchArea {
         property <int> track-index: root.track.index;
         changed track-index => { play-single-click.stop(); }
-        moved => {
-            if root.search-smoke-row && App.smoke-track-target >= 0 && root.track.index == App.smoke-track-target {
-                App.smoke-target-hit = true;
-            }
-        }
         mouse-cursor: (root.history-row || root.local-actions || root.playlist-row) && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
             if root.track.only-on-device == "" {
@@ -1105,6 +1100,12 @@ component TrackListRow inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            // TouchArea.moved only runs during a grab. Move events also cover
+            // an unpressed pointer, which is what the smoke probe dispatches.
+            if event.kind == PointerEventKind.move && root.search-smoke-row
+                && App.smoke-track-target >= 0 && root.track.index == App.smoke-track-target {
+                App.smoke-target-hit = true;
+            }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.pointer-pressed();
             }
@@ -4007,13 +4008,12 @@ component CollectionTile inherits Rectangle {
     }
     hit := TouchArea {
         mouse-cursor: pointer;
-        moved => {
-            if App.smoke-collection-target != "" && root.entry.id == App.smoke-collection-target {
-                App.smoke-target-hit = true;
-            }
-        }
         clicked => { App.open-collection(root.entry); }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.move && App.smoke-collection-target != ""
+                && root.entry.id == App.smoke-collection-target {
+                App.smoke-target-hit = true;
+            }
             if root.library-actions && event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                 App.library-context-entry = root.entry;
                 App.library-context-x = self.absolute-position.x + self.mouse-x;

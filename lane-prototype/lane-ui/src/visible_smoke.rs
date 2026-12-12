@@ -2055,6 +2055,62 @@ mod menu_tests {
     }
 
     #[test]
+    fn grouped_search_pointer_targets_and_library_menu_are_clickable() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        ui.global::<Auth>().set_locked(false);
+        app.set_page(5);
+        app.on_has_query(|text| !text.trim().is_empty());
+        ui.on_search_display_rows(crate::search_display_rows);
+        let collection = |id: &str| crate::CollectionRow {
+            kind: crate::collections::ALBUM, id: id.into(), title: "Fixture album".into(),
+            ..Default::default()
+        };
+        app.set_search_collections(slint::ModelRc::new(slint::VecModel::from(vec![
+            collection("first"), collection("second"),
+        ])));
+        ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            index: 42, title: "Fixture song".into(), ..Default::default()
+        }])));
+        app.set_search_text("fixture".into());
+        let opened = Rc::new(RefCell::new(String::new()));
+        app.on_open_collection({ let opened = opened.clone(); move |row| *opened.borrow_mut() = row.id.to_string() });
+        let pinned = Rc::new(RefCell::new(String::new()));
+        app.on_pin_collection({ let pinned = pinned.clone(); move |row| *pinned.borrow_mut() = row.id.to_string() });
+        ui.show().unwrap();
+        shell.set_search_open(true);
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+
+        let first = smoke_target_y(&ui, 385.0, 185..635, "first", -1);
+        let second = smoke_target_y(&ui, 385.0, 185..635, "second", -1);
+        let track = smoke_target_y(&ui, 385.0, 185..635, "", 42);
+        assert!(track < first && first < second);
+        click(ui.window(), 385.0, second);
+        assert_eq!(&*opened.borrow(), "second");
+
+        shell.set_search_open(false);
+        app.set_page(3);
+        app.set_library_list(true);
+        app.set_library_rows(slint::ModelRc::new(slint::VecModel::from(vec![collection("first")])));
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(330));
+        slint::platform::update_timers_and_animations();
+        let y = smoke_target_y(&ui, 145.0, 120..350, "first", -1);
+        right_click(ui.window(), 145.0, y);
+        assert!(app.get_library_context_open());
+        click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 58.0);
+        assert_eq!(&*pinned.borrow(), "first");
+        assert!(!app.get_library_context_open());
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn player_buttons_and_fullscreen_queue_are_clickable() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
