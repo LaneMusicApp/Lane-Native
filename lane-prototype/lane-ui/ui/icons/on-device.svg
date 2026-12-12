@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <defs>
+    <linearGradient id="base" x1="0" x2=".95" y1="0" y2="1">
+      <stop stop-color="#1e3c50"/><stop offset=".65" stop-color="#101e29"/>
+    </linearGradient>
+    <radialGradient id="top" cx=".65" cy="0" r=".56">
+      <stop stop-color="#197761"/><stop offset="1" stop-color="#197761" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bottom" cx=".9" cy="1" r=".79">
+      <stop stop-color="#24756d"/><stop offset="1" stop-color="#24756d" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="200" height="200" fill="url(#base)"/>
+  <rect width="200" height="200" fill="url(#top)"/>
+  <rect width="200" height="200" fill="url(#bottom)"/>
+  <!-- MingCute FileMusicFill 1.4.1, see MINGCUTE-LICENSE.txt -->
+  <path transform="translate(54 54) scale(3.8333)" fill="#c8cdd0" fill-rule="evenodd" d="M12 2v6.5a1.5 1.5 0 0 0 1.356 1.493L13.5 10H20v10a2 2 0 0 1-1.85 1.995L18 22H6a2 2 0 0 1-1.995-1.85L4 20V4a2 2 0 0 1 1.85-1.995L6 2zm2.449 9.684a1 1 0 0 0-1.152-.663l-.113.03-1.158.386a1.5 1.5 0 0 0-1.02 1.286L11 12.86V14a2 2 0 1 0 1.995 2.15L13 16v-2.78l.816-.271a1 1 0 0 0 .633-1.265M14 2.044a2 2 0 0 1 .877.43l.123.112L19.414 7a2 2 0 0 1 .502.84l.04.16H14z"/>
+</svg>

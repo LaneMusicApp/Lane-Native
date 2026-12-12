@@ -139,6 +139,7 @@ pub struct Preferences {
     pub vibe_character: i32,
     pub vibe_mood: i32,
     pub vibe_language: String,
+    pub trends_worldwide: bool,
     pub track_double_click_behavior: String,
     pub default_playback_context: DefaultPlaybackContext,
     pub theme_preset: String,
@@ -189,6 +190,7 @@ impl Default for Preferences {
             vibe_character: 0,
             vibe_mood: 0,
             vibe_language: "-".into(),
+            trends_worldwide: false,
             track_double_click_behavior: "play".into(),
             default_playback_context: DefaultPlaybackContext::Resume,
             theme_preset: "amoled".into(),
@@ -320,7 +322,7 @@ impl Preferences {
 
     pub fn record_search_query(&mut self, query: &str) {
         let title: String = query.trim().chars().take(200).collect();
-        if title.chars().count() < 2 { return; }
+        if title.is_empty() { return; }
         self.record_search_item(SearchHistoryItem::Query { title });
     }
 

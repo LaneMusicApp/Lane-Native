@@ -6,7 +6,7 @@ use lane_core::{
     client_track::Track,
 };
 use lane_platform::{account::{playlist_cover, playlist_description}, catalog::Catalog};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{App, Auth, CollectionRow, MainWindow, SidebarPin, State, publish_player};
 
@@ -20,6 +20,7 @@ pub const LOCAL: i32 = 7;
 
 #[derive(Default)]
 pub struct Collections {
+    tab_queries: [SharedString; 4],
     current: Option<CollectionRow>,
     previous: Vec<CollectionRow>,
     origin: i32,
@@ -293,9 +294,22 @@ fn matches_library(row: &CollectionRow, query: &str, language: usize) -> bool {
     })
 }
 
-pub fn search_library_rows(state: &State, query: &str, language: usize) -> Vec<CollectionRow> {
-    all_library_rows(state).into_iter().filter(|row| row.kind > 0
-        && matches_library(row, query, language)).take(20).collect()
+pub fn search_library_rows(state: &State, query: &crate::track_search::Query, limit: usize) -> Vec<CollectionRow> {
+    // The global popup prioritizes owned playlists, independently of the Library grid's sort.
+    let mut seen = HashSet::new();
+    let owned = state.playlists.iter().enumerate().filter(|(_, playlist)| query.matches_label(&playlist.title))
+        .map(|(index, playlist)| owned_playlist(state, playlist, index));
+    let saved = state.saved_playlists.iter().chain(&state.saved_albums).chain(&state.saved_artists)
+        .filter(|row| query.matches_label(&format!("{} {}", row.title, row.subtitle))).cloned();
+    owned.chain(saved).filter(|row| {
+        seen.insert((if row.kind == OWNED { PLAYLIST } else { row.kind }, row.id.clone()))
+    }).take(limit).collect()
+}
+
+pub fn enter_library(ui: &MainWindow, state: &mut State) {
+    state.collections.tab_queries = Default::default();
+    ui.global::<App>().set_library_query("".into());
+    crate::settings::restore_library(ui, state);
 }
 
 pub fn library_rows(ui: &MainWindow, state: &State) {
@@ -353,6 +367,11 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     collections.indices.clear();
     collections.current = Some(target.clone());
     app.set_detail(target.clone());
+    app.set_detail_country(if target.kind == COUNTRY {
+        crate::home::country_name(&target.id).unwrap_or(&target.id)
+    } else { "" }.into());
+    app.set_detail_duration("".into());
+    app.set_detail_context("".into());
     update_saved_status(ui, state);
     app.set_detail_pinned(is_pinned(state, &target));
     app.set_detail_description("".into());
@@ -479,9 +498,63 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
     finish(ui, state, result);
 }
 
+pub(super) fn duration(state: &State, indices: &[usize]) -> SharedString {
+    let seconds = indices.iter().filter_map(|&index| state.track(index))
+        .map(|track| track.duration_ms).sum::<f64>() as u64 / 1000;
+    if seconds / 60 > 60 {
+        format!("{} hr {} min", seconds / 3600, seconds / 60 % 60)
+    } else {
+        format!("{} min {} sec", seconds / 60, seconds % 60)
+    }.into()
+}
+
 fn set_tracks(ui: &MainWindow, state: &mut State, indices: Vec<usize>) {
-    ui.global::<App>().set_detail_tracks(model(indices.iter().map(|&index| state.track_row(index)).collect()));
+    let app = ui.global::<App>();
+    let target = app.get_detail();
+    app.set_detail_context(match target.kind {
+        ALBUM => format!("album:{}", target.id),
+        ARTIST => format!("artist:{}", target.id),
+        COUNTRY => format!("playlist:country-mix-{}", target.id),
+        _ => format!("playlist:{}", target.id),
+    }.into());
+    app.set_detail_duration(duration(state, &indices));
+    app.set_detail_tracks(model(indices.iter().map(|&index| state.track_row(index)).collect()));
     state.collections.indices = indices;
+}
+
+// Search only projects the visible rows. Playback and queue actions operate
+// on the complete, ordered snapshot, including repeated track occurrences.
+fn matching_positions(rows: ModelRc<crate::TrackRow>, text: SharedString) -> ModelRc<i32> {
+    let query = crate::track_search::Query::new(&text);
+    model(rows.iter().enumerate().filter_map(|(position, row)| {
+        query.matches_row(&row).then_some(position as i32)
+    }).collect())
+}
+
+#[derive(Clone, Copy)]
+enum CollectionAction { Play, Shuffle, Enqueue }
+
+fn collection_action(ui: &MainWindow, state: &mut State, action: CollectionAction) {
+    let app = ui.global::<App>();
+    let (rows, context) = match app.get_page() {
+        6 => (app.get_mix_tracks(), app.get_mix_context()),
+        9 => (app.get_detail_tracks(), app.get_detail_context()),
+        _ => return,
+    };
+    if context.is_empty() || rows.row_count() == 0 { return; }
+    let indices: Vec<_> = rows.iter().filter_map(|row| usize::try_from(row.index).ok()).collect();
+    match action {
+        CollectionAction::Play if state.desktop.player.queue().context() == Some(context.as_str()) => {
+            state.desktop.toggle();
+        }
+        CollectionAction::Play => state.play_catalog(&indices, 0, &context),
+        CollectionAction::Shuffle => {
+            let tracks = indices.iter().filter_map(|&index| state.track(index).cloned()).collect();
+            state.desktop.shuffle_tracks(tracks, &context);
+        }
+        CollectionAction::Enqueue => state.enqueue(&indices, false),
+    }
+    publish_player(ui, state);
 }
 
 fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>) {
@@ -529,6 +602,17 @@ fn artist_target(state: &State, index: usize) -> Option<CollectionRow> {
 pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     crate::profile::install(ui, &state);
     let app = ui.global::<App>();
+    app.on_collection_matches(matching_positions);
+    let action_handler = |action| {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() {
+            collection_action(&ui, &mut state.borrow_mut(), action);
+        }
+    };
+    app.on_collection_play_all(action_handler(CollectionAction::Play));
+    app.on_collection_shuffle(action_handler(CollectionAction::Shuffle));
+    app.on_collection_enqueue(action_handler(CollectionAction::Enqueue));
     app.on_open_chart_artist({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -613,7 +697,6 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let app = ui.global::<App>();
             if ui.global::<crate::Shell>().get_search_open() && matches!(target.kind, PLAYLIST | ALBUM | ARTIST | OWNED) {
                 let mut state = state.borrow_mut();
-                state.desktop.player.preferences.record_search_query(app.get_search_text().as_str());
                 state.desktop.player.preferences.record_search_item(lane_core::player_state::SearchHistoryItem::Collection {
                     kind: target.kind, id: target.id.to_string(), title: target.title.to_string(),
                     subtitle: target.subtitle.to_string(), cover_url: target.cover_url.to_string(),
@@ -671,17 +754,27 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |position| {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = state.borrow_mut();
-            let Some(target) = &state.collections.current else { return };
+            let context = ui.global::<App>().get_detail_context();
             let indices = state.collections.indices.clone();
-            if position as usize >= indices.len() { return; }
-            let context = match target.kind {
-                ALBUM => format!("album:{}", target.id),
-                ARTIST => format!("artist:{}", target.id),
-                COUNTRY => format!("playlist:country-mix-{}", target.id),
-                _ => format!("playlist:{}", target.id),
-            };
+            if context.is_empty() || position as usize >= indices.len() { return; }
             state.play_catalog(&indices, position as usize, &context);
             publish_player(&ui, &mut state);
+        }
+    });
+    app.on_select_library_tab({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |tab| if let Some(ui) = weak.upgrade() {
+            let app = ui.global::<App>();
+            let mut state = state.borrow_mut();
+            let queries = &mut state.collections.tab_queries;
+            if let Some(previous) = queries.get_mut(app.get_library_tab() as usize) {
+                *previous = app.get_library_query();
+            }
+            let Some(query) = queries.get(tab as usize) else { return };
+            app.set_library_tab(tab);
+            app.set_library_query(query.clone());
+            library_rows(&ui, &state);
         }
     });
     app.on_filter_library({

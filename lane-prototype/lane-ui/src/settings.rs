@@ -1407,6 +1407,7 @@ fn parse_color(value: &str) -> Option<u32> {
 pub(super) fn restore_library(ui: &MainWindow, state: &State) {
     let prefs = &state.desktop.player.preferences;
     let app = ui.global::<App>();
+    app.set_trends_worldwide(prefs.trends_worldwide);
     app.set_library_tab(if prefs.remember_library_category {
         prefs.library_category.clamp(0, 3)
     } else {

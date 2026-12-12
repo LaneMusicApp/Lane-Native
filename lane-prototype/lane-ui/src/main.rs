@@ -396,6 +396,7 @@ impl State {
         self.popular.clear();
         self.trending.clear();
         self.search_results.clear();
+        ui.global::<App>().set_search_prefix(SearchPrefix::default());
         self.history_model.set_vec(Vec::new());
         self.history_plays.clear();
         self.history_mix_identities.clear();
@@ -445,6 +446,11 @@ impl State {
         app.set_weekly_loading(false);
         app.set_all_time_loading(false);
         app.set_trends_loading(false);
+        app.set_trends_worldwide(false);
+        app.set_trends_expanded(false);
+        app.set_trend_opening(-1);
+        app.set_country_group_selection(0);
+        app.set_country_row_offset(0.0);
         app.set_release_targets(ModelRc::default());
         app.set_release_model(ModelRc::default());
         app.set_weekly_chart(ModelRc::default());
@@ -467,8 +473,22 @@ impl State {
         app.set_pin_busy(false);
         app.set_pin_status("".into());
         app.set_detail_pinned(false);
+        app.set_detail(CollectionRow::default());
+        app.set_detail_tracks(ModelRc::default());
+        app.set_detail_related(ModelRc::default());
+        app.set_detail_status("".into());
+        app.set_detail_description("".into());
+        app.set_detail_ready(false);
+        app.set_detail_saved(false);
         app.set_mix_model(ModelRc::default());
         app.set_mix_tracks(ModelRc::default());
+        app.set_mix_context("".into());
+        app.set_mix_title("".into());
+        app.set_mix_duration("".into());
+        app.set_detail_duration("".into());
+        app.set_detail_context("".into());
+        app.set_detail_country("".into());
+        app.set_playing_context("".into());
         app.set_popular_model(ModelRc::default());
         app.set_trending_model(ModelRc::default());
         app.set_home_status("Loading catalog…".into());
@@ -1616,13 +1636,21 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_queue_position(queue.cursor());
     let seeking = player.status == Status::Playing && state.desktop.audio.as_ref().is_some_and(|audio| audio.is_seeking());
     app.set_playing(player.status == Status::Playing && !seeking);
+    if app.get_playing_context().as_str() != queue.context().unwrap_or_default() {
+        app.set_playing_context(queue.context().unwrap_or_default().into());
+    }
     let character = vibe_taste::Character::from_index(player.preferences.vibe_character);
     let mood = vibe_taste::Mood::from_index(player.preferences.vibe_mood);
     app.set_vibe_character(character.index());
     let language = vibe_language::Language::from_key(&player.preferences.vibe_language);
     app.set_vibe_mood(mood.index());
     app.set_vibe_language(language.index());
-    app.set_vibe_language_label(language.label().into());
+    app.set_vibe_language_label(match language.key() {
+        "instrumental" => "No vocals",
+        "hi" => "India",
+        "id" => "Indonesia",
+        _ => language.label(),
+    }.into());
     app.set_vibe_playing(player.status == Status::Playing
         && vibe_taste::Character::from_context(queue.context()) == Some(character)
         && vibe_taste::Mood::from_context(queue.context()) == mood
@@ -1655,11 +1683,54 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     publish_search_history(ui, state);
 }
 
+// Keep the library prefix distinct from catalog results: even the same ID
+// starts a different queue when selected from a provider-only tab.
+fn refresh_search_library(ui: &MainWindow, state: &mut State, reset: bool) {
+    let app = ui.global::<App>();
+    let text = app.get_search_text();
+    let filter = remote::SearchFilter::from_index(app.get_search_active_filter(), text.trim());
+    if !reset && (!filter.local() || text.trim().chars().count() < 2) { return; }
+    let previous = app.get_search_prefix();
+    let mut tracks = Vec::new();
+    let mut collections = Vec::new();
+    let mut prefix = SearchPrefix::default();
+    let mut seen = HashSet::new();
+    if filter.local() && text.trim().chars().count() >= 2 {
+        let query = track_search::Query::new(&text);
+        let limit = if filter == remote::SearchFilter::All { 5 } else { 40 };
+        collections = collections::search_library_rows(state, &query, limit);
+        prefix.collections = collections.len() as i32;
+        let available = limit - collections.len();
+        let mut matches = |index: &usize| state.track(*index).is_some_and(|track|
+            !track.title.is_empty() && query.matches(track) && seen.insert(track.id.clone()));
+        tracks.extend(state.liked_rows().filter(&mut matches).take(available));
+        prefix.likes = tracks.len() as i32;
+        tracks.extend(state.local_media.indices.iter().copied().filter(matches).take(available - tracks.len()));
+        prefix.tracks = tracks.len() as i32;
+    }
+    if !reset {
+        tracks.extend(state.search_results.iter().copied().skip(previous.tracks as usize)
+            .filter(|&index| state.track(index).is_some_and(|track| seen.insert(track.id.clone()))));
+        collections.extend(app.get_search_collections().iter().skip(previous.collections as usize));
+        if !tracks.is_empty() || !collections.is_empty() {
+            ui.set_search_status("".into());
+        } else if filter == remote::SearchFilter::Library {
+            ui.set_search_status("No results".into());
+        }
+    }
+    state.search_results = tracks;
+    app.set_search_prefix(prefix);
+    app.set_search_collections(ModelRc::new(VecModel::from(collections)));
+    let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
+    ui.set_search_model(ModelRc::new(VecModel::from(rows)));
+}
+
 fn search_display_rows(
     tracks: ModelRc<TrackRow>,
     collections: ModelRc<CollectionRow>,
     filter: i32,
     language: i32,
+    prefix: SearchPrefix,
 ) -> ModelRc<SearchDisplayRow> {
     use collections::{ALBUM, ARTIST, COUNTRY, LOCAL, OWNED, PLAYLIST, USER};
     let track_rows = || tracks.iter().map(|track| SearchDisplayRow {
@@ -1676,12 +1747,21 @@ fn search_display_rows(
             rows.push(SearchDisplayRow { kind: SearchDisplayKind::Section, title: title.into(), ..Default::default() });
             rows.extend(entries);
         };
-        group("People", collections.iter().filter(|row| row.kind == USER).map(collection_row).collect());
-        group("Songs", track_rows().collect());
-        group("Artists", collections.iter().filter(|row| row.kind == ARTIST).map(collection_row).collect());
-        group("Albums", collections.iter().filter(|row| row.kind == ALBUM).map(collection_row).collect());
-        group("Playlists", collections.iter().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect());
-        group("In your library", collections.iter().filter(|row| matches!(row.kind, 0 | LOCAL)).map(collection_row).collect());
+        let (local_collections, local_tracks) = if filter == 0 {
+            (prefix.collections as usize, prefix.tracks as usize)
+        } else { (0, 0) };
+        group("In your library", collections.iter().take(local_collections).map(collection_row)
+            .chain(track_rows().take(local_tracks)).collect());
+        let remaining = || collections.iter().skip(local_collections);
+        group("People", remaining().filter(|row| row.kind == USER).map(collection_row).collect());
+        if filter != 2 { group("Songs", track_rows().skip(local_tracks).collect()); }
+        let playlists = || remaining().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect();
+        if filter == 2 { group("Playlists", playlists()); }
+        group("Artists", remaining().filter(|row| row.kind == ARTIST).map(collection_row).collect());
+        group("Albums", remaining().filter(|row| row.kind == ALBUM).map(collection_row).collect());
+        if filter != 2 { group("Playlists", playlists()); }
+        if filter == 2 { group("Songs", track_rows().collect()); }
+        group("In your library", remaining().filter(|row| matches!(row.kind, 0 | LOCAL)).map(collection_row).collect());
     } else {
         rows.extend(collections.iter().map(collection_row));
         rows.extend(track_rows());
@@ -1703,7 +1783,8 @@ fn publish_search_history(ui: &MainWindow, state: &mut State) {
         let (kind, title, subtitle, cover) = match item {
             SearchHistoryItem::Query { title } => (0, title, String::new(), String::new()),
             SearchHistoryItem::Track { track } => (1, track.title, track.artists, track.cover_url),
-            SearchHistoryItem::Collection { title, subtitle, cover_url, .. } => (2, title, subtitle, cover_url),
+            SearchHistoryItem::Collection { kind, title, subtitle, cover_url, .. } =>
+                (if kind == collections::ARTIST { 3 } else { 2 }, title, subtitle, cover_url),
         };
         SearchHistoryRow { key: key.into(), kind, title: title.into(), subtitle: subtitle.into(),
             cover_slot: state.register_cover(&cover) }
@@ -2002,6 +2083,19 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     }
     ui.global::<App>().on_mix_tile_color(mix_tile_color);
     ui.global::<App>().on_country_group(home::country_group);
+    ui.global::<App>().on_pick_trend_region({
+        let weak = weak.clone();
+        let state = state.clone();
+        move |world| if let Some(ui) = weak.upgrade() {
+            let mut state = state.borrow_mut();
+            ui.global::<App>().set_trends_worldwide(world);
+            state.desktop.player.preferences.trends_worldwide = world;
+            state.save_playback_preferences(&ui);
+        }
+    });
+    ui.global::<App>().on_open_vibe_channel(|| {
+        let _ = webbrowser::open("https://t.me/justchannelor");
+    });
     ui.global::<App>().on_country_tile(home::country_tile);
     ui.global::<App>().on_play_trend({
         let weak = weak.clone();
@@ -2026,15 +2120,18 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let state = state.clone();
         ui.global::<App>().on_open_mix(move |number| {
             let Some(ui) = weak.upgrade() else { return };
-            let (rows, title) = {
+            let (rows, title, context, duration) = {
                 let state = state.borrow();
                 let Some(mix) = state.mixes.iter().find(|mix| mix.index == number) else { return };
                 (mix.track_indices.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>(),
-                    mix.title.clone())
+                    mix.title.clone(), format!("playlist:{}", mix.id),
+                    collections::duration(&state, &mix.track_indices))
             };
             let app = ui.global::<App>();
             app.set_mix_tracks(ModelRc::new(VecModel::from(rows)));
             app.set_mix_title(title);
+            app.set_mix_duration(duration);
+            app.set_mix_context(context.into());
             app.set_active_mix(number);
             if app.get_page() == 0 { app.set_return_home_offset(app.get_scroll_offset()); }
             app.invoke_nav(6);
@@ -2046,10 +2143,18 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         ui.global::<App>().on_play_mix(move |number, position| {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = state.borrow_mut();
-            let Some(mix) = state.mixes.iter().find(|mix| mix.index == number) else { return };
-            let indices = mix.track_indices.clone();
-            let context = format!("playlist:{}", mix.id);
-            state.play_catalog(&indices, position as usize, &context);
+            let app = ui.global::<App>();
+            // While viewing a mix use its displayed snapshot, even if a like
+            // has just caused the account's daily mixes to be reclustered.
+            if app.get_page() == 6 && app.get_active_mix() == number {
+                let indices: Vec<_> = app.get_mix_tracks().iter().map(|row| row.index as usize).collect();
+                state.play_catalog(&indices, position as usize, &app.get_mix_context());
+            } else {
+                let Some(mix) = state.mixes.iter().find(|mix| mix.index == number) else { return };
+                let indices = mix.track_indices.clone();
+                let context = format!("playlist:{}", mix.id);
+                state.play_catalog(&indices, position as usize, &context);
+            }
             publish_player(&ui, &mut state);
         });
     }
@@ -2101,6 +2206,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             }
         }
     });
+    ui.global::<App>().on_has_query(|text| !text.trim().is_empty());
     ui.global::<App>().on_record_search_query({
         let weak = weak.clone(); let state = state.clone();
         move |query| if let Some(ui) = weak.upgrade() {
@@ -2169,7 +2275,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     let context = format!("radio:{}", track.id);
                     let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track])[0]);
                     state.play_catalog(&[index], 0, &context);
-                    shell.set_search_open(false);
                     publish_player(&ui, &mut state);
                 }
                 SearchHistoryItem::Collection { kind, id, title, subtitle, cover_url } => {
@@ -2189,9 +2294,10 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let state = state.clone();
         move |query, immediate| {
             let Some(ui) = weak.upgrade() else { return };
-            let query = query.trim();
             let mut state = state.borrow_mut();
             let app = ui.global::<App>();
+            if app.get_search_text() != query { app.set_search_text(query.clone()); }
+            let query = query.trim();
             let filter = remote::SearchFilter::from_index(app.get_search_filter(), query);
             app.set_search_active_filter(filter.index());
             let exact = filter == remote::SearchFilter::Users;
@@ -2201,19 +2307,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 remote::SearchFilter::All => !query.is_empty(),
                 _ => normalized.chars().count() >= 2,
             };
-            let local: Vec<_> = if filter.local() && normalized.chars().count() >= 2 {
-                state.liked_rows().filter(|&index| state.track(index).is_some_and(|track|
-                    track.title.to_lowercase().contains(&normalized) || track.artists.to_lowercase().contains(&normalized)))
-                    .take(100).collect()
-            } else { Vec::new() };
-            let local_collections = if filter.local() && normalized.chars().count() >= 2 {
-                collections::search_library_rows(&state, &normalized, ui.global::<Language>().get_selected() as usize)
-            } else { Vec::new() };
-            let rows = local.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
-            state.search_results = local;
-            ui.set_search_model(ModelRc::new(VecModel::from(rows)));
-            let no_local_results = state.search_results.is_empty() && local_collections.is_empty();
-            app.set_search_collections(ModelRc::new(VecModel::from(local_collections)));
+            refresh_search_library(&ui, &mut state, true);
+            let no_local_results = state.search_results.is_empty() && app.get_search_collections().row_count() == 0;
             let backend = if state.desktop.account_owner().is_some_and(|owner| owner.starts_with("hyprr:")) { "hyprr" } else { "liner" };
             let online = state.fetches.is_some();
             if let Some(fetches) = state.fetches.as_mut() {
@@ -2221,7 +2316,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             }
             let status = match (ready, online, filter) {
                 (false, _, _) => "",
-                (true, _, remote::SearchFilter::Library) if no_local_results => "No library results",
+                (true, _, remote::SearchFilter::Library) if no_local_results => "No results",
                 (true, _, remote::SearchFilter::Library) => "",
                 (true, true, _) if exact || normalized.chars().count() == 1 => "Searching people…",
                 (true, true, _) => "Searching catalog…",
@@ -2230,10 +2325,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 (true, false, _) => "",
             };
             ui.set_search_status(status.into());
-            if filter == remote::SearchFilter::Library && normalized.chars().count() >= 2 {
-                state.desktop.player.preferences.record_search_query(query);
-                publish_search_history(&ui, &mut state);
-            }
         }
     });
 
@@ -2272,6 +2363,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         shell.set_settings_open(false);
                         if let Ok(mut state) = state.try_borrow_mut() {
                             state.desktop.player.fullscreen = false;
+                            if page == 3 && app.get_page() != page {
+                                collections::enter_library(&ui, &mut state);
+                            }
                             if (page == 0 || page == 5) && app.get_page() != page
                                 && !ui.global::<Auth>().get_locked() && !app.get_history_loading()
                                 && !ui.global::<Auth>().get_busy()
@@ -2528,9 +2622,17 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if shell.get_search_open() {
                 let Some(track) = state.track(index).cloned() else { return };
                 let context = format!("radio:{}", track.id);
-                state.desktop.player.preferences.record_search_query(ui.global::<App>().get_search_text().as_str());
                 state.desktop.player.preferences.record_search_item(SearchHistoryItem::Track { track });
-                state.play_catalog(&[index], 0, &context);
+                let prefix = ui.global::<App>().get_search_prefix();
+                let source = state.search_results.iter().take(prefix.tracks as usize).position(|row| *row == index);
+                let (indices, context) = match source {
+                    Some(position) if position < prefix.likes as usize => (state.liked_rows().collect::<Vec<_>>(), "likes"),
+                    Some(_) => (state.local_media.indices.clone(), "local"),
+                    None => (vec![index], context.as_str()),
+                };
+                if let Some(start) = indices.iter().position(|row| *row == index) {
+                    state.play_catalog(&indices, start, context);
+                }
                 publish_player(&ui, &mut state);
                 return;
             }
@@ -2545,9 +2647,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             } else if index < state.library.len() {
                 state.desktop.select(index, false, true);
             } else {
-                let (indices, context): (&[usize], &str) = if shell.get_search_open() && state.search_results.contains(&index) {
-                    (&state.search_results, "catalog-search")
-                } else if state.popular.contains(&index) {
+                let (indices, context): (&[usize], &str) = if state.popular.contains(&index) {
                     (&state.popular, "lane-popular")
                 } else if state.trending.contains(&index) {
                     (&state.trending, "audius-trending")
@@ -2933,8 +3033,8 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
     }
 
     if let Some(result) = state.fetches.as_mut().and_then(remote::Fetches::poll_search) {
-        let mut rows = collections::profile_rows(state, result.people);
-        rows.extend(app.get_search_collections().iter());
+        let mut rows = app.get_search_collections().iter().collect::<Vec<_>>();
+        rows.extend(collections::profile_rows(state, result.people));
         rows.extend(collections::search_rows(state, result.collections));
         let mut ids = HashSet::new();
         rows.retain(|row| ids.insert((if row.kind == collections::OWNED { collections::PLAYLIST } else { row.kind }, row.id.to_string())));
@@ -2949,9 +3049,6 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
         }
         let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
         let has_results = !rows.is_empty() || has_collections;
-        if result.complete && (result.error.is_none() || has_results) && ui.global::<Shell>().get_search_open() {
-            state.desktop.player.preferences.record_search_query(app.get_search_text().as_str());
-        }
         if has_results {
             ui.set_search_status("".into());
         } else if result.complete {

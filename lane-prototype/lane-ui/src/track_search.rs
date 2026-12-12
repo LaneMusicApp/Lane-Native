@@ -30,6 +30,14 @@ impl Query {
         self.tokens.iter().all(|token| text.contains(token.as_str()))
     }
 
+    pub(super) fn matches_row(&self, row: &crate::TrackRow) -> bool {
+        !self.active || self.matches_label(&format!("{} {} {}", row.title, row.artists, row.album))
+    }
+
+    pub(super) fn matches_label(&self, label: &str) -> bool {
+        self.matches_text(&fold(label))
+    }
+
     pub(super) fn highlight_ranges(&self, text: &str) -> Vec<Range<usize>> {
         if self.tokens.is_empty() || text.is_empty() { return Vec::new(); }
 

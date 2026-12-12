@@ -987,14 +987,40 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
         let window = ui.window();
         let press = |text: slint::SharedString| window.dispatch_event(WindowEvent::KeyPressed { text });
         match step {
-            0 => app.invoke_nav(2),
+            0 => {
+                app.invoke_nav(3);
+                app.set_library_query("liked songs".into());
+                app.invoke_filter_library();
+                assert!(!app.get_library_rows().iter().any(|row| row.id == "likes"),
+                    "built-in tiles are shortcuts, not matching playlists");
+                app.invoke_select_library_tab(2);
+                assert!(app.get_library_query().is_empty(), "category inherited the All query");
+                app.set_library_query("album".into());
+                app.invoke_select_library_tab(0);
+                assert_eq!(app.get_library_query(), "liked songs");
+                app.invoke_select_library_tab(2);
+                assert_eq!(app.get_library_query(), "album");
+                app.invoke_nav(0);
+                app.invoke_nav(3);
+                assert_eq!(app.get_library_tab(), 0);
+                assert!(app.get_library_query().is_empty());
+                app.invoke_nav(2);
+            }
             1 => {
                 assert!(shell.get_search_open());
+                app.invoke_select_search_filter(2);
+                shell.invoke_search("tr".into(), false);
+                shell.invoke_search("tra".into(), false);
+                assert_eq!(app.get_search_history().row_count(), 0, "typing must not save prefixes");
+                shell.invoke_search("".into(), false);
+                app.invoke_select_search_filter(0);
                 press(query.clone());
                 press(Key::Return.into());
             }
             2 => {
                 assert_eq!(app.get_search_text(), query);
+                assert_eq!(app.get_search_history().row_count(), 1);
+                assert_eq!(app.get_search_history().row_data(0).unwrap().title, query);
                 let result = ui.get_search_model().row_data(0).expect("offline music result");
                 assert!(result.title.to_lowercase().contains(&query.to_lowercase()));
                 expected_index = result.index;
@@ -1002,6 +1028,8 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
                 click(window, 450.0, 247.0);
                 press(Key::Return.into());
                 assert_eq!(app.get_now_index(), expected_index, "Return on a result must play immediately");
+                assert_eq!(ui.get_queue_model().row_count(), 1850, "a Library hit must play the full likes list");
+                assert_eq!(app.get_playing_context(), "likes");
             }
             3 => {
                 assert!(shell.get_search_open(), "playing keeps the search results open");
@@ -1023,7 +1051,8 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
                 assert_eq!(ui.get_search_model().row_count(), 0, "editing must immediately discard old rows");
                 assert_eq!(app.get_search_collections().row_count(), 0);
                 assert_eq!(app.get_now_index(), expected_index);
-                println!("GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false");
+                assert_eq!(app.get_search_history().row_count(), 2, "one submitted query and one track");
+                println!("GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false library_queue=true history=true category_queries=true");
                 slint::quit_event_loop().expect("quit global search smoke");
             }
             _ => {}
@@ -1035,7 +1064,7 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
 
 pub fn start_home(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
-    let mut step = 0;
+    let mut step = -3;
     let queued_mix = Rc::new(Cell::new(0));
     let played_mix = Rc::new(Cell::new(0));
     let opened_mix = Rc::new(Cell::new(0));
@@ -1046,11 +1075,49 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     let queued_search_track = Rc::new(Cell::new(0));
     let opened_collection = Rc::new(Cell::new(false));
     let pinned_collection = Rc::new(Cell::new(false));
+    let collection_enqueues = Rc::new(Cell::new(0));
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(650), move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         match step {
+            -3 => {
+                app.on_collection_enqueue({
+                    let enqueues = collection_enqueues.clone();
+                    move || enqueues.set(enqueues.get() + 1)
+                });
+                app.invoke_open_mix(1);
+                assert_eq!(app.get_page(), 6);
+                assert_eq!(app.get_mix_context(), "playlist:daily-mix-1");
+                assert!(!app.get_mix_duration().is_empty());
+            }
+            -2 => {
+                let tracks = app.get_mix_tracks();
+                let last = tracks.row_count().checked_sub(1).expect("daily mix tracks");
+                let row = tracks.row_data(last).unwrap();
+                let matches = app.invoke_collection_matches(tracks.clone(), row.title);
+                assert!(matches.iter().any(|position| position == last as i32));
+                let liked = row.liked;
+                app.invoke_toggle_like(row.index);
+                assert_eq!(tracks.row_data(last).unwrap().liked, !liked);
+                app.invoke_toggle_like(row.index);
+                click(ui.window(), 165.0, 495.0);
+                assert_eq!(collection_enqueues.get(), 1, "Daily Mix queue action");
+                app.invoke_nav(0);
+                app.invoke_open_collection(crate::CollectionRow {
+                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 25 · Russia".into(),
+                    ..Default::default()
+                });
+            }
+            -1 => {
+                assert_eq!(app.get_page(), 9);
+                assert_eq!(app.get_detail_context(), "playlist:country-mix-RU");
+                assert_eq!(app.get_detail_country(), "Russia");
+                assert!(app.get_detail_tracks().row_count() > 0);
+                click(ui.window(), 165.0, 495.0);
+                assert_eq!(collection_enqueues.get(), 2, "Country Mix queue action");
+                app.invoke_detail_back();
+            }
             0 => {
                 assert_eq!(app.get_page(), 0);
                 assert_eq!(app.get_track_count(), 1850);
@@ -1073,6 +1140,10 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     let weak = ui.as_weak();
                     move |index| if let Some(ui) = weak.upgrade() { ui.global::<App>().set_vibe_mood(index); }
                 });
+                app.on_set_vibe_language({
+                    let weak = ui.as_weak();
+                    move |index| if let Some(ui) = weak.upgrade() { ui.global::<App>().set_vibe_language(index); }
+                });
                 app.set_vibe_character(0);
                 app.set_vibe_mood(0);
                 app.set_vibe_settings_open(true);
@@ -1085,9 +1156,14 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_vibe_character(), 3);
                 click(ui.window(), 1115.0, 260.0);
                 assert_eq!(app.get_vibe_mood(), 4);
-                click(ui.window(), 1060.0, 406.0);
+                click(ui.window(), 1025.0, 406.0);
             }
             2 => {
+                assert!(app.get_vibe_language_picker_open());
+                click(ui.window(), 242.0, 205.0);
+                assert_eq!(app.get_vibe_language(), 7, "first European flag selects German");
+                assert!(!app.get_vibe_language_picker_open());
+                click(ui.window(), 1025.0, 406.0);
                 assert!(app.get_vibe_language_picker_open());
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_vibe_language_picker_open());
@@ -1096,6 +1172,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert!(!app.get_vibe_settings_open());
                 app.set_vibe_character(0);
                 app.set_vibe_mood(0);
+                app.set_vibe_language(0);
                 app.set_trends_worldwide(true);
                 app.set_trends_expanded(true);
             }
@@ -1687,6 +1764,16 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             app.invoke_play_index(row.index);
             assert_eq!(state.borrow().desktop.player.queue().current().unwrap().id, removed_id);
             assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
+            let shell = ui.global::<Shell>();
+            shell.invoke_open_search();
+            app.invoke_select_search_filter(2);
+            shell.invoke_search("track artist smoke".into(), false);
+            assert_eq!(ui.get_search_model().row_count(), 1);
+            assert_eq!(ui.get_search_model().row_data(0).unwrap().index, row.index);
+            app.invoke_play_index(row.index);
+            assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
+            assert_eq!(app.get_playing_context(), "local");
+            shell.set_search_open(false);
             app.invoke_confirm_local_removal(row.index);
             assert_eq!(app.get_local_remove_index(), row.index);
             app.set_local_remove_index(-1);
@@ -1699,6 +1786,8 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
         } else if step == 1 {
             assert_eq!(app.get_local_count(), 1);
             assert_eq!(app.get_local_tracks().row_count(), 0);
+            assert_eq!(ui.get_search_model().row_count(), 0, "deleted track remained in search");
+            assert!(!app.get_search_history().iter().any(|item| item.key == format!("track:{removed_id}").as_str()));
             assert!(lane_platform::local_media::audio_path(&root, &removed_id).is_none());
             assert!(source.is_file() && other.is_file());
             assert!(state.borrow().desktop.player.queue().entries().iter().all(|track| track.id != removed_id));

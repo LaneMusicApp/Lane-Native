@@ -1069,22 +1069,41 @@ pub fn install(
                 "Creating public link…");
         }
     });
-    ui.global::<App>().on_share_release({
+    let share_collection = {
         let weak = ui.as_weak();
         let commands = commands.clone();
-        move |index| {
+        move |target: crate::CollectionRow| {
             let Some(ui) = weak.upgrade() else { return };
             let auth = ui.global::<Auth>();
             let app = ui.global::<App>();
-            if auth.get_busy() || auth.get_locked() { return; }
-            let Ok(index) = usize::try_from(index) else { return };
-            let Some(target) = app.get_release_targets().row_data(index) else { return };
-            if target.kind != collections::ALBUM || target.id.is_empty() { return; }
+            if auth.get_busy() || auth.get_locked() || target.id.is_empty() { return; }
+            let kind = match target.kind {
+                collections::ALBUM => "album",
+                collections::PLAYLIST => "playlist",
+                _ => return,
+            };
             app.set_home_share_link("".into());
             app.set_home_share_open(true);
             begin(&auth, &commands,
-                Command::ShareCatalog("album".into(), target.id.to_string(), target.title.to_string(),
+                Command::ShareCatalog(kind.into(), target.id.to_string(), target.title.to_string(),
                     target.subtitle.to_string(), target.cover_url.to_string()), "Creating public link…");
+        }
+    };
+    ui.global::<App>().on_share_release({
+        let weak = ui.as_weak();
+        let share = share_collection.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else { return };
+            let Some(target) = ui.global::<App>().get_release_targets().row_data(index) else { return };
+            if target.kind == collections::ALBUM { share(target); }
+        }
+    });
+    ui.global::<App>().on_share_detail({
+        let weak = ui.as_weak();
+        move || if let Some(ui) = weak.upgrade() {
+            let app = ui.global::<App>();
+            if app.get_page() == 9 && app.get_detail_ready() { share_collection(app.get_detail()); }
         }
     });
     ui.on_share_playlist({
@@ -1659,6 +1678,7 @@ fn publish_combined_likes(ui: &MainWindow, state: &mut State) {
     let indices = state.register_tracks(tracks);
     state.liked_indices = Some(indices);
     crate::local_media::refresh_rows(ui, state);
+    crate::refresh_search_library(ui, state, false);
     crate::history::refresh_likes(ui, state);
     state.tags.invalidate();
     state.sync_vibe_likes();

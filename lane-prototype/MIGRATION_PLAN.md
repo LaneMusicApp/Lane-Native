@@ -120,8 +120,8 @@ Lane, уменьшив потребление ресурсов, не измен�
   feedback now records departures, ignores backwards navigation and normal ends,
   recognizes early (<25s) skips away from the last 5s, uses confirmed current
   likes, and excludes played tracks on refill. Remaining:
-  account-persistent verdict/seed caches, original settings
-  layout, fuller refill budgets/retry, and physical A/B.
+  account-persistent verdict/seed caches, settings animation A/B,
+  fuller refill budgets/retry, and physical A/B.
 - [ ] B2 (21–25): search tracks/artists/albums/playlists/users, search history,
   collection details, artist bio/discography, exact provider contracts. Нативная
   история запросов: 30 записей, dedupe, reuse/remove/clear, account snapshot;
@@ -283,15 +283,22 @@ The public repository contains a clean source snapshot of the latest stacked des
 
 ## Home parity follow-up (10 Dec 2026)
 
-- Desktop My Vibe controls now use the original right-side 440 px settings panel geometry, character selectors, mood swatches, quick language controls, full existing language list, reset and toggle-to-clear. Settings changes immediately restart an active station; in-flight work is superseded with one worker and stale results discarded. Renderer pauses under the settings panel. The separate flag-grid language picker, exact animation and visual A/B remain open.
+- Desktop My Vibe controls now use the original right-side 440 px settings panel geometry, character selectors, mood swatches, quick language controls, full existing language list, reset and toggle-to-clear. Settings changes immediately restart an active station; in-flight work is superseded with one worker and stale results discarded. Renderer pauses under the settings panel. Exact animation and visual A/B remain open.
 - Home sections keep showing loaded independent content while charts/releases load; release shelves and trend rows display bounded placeholders. Extended chart view resolves all displayed rows, not just the first ten. Weekly release cards display dates and verify candidate album identity before playing a single; multi-track releases open album detail. The original direct-provider fallback and live provider tests remain open.
 - The synthetic Home smoke exercises all sections, right panel/escape and navigation on desktop CI; Linux runner captures a Home PNG. Screenshot comparison against the same Electron state and physical audio/provider tests are still required before describing Home as fully equivalent.
 
 ## Desktop menu and layout follow-up
 
 - Track, release, queue, Daily Mix, Liked Songs sort and sidebar menus share the desktop popover styling and keep their anchors inside the window. Sidebar pins have separate cover and caption space and use the existing pin synchronization path for unpinning.
-- My Vibe distributes controls across the drawer and uses bundled images for the quick-language flags. The regional picker uses country codes; it does not yet reproduce Electron's full flag artwork.
+- My Vibe distributes controls across the drawer. The 12 December follow-up replaces country codes and the quick-language placeholders with the Electron flag artwork.
 - Owned playlist actions have a dedicated row between the hero and the tracks. The fixture smokes exercise My Vibe hit targets, track menu routing, sidebar unpin targeting and playlist controls. Visual A/B, live account synchronization and cross-platform acceptance are separate checks.
+
+## Home and collection screens (12 Dec 2026)
+
+- Compared the desktop code with Lane Electron 1.8.19 (`HomePage`, `MyVibeHero`, `TrendsSection`, `CollectionPage`, `EntitySidebar`). The drawer and region picker share the original 85 flag images and globe, independent of OS emoji fonts. Selected languages, character icons, removable chips, loading states and the channel shortcut use the corresponding desktop controls.
+- Daily and country mixes share the 280 px cover sidebar. Albums and catalog playlists use the horizontal 168 px cover layout. Search keeps the original track positions; play/pause, shuffle and queue use the full collection. Mix likes follow updates to the open snapshot. Trending remembers the selected region in the scoped preferences and starts the queue at the selected rank.
+- Linux: `cargo test --locked --workspace -j 2` (176 passed, 6 ignored) and `cargo build --locked --release -p lane-ui -j 2` passed. Verified all 85 flags and the globe against the resized Electron assets, including language indices and regional order.
+- Headless Weston: `home-smoke` (1200×780) and `home-lower-smoke` (1920×1164) passed. Inspected synthetic Home, drawer, flag grid, history, Liked Songs, country and daily mixes, and Trending. The fixtures exercise flag selection, both kinds of mix, queue buttons, like updates, history, scroll restoration and release/chart menus with intercepted playback actions. Full visual A/B, live releases, account actions, physical playback and CI on the exact commit remain open.
 
 ## Home, Search and Library layout follow-up
 
