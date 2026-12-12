@@ -47,6 +47,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use covers::{CoverCache, CoverKey, CoverSource};
@@ -221,8 +222,8 @@ struct State {
     fetches: Option<remote::Fetches>,
     remote_tracks: HashMap<usize, Track>,
     remote_indices: HashMap<String, usize>,
-    remote_covers: Vec<String>,
-    remote_cover_ids: HashMap<String, usize>,
+    remote_covers: Vec<Arc<str>>,
+    remote_cover_ids: HashMap<Arc<str>, usize>,
     track_cover_slots: Rc<VecModel<i32>>,
     cover_epochs: Rc<VecModel<i32>>,
     popular: Vec<usize>,
@@ -565,8 +566,9 @@ impl State {
         if url.is_empty() { return 0; }
         if let Some(id) = self.cover_id(url) { return (id + 1) as i32; }
         let id = self.library.covers.len() + self.remote_covers.len();
-        self.remote_cover_ids.insert(url.to_owned(), id);
-        self.remote_covers.push(url.to_owned());
+        let url = Arc::<str>::from(url);
+        self.remote_cover_ids.insert(url.clone(), id);
+        self.remote_covers.push(url);
         self.cover_epochs.push(0);
         (id + 1) as i32
     }

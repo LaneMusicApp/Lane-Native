@@ -1,9 +1,9 @@
 //! Equalizer and reverb controls matching Electron playerStore/EqualizerPicker.
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 use lane_audio::{clamp_eq_gain, normalize_eq_gains, EQ_MAX_CUSTOM_PRESETS, EQ_PRESET_NAME_MAX, RateConfig};
 use lane_core::player_state::Preferences;
 use serde_json::{Value, json};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use crate::{App, EqPreset, EqPresetGroup, MainWindow, State};
 
 struct Preset {
@@ -40,11 +40,17 @@ struct Custom {
     gains: [f32; 10],
 }
 
+fn preset_name(name: &str) -> String {
+    let name = name.trim();
+    let end = name.char_indices().nth(EQ_PRESET_NAME_MAX).map_or(name.len(), |(i, _)| i);
+    name[..end].trim_end().to_owned()
+}
+
 fn custom_presets(raw: &[Value]) -> Vec<Custom> {
     let mut seen = HashSet::new();
     raw.iter().filter_map(|value| {
         let id = value.get("id")?.as_str()?;
-        let name: String = value.get("name")?.as_str()?.trim().chars().take(EQ_PRESET_NAME_MAX).collect();
+        let name = preset_name(value.get("name")?.as_str()?);
         if id.is_empty() || name.is_empty() || !seen.insert(id.to_owned()) { return None; }
         let gains = value.get("gains").and_then(Value::as_array).map(|values| {
             values.iter().take(10).map(|v| v.as_f64().unwrap_or(0.0) as f32).collect::<Vec<_>>()
@@ -70,14 +76,23 @@ fn apply_preset(prefs: &mut Preferences, id: &str, custom: bool) -> bool {
 }
 
 fn save_custom(prefs: &mut Preferences, name: &str) -> bool {
-    let name: String = name.trim().chars().take(EQ_PRESET_NAME_MAX).collect();
+    let name = preset_name(name);
+    if name.is_empty() { return false; }
     let mut custom = custom_presets(&prefs.eq_custom_presets);
-    if name.is_empty() || custom.len() >= EQ_MAX_CUSTOM_PRESETS { return false; }
-    let id = loop {
-        let id = format!("eq-{:016x}", fastrand::u64(..));
-        if !custom.iter().any(|preset| preset.id == id) { break id; }
-    };
-    custom.push(Custom { id, name, gains: normalize_eq_gains(&prefs.eq_gains) });
+    let key = name.to_lowercase();
+    let gains = normalize_eq_gains(&prefs.eq_gains);
+    // Electron replaces the first matching name in place, even at capacity.
+    if let Some(preset) = custom.iter_mut().find(|p| p.name.to_lowercase() == key) {
+        preset.name = name;
+        preset.gains = gains;
+    } else {
+        if custom.len() >= EQ_MAX_CUSTOM_PRESETS { return false; }
+        let id = loop {
+            let id = format!("eq-{:016x}", fastrand::u64(..));
+            if !custom.iter().any(|preset| preset.id == id) { break id; }
+        };
+        custom.push(Custom { id, name, gains });
+    }
     persist_custom(prefs, &custom);
     true
 }
@@ -88,6 +103,18 @@ fn remove_custom(prefs: &mut Preferences, id: &str) -> bool {
     custom.retain(|p| p.id != id);
     if custom.len() == len { return false; }
     persist_custom(prefs, &custom);
+    true
+}
+
+fn edit_band(prefs: &mut Preferences, index: i32, value: f32) -> bool {
+    let Ok(index) = usize::try_from(index) else { return false };
+    let mut gains = normalize_eq_gains(&prefs.eq_gains);
+    let Some(gain) = gains.get_mut(index) else { return false };
+    let value = clamp_eq_gain(value);
+    if *gain == value && prefs.is_eq_enabled { return false; }
+    *gain = value;
+    prefs.eq_gains = gains.to_vec();
+    prefs.is_eq_enabled = true;
     true
 }
 
@@ -155,7 +182,7 @@ pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCach
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
     macro_rules! callback {
-        ($name:ident, |$($arg:ident),*| $body:expr) => {{
+        ($name:ident, |$($arg:ident),*| $body:expr $(, $save:ident)?) => {{
             let weak = ui.as_weak();
             let state = state.clone();
             app.$name(move |$($arg),*| {
@@ -166,21 +193,41 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 ($body)(prefs);
                 state.desktop.sync_effects();
                 publish(&ui, &state.desktop.player.preferences, &mut state.effects_view);
+                $(state.$save(&ui);)?
             });
         }};
     }
-    callback!(on_set_eq_enabled, |enabled| |prefs: &mut Preferences| prefs.is_eq_enabled = enabled);
-    callback!(on_set_eq_band, |index,value| |prefs: &mut Preferences| {
-        if let Ok(index) = usize::try_from(index) {
-            let mut gains = normalize_eq_gains(&prefs.eq_gains);
-            if let Some(gain) = gains.get_mut(index) {
-                *gain = clamp_eq_gain(value);
-                prefs.eq_gains = gains.to_vec();
-                prefs.is_eq_enabled = true;
-            }
+    callback!(on_set_eq_enabled, |enabled| |prefs: &mut Preferences| {
+        prefs.is_eq_enabled = enabled;
+    }, save_playback_preferences);
+    app.on_set_eq_band({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let save = Timer::default();
+        move |index, value| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut borrowed = state.borrow_mut();
+            let current = &mut *borrowed;
+            if !edit_band(&mut current.desktop.player.preferences, index, value) { return; }
+            current.desktop.sync_effects();
+            publish(&ui, &current.desktop.player.preferences, &mut current.effects_view);
+
+            // Apply audio immediately, but don't snapshot the entire queue for every drag step.
+            let owner = current.desktop.account_owner().map(str::to_owned);
+            let state = state.clone();
+            let weak = weak.clone();
+            save.start(TimerMode::SingleShot, Duration::from_millis(200), move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let mut state = state.borrow_mut();
+                if state.desktop.account_owner() == owner.as_deref() {
+                    state.save_playback_preferences(&ui);
+                }
+            });
         }
     });
-    callback!(on_apply_eq_preset, |id,custom| |prefs: &mut Preferences| { apply_preset(prefs, id.as_str(), custom); });
+    callback!(on_apply_eq_preset, |id,custom| |prefs: &mut Preferences| {
+        apply_preset(prefs, id.as_str(), custom);
+    }, save_playback_preferences);
     app.on_save_eq_preset({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -196,8 +243,12 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             true
         }
     });
-    callback!(on_delete_eq_preset, |id| |prefs: &mut Preferences| { remove_custom(prefs, id.as_str()); });
-    callback!(on_reset_eq, | | |prefs: &mut Preferences| { prefs.eq_gains = vec![0.0; 10]; });
+    callback!(on_delete_eq_preset, |id| |prefs: &mut Preferences| {
+        remove_custom(prefs, id.as_str());
+    }, save_playback_preferences);
+    callback!(on_reset_eq, | | |prefs: &mut Preferences| {
+        prefs.eq_gains = vec![0.0; 10];
+    }, save_playback_preferences);
     callback!(on_set_reverb_enabled, |enabled| |prefs: &mut Preferences| {
         if enabled && (!prefs.reverb_level.is_finite() || prefs.reverb_level < 0.1) { prefs.reverb_level = 0.4; }
         prefs.is_reverb_enabled = enabled;
@@ -238,6 +289,43 @@ mod tests {
         assert_eq!(prefs.eq_gains, [2.0,3.0,1.0,-1.0,-2.0,0.0,2.0,3.0,2.0,1.0]);
         assert!(!apply_preset(&mut prefs, "missing", false));
     }
+
+    #[test]
+    fn band_edits_enable_eq_and_preserve_other_bands() {
+        let mut prefs = Preferences::default();
+        prefs.eq_gains = vec![2.0, -3.0];
+        assert!(!edit_band(&mut prefs, -1, 4.0));
+        assert!(!edit_band(&mut prefs, 10, 4.0));
+        assert!(!prefs.is_eq_enabled);
+        assert!(edit_band(&mut prefs, 9, 15.0));
+        assert!(prefs.is_eq_enabled);
+        assert_eq!(prefs.eq_gains, [2.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0]);
+        assert!(!edit_band(&mut prefs, 9, 12.5));
+        assert!(edit_band(&mut prefs, 1, 0.0));
+        assert_eq!(prefs.eq_gains[1], 0.0);
+        assert_eq!(prefs.eq_gains[9], 12.0);
+    }
+
+    #[test]
+    fn saving_the_same_name_replaces_in_place_even_at_capacity() {
+        let mut prefs = Preferences::default();
+        assert!(save_custom(&mut prefs, " Бас "));
+        let id = custom_presets(&prefs.eq_custom_presets)[0].id.clone();
+        for i in 1..EQ_MAX_CUSTOM_PRESETS {
+            assert!(save_custom(&mut prefs, &format!("mix {i}")));
+        }
+        prefs.eq_gains = vec![3.5, -2.0];
+        assert!(save_custom(&mut prefs, "  БАС  "));
+        let presets = custom_presets(&prefs.eq_custom_presets);
+        assert_eq!(presets.len(), EQ_MAX_CUSTOM_PRESETS);
+        assert_eq!(presets[0].id, id);
+        assert_eq!(presets[0].name, "БАС");
+        assert!(!prefs.is_eq_enabled);
+        prefs.eq_gains.clear();
+        assert!(apply_preset(&mut prefs, &id, true));
+        assert_eq!(prefs.eq_gains[..2], [3.5, -2.0]);
+    }
+
     #[test]
     fn custom_preset_cap_dedup_validation_and_delete() {
         let mut prefs = Preferences::default();

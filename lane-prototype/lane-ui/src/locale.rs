@@ -76,7 +76,7 @@ pub(super) fn install(ui: &MainWindow) {
             return text.into();
         }
         // Never interpret placeholders inside an address or search query.
-        let token = ["{step}", "{seconds}", "{email}", "{query}"]
+        let token = ["{step}", "{seconds}", "{email}", "{query}", "{size}"]
             .into_iter()
             .find(|token| source.contains(token));
         match token {
@@ -128,7 +128,7 @@ mod tests {
             assert_eq!(row.split('\t').count(), 17, "{source}");
             for value in row.split('\t') {
                 assert!(!value.is_empty());
-                for token in ["{email}", "{step}", "{total}", "{seconds}", "{query}"] {
+                for token in ["{email}", "{step}", "{total}", "{seconds}", "{query}", "{size}"] {
                     assert_eq!(source.contains(token), value.contains(token), "{value}");
                 }
             }

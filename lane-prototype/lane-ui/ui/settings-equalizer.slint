@@ -1,4 +1,5 @@
 import { ChromeButton, Theme } from "chrome.slint";
+import { Language } from "language.slint";
 import { Settings, SettingButton, SettingSwitch } from "settings.slint";
 
 export struct EqPreset { id: string, name: string, active: bool, custom: bool }
@@ -26,9 +27,13 @@ component FrequencyBand inherits VerticalLayout {
             border-width: keys.has-focus && !hit.pressed ? 1px : 0px;
             border-color: Theme.secondary;
             accessible-role: AccessibleRole.slider; accessible-label: root.frequency + " Hz";
-            accessible-value: root.gain + " dB";
+            accessible-orientation: vertical;
+            accessible-description: "Gain (dB)";
+            accessible-value: root.gain;
             accessible-value-minimum: -12;
             accessible-value-maximum: 12;
+            accessible-value-step: 0.5;
+            accessible-action-set-value(value) => { if value.is-float() { root.adjust(value.to-float()); } }
             accessible-action-increment => { root.adjust(root.gain + 0.5); }
             accessible-action-decrement => { root.adjust(root.gain - 0.5); }
             forward-focus: keys;
@@ -36,7 +41,7 @@ component FrequencyBand inherits VerticalLayout {
                 width: 4px; height: parent.height; border-radius: 2px;
                 background: Theme.foreground.transparentize(root.eq-enabled ? 0.88 : 0.94);
             }
-            Rectangle {
+            thumb := Rectangle {
                 y: (12 - root.gain) / 24 * (parent.height - self.height);
                 width: 14px; height: 10px; border-radius: 4px;
                 background: Theme.foreground.transparentize(root.eq-enabled ? 0 : 0.5);
@@ -52,13 +57,22 @@ component FrequencyBand inherits VerticalLayout {
             }
             hit := TouchArea {
                 mouse-cursor: MouseCursor.ns-resize;
+                private property <length> grab-offset;
                 function update-gain() {
-                    let value = clamp((self.mouse-y - 5px) / (self.height - 10px), 0, 1);
+                    let value = clamp((self.mouse-y - self.grab-offset) / (self.height - thumb.height), 0, 1);
                     root.adjust(round((12 - value * 24) * 2) / 2);
                 }
                 pointer-event(event) => {
                     if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                        keys.focus(); self.update-gain();
+                        keys.focus();
+                        // Keep the grab point when dragging the thumb; centre it on a track click.
+                        let offset = self.mouse-y - thumb.y;
+                        if offset >= 0px && offset <= thumb.height {
+                            self.grab-offset = offset;
+                        } else {
+                            self.grab-offset = thumb.height / 2;
+                            self.update-gain();
+                        }
                     }
                 }
                 moved => { if self.pressed { self.update-gain(); } }
@@ -86,6 +100,7 @@ export component SettingsEqualizer inherits Rectangle {
     callback reset();
     private property <int> category;
     private property <bool> naming;
+    private property <string> draft;
     private property <[EqPreset]> presets: groups[category].presets;
     private property <[string]> labels: ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
     private property <[string]> frequencies: ["32", "64", "125", "250", "500", "1000", "2000", "4000", "8000", "16000"];
@@ -99,18 +114,18 @@ export component SettingsEqualizer inherits Rectangle {
         Rectangle {
             height: 40px;
             Text {
-                x: 0px; y: 0px; height: 19.5px; text: "Equalizer";
+                x: 0px; y: 0px; height: 19.5px; text: Language.t("Equalizer");
                 font-family: Settings.shortcut-font; font-size: 13px; font-weight: 600;
                 color: Theme.foreground; vertical-alignment: center;
             }
             Text {
-                x: 0px; y: 23.5px; height: 16.5px; text: "Make the music sound your way";
+                x: 0px; y: 23.5px; height: 16.5px; text: Language.t("Make the music sound your way");
                 font-family: Settings.shortcut-font; font-size: 11px;
                 color: Theme.tertiary; vertical-alignment: center;
             }
             SettingSwitch {
                 x: parent.width - self.width; y: 0px;
-                label: "Equalizer"; checked: root.enabled;
+                label: Language.t("Equalizer"); checked: root.enabled;
                 toggled(value) => { root.toggle(value); }
             }
         }
@@ -121,7 +136,7 @@ export component SettingsEqualizer inherits Rectangle {
                 padding: 4px; spacing: 4px;
                 for title[index] in ["Sound", "Genres", "Accents", "My presets"]: SettingButton {
                     height: 28.5px; horizontal-stretch: 1; corner-radius: 6px;
-                    label: title; font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
+                    label: Language.t(title); font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
                     selected: root.category == index; draw-hover: false;
                     background: self.selected ? Theme.ink.transparentize(0.90) : transparent;
                     text-color: self.selected ? Theme.foreground : Theme.tertiary;
@@ -140,8 +155,10 @@ export component SettingsEqualizer inherits Rectangle {
                     width: (parent.width - 8px) / 3; height: 27px;
                     choice := SettingButton {
                         width: parent.width; height: parent.height; corner-radius: 7px;
-                        label: preset.name; font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
+                        label: preset.custom ? preset.name : Language.t(preset.name); font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
                         selected: preset.active;
+                        accessible-checkable: true;
+                        accessible-checked: self.selected;
                         background: self.selected ? Theme.foreground : Theme.ink.transparentize(self.hovered ? 0.90 : 0.93);
                         text-color: self.selected ? Theme.surface : Theme.secondary;
                         clicked => { root.apply-preset(preset.id, preset.custom); }
@@ -149,7 +166,7 @@ export component SettingsEqualizer inherits Rectangle {
                     if preset.custom: ChromeButton {
                         x: parent.width - 12px; y: -4px; width: 16px; height: 16px; radius: 8px;
                         icon-size: 12px; icon: @image-url("icons/close.svg");
-                        label: "Delete " + preset.name;
+                        label: Language.t("Delete preset") + ": " + preset.name;
                         rest: Theme.foreground; hover-background: Theme.foreground; tint: Theme.surface;
                         opacity: choice.hovered || self.hovered || self.focused ? 1 : 0;
                         clicked => { root.delete-preset(preset.id); }
@@ -164,7 +181,7 @@ export component SettingsEqualizer inherits Rectangle {
                     colorize: Theme.ink; opacity: Theme.light ? 0.12 : 0.06;
                 }
                 SettingButton {
-                    width: parent.width; height: parent.height; corner-radius: 6px; label: "Save";
+                    width: parent.width; height: parent.height; corner-radius: 6px; label: Language.t("Save");
                     enabled: root.presets.length < 12;
                     font-family: Settings.shortcut-font; font-size: 11px;
                     icon: @image-url("icons/add.svg"); icon-size: 12px; centered-icon: true;
@@ -178,25 +195,42 @@ export component SettingsEqualizer inherits Rectangle {
                     height: 24.5px; horizontal-stretch: 1; border-radius: 6px;
                     background: Theme.ink.transparentize(0.90);
                     Text {
-                        x: 8px; text: "Preset name"; visible: name.text == "";
+                        x: 8px; text: Language.t("Preset name"); visible: name.text == "";
                         font-family: Settings.shortcut-font; font-size: 12px;
                         color: Theme.tertiary; vertical-alignment: center;
                     }
                     name := TextInput {
                         x: 8px; width: parent.width - 16px; height: parent.height;
-                        init => { self.focus(); }
-                        accessible-label: "Preset name"; single-line: true;
+                        init => { self.text = root.draft; self.focus(); }
+                        accessible-label: Language.t("Preset name"); single-line: true;
                         font-family: Settings.shortcut-font; font-size: 12px;
                         color: Theme.foreground; vertical-alignment: center;
+                        edited => {
+                            if self.text.character-count > 24 { self.text = root.draft; }
+                            else { root.draft = self.text; }
+                        }
+                        key-pressed(event) => {
+                            if event.text == Key.Escape {
+                                root.draft = "";
+                                root.naming = false;
+                                return accept;
+                            }
+                            return reject;
+                        }
                         accepted => { save.clicked(); }
                     }
                 }
                 save := SettingButton {
-                    width: 42px; height: 24.5px; corner-radius: 6px;
-                    label: "Save"; font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
-                    enabled: name.text != "" && root.presets.length < 12;
+                    width: Language.selected == 0 ? 42px : 90px; height: 24.5px; corner-radius: 6px;
+                    label: Language.t("Save"); font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
+                    enabled: name.text.replace-all(" ", "").replace-all("\u{0009}", "") != "" && root.presets.length < 12;
                     background: Theme.foreground; text-color: Theme.surface;
-                    clicked => { if self.enabled && root.save-preset(name.text) { root.naming = false; } }
+                    clicked => {
+                        if self.enabled && root.save-preset(name.text) {
+                            root.draft = "";
+                            root.naming = false;
+                        }
+                    }
                 }
             }
         }
@@ -212,7 +246,7 @@ export component SettingsEqualizer inherits Rectangle {
         HorizontalLayout {
             alignment: end;
             SettingButton {
-                width: 45px; height: 16.5px; label: "Reset"; draw-hover: false;
+                width: Language.selected == 0 ? 45px : 90px; height: 16.5px; label: Language.t("Reset"); draw-hover: false;
                 font-family: Settings.shortcut-font; font-size: 11px;
                 icon: @image-url("icons/reset.svg"); icon-size: 12px; centered-icon: true;
                 text-color: self.hovered ? Theme.foreground : Theme.tertiary;

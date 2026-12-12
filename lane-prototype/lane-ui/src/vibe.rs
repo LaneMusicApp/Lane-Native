@@ -272,6 +272,14 @@ pub struct VibeRenderer {
 
 impl VibeRenderer {
     pub fn new() -> Self {
+        let mut renderer = Self::unallocated();
+        renderer.resize(916.0, 470.0);
+        renderer
+    }
+
+    // The live worker may start on a different page or with a different stage
+    // size. Only the standalone comparison renderer needs the reference size.
+    fn unallocated() -> Self {
         let mut renderer = Self {
             pixmap: Pixmap::new(4, 4).unwrap(),
             glow: Pixmap::new(4, 4).unwrap(),
@@ -304,7 +312,6 @@ impl VibeRenderer {
             has_track: false,
         };
         renderer.frame_interval = renderer.mode.interval();
-        renderer.resize(916.0, 470.0);
         renderer
     }
 
@@ -800,11 +807,12 @@ fn crop_silk(pixmap: &Pixmap) -> (SharedPixelBuffer<Rgba8Pixel>, [f32; 4]) {
     let pixels = if cw == w {
         SharedPixelBuffer::clone_from_slice(&pixmap.data()[top * stride..bottom * stride], cw as u32, ch as u32)
     } else {
-        let mut packed = Vec::with_capacity(cw * ch * 4);
-        for row in pixmap.data()[top * stride..bottom * stride].chunks_exact(stride) {
-            packed.extend_from_slice(&row[left * 4..right * 4]);
+        let mut packed = SharedPixelBuffer::<Rgba8Pixel>::new(cw as u32, ch as u32);
+        let rows = pixmap.data()[top * stride..bottom * stride].chunks_exact(stride);
+        for (dst, row) in packed.make_mut_bytes().chunks_exact_mut(cw * 4).zip(rows) {
+            dst.copy_from_slice(&row[left * 4..right * 4]);
         }
-        SharedPixelBuffer::clone_from_slice(&packed, cw as u32, ch as u32)
+        packed
     };
     (pixels, [left as f32 / w as f32, top as f32 / h as f32,
         cw as f32 / w as f32, ch as f32 / h as f32])
@@ -997,12 +1005,24 @@ impl VibeView {
         let (request, work) = mpsc::sync_channel::<FrameRequest>(1);
         let (out, frames) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("lane-vibe-render".into()).spawn(move || {
-            let mut renderer = VibeRenderer::new();
+            let mut renderer = VibeRenderer::unallocated();
             let mut quality = FrameQuality::default();
             let mut last: Option<(u64, Instant)> = None;
             let mut pulse = 0;
             let timing = std::env::var("LANE_UI_VIBE_TIMING").is_ok();
-            while let Ok(req) = work.recv() {
+            loop {
+                let req = match work.recv_timeout(std::time::Duration::from_secs(1)) {
+                    Ok(req) => req,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Keep the last displayed texture and animation state, but
+                        // release the worker's masks, angle tables and soft layers
+                        // after sustained inactivity. Block until actually needed.
+                        renderer.resize(1.0, 1.0);
+                        let Ok(req) = work.recv() else { break };
+                        req
+                    }
+                };
                 let started = Instant::now();
                 let resumed = last.is_none_or(|(generation, _)| generation != req.generation);
                 let dt = last.filter(|(generation, _)| *generation == req.generation)

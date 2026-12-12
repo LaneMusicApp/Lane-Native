@@ -189,13 +189,13 @@ const STORAGE: &[Entry] = &[
         SettingId::AudioCache,
         "Audio cache",
         "Cached streams can be replayed without downloading again.",
-        "cached offline кэш",
+        "cached offline кэш кеш очистить",
     ),
     (
         SettingId::CacheLimit,
-        "Cache limit",
+        "Maximum cache size",
         "Older cached files are removed first.",
-        "лимит хранилища",
+        "cache limit unlimited лимит хранилища без ограничений",
     ),
 ];
 
@@ -251,6 +251,14 @@ const PLAY_PAUSE: Shortcut = shortcut(
     "Toggle audio playback.",
     Text(' '),
     0,
+);
+const SEARCH: Shortcut = shortcut(
+    Action::Search,
+    "search",
+    "Search music",
+    "Quickly open the search dialog.",
+    Text('k'),
+    SEARCH_MODIFIER,
 );
 const SEEK_FORWARD: Shortcut = shortcut(
     Action::SeekForward,
@@ -315,14 +323,7 @@ const SHORTCUTS: &[Shortcut] = &[
         Text('m'),
         0,
     ),
-    shortcut(
-        Action::Search,
-        "search",
-        "Search music",
-        "Quickly open the search dialog.",
-        Text('k'),
-        SEARCH_MODIFIER,
-    ),
+    SEARCH,
     shortcut(
         Action::Queue,
         "toggleQueue",
@@ -361,7 +362,7 @@ const TOGGLE_OVERLAY: Shortcut = shortcut(
     Action::ToggleOverlay,
     "toggleOverlay",
     "Toggle miniplayer overlay",
-    "Show or hide the floating overlay from anywhere in the OS.",
+    "Show or hide the floating desktop overlay from anywhere in the OS.",
     Text('o'),
     ALT | SHIFT,
 );
@@ -434,7 +435,10 @@ impl Shortcut {
         scope
             .bindings(prefs)
             .get(self.id)
-            .cloned()
+            .map(|saved| ShortcutBinding {
+                key: shortcut_key(&saved.key),
+                modifiers: saved.modifiers,
+            })
             .unwrap_or_else(|| self.default_binding())
     }
 }
@@ -491,43 +495,98 @@ pub(super) fn system_shortcuts(prefs: &Preferences) -> Vec<(Action, ShortcutBind
         .collect()
 }
 
+fn shortcut_key(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut chars = lower.chars();
+    let Some(key) = chars.next().filter(|_| chars.next().is_none()) else {
+        return lower;
+    };
+    if key == char::from(Key::Backtab) {
+        return char::from(Key::Tab).to_string();
+    }
+    // Slint sends logical text. Use Electron's Russian/Ukrainian QWERTY fallback
+    // for recorded, previously saved and incoming keys alike.
+    if !key.is_ascii() {
+        let cyrillic = "йцукенгшщзхъфывапролджэячсмитьбюёіїєґ";
+        let qwerty = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`s]'\\";
+        if let Some((_, latin)) = cyrillic
+            .chars()
+            .zip(qwerty.chars())
+            .find(|&(ch, _)| ch == key)
+        {
+            return latin.to_string();
+        }
+    }
+    lower
+}
+
+fn named_key(code: char) -> Option<&'static str> {
+    [
+        (Key::LeftArrow, "Left"),
+        (Key::RightArrow, "Right"),
+        (Key::UpArrow, "Up"),
+        (Key::DownArrow, "Down"),
+        (Key::Tab, "Tab"),
+        (Key::Return, "Return"),
+        (Key::Backspace, "Backspace"),
+        (Key::Delete, "Delete"),
+        (Key::Insert, "Insert"),
+        (Key::Home, "Home"),
+        (Key::End, "End"),
+        (Key::PageUp, "PageUp"),
+        (Key::PageDown, "PageDown"),
+    ]
+    .into_iter()
+    .find_map(|(key, label)| (code == char::from(key)).then_some(label))
+}
+
 fn key_label(key: &str) -> String {
     match key.chars().next() {
         Some(' ') => "Space".into(),
-        Some(c) if c == char::from(Key::LeftArrow) => "Left".into(),
-        Some(c) if c == char::from(Key::RightArrow) => "Right".into(),
-        Some(c) if c == char::from(Key::UpArrow) => "Up".into(),
-        Some(c) if c == char::from(Key::DownArrow) => "Down".into(),
+        Some('+') => "Plus".into(),
         Some(c) if c == char::from(Key::Escape) => "Esc".into(),
         Some(c) if function_keys().contains(&c) => {
             format!("F{}", u32::from(c) - u32::from(char::from(Key::F1)) + 1)
         }
-        _ => key.to_uppercase(),
+        Some(c) => named_key(c).map_or_else(|| key.to_uppercase(), str::to_owned),
+        None => "None".into(),
     }
 }
 
 fn function_keys() -> std::ops::RangeInclusive<char> {
-    char::from(Key::F1)..=char::from(Key::F12)
+    char::from(Key::F1)..=char::from(Key::F24)
 }
 
-fn modifiers(mask: i32) -> impl Iterator<Item = &'static str> {
+#[derive(Clone, Copy)]
+enum ShortcutFormat {
+    Accelerator,
+    Display,
+    Keycap,
+}
+
+fn modifiers(mask: i32, format: ShortcutFormat) -> impl Iterator<Item = &'static str> {
     let mac = cfg!(target_os = "macos");
     [
-        (CONTROL, "Ctrl"),
-        (ALT, if mac { "Opt" } else { "Alt" }),
-        (SHIFT, "Shift"),
-        (META, if mac { "Cmd" } else { "Win" }),
+        (CONTROL, "Control", "Ctrl", "Ctrl"),
+        (ALT, "Alt", if mac { "Opt" } else { "Alt" }, "⌥"),
+        (SHIFT, "Shift", "Shift", "⇧"),
+        (META, "Command", if mac { "Cmd" } else { "Win" }, "⌘"),
     ]
     .into_iter()
-    .filter_map(move |(flag, name)| (mask & flag != 0).then_some(name))
+    .filter_map(move |(flag, accelerator, display, symbol)| {
+        (mask & flag != 0).then_some(match format {
+            ShortcutFormat::Accelerator => accelerator,
+            ShortcutFormat::Keycap if mac => symbol,
+            _ => display,
+        })
+    })
 }
 
-fn search_alias(binding: &ShortcutBinding, prefs: &Preferences) -> bool {
-    // Explicit bindings have precedence over the alternate search accelerator.
-    !prefs.main_shortcuts.contains_key("search")
-        && (binding.modifiers == SEARCH_MODIFIER
-            || cfg!(target_os = "macos") && binding.modifiers == CONTROL)
-        && matches!(binding.key.as_str(), "k" | "l")
+fn search_alternate() -> ShortcutBinding {
+    ShortcutBinding {
+        key: "l".into(),
+        modifiers: SEARCH_MODIFIER,
+    }
 }
 
 fn find_shortcut(scope: ShortcutScope, binding: &ShortcutBinding, prefs: &Preferences) -> Action {
@@ -537,7 +596,11 @@ fn find_shortcut(scope: ShortcutScope, binding: &ShortcutBinding, prefs: &Prefer
         .find(|shortcut| shortcut.effective_binding(scope, prefs) == *binding)
         .map_or_else(
             || {
-                if scope == ShortcutScope::Main && search_alias(binding, prefs) {
+                // Only an unclaimed alternate of the default search binding is active.
+                if scope == ShortcutScope::Main
+                    && *binding == search_alternate()
+                    && SEARCH.effective_binding(scope, prefs) == SEARCH.default_binding()
+                {
                     Action::Search
                 } else {
                     Action::None
@@ -555,18 +618,77 @@ fn visible_shortcuts(scope: ShortcutScope) -> impl Iterator<Item = &'static Shor
         .filter(|row| row.action != Action::Back)
 }
 
-fn shortcut_caps(binding: &ShortcutBinding) -> Vec<String> {
-    modifiers(binding.modifiers)
+fn shortcut_parts(binding: &ShortcutBinding, format: ShortcutFormat) -> Vec<String> {
+    modifiers(binding.modifiers, format)
         .map(str::to_owned)
         .chain(std::iter::once(key_label(&binding.key)))
         .collect()
 }
 
-fn shortcut_matches(scope: ShortcutScope, row: &Shortcut, keys: &[String], query: &str) -> bool {
-    matches(
-        query,
-        &[row.title, row.description, scope.label(), &keys.join("+"), &keys.join(" + ")],
-    ) || scope == ShortcutScope::Overlay && matches(query, &["Miniplayer", "Мини-плеер"])
+fn shortcut_translation_matches(id: &str, query: &str) -> bool {
+    static TERMS: OnceLock<std::collections::HashMap<&str, &str>> = OnceLock::new();
+    TERMS
+        .get_or_init(|| {
+            include_str!("../assets/shortcuts-search.tsv")
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .collect()
+        })
+        .get(id)
+        .is_some_and(|terms| terms.split('\t').any(|term| term.contains(query)))
+}
+
+fn binding_matches(binding: &ShortcutBinding, query: &str) -> bool {
+    use ShortcutFormat::*;
+    // Search both Electron's stored accelerator and the labels the user sees.
+    if binding.modifiers == 0 {
+        return key_label(&binding.key).to_lowercase().contains(query);
+    }
+    // A complete single-letter chord like Ctrl+L must not also match Ctrl+Left.
+    let chord = query.rsplit_once('+').is_some_and(|(_, last)| last.len() == 1);
+    [Accelerator, Display, Keycap]
+        .into_iter()
+        .filter(|format| cfg!(target_os = "macos") || !matches!(format, Keycap))
+        .any(|format| {
+            let keys = shortcut_parts(binding, format).join("+").to_lowercase();
+            if chord {
+                keys.strip_suffix(query)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('+'))
+            } else {
+                keys.contains(query)
+            }
+        })
+}
+
+fn alternate_matches(query: &str, prefs: &Preferences) -> bool {
+    let chord = query
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(query);
+    let alternate = search_alternate();
+    !chord.is_empty()
+        && binding_matches(&alternate, chord)
+        && find_shortcut(ShortcutScope::Main, &alternate, prefs) == Action::Search
+}
+
+fn matching_shortcuts<'a>(
+    scope: ShortcutScope,
+    prefs: &'a Preferences,
+    query: &'a str,
+) -> impl Iterator<Item = (&'static Shortcut, ShortcutBinding)> + 'a {
+    let all = query.is_empty() || shortcut_translation_matches(scope.label(), query);
+    let key_query = query.split('+').map(str::trim).collect::<Vec<_>>().join("+");
+    visible_shortcuts(scope).filter_map(move |row| {
+        let binding = row.effective_binding(scope, prefs);
+        let matched = all
+            || matches(query, &[row.title, row.description])
+            || shortcut_translation_matches(row.id, query)
+            || binding_matches(&binding, &key_query)
+            || row.action == Action::Search
+                && binding == row.default_binding()
+                && alternate_matches(&key_query, prefs);
+        matched.then_some((row, binding))
+    })
 }
 
 struct ShortcutFont {
@@ -595,24 +717,32 @@ fn shortcut_font() -> Option<&'static ShortcutFont> {
     .as_ref()
 }
 
-const VOLUME_KEYS: &[&str] = &[
-    "Volume keys", "Volume step", "When holding a key", "Keep changing", "One step",
-    "шаг громкости", "при удержании", "клавиши громкости",
-];
+fn volume_keys_match(query: &str) -> bool {
+    query.is_empty()
+        || shortcut_translation_matches("Volume keys", query)
+        || "при удержании".contains(query)
+}
+
+fn shortcut_filter(local: &str, global: &str) -> (String, bool) {
+    // The local field filters action cards only. Settings search also indexes
+    // the volume controls. As in ShortcutsTab, choose the source before trimming.
+    let source = if local.is_empty() { global } else { local };
+    let query = source.trim().to_lowercase();
+    let volume = query.is_empty() || local.is_empty() && volume_keys_match(&query);
+    (query, volume)
+}
 
 fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
-    let local_query = settings.get_shortcut_query();
-    let global_query = settings.get_query();
-    let query = if local_query.trim().is_empty() {
-        &global_query
-    } else {
-        &local_query
-    };
-    let query = query.trim().to_lowercase();
+    let (query, volume) = shortcut_filter(&settings.get_shortcut_query(), &settings.get_query());
     settings.set_searching_shortcuts(!query.is_empty());
-    settings.set_show_volume_keys(matches(&query, VOLUME_KEYS));
+    settings.set_show_volume_keys(volume);
+    if settings.get_page() != SettingsPage::Shortcuts {
+        // Selecting this tab always builds the cards from the current preferences.
+        return;
+    }
 
     // Measure the labels in the same face used by the cards before wrapping each row.
+    let language = settings.get_shortcut_language() as usize;
     let bundled = include_bytes!("../assets/fonts/Inter-VariableFont.ttf");
     let mut font = shortcut_font()
         .and_then(|system| ttf_parser::Face::parse(system.data.as_ref(), system.index).ok())
@@ -634,13 +764,9 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
         if query.is_empty() && scope != settings.get_shortcut_scope() {
             continue;
         }
-        for shortcut in visible_shortcuts(scope) {
-            let binding = shortcut.effective_binding(scope, prefs);
+        for (shortcut, binding) in matching_shortcuts(scope, prefs, &query) {
             let customized = binding != shortcut.default_binding();
-            let keys = shortcut_caps(&binding);
-            if !shortcut_matches(scope, shortcut, &keys, &query) {
-                continue;
-            }
+            let keys = shortcut_parts(&binding, ShortcutFormat::Keycap);
             let recording = settings.get_recording_scope() == scope
                 && settings.get_recording() == shortcut.action;
             let key_width = if recording {
@@ -651,8 +777,8 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
                     .sum::<f32>()
                     + (keys.len() - 1) as f32 * 4.0
             };
-            let label_width = text_width(shortcut.title, 13.5, 0.0)
-                .max(text_width(scope.label(), 10.5, 0.2625) + 16.0);
+            let label_width = text_width(crate::locale::lookup(language, shortcut.title), 13.5, 0.0)
+                .max(text_width(crate::locale::lookup(language, scope.label()), 10.5, 0.2625) + 16.0);
             let card_width = (72.0 + label_width + key_width + if customized { 30.0 } else { 0.0 }).min(width);
             if !row.is_empty() && used + 8.0 + card_width > width {
                 rows.push(ShortcutRow { entries: model(std::mem::take(&mut row)) });
@@ -722,7 +848,8 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
         SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
         SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
-        | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory => {
+        | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
+        | SettingId::CacheLimit | SettingId::LocalFiles => {
             matches(query, &[title, description, keywords])
                 || crate::locale::matches(title, query)
                 || crate::locale::matches(description, query)
@@ -758,7 +885,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         SettingsPage::Shortcuts => (
             "Shortcuts",
             "Customize global system-wide and player keyboard shortcuts.",
-            "keyboard hotkeys search play pause escape горячие клавиши",
+            "",
         ),
         SettingsPage::Appearance => (
             "Appearance",
@@ -847,7 +974,7 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                     };
                     (tab_matches || translated_tabs.contains(&title)
                         || entries.iter().any(|entry| entry_matches(entry, &query))
-                         || page == SettingsPage::Shortcuts && (has_shortcuts || matches(&query, VOLUME_KEYS)))
+                        || page == SettingsPage::Shortcuts && (has_shortcuts || volume_keys_match(&query)))
                     .then(|| SettingsTab {
                         page,
                         title: title.into(),
@@ -868,11 +995,9 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
 
 fn search(settings: &Settings, prefs: &Preferences, text: &str) {
     let query = text.trim().to_lowercase();
-    let has_shortcuts = ShortcutScope::ALL.into_iter().any(|scope| {
-        visible_shortcuts(scope).any(|row| {
-            shortcut_matches(scope, row, &shortcut_caps(&row.effective_binding(scope, prefs)), &query)
-        })
-    });
+    let has_shortcuts = !query.is_empty() && ShortcutScope::ALL
+        .into_iter()
+        .any(|scope| matching_shortcuts(scope, prefs, &query).next().is_some());
     let groups = groups(text, has_shortcuts);
     settings.set_query(text.into());
     settings.set_playback_entries(model(matching_entries(PLAYBACK, &query)));
@@ -957,9 +1082,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_overlay_position(prefs.overlay.position.clamp(0, 2));
     settings.set_overlay_topmost(prefs.overlay.topmost);
     settings.set_overlay_auto_show(prefs.overlay.auto_show);
-    settings.set_cache_limit(
-        (crate::desktop::cache_limit_bytes(prefs.audio_cache_limit_gb) >> 30) as i32,
-    );
+    settings.set_cache_limit(i32::from(crate::desktop::cache_limit_gb(prefs.audio_cache_limit_gb)));
     settings.set_theme(theme);
     settings.set_theme_row(THEME_ORDER.iter().position(|&id| id == theme).unwrap() as i32);
     settings.set_recording(Action::None);
@@ -980,6 +1103,7 @@ enum StorageAction {
 struct StorageUsage {
     local: (usize, u64),
     cache: Option<(usize, u64)>,
+    cleared: Option<u64>,
 }
 
 struct StorageJob {
@@ -997,7 +1121,7 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
         move || {
             if let Some(ui) = weak.upgrade() {
                 start_storage_job(
-                    &ui.global::<Settings>(),
+                    &ui,
                     &mut state.borrow_mut(),
                     &mut task.borrow_mut(),
                     StorageAction::Clear,
@@ -1011,13 +1135,14 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
         let task = task.clone();
         move |limit| {
             if let Some(ui) = weak.upgrade()
-                && matches!(limit, 0 | 1 | 3 | 10)
+                && let Ok(limit) = u8::try_from(limit)
+                && crate::desktop::cache_limit_gb(limit) == limit
             {
                 start_storage_job(
-                    &ui.global::<Settings>(),
+                    &ui,
                     &mut state.borrow_mut(),
                     &mut task.borrow_mut(),
-                    StorageAction::Limit(limit as u8),
+                    StorageAction::Limit(limit),
                 );
             }
         }
@@ -1036,6 +1161,8 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
         if displayed_owner.as_deref() != owner {
             displayed_owner = owner.map(str::to_owned);
             settings.set_cache_usage("".into());
+            settings.set_cache_size("".into());
+            settings.set_local_usage("".into());
             settings.set_cache_has_files(false);
             last_update = None;
         }
@@ -1056,11 +1183,16 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
                         usage
                             .cache
                             .map_or_else(String::new, |(count, bytes)| {
-                                format!("{count} cached files · {}", format_bytes(bytes))
+                                let current = format!("{count} cached files · {}", format_bytes(bytes));
+                                match usage.cleared {
+                                    Some(freed) => format!("Freed {} · {current}", format_bytes(freed)),
+                                    None => current,
+                                }
                             })
                             .into(),
                     );
                     settings.set_cache_has_files(usage.cache.is_some_and(|(count, _)| count > 0));
+                    settings.set_cache_size(usage.cache.map_or_else(String::new, |(_, bytes)| format_bytes(bytes)).into());
                 } else {
                     settings.set_cache_usage("Could not read or update the audio cache.".into());
                     settings.set_cache_has_files(false);
@@ -1074,7 +1206,7 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
             && settings.get_page() == SettingsPage::Storage
         {
             if last_update.is_none_or(|last| last.elapsed() >= Duration::from_secs(10)) {
-                start_storage_job(&settings, &mut state, &mut task, StorageAction::Refresh);
+                start_storage_job(&ui, &mut state, &mut task, StorageAction::Refresh);
             }
         } else {
             last_update = None;
@@ -1084,7 +1216,7 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
 }
 
 fn start_storage_job(
-    settings: &Settings,
+    ui: &MainWindow,
     state: &mut State,
     task: &mut Option<StorageJob>,
     action: StorageAction,
@@ -1092,6 +1224,7 @@ fn start_storage_job(
     if task.is_some() {
         return;
     }
+    let settings = ui.global::<Settings>();
     let cache = state.desktop.audio_cache.clone();
     if !matches!(action, StorageAction::Refresh) && cache.is_none() {
         return;
@@ -1102,10 +1235,14 @@ fn start_storage_job(
         .name("lane-storage-settings".into())
         .spawn(move || {
             let usage = (|| {
+                let mut before_clear = None;
                 let cache = if let Some(cache) = cache {
                     match action {
                         StorageAction::Refresh => {}
-                        StorageAction::Clear => cache.clear()?,
+                        StorageAction::Clear => {
+                            before_clear = cache.usage().ok().map(|(_, bytes)| bytes);
+                            cache.clear()?;
+                        }
                         StorageAction::Limit(limit) => {
                             cache.set_limit(crate::desktop::cache_limit_bytes(limit));
                             cache.enforce_limit()?;
@@ -1119,17 +1256,20 @@ fn start_storage_job(
                     .map_or_else(Vec::new, |root| lane_platform::local_media::records(&root));
                 Ok(StorageUsage {
                     local: (local.len(), local.iter().map(|record| record.size).sum()),
+                    cleared: before_clear.zip(cache).map(|(before, (_, after))| before.saturating_sub(after)),
                     cache,
                 })
             })();
             let _ = send.send(usage);
         });
     if worker.is_err() {
+        settings.set_cache_usage("Could not start the storage operation.".into());
         return;
     }
     if let StorageAction::Limit(limit) = action {
         state.desktop.player.preferences.audio_cache_limit_gb = limit;
         settings.set_cache_limit(i32::from(limit));
+        state.save_playback_preferences(ui);
     }
     settings.set_cache_busy(true);
     *task = Some(StorageJob { owner, result });
@@ -1184,7 +1324,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |mask| {
             if let Some(ui) = weak.upgrade() {
                 let settings = ui.global::<Settings>();
-                let held = modifiers(mask).collect::<Vec<_>>().join(" + ");
+                let held = modifiers(mask, ShortcutFormat::Display).collect::<Vec<_>>().join(" + ");
                 if settings.get_recording_modifiers() != held.as_str() {
                     settings.set_recording_modifiers(held.into());
                     if settings.get_recording() != Action::None {
@@ -1280,6 +1420,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             if let Some(ui) = weak.upgrade() {
                 let settings = ui.global::<Settings>();
                 if settings.get_query() == text && settings.get_recording() == Action::None {
+                    // Closing settings can reset the local scope/query without
+                    // changing the global text. Don't reuse the old filtered rows.
+                    if settings.get_page() == SettingsPage::Shortcuts {
+                        settings.invoke_refresh_shortcuts();
+                    }
                     return;
                 }
                 settings.set_recording(Action::None);
@@ -1303,7 +1448,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             find_shortcut(
                 scope,
                 &ShortcutBinding {
-                    key: key.to_lowercase(),
+                    key: shortcut_key(&key),
                     modifiers,
                 },
                 &state.borrow().desktop.player.preferences,
@@ -1323,35 +1468,26 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             else {
                 return;
             };
+            let key = shortcut_key(&key);
             let Some(code) = key.chars().next().filter(|_| key.chars().count() == 1) else {
                 return;
             };
             if !(code.is_alphanumeric()
                 || code.is_ascii_punctuation()
                 || code == ' '
-                || [
-                    Key::LeftArrow,
-                    Key::RightArrow,
-                    Key::UpArrow,
-                    Key::DownArrow,
-                ]
-                .map(char::from)
-                .contains(&code)
+                || named_key(code).is_some()
                 || function_keys().contains(&code))
             {
                 return;
             }
             if scope != ShortcutScope::Overlay
                 && modifiers == (CONTROL | SHIFT)
-                && matches!(code, 'v' | 'V')
+                && code == 'v'
             {
                 show_shortcut_error(&ui, &feedback, "This shortcut is reserved.");
                 return;
             }
-            let binding = ShortcutBinding {
-                key: key.to_lowercase(),
-                modifiers,
-            };
+            let binding = ShortcutBinding { key, modifiers };
             if scope == ShortcutScope::System
                 && !ui
                     .global::<Settings>()
@@ -1698,7 +1834,7 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
 fn publish_overlay_binding(settings: &Settings, prefs: &Preferences) {
     let binding = TOGGLE_OVERLAY.effective_binding(ShortcutScope::System, prefs);
     settings.set_overlay_shortcut_customized(binding != TOGGLE_OVERLAY.default_binding());
-    settings.set_overlay_shortcut(shortcut_caps(&binding).join(" + ").into());
+    settings.set_overlay_shortcut(shortcut_parts(&binding, ShortcutFormat::Display).join(" + ").into());
 }
 
 fn update_shortcut(
@@ -1792,10 +1928,109 @@ mod tests {
         assert_eq!(matching_entries(APPEARANCE, "язык")[0].id, SettingId::Language);
         assert_eq!(matching_entries(APPEARANCE, "idioma")[0].id, SettingId::Language);
         assert!(matching_entries(APPEARANCE, "youtube").is_empty());
-        for query in ["volume step", "when holding a key", "шаг громкости"] {
-            assert!(matches(query, VOLUME_KEYS));
+    }
+
+    #[test]
+    fn shortcut_filter_prioritizes_local_actions_and_preserves_settings_volume_search() {
+        assert_eq!(
+            shortcut_filter("  ТЕКСТ ПЕСНИ ", "Volume step"),
+            ("текст песни".to_string(), false)
+        );
+        assert_eq!(shortcut_filter("  ", "Mute"), (String::new(), true));
+        assert_eq!(shortcut_filter("", "  Mute "), ("mute".to_string(), false));
+        for query in [
+            "volume step", "when holding a key", "шаг громкости", "если удерживать",
+            "менять дальше", "один шаг", "lautstärkeschritt", "teclas de volumen",
+        ] {
+            assert!(shortcut_filter("", query).1, "{query}");
+            assert!(!shortcut_filter(query, "").1, "{query}");
             assert!(groups(query, false).iter().any(|group|
                 group.tabs.iter().any(|tab| tab.page == SettingsPage::Shortcuts)));
         }
+    }
+
+    fn shortcut_results(prefs: &Preferences, query: &str) -> Vec<(ShortcutScope, Action)> {
+        ShortcutScope::ALL
+            .into_iter()
+            .flat_map(|scope| {
+                matching_shortcuts(scope, prefs, query).map(move |(row, _)| (scope, row.action))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shortcut_search_uses_localized_titles_descriptions_and_scope_labels() {
+        use ShortcutScope::{Main, Overlay, System};
+        let prefs = Preferences::default();
+        let results = |query: &str| shortcut_results(&prefs, query);
+        assert_eq!(results("заглушить"), [(Main, Action::Mute)]);
+        assert_eq!(results("быстро открыть окно поиска"), [(Main, Action::Search)]);
+        assert_eq!(results("текст песни"), [(Main, Action::Lyrics)]);
+        assert_eq!(results("главное окно"), [(Overlay, Action::FocusMain)]);
+        assert_eq!(results("следующий трек"), [(Main, Action::Next), (Overlay, Action::Next)]);
+        assert_eq!(results("мини-плеер"), [(System, Action::ToggleOverlay)]);
+        for (query, scope, count) in [
+            ("haupt-app", Main, 12),
+            ("überlagerung", Overlay, 9),
+            ("глобальное", System, 2),
+            ("глобальные", System, 2),
+        ] {
+            let rows = results(query);
+            assert_eq!(rows.len(), count, "{query}");
+            assert!(rows.iter().all(|&(s, _)| s == scope));
+        }
+        assert!(results("nexttrack").is_empty());
+        assert!(results("escape").is_empty());
+        assert!(!groups("escape", false).iter().any(|group|
+            group.tabs.iter().any(|tab| tab.page == SettingsPage::Shortcuts)));
+    }
+
+    #[test]
+    fn shortcut_search_tracks_rebindings_and_only_offers_an_available_alternate() {
+        use ShortcutScope::Main;
+        let mut prefs = Preferences::default();
+        let alternate = search_alternate();
+        let query = if cfg!(target_os = "macos") { "cmd + l" } else { "ctrl + l" };
+        assert_eq!(shortcut_results(&prefs, query), [(Main, Action::Search)]);
+        assert_eq!(shortcut_results(&prefs, &format!("({query})")), [(Main, Action::Search)]);
+        assert_eq!(shortcut_results(&prefs, "control+right"), [(Main, Action::Next)]);
+        assert_eq!(shortcut_results(&prefs, "ctrl + right"), [(Main, Action::Next)]);
+        prefs.main_shortcuts.insert("search".into(), SEARCH.default_binding());
+        assert_eq!(find_shortcut(Main, &alternate, &prefs), Action::Search);
+        prefs.main_shortcuts.insert("nextTrack".into(), alternate.clone());
+        assert_eq!(find_shortcut(Main, &alternate, &prefs), Action::Next);
+        assert_eq!(shortcut_results(&prefs, query), [(Main, Action::Next)]);
+        assert!(shortcut_results(&prefs, "control+right").is_empty());
+        prefs.main_shortcuts.remove("nextTrack");
+        prefs.main_shortcuts.insert("search".into(), ShortcutBinding {
+            key: "Ь".into(),
+            modifiers: ALT | SHIFT,
+        });
+        assert_eq!(find_shortcut(Main, &alternate, &prefs), Action::None);
+        assert!(shortcut_results(&prefs, query).is_empty());
+        assert_eq!(shortcut_results(&prefs, "alt+shift+m"), [(Main, Action::Search)]);
+    }
+
+    #[test]
+    fn shortcut_labels_distinguish_recording_text_from_platform_keycaps() {
+        let binding = ShortcutBinding {
+            key: char::from(Key::PageDown).to_string(),
+            modifiers: CONTROL | ALT | SHIFT | META,
+        };
+        let caps = shortcut_parts(&binding, ShortcutFormat::Keycap);
+        let display = shortcut_parts(&binding, ShortcutFormat::Display);
+        if cfg!(target_os = "macos") {
+            assert_eq!(caps, ["Ctrl", "⌥", "⇧", "⌘", "PageDown"]);
+            assert_eq!(display, ["Ctrl", "Opt", "Shift", "Cmd", "PageDown"]);
+        } else {
+            assert_eq!(caps, ["Ctrl", "Alt", "Shift", "Win", "PageDown"]);
+            assert_eq!(caps, display);
+        }
+        assert!(binding_matches(&binding, "control+alt+shift+command+pagedown"));
+        assert_eq!(key_label(&char::from(Key::F24).to_string()), "F24");
+        assert_eq!(key_label(&shortcut_key(&char::from(Key::Backtab).to_string())), "Tab");
+        assert_eq!(key_label("+"), "Plus");
+        assert_eq!(shortcut_key("ґ"), "\\");
+        assert_eq!(shortcut_key("Ь"), "m");
     }
 }

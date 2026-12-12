@@ -43,7 +43,7 @@ struct Request {
 pub enum CoverSource {
     File(PathBuf),
     Local(PathBuf, String),
-    Remote(String),
+    Remote(std::sync::Arc<str>),
 }
 
 struct Response {
@@ -234,6 +234,7 @@ fn decode(request: Request, catalog: Option<&Catalog>) -> Response {
 }
 
 fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Result<image::RgbaImage, String> {
+    use image::{GenericImageView, imageops};
     let mut reader = image::ImageReader::new(reader).with_guessed_format().map_err(|error| error.to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(2048);
@@ -241,7 +242,18 @@ fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Res
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().map_err(|error| error.to_string())?;
-    Ok(image.resize_to_fill(target, target, image::imageops::FilterType::Triangle).into_rgba8())
+    let (width, height) = image.dimensions();
+    if width == height {
+        return Ok(if width == target { image.into_rgba8() } else {
+            image.resize_exact(target, target, imageops::FilterType::Triangle).into_rgba8()
+        });
+    }
+    // Crop before resizing. A 2048×1 banner must not create an intermediate
+    // 2,097,152×1024 image for a square fullscreen cover.
+    let side = width.min(height);
+    if side == 0 { return Err("Empty cover".into()); }
+    let square = image.view((width - side) / 2, (height - side) / 2, side, side);
+    Ok(imageops::resize(&*square, target, target, imageops::FilterType::Triangle))
 }
 
 /// Clip at decode size so Slint can draw the result without a rounded
@@ -269,6 +281,20 @@ fn round_corners(image: &mut image::RgbaImage, radius: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_artwork_uses_the_center_in_both_orientations() {
+        for (width, height) in [(2047, 1), (1, 2047)] {
+            let mut banner = image::RgbaImage::new(width, height);
+            banner.put_pixel(width / 2, height / 2, image::Rgba([1, 2, 3, 255]));
+            let mut bytes = Cursor::new(Vec::new());
+            banner.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            bytes.set_position(0);
+            let cover = decode_image(bytes, 64).unwrap();
+            assert_eq!(cover.dimensions(), (64, 64));
+            assert!(cover.pixels().all(|pixel| pixel.0 == [1, 2, 3, 255]));
+        }
+    }
 
     #[test]
     fn rounded_cover_keeps_the_center_and_masks_all_four_corners() {

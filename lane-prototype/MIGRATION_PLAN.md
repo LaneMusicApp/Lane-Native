@@ -313,7 +313,7 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Settings follow-up: Playback can pause when the default output changes (PipeWire/WirePlumber on Linux; CPAL on Windows/macOS). A confirmed route change leaves the position paused; resuming reopens playback on the default route. Physical disconnects, suspend, duplicate endpoint names and platform-specific routing still require acceptance tests.
 - The selected AAC preferences apply to subsequent YouTube loads: Low requests itag 139, Standard 140, and High tries 141 with the existing 140 fallback. Real-provider checks, direct Opus selection, 320 kbps and lossless resolution are still open. Diagnostics checks public service reachability and can export a JSON report containing service names, timing, statuses, platform and build version.
 - Appearance includes Light, Slint's system color scheme and an account-specific custom hex color, with the original custom palette blends. Cross-screen visual checks for Light/System/Custom and application localization are still open.
-- Storage reports imported file usage and the current account's streaming cache. Stream-cache entries are bounded, written atomically, evicted by recent use, and can be replayed and cleared separately from imported audio. Persistent Liked Songs downloads, a Cached Songs library view and original offline migration are still open.
+- Storage reports imported file usage and the current account's streaming cache. Stream-cache entries are written atomically, evicted by recent use under the selected limit, and can be replayed and cleared separately from imported audio. Persistent Liked Songs downloads, a Cached Songs library view and original offline migration are still open.
 - Shortcuts has separate Main App and Miniplayer bindings. The nine Miniplayer actions use the Electron 1.8.19 defaults and support search, recording, duplicate checks, and individual or section reset. Overrides are stored per account; existing Native snapshots use defaults. Overlay opens a separate mini-player with transport, seeking, likes, position, topmost and auto-show from Lane's minimize button. Position/topmost depend on the window manager. Optional global overlay/quick-like shortcuts use native registration on Windows/macOS/X11; the Wayland portal remains open.
 - About uses the reference card layout, shows the Native build channel, and opens the original community, support and source links.
 - Linux follow-up verification: locked workspace tests and release build; fixture settings at 1100×705, 1200×780 and 1600×900, plus a 125% run near the minimum; synthetic Home flow; X11 hotkey opens the overlay from outside the Lane window; a two-sink virtual PipeWire run pauses after a default switch while playback continues in the control run. Captured seven settings tabs side by side with the Electron renderer at 1200×780. Windows/macOS CI, physical playback and authenticated parity are still open.
@@ -328,6 +328,32 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Audio is still partial: only the three AAC preferences resolve in Native. The two higher-quality entries are visibly disabled pending 320 kbps and lossless resolution on the original authenticated playback route, and the Standard codec differs. Native probes are not the complete Electron diagnostic suite. Visual differences include text metrics, backdrop and menu motion; real-device audio and cross-platform checks remain open.
 - Remaining settings screens: interface language, provider accounts and imports (YouTube/Yandex/Spotify), Lane Connect, Discord RPC, profile media customization and signed update flows. The development build does not use the stable update channel. Electron 1.8.19 does not offer Liquid Glass on desktop.
 - The [desktop settings audit](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) inventories all 13 Electron tabs, including integration placeholders, nested states, scroll, settings search and motion. Dialog/backdrop, tab selection, dropdown and control transitions remain open for Native parity.
+
+### Settings and memory follow-up (12 Dec 2026)
+
+- Integrated desktop settings `923b0d3` with direct playback `2c19128`. The
+  pre-optimization comparison point is the merge commit `ab8fde1`.
+- Shortcuts now indexes translated action names, descriptions and scopes,
+  handles Russian/Ukrainian keyboard layouts and honors the alternate search
+  binding only while unclaimed. Localized additional Audio, EQ, Shortcuts and
+  Storage controls using the 17 Electron locales. Some status messages, OS
+  shortcut registration and provider screens still differ from Electron.
+- Adjusting EQ enables it, editing the same preset name updates it in place,
+  and band drags apply immediately but defer the snapshot by 200 ms. Storage
+  persists limit changes immediately, shows the size before clearing and the
+  net bytes freed afterwards. Existing Native `0` stays **Off**; **No limit**
+  is an explicit new option (`255` in Native snapshots). Default: 1 GiB.
+- Count and clear cache entries without collecting all paths. Share remote
+  cover URLs between the forward/reverse indexes and workers, and crop before
+  resizing non-square artwork. Vibe allocates at the first requested size,
+  packs directly into the Slint buffer and releases working rasters after
+  one idle second while keeping the displayed frame and animation state.
+- Reproduce the short Linux comparison from `lane-prototype/`:
+  `python3 scripts/profile-memory.py /path/to/baseline/lane-ui target/release/lane-ui`.
+  This is a focused developer benchmark, not the full release protocol above.
+  Physical audio, authenticated provider and cross-platform acceptance remain
+  separate gates. The change does not add provider login, Lane Connect, Discord
+  RPC, offline downloads or a production updater.
 
 ### Combined branch review (12 Dec 2026)
 

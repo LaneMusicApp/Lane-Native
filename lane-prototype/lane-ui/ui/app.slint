@@ -4028,7 +4028,7 @@ component AudioEffectsPanel inherits Rectangle {
             height: 34px; spacing: 8px;
             Text { text: "Equalizer"; color: Theme.foreground; font-size: 19px; font-weight: 650; vertical-alignment: center; }
             SettingSwitch {
-                label: "Equalizer"; checked: App.eq-enabled;
+                label: Language.t("Equalizer"); checked: App.eq-enabled;
                 toggled(value) => { App.set-eq-enabled(value); }
             }
             ChromeButton { width: 30px; height: 30px; label: "Close audio effects"; icon: @image-url("icons/close.svg");
@@ -4080,7 +4080,7 @@ component AudioEffectsPanel inherits Rectangle {
                 Text { text: (gain > 0 ? "+" : "") + gain; color: Theme.foreground; font-size: 10px; horizontal-alignment: center; }
                 Slider {
                     orientation: vertical; minimum: -12; maximum: 12; step: 0.5;
-                    height: 110px; value: gain; enabled: App.eq-enabled;
+                    height: 110px; value: gain;
                     changed(value) => { App.set-eq-band(i, value); }
                 }
                 Text { text: root.labels[i]; color: Theme.secondary; font-size: 10px; horizontal-alignment: center; }

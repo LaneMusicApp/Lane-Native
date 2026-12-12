@@ -1465,8 +1465,30 @@ fn rate_limited(error: &str) -> bool {
     error.contains("HTTP 429") || error.contains("rate limited")
 }
 
+// Zero in existing Native snapshots explicitly disables caching. Do not turn
+// it into unlimited disk usage when adding the desktop Unlimited choice.
+pub(crate) const UNLIMITED_CACHE: u8 = u8::MAX;
+
+pub(crate) fn cache_limit_gb(limit: u8) -> u8 {
+    match limit {
+        0 | 1 | 3 | 10 | UNLIMITED_CACHE => limit,
+        _ => 1,
+    }
+}
+
 pub(crate) fn cache_limit_bytes(limit: u8) -> u64 {
-    u64::from(if matches!(limit, 0 | 1 | 3 | 10) { limit } else { 1 }) << 30
+    match cache_limit_gb(limit) {
+        UNLIMITED_CACHE => u64::MAX,
+        gb => u64::from(gb) << 30,
+    }
+}
+
+#[test]
+fn cache_limits_preserve_disabled_snapshots_and_require_explicit_unlimited() {
+    assert_eq!(cache_limit_bytes(0), 0);
+    assert_eq!(cache_limit_bytes(UNLIMITED_CACHE), u64::MAX);
+    assert_eq!(cache_limit_bytes(10), 10 << 30);
+    assert_eq!(cache_limit_bytes(42), 1 << 30);
 }
 
 impl Drop for Desktop {

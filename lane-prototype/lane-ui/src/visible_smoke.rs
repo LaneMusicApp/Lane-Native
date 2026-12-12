@@ -327,6 +327,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 }
                 assert_eq!(language.get_selected(), 2);
                 assert_eq!(language.invoke_translate(2, "Language".into(), "".into()), "Язык");
+                assert_eq!(language.invoke_translate(2, "Clear {size}?".into(), "2 MB".into()), "Очистить 2 MB?");
                 let locale_path = crate::desktop::profile_dir().unwrap().join("locale");
                 assert_eq!(std::fs::read_to_string(&locale_path).unwrap(), "ru");
                 click(window, right - 110.0, top + 124.0);
@@ -335,7 +336,28 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(std::fs::read_to_string(locale_path).unwrap(), "en");
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.custom_color, "#567da4");
-                println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true");
+                settings.invoke_search("Максимальный размер кэша".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Storage);
+                assert_eq!(settings.get_storage_entries().row_count(), 1);
+                let profile = crate::desktop::profile_dir().unwrap();
+                state.borrow_mut().desktop.audio_cache = Some(
+                    lane_platform::audio_cache::AudioCache::new(&profile, "storage-smoke", 1 << 30)
+                );
+                settings.invoke_set_cache_limit(255);
+                assert_eq!(settings.get_cache_limit(), 255);
+            }
+            18 => {
+                if settings.get_cache_busy() { return; }
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
+                assert_eq!(restored.player.preferences.audio_cache_limit_gb, crate::desktop::UNLIMITED_CACHE);
+                settings.invoke_set_cache_limit(0);
+                assert_eq!(settings.get_cache_limit(), 0);
+            }
+            19 => {
+                if settings.get_cache_busy() { return; }
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
+                assert_eq!(restored.player.preferences.audio_cache_limit_gb, 0);
+                println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true cache_limit=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
                     settings.invoke_set_toggle(crate::SettingsToggle::GlobalShortcuts, true);
@@ -343,12 +365,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     let _ = slint::quit_event_loop();
                 }
             }
-            18 if global_smoke => {
+            20 if global_smoke => {
                 assert_eq!(settings.get_global_status(), "Shortcuts are registered with your operating system.");
                 println!("GLOBAL_SHORTCUT_READY");
                 global_wait = Some(Instant::now());
             }
-            19 if global_smoke => {
+            21 if global_smoke => {
                 assert!(global_wait.unwrap().elapsed() < Duration::from_secs(8), "global overlay hotkey did not reach the application");
                 if !settings.get_overlay_open() { return; }
                 println!("GLOBAL_SHORTCUT_SMOKE_OK");

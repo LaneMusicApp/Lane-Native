@@ -76,6 +76,7 @@ pub struct Preferences {
     pub pause_on_device_change: bool,
     pub audio_output_id: String,
     pub audio_quality: AudioQuality,
+    /// Native settings: 0 disables caching, u8::MAX explicitly removes the size limit.
     pub audio_cache_limit_gb: u8,
     pub autoplay_similar: bool,
     pub playback_rate: f64,
@@ -512,10 +513,10 @@ mod transport_tests {
         };
         player.preferences.playback_rate = 1.5;
         player.preferences.pitch_semitones = 4.0;
-        player.edit_queue(0.0, |q| q.skip_next(false, false));
+        let _ = player.edit_queue(0.0, |q| q.skip_next(false, false));
         assert_eq!(player.preferences.playback_rate, 1.5);
         player.preferences.keep_speed_across_tracks = false;
-        player.edit_queue(0.0, |q| q.skip_next(false, false));
+        let _ = player.edit_queue(0.0, |q| q.skip_next(false, false));
         assert_eq!(player.preferences.playback_rate, 1.0);
         assert_eq!(player.preferences.pitch_semitones, 0.0);
     }
