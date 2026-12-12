@@ -28,26 +28,120 @@ impl SearchFilter {
     pub fn index(self) -> i32 { self as i32 }
     pub fn local(self) -> bool { matches!(self, Self::All | Self::Library) }
 }
-pub type Search = (Result<Vec<Track>, String>, Vec<SearchResult>, Result<Vec<PublicProfile>, String>);
+#[derive(Default)]
+pub struct Search {
+    pub tracks: Vec<Track>,
+    pub collections: Vec<SearchResult>,
+    pub people: Vec<PublicProfile>,
+    pub complete: bool,
+    pub error: Option<String>,
+}
 
-fn poll_search_jobs(jobs: &mut Vec<(u64, Receiver<Search>)>, revision: u64) -> Option<Search> {
-        let mut latest = None;
-        jobs.retain(|(job_revision, receiver)| {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Disconnected) => (Err("Search stopped".into()), Vec::new(), Err("User search stopped".into())),
-                Err(TryRecvError::Empty) => return true,
-            };
-            if *job_revision == revision { latest = Some(result); }
-            false
-        });
+impl Search {
+    fn catalog(result: Result<(Vec<Track>, Vec<SearchResult>), String>) -> Self {
+        match result {
+            Ok((tracks, collections)) => Self { tracks, collections, complete: true, ..Self::default() },
+            Err(error) => Self { error: Some(error), complete: true, ..Self::default() },
+        }
+    }
+}
+
+struct SearchJob {
+    revision: u64,
+    results: Receiver<Search>,
+    complete: bool,
+}
+
+fn poll_search_jobs(jobs: &mut Vec<SearchJob>, revision: u64) -> Option<Search> {
+    let mut latest = None;
+    jobs.retain_mut(|job| {
+        if job.revision != revision {
+            loop {
+                match job.results.try_recv() {
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => return true,
+                    Err(TryRecvError::Disconnected) => return false,
+                }
+            }
+        }
+        if latest.is_some() { return true; }
+        match job.results.try_recv() {
+            Ok(result) => {
+                job.complete |= result.complete;
+                latest = Some(result);
+                true
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                if !job.complete {
+                    latest = Some(Search { complete: true, error: Some("Search stopped".into()), ..Search::default() });
+                }
+                false
+            }
+        }
+    });
     latest
+}
+
+fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter, send: mpsc::Sender<Search>) {
+    let result = match filter {
+        SearchFilter::Users => match catalog.search_people(query, backend) {
+            Ok(people) => Search { people, complete: true, ..Search::default() },
+            Err(error) => Search { error: Some(error), complete: true, ..Search::default() },
+        },
+        SearchFilter::Youtube => Search::catalog(catalog.search_youtube(query)),
+        SearchFilter::SoundCloud => Search::catalog(catalog.search_soundcloud(query).map(|tracks| (tracks, Vec::new()))),
+        SearchFilter::Artists | SearchFilter::Albums | SearchFilter::Playlists => {
+            let kind = match filter { SearchFilter::Artists => "artist", SearchFilter::Albums => "album", _ => "playlist" };
+            Search::catalog(catalog.search_typed_collections(query, kind).map(|collections| (Vec::new(), collections)))
+        }
+        SearchFilter::Library => Search { complete: true, ..Search::default() },
+        SearchFilter::All | SearchFilter::Songs => {
+            let mixed = filter == SearchFilter::All;
+            std::thread::scope(|scope| {
+                let people = mixed.then(|| scope.spawn(|| {
+                    if let Ok(people) = catalog.search_people(query, backend) {
+                        let _ = send.send(Search { people, ..Search::default() });
+                    }
+                }));
+                let collections = mixed.then(|| scope.spawn(|| {
+                    let collections = catalog.search_audius_collections(query);
+                    let _ = send.send(Search { collections, ..Search::default() });
+                }));
+                let soundcloud = scope.spawn(|| catalog.search_soundcloud(query));
+                let audius = scope.spawn(|| catalog.search_audius(query));
+                let mut primary = Search::catalog(catalog.search_music(query, mixed));
+                primary.complete = false;
+                let primary_error = primary.error.take();
+                let had_music = !primary.tracks.is_empty() || !primary.collections.is_empty();
+                let _ = send.send(primary);
+
+                // Match the original provider order. A slow optional source
+                // cannot delay the primary Music results or unrelated users.
+                let sc = soundcloud.join().ok().and_then(Result::ok);
+                let au = audius.join().ok().and_then(Result::ok);
+                let succeeded = sc.is_some() || au.is_some();
+                let tracks: Vec<_> = sc.into_iter().flatten().take(if mixed { 10 } else { 15 })
+                    .chain(au.into_iter().flatten().take(5)).collect();
+                // An empty search is final only after the remaining All
+                // sections have had a chance to publish their results.
+                if !had_music && tracks.is_empty() {
+                    if let Some(people) = people { let _ = people.join(); }
+                    if let Some(collections) = collections { let _ = collections.join(); }
+                }
+                let _ = send.send(Search { tracks, complete: true,
+                    error: if succeeded { None } else { primary_error }, ..Search::default() });
+            });
+            return;
+        }
+    };
+    let _ = send.send(result);
 }
 
 pub struct Fetches {
     catalog: Catalog,
     home: Receiver<(Feed, Result<Vec<ChartEntry>, String>)>,
-    search: Vec<(u64, Receiver<Search>)>,
+    search: Vec<SearchJob>,
     pending: Option<(String, String, SearchFilter, Instant)>,
     revision: u64,
 }
@@ -81,14 +175,17 @@ impl Fetches {
         self.home.try_recv().ok()
     }
 
-    pub fn query(&mut self, text: &str, backend: &str, filter: SearchFilter) {
+    pub fn query(&mut self, text: &str, backend: &str, filter: SearchFilter, immediate: bool) {
         self.revision += 1;
-        self.pending = (!text.is_empty() && filter != SearchFilter::Library).then(|| {
+        let length = text.chars().count();
+        let filter = if length == 1 && filter == SearchFilter::All { SearchFilter::Users } else { filter };
+        let eligible = length >= if filter == SearchFilter::Users { 1 } else { 2 };
+        self.pending = (eligible && filter != SearchFilter::Library).then(|| {
             (
                 text.chars().take(200).collect(),
                 backend.to_owned(),
                 filter,
-                Instant::now() + Duration::from_millis(300),
+                Instant::now() + Duration::from_millis(if immediate { 0 } else { 280 }),
             )
         });
     }
@@ -102,35 +199,9 @@ impl Fetches {
         {
             let (query, backend, filter, _) = self.pending.take().expect("query is ready");
             let catalog = self.catalog.clone();
-            let (sender, result) = mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let empty_people = || Ok(Vec::new());
-                let result = match filter {
-                    SearchFilter::Users => (Ok(Vec::new()), Vec::new(), catalog.search_people(&query, &backend)),
-                    SearchFilter::Songs => (catalog.search(&query), Vec::new(), empty_people()),
-                    SearchFilter::Youtube => match catalog.search_youtube(&query) {
-                        Ok((tracks, collections)) => (Ok(tracks), collections, empty_people()),
-                        Err(error) => (Err(error), Vec::new(), empty_people()),
-                    },
-                    SearchFilter::SoundCloud => (catalog.search_soundcloud(&query), Vec::new(), empty_people()),
-                    SearchFilter::Artists | SearchFilter::Albums | SearchFilter::Playlists => {
-                        let kind = match filter { SearchFilter::Artists => "artist", SearchFilter::Albums => "album", _ => "playlist" };
-                        match catalog.search_typed_collections(&query, kind) {
-                            Ok(collections) => (Ok(Vec::new()), collections, empty_people()),
-                            Err(error) => (Err(error), Vec::new(), empty_people()),
-                        }
-                    }
-                    SearchFilter::Library => (Ok(Vec::new()), Vec::new(), empty_people()),
-                    SearchFilter::All => std::thread::scope(|scope| {
-                        let collections = scope.spawn(|| catalog.search_collections(&query));
-                        let people = scope.spawn(|| catalog.search_people(&query, &backend));
-                        (catalog.search(&query), collections.join().unwrap_or_default(),
-                            people.join().unwrap_or_else(|_| Err("User search stopped".into())))
-                    }),
-                };
-                let _ = sender.send(result);
-            });
-            self.search.push((self.revision, result));
+            let (sender, result) = mpsc::channel();
+            std::thread::spawn(move || run_search(catalog, &query, &backend, filter, sender));
+            self.search.push(SearchJob { revision: self.revision, results: result, complete: false });
         }
         latest
     }
@@ -156,11 +227,18 @@ mod tests {
     fn slow_obsolete_search_does_not_block_new_result() {
         let (old_tx, old_rx) = std::sync::mpsc::channel();
         let (new_tx, new_rx) = std::sync::mpsc::channel();
-        let mut jobs = vec![(1, old_rx), (2, new_rx)];
-        new_tx.send((Err("new result".into()), Vec::new(), Ok(Vec::new()))).unwrap();
-        assert!(matches!(poll_search_jobs(&mut jobs, 2), Some((Err(message), _, _)) if message == "new result"));
-        assert_eq!(jobs.len(), 1);
-        old_tx.send((Err("stale result".into()), Vec::new(), Ok(Vec::new()))).unwrap();
+        let mut jobs = vec![
+            SearchJob { revision: 1, results: old_rx, complete: false },
+            SearchJob { revision: 2, results: new_rx, complete: false },
+        ];
+        new_tx.send(Search { tracks: vec![Track { id: "music".into(), ..Track::default() }], ..Search::default() }).unwrap();
+        assert!(matches!(poll_search_jobs(&mut jobs, 2), Some(result) if result.tracks[0].id == "music" && !result.complete));
+        assert_eq!(jobs.len(), 2);
+        new_tx.send(Search { complete: true, ..Search::default() }).unwrap();
+        assert!(poll_search_jobs(&mut jobs, 2).is_some_and(|result| result.complete));
+        drop(new_tx);
+        old_tx.send(Search { error: Some("stale result".into()), ..Search::default() }).unwrap();
+        drop(old_tx);
         assert!(poll_search_jobs(&mut jobs, 2).is_none());
         assert!(jobs.is_empty());
     }

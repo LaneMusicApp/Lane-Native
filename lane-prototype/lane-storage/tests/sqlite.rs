@@ -61,6 +61,25 @@ fn account_playback_snapshots_do_not_replace_fixture_or_other_accounts() {
 }
 
 #[test]
+fn track_lyrics_survive_reopen_without_colliding_across_accounts_or_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshots.sqlite3");
+    let track = SnapshotKey::TrackLyrics { owner: "hyprr:alice", track_id: ":synthetic" };
+    let collision = SnapshotKey::TrackLyrics { owner: "hyprr:alice:", track_id: "synthetic" };
+    let other = SnapshotKey::TrackLyrics { owner: "liner:alice", track_id: ":synthetic" };
+    let mut first = SqliteStorage::open(&path).unwrap();
+    assert_eq!(first.save(track, None, b"synthetic text").unwrap(), SaveResult::Saved(1));
+    assert_eq!(first.save(collision, None, b"another text").unwrap(), SaveResult::Saved(1));
+    drop(first);
+
+    let reopened = SqliteStorage::open(&path).unwrap();
+    assert_eq!(reopened.load(track).unwrap().unwrap().bytes, b"synthetic text");
+    assert_eq!(reopened.load(collision).unwrap().unwrap().bytes, b"another text");
+    assert!(reopened.load(other).unwrap().is_none());
+    assert!(reopened.load(SnapshotKey::AccountPlayer { owner: "hyprr:alice" }).unwrap().is_none());
+}
+
+#[test]
 fn explicit_import_preserves_unknown_settings_and_never_replaces_native_data() {
     let mut storage = SqliteStorage::open(":memory:").unwrap();
     let legacy = br#"{"version":0,"state":{"queue":[],"currentIndex":-1,"volume":0.5,"futureSetting":true}}"#;

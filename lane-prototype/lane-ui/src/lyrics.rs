@@ -1,10 +1,14 @@
 //! Lazy lyric requests and stale-response protection for the native UI.
+mod custom;
+
 use std::{cell::RefCell, collections::VecDeque, rc::Rc,
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}};
 use lane_core::client_track::Track;
 use lane_platform::lyrics::{Lyrics, LyricsClient};
+use lane_storage::SqliteStorage;
 use slint::{ComponentHandle, ModelRc, VecModel};
-use crate::{App, LyricRow, MainWindow, Shell, State};
+use crate::{App, Auth, LyricRow, MainWindow, Shell, State};
+use custom::{MAX_OFFSET_MS, SavedLyrics};
 
 struct Pending {
     id: String,
@@ -12,33 +16,55 @@ struct Pending {
     result: Receiver<Result<Option<Lyrics>, String>>,
 }
 
+struct EditorTarget {
+    owner: String,
+    track_id: String,
+}
+
 #[derive(Default)]
 pub(crate) struct View {
     client: Option<LyricsClient>,
     pending: Option<Pending>,
+    owner: Option<String>,
     target: Option<String>,
     loaded: Option<Lyrics>,
     cache: VecDeque<(String, Lyrics)>,
-    offset_ms: f64,
+    storage: Option<SqliteStorage>,
+    editor: Option<Rc<EditorTarget>>,
+    offset_ms: i32,
     attempted: bool,
+    needs_provider: bool,
 }
 
 impl View {
     fn clear(&mut self, ui: &MainWindow, target: Option<String>) {
         if let Some(request) = &self.pending { request.cancelled.store(true, Ordering::Relaxed); }
+        let app = ui.global::<App>();
+        app.set_lyrics_can_edit(target.is_some() && self.owner.is_some());
+        app.set_lyrics_status(if target.is_some() { "Loading lyrics…" } else { "Select a track" }.into());
         self.target = target;
         self.loaded = None;
         self.attempted = false;
-        self.offset_ms = 0.0;
-        let app = ui.global::<App>();
+        self.needs_provider = false;
+        self.set_offset(ui, 0);
         app.set_lyrics_lines(ModelRc::new(VecModel::<LyricRow>::default()));
         app.set_lyrics_current(-1);
         app.set_lyrics_synced(false);
-        app.set_lyrics_local(self.target.as_deref().is_some_and(|id| id.starts_with("local:")));
-        app.set_lyrics_offset(0.0);
+        app.set_lyrics_source("".into());
+        app.set_lyrics_timing_error("".into());
+    }
+
+    fn set_owner(&mut self, ui: &MainWindow, owner: Option<&str>) {
+        if self.owner.as_deref() == owner { return; }
+        self.owner = owner.map(str::to_owned);
+        self.clear(ui, None);
+        self.close_editor(ui);
+        self.cache.clear();
+        self.storage = None;
     }
 
     pub(crate) fn reset(&mut self, ui: &MainWindow) {
+        self.set_owner(ui, None);
         self.clear(ui, None);
         self.cache.clear();
         let app = ui.global::<App>();
@@ -46,18 +72,33 @@ impl View {
         app.set_lyrics_tab(false);
     }
 
-    fn show(&mut self, ui: &MainWindow, lyrics: Lyrics) {
+    fn store(&mut self) -> Result<&mut SqliteStorage, &'static str> {
+        if self.storage.is_none() {
+            self.storage = Some(custom::open_store()?);
+        }
+        self.storage.as_mut().ok_or("Lyrics storage is unavailable")
+    }
+
+    fn set_offset(&mut self, ui: &MainWindow, offset_ms: i32) {
+        self.offset_ms = offset_ms;
+        ui.global::<App>().set_lyrics_offset(offset_ms as f32);
+    }
+
+    fn show(&mut self, ui: &MainWindow, lyrics: Lyrics, source: &str) {
         let app = ui.global::<App>();
         let rows = lyrics.lines.iter().map(|line| LyricRow {
             text: line.text.as_str().into(),
             timestamp_ms: line.at_ms.map_or(-1.0, |time| time as f32),
         }).collect::<Vec<_>>();
+        let timing = if lyrics.synced { "Synced lyrics" } else { "Plain lyrics" };
+        app.set_lyrics_source(format!("{source} · {timing}").into());
         app.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
         app.set_lyrics_synced(lyrics.synced);
         self.loaded = Some(lyrics);
     }
 
-    pub(crate) fn update(&mut self, ui: &MainWindow, track: Option<&Track>, position: f64, online: bool) {
+    fn update(&mut self, ui: &MainWindow, track: Option<&Track>, position: f64, online: bool, owner: Option<&str>) {
+        self.set_owner(ui, owner);
         let app = ui.global::<App>();
         let queue_open = if app.get_fullscreen_player() { app.get_fullscreen_queue_open() }
             else { ui.global::<Shell>().get_queue_open() };
@@ -65,8 +106,7 @@ impl View {
         let visible = app.get_lyrics_open() || (queue_open && app.get_lyrics_tab());
         let target = visible.then(|| track.map(|track| track.id.clone())).flatten();
         if self.target != target {
-            self.clear(ui, target.clone());
-            app.set_lyrics_status(if target.is_some() { "Loading lyrics…" } else { "Select a track" }.into());
+            self.clear(ui, target);
         }
 
         // At most one background request; rapid skipping does not spawn an
@@ -84,7 +124,7 @@ impl View {
                         self.cache.retain(|(id, _)| id != &pending.id);
                         self.cache.push_back((pending.id, lyrics.clone()));
                         while self.cache.len() > 24 { self.cache.pop_front(); }
-                        self.show(ui, lyrics);
+                        self.show(ui, lyrics, "LRCLIB");
                     }
                     Ok(None) => app.set_lyrics_status("No matching lyrics found in LRCLIB".into()),
                     Err(error) => app.set_lyrics_status(error.into()),
@@ -93,75 +133,309 @@ impl View {
         }
 
         if let Some(track) = track.filter(|_| visible) {
-            if !self.attempted && self.pending.is_none() {
+            if !self.attempted {
                 self.attempted = true;
-                if let Some(lyrics) = self.cache.iter().find(|(id, _)| id == &track.id).map(|(_, lyrics)| lyrics.clone()) {
-                    self.show(ui, lyrics);
-                } else if track.id.starts_with("local:") {
-                    let embedded = crate::local_media::root().and_then(|root| lane_platform::local_media::read_record(&root, &track.id))
-                        .and_then(|record| record.lyrics);
-                    if let Some(text) = embedded {
-                        let lines = text.lines().take(600).filter(|line| !line.trim().is_empty())
-                            .map(|line| lane_platform::lyrics::LyricLine { at_ms: None, text: line.chars().take(300).collect() }).collect();
-                        self.show(ui, Lyrics { lines, synced: false });
-                    } else { app.set_lyrics_status("No embedded lyrics in this local file".into()); }
-                } else if !online {
-                    app.set_lyrics_status("Lyrics unavailable in offline mode".into());
-                } else {
-                    if self.client.is_none() { self.client = LyricsClient::new().ok(); }
-                    if let Some(client) = self.client.clone() {
-                        let track = track.clone();
-                        let id = track.id.clone();
-                        let cancelled = Arc::new(AtomicBool::new(false));
-                        let flag = cancelled.clone();
-                        let (sender, result) = mpsc::sync_channel(1);
-                        let spawn = std::thread::Builder::new().name("lane-lyrics".into()).spawn(move || {
-                            let _ = sender.send(client.find(&track, &flag));
-                        });
-                        if spawn.is_ok() {
-                            self.pending = Some(Pending { id, cancelled, result });
-                        } else {
-                            app.set_lyrics_status("Could not start lyrics request".into());
-                        }
-                    } else { app.set_lyrics_status("Lyrics service unavailable".into()); }
-                }
+                self.needs_provider = self.show_immediate(ui, track, online);
+            }
+            if self.needs_provider && self.pending.is_none() {
+                self.needs_provider = false;
+                self.start_provider_request(ui, track);
             }
         }
         let active = self.loaded.as_ref().filter(|lyrics| lyrics.synced).map_or(-1, |lyrics| {
-            let time = position - self.offset_ms;
+            let time = position - f64::from(self.offset_ms);
             lyrics.lines.partition_point(|line| line.at_ms.is_some_and(|at| at as f64 <= time)) as i32 - 1
         });
         if app.get_lyrics_current() != active { app.set_lyrics_current(active); }
     }
 
-    fn adjust(&mut self, ui: &MainWindow, delta: f32) {
-        if delta.is_finite() {
-            self.offset_ms = (self.offset_ms + f64::from(delta)).clamp(-10000.0, 10000.0);
-            ui.global::<App>().set_lyrics_offset(self.offset_ms as f32);
+    /// Returns whether the only remaining source is the remote provider.
+    fn show_immediate(&mut self, ui: &MainWindow, track: &Track, online: bool) -> bool {
+        let app = ui.global::<App>();
+        if let Some(owner) = self.owner.clone() {
+            match self.store().and_then(|store| custom::load(store, &owner, &track.id)) {
+                Ok(saved) => {
+                    self.set_offset(ui, saved.offset_ms);
+                    if !saved.content.is_empty() {
+                        self.show(ui, Lyrics::from_text(&saved.content), "My lyrics");
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    app.set_lyrics_timing_error(error.into());
+                }
+            }
+        }
+        if let Some(lyrics) = self.cache.iter().find(|(id, _)| id == &track.id).map(|(_, lyrics)| lyrics.clone()) {
+            self.show(ui, lyrics, "LRCLIB");
+            return false;
+        }
+        if track.id.starts_with("local:") {
+            let embedded = crate::local_media::root()
+                .and_then(|root| lane_platform::local_media::read_record(&root, &track.id))
+                .and_then(|record| record.lyrics)
+                .map(|text| Lyrics::from_text(&text))
+                .filter(|lyrics| !lyrics.lines.is_empty());
+            if let Some(lyrics) = embedded {
+                self.show(ui, lyrics, "Local file");
+            } else {
+                app.set_lyrics_status("No embedded lyrics in this local file".into());
+            }
+            return false;
+        }
+        if !online {
+            app.set_lyrics_status("Lyrics unavailable in offline mode".into());
+        }
+        online
+    }
+
+    fn start_provider_request(&mut self, ui: &MainWindow, track: &Track) {
+        let app = ui.global::<App>();
+        if self.client.is_none() { self.client = LyricsClient::new().ok(); }
+        let Some(client) = self.client.clone() else {
+            app.set_lyrics_status("Lyrics service unavailable".into());
+            return;
+        };
+        let track = track.clone();
+        let id = track.id.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let (sender, result) = mpsc::sync_channel(1);
+        let spawn = std::thread::Builder::new().name("lane-lyrics".into()).spawn(move || {
+            let _ = sender.send(client.find(&track, &flag));
+        });
+        if spawn.is_ok() {
+            self.pending = Some(Pending { id, cancelled, result });
+        } else {
+            app.set_lyrics_status("Could not start lyrics request".into());
         }
     }
+
+    fn adjust(&mut self, ui: &MainWindow, amount: f32, relative: bool) {
+        if !amount.is_finite() || !self.loaded.as_ref().is_some_and(|lyrics| lyrics.synced) { return; }
+        let adjusted = |offset: i32| {
+            let base = if relative { offset } else { 0 };
+            base.saturating_add(amount.round() as i32).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS)
+        };
+        let app = ui.global::<App>();
+        let offset = if let (Some(owner), Some(track_id)) = (self.owner.clone(), self.target.clone()) {
+            match self.store().and_then(|store| custom::update(store, &owner, &track_id, |lyrics| {
+                lyrics.offset_ms = adjusted(lyrics.offset_ms);
+            })) {
+                Ok(saved) => saved.offset_ms,
+                Err(error) => { app.set_lyrics_timing_error(error.into()); return; }
+            }
+        } else {
+            adjusted(self.offset_ms)
+        };
+        app.set_lyrics_timing_error("".into());
+        self.set_offset(ui, offset);
+    }
+
+    fn close_editor(&mut self, ui: &MainWindow) {
+        self.editor = None;
+        let app = ui.global::<App>();
+        app.set_lyrics_editor_open(false);
+        app.set_lyrics_editor_text("".into());
+        app.set_lyrics_editor_title("".into());
+        app.set_lyrics_editor_existing(false);
+        app.set_lyrics_editor_ready(false);
+        app.set_lyrics_editor_error("".into());
+    }
+
+    fn open_editor(&mut self, ui: &MainWindow, owner: &str, track_id: String, title: String) {
+        self.set_owner(ui, Some(owner));
+        self.close_editor(ui);
+        let app = ui.global::<App>();
+        match self.store().and_then(|store| custom::load(store, owner, &track_id)) {
+            Ok(saved) => {
+                app.set_lyrics_editor_existing(!saved.content.is_empty());
+                app.set_lyrics_editor_text(saved.content.into());
+                app.set_lyrics_editor_ready(true);
+            }
+            Err(error) => app.set_lyrics_editor_error(error.into()),
+        }
+        self.editor = Some(Rc::new(EditorTarget { owner: owner.into(), track_id }));
+        app.set_lyrics_editor_title(title.into());
+        app.set_lyrics_editor_open(true);
+    }
+
+    fn save_editor(&mut self, ui: &MainWindow, owner: Option<&str>, remove: bool) {
+        let Some(editor) = self.editor.clone().filter(|editor| Some(editor.owner.as_str()) == owner) else { return; };
+        let app = ui.global::<App>();
+        if !app.get_lyrics_editor_ready() { return; }
+        let text = if remove { "".into() } else { app.get_lyrics_editor_text() };
+        let result = custom::normalize(text.as_str()).and_then(|text| {
+            self.store().and_then(|store| custom::update(store, &editor.owner, &editor.track_id, |lyrics| {
+                lyrics.content.clone_from(&text);
+            }))
+        });
+        match result {
+            Ok(_) => {
+                self.close_editor(ui);
+                if self.target.as_deref() == Some(editor.track_id.as_str()) {
+                    self.clear(ui, None);
+                }
+            }
+            Err(error) => app.set_lyrics_editor_error(error.into()),
+        }
+    }
+
+    pub(crate) fn forget_local(&mut self, ui: &MainWindow, track_id: &str) {
+        if self.editor.as_ref().is_some_and(|editor| editor.track_id == track_id) {
+            self.close_editor(ui);
+        }
+        if self.target.as_deref() == Some(track_id) {
+            self.clear(ui, None);
+        }
+    }
+}
+
+pub(crate) fn clear_local_track(owner: &str, track_id: &str) -> Result<(), &'static str> {
+    let mut store = custom::open_store()?;
+    custom::update(&mut store, owner, track_id, |lyrics| *lyrics = SavedLyrics::default())?;
+    Ok(())
 }
 
 pub(crate) fn publish(ui: &MainWindow, state: &mut State) {
     let player = &state.desktop.player;
-    state.lyrics_view.update(ui, player.queue().current(), player.position_ms, state.catalog.is_some());
+    state.lyrics_view.update(ui, player.queue().current(), player.position_ms, state.catalog.is_some(), state.desktop.account_owner());
+}
+
+fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool) {
+    let owner = state.desktop.account_owner();
+    let current = state.desktop.player.queue().current().map(|track| track.id.as_str());
+    let view = &mut state.lyrics_view;
+    if current == view.target.as_deref() && owner == view.owner.as_deref() {
+        view.adjust(ui, offset, relative);
+    }
+    publish(ui, state);
 }
 
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        app.on_request_lyrics(move || {
-            if let Some(ui) = weak.upgrade() { if let Ok(mut state) = state.try_borrow_mut() { publish(&ui, &mut state); } }
-        });
-    }
+    let font = if cfg!(target_os = "windows") { "Consolas" }
+        else if cfg!(target_os = "macos") { "Menlo" }
+        else { "monospace" };
+    app.set_lyrics_editor_font(font.into());
     let weak = ui.as_weak();
-    app.on_adjust_lyrics_offset(move |delta| {
-        if let Some(ui) = weak.upgrade() {
-            let mut state = state.borrow_mut();
-            state.lyrics_view.adjust(&ui, delta);
-            publish(&ui, &mut state);
+    let with_state = move |action: &dyn Fn(&MainWindow, &mut State)| {
+        if let Some(ui) = weak.upgrade() && let Ok(mut state) = state.try_borrow_mut() {
+            action(&ui, &mut state);
         }
+    };
+    app.on_request_lyrics({
+        let with_state = with_state.clone();
+        move || with_state(&publish)
     });
+    app.on_adjust_lyrics_offset({
+        let with_state = with_state.clone();
+        move |delta| with_state(&|ui, state| change_offset(ui, state, delta, true))
+    });
+    app.on_set_lyrics_offset_value({
+        let with_state = with_state.clone();
+        move |offset| with_state(&|ui, state| change_offset(ui, state, offset, false))
+    });
+    app.on_edit_track_lyrics({
+        let with_state = with_state.clone();
+        move |index| with_state(&|ui, state| {
+            if ui.global::<Auth>().get_locked() { return; }
+            let Some(owner) = state.desktop.account_owner() else { return; };
+            let track = if index == -1 { state.desktop.player.queue().current() }
+                else { usize::try_from(index).ok().and_then(|index| state.track(index)) };
+            if let Some((id, title)) = track.map(|track| (track.id.clone(), track.title.clone())) {
+                state.lyrics_view.open_editor(ui, owner, id, title);
+            }
+        })
+    });
+    app.on_close_lyrics_editor({
+        let with_state = with_state.clone();
+        move || with_state(&|ui, state| state.lyrics_view.close_editor(ui))
+    });
+    app.on_save_lyrics_editor({
+        let with_state = with_state.clone();
+        move |remove| with_state(&|ui, state| {
+            if ui.global::<Auth>().get_locked() { return; }
+            state.lyrics_view.save_editor(ui, state.desktop.account_owner(), remove);
+            publish(ui, state);
+        })
+    });
+    app.on_lyrics_text_format(|text| {
+        if text.len() > custom::MAX_TEXT_BYTES || text.trim().is_empty() { return "".into(); }
+        if lane_platform::lyrics::looks_like_lrc(text.as_str()) { "Synced (LRC)" } else { "Plain text" }.into()
+    });
+    app.on_load_lyrics_file(move || {
+        let editor = RefCell::new(None);
+        with_state(&|ui, state| {
+            if ui.global::<App>().get_lyrics_editor_ready() {
+                // The callback can re-enter Lane while the native file picker runs.
+                editor.replace(state.lyrics_view.editor.clone());
+            }
+        });
+        let Some(editor) = editor.into_inner() else { return; };
+        let Some(result) = pick_lyrics_file() else { return; };
+        with_state(&|ui, state| {
+            if ui.global::<Auth>().get_locked() || state.desktop.account_owner() != Some(editor.owner.as_str())
+                || !state.lyrics_view.editor.as_ref().is_some_and(|current| Rc::ptr_eq(current, &editor)) { return; }
+            let app = ui.global::<App>();
+            match &result {
+                Ok(text) => {
+                    app.set_lyrics_editor_text(text.as_str().into());
+                    app.set_lyrics_editor_error("".into());
+                }
+                Err(error) => app.set_lyrics_editor_error((*error).into()),
+            }
+        });
+    });
+}
+
+fn pick_lyrics_file() -> Option<Result<String, &'static str>> {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    {
+        let path = rfd::FileDialog::new().add_filter("Lyrics text", &["lrc", "txt"]).pick_file()?;
+        Some(custom::read_file(&path))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    Some(Err("The lyrics file picker is unavailable on this platform"))
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use lane_core::storage::{SnapshotKey, SnapshotStorage};
+    use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn unreadable_custom_lyrics_leave_cached_and_provider_fallback_available() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let app = ui.global::<App>();
+        let track = Track { id: "synthetic-remote".into(), ..Track::default() };
+        let owner = "fixture:listener";
+        let mut store = SqliteStorage::open(":memory:").unwrap();
+        store.save(SnapshotKey::TrackLyrics { owner, track_id: &track.id }, None, b"invalid JSON").unwrap();
+        let mut view = View {
+            owner: Some(owner.into()),
+            storage: Some(store),
+            cache: VecDeque::from([(track.id.clone(), Lyrics::from_text("[00:01] cached fixture"))]),
+            ..View::default()
+        };
+
+        assert!(!view.show_immediate(&ui, &track, true));
+        assert_eq!(app.get_lyrics_source(), "LRCLIB · Synced lyrics");
+        assert_eq!(app.get_lyrics_timing_error(), "Could not read your lyrics");
+
+        view.clear(&ui, Some(track.id.clone()));
+        view.cache.clear();
+        assert!(view.show_immediate(&ui, &track, true));
+        assert_eq!(app.get_lyrics_timing_error(), "Could not read your lyrics");
+    }
 }

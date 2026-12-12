@@ -124,6 +124,29 @@ pub fn records(root: &Path) -> Vec<LocalRecord> {
     records
 }
 
+/// Remove the managed copy. Retiring the manifest first prevents a partial
+/// cleanup from leaving a playable or reappearing library entry.
+pub fn remove(root: &Path, id: &str) -> Result<bool, String> {
+    let record = read_record(root, id).ok_or("This file is not on this device")?;
+    let dir = safe_dir(root, id).ok_or("This file is not on this device")?;
+    let retired = tempfile::Builder::new().prefix(".remove-").tempdir_in(&dir)
+        .map_err(|error| error.to_string())?;
+    fs::rename(dir.join("record.json"), retired.path().join("record.json"))
+        .map_err(|error| error.to_string())?;
+
+    let mut cleaned = fs::remove_file(dir.join(format!("audio.{}", record.extension))).is_ok();
+    if let Some(extension @ ("jpg" | "png" | "webp")) = record.cover_extension.as_deref() {
+        let path = dir.join(format!("cover.{extension}"));
+        if regular(&path) && fs::remove_file(path).is_err() {
+            cleaned = false;
+        }
+    }
+    cleaned &= retired.close().is_ok();
+    // Leave any unexpected files in the UUID directory alone.
+    let _ = fs::remove_dir(dir);
+    Ok(cleaned)
+}
+
 #[derive(Default)]
 struct Tags {
     title: Option<String>, artist: Option<String>, album: Option<String>, lyrics: Option<String>,
@@ -253,5 +276,21 @@ mod tests {
         assert_eq!(records(&root).len(), 1);
         assert_eq!(fs::read(audio_path(&root, &record.track.id).unwrap()).unwrap(), wav);
         assert!(source.is_file());
+
+        let entry = entry(&root, &record.track.id).unwrap();
+        let managed_audio = audio_path(&root, &record.track.id).unwrap();
+        let untouched = managed_audio.with_file_name("other.txt");
+        fs::write(&untouched, b"unrelated file").unwrap();
+        assert!(remove(&root, &record.track.id).unwrap());
+        assert!(records(&root).is_empty());
+        assert!(!managed_audio.exists());
+        assert_eq!(fs::read(&source).unwrap(), wav);
+        assert_eq!(fs::read(untouched).unwrap(), b"unrelated file");
+        let missing = resolve_entry(Some(&root), &entry);
+        assert_eq!(missing.id, entry.id);
+        assert_eq!(missing.title, entry.title);
+        assert_eq!(missing.only_on_device.as_deref(), Some(entry.device_name.as_str()));
+        assert!(remove(&root, &record.track.id).is_err());
+        assert!(remove(&root, "local:../../outside").is_err());
     }
 }
