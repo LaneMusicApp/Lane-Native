@@ -1260,6 +1260,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     ui.get_list_model().iter().take(2).collect::<Vec<_>>(),
                 )));
                 ui.set_playlist_first_playable(0);
+                ui.set_playlist_matches(slint::ModelRc::new(slint::VecModel::from(vec![0, 1])));
+                app.set_view_mode(1);
                 app.set_page(8);
             }
             16 => {
@@ -1435,7 +1437,7 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
         ("fixture-4", repeated),
     ];
     let tracks = tracks.into_iter().map(|(id, track)| (id.to_owned(), track)).collect();
-    crate::account::install_playlist_page(ui, state.clone());
+    ui.global::<App>().set_view_mode(1);
     ui.set_playlist_identity("playlist-fixture".into());
     ui.set_playlist_title("Late Night Routes".into());
     ui.set_playlist_description("A synthetic playlist for desktop testing.".into());

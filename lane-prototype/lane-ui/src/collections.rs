@@ -25,6 +25,8 @@ pub struct Collections {
     previous: Vec<CollectionRow>,
     origin: i32,
     indices: Vec<usize>,
+    order: Vec<usize>,
+    dates: Vec<Option<i64>>,
     pending: Option<Receiver<Result<Collection, String>>>,
     pending_profile: Option<Receiver<Result<crate::profile::Loaded, String>>>,
 }
@@ -129,6 +131,11 @@ pub fn owned_playlist(state: &State, playlist: &lane_core::catalog::UserPlaylist
     let mut tile = row(OWNED, &playlist.id, &playlist.title, if playlist.is_public { "Public playlist" } else { "Your playlist" }, cover);
     tile.position = index as i32;
     tile.cover_slot = state.cover_id(cover).map_or(0, |id| (id + 1) as i32);
+    if let Some(preview) = state.playlist_previews.get(&playlist.id) {
+        tile.artwork = model(preview.slots.clone());
+        tile.has_count = preview.count.is_some();
+        tile.count = preview.count.unwrap_or_default() as i32;
+    }
     tile
 }
 
@@ -365,6 +372,13 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     collections.pending_profile = None;
     app.set_public_profile(Default::default());
     collections.indices.clear();
+    collections.order.clear();
+    collections.dates.clear();
+    app.invoke_end_selection();
+    app.set_detail_query("".into());
+    app.set_detail_sort(0);
+    app.set_detail_matches(ModelRc::default());
+    app.set_detail_marks(ModelRc::default());
     collections.current = Some(target.clone());
     app.set_detail(target.clone());
     app.set_detail_country(if target.kind == COUNTRY {
@@ -416,11 +430,13 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
             || target_id.len() == 36 && target_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')) {
             catalog.public_playlist(&target_id).map(|detail| {
                 let description = detail.playlist.description.as_deref().unwrap_or_default();
-                let mut tracks: Vec<Track> = detail.items.into_iter().map(|item| item.track.into()).collect();
+                let mut tracks: Vec<Track> = detail.items.into_iter().map(|item| {
+                    let mut track: Track = item.track.into();
+                    track.playlist_added_at = Some(lane_core::client_track::TrackDate::Text(item.added_at));
+                    track
+                }).collect();
                 tracks.extend(playlist_local_tracks(description));
-                let cover_url = playlist_cover(description).map(str::to_owned)
-                    .or_else(|| tracks.iter().find(|track| !track.cover_url.is_empty()).map(|track| track.cover_url.clone()))
-                    .unwrap_or_default();
+                let cover_url = playlist_cover(description).unwrap_or_default().to_owned();
                 let subtitle = detail.playlist.owner.and_then(|owner| owner.display_name.flatten().or(owner.username.flatten()))
                     .unwrap_or_else(|| "Public playlist".into());
                 Collection { playlist_id: Some(detail.playlist.id), title: detail.playlist.title, subtitle,
@@ -520,6 +536,30 @@ fn set_tracks(ui: &MainWindow, state: &mut State, indices: Vec<usize>) {
     app.set_detail_duration(duration(state, &indices));
     app.set_detail_tracks(model(indices.iter().map(|&index| state.track_row(index)).collect()));
     state.collections.indices = indices;
+    filter_detail(ui, state);
+}
+
+fn filter_detail(ui: &MainWindow, state: &mut State) {
+    let app = ui.global::<App>();
+    let query = crate::track_search::Query::new(&app.get_detail_query());
+    let indices = &state.collections.indices;
+    let mut order: Vec<_> = (0..indices.len()).collect();
+    let track = |i: usize| state.track(indices[i]);
+    crate::track_search::sort(&mut order, app.get_detail_sort(), track,
+        |i| state.collections.dates.get(i).copied().flatten());
+    let mut matches = Vec::new();
+    let mut marks = Vec::new();
+    let mut first = -1;
+    for &pos in &order {
+        let Some(t) = track(pos).filter(|t| query.matches(t)) else { continue };
+        if first < 0 && t.only_on_device.is_none() { first = pos as i32; }
+        matches.push(pos as i32);
+        if query.is_active() { marks.push(query.marks(t)); }
+    }
+    app.set_detail_matches(model(matches));
+    app.set_detail_marks(model(marks));
+    app.set_detail_first_match(first);
+    state.collections.order = order;
 }
 
 // Search only projects the visible rows. Playback and queue actions operate
@@ -563,6 +603,16 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
     let app = ui.global::<App>();
     match result {
         Ok(collection) => {
+            state.collections.dates = collection.tracks.iter()
+                .map(|t| crate::track_search::timestamp(t.playlist_added_at.as_ref())).collect();
+            if target.kind == PLAYLIST {
+                target.artwork = model(crate::account::artwork_slots(state, collection.tracks.iter()));
+                if collection.cover_url.is_empty() && target.artwork.row_count() > 0 {
+                    target.cover_slot = 0;
+                    target.cover_url = collection.tracks.iter().find(|t| !t.id.starts_with("local:") && !t.cover_url.is_empty())
+                        .map_or_else(Default::default, |t| t.cover_url.as_str().into());
+                }
+            }
             if let Some(id) = collection.playlist_id { target.id = id.into(); }
             target.title = collection.title.into();
             if !collection.subtitle.is_empty() { target.subtitle = collection.subtitle.into(); }
@@ -613,6 +663,25 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     app.on_collection_play_all(action_handler(CollectionAction::Play));
     app.on_collection_shuffle(action_handler(CollectionAction::Shuffle));
     app.on_collection_enqueue(action_handler(CollectionAction::Enqueue));
+    app.on_filter_detail({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() { filter_detail(&ui, &mut state.borrow_mut()); }
+    });
+    app.on_open_track_album({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = {
+                let state = state.borrow();
+                let Some(t) = state.track(index as usize).filter(|t| !t.id.starts_with("local:")) else { return };
+                let Some(album) = t.album.as_ref().filter(|a| !a.id.is_empty()) else { return };
+                row(ALBUM, &album.id, &album.title, &t.artists, &t.cover_url)
+            };
+            ui.global::<App>().invoke_open_collection(target);
+        }
+    });
     app.on_open_chart_artist({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -754,10 +823,31 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |position| {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = state.borrow_mut();
-            let context = ui.global::<App>().get_detail_context();
-            let indices = state.collections.indices.clone();
-            if context.is_empty() || position as usize >= indices.len() { return; }
-            state.play_catalog(&indices, position as usize, &context);
+            let Some(target) = &state.collections.current else { return };
+            let mut start = None;
+            let mut indices = Vec::new();
+            for &pos in &state.collections.order {
+                let index = state.collections.indices[pos];
+                if !state.track(index).is_some_and(|t| t.only_on_device.is_none()) { continue; }
+                if pos == position as usize { start = Some(indices.len()); }
+                indices.push(index);
+            }
+            if indices.is_empty() { return; }
+            let context = match target.kind {
+                ALBUM => format!("album:{}", target.id),
+                ARTIST => format!("artist:{}", target.id),
+                COUNTRY => format!("playlist:country-mix-{}", target.id),
+                _ => format!("playlist:{}", target.id),
+            };
+            match position {
+                -1 => state.play_catalog(&indices, 0, &context),
+                -2 => {
+                    let tracks = indices.iter().filter_map(|&i| state.track(i).cloned()).collect();
+                    state.desktop.shuffle_tracks(tracks, &context);
+                }
+                -3 => state.enqueue(&indices, false),
+                _ => if let Some(start) = start { state.play_catalog(&indices, start, &context); } else { return },
+            }
             publish_player(&ui, &mut state);
         }
     });

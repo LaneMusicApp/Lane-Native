@@ -349,7 +349,7 @@ impl Desktop {
             return Ok(Self {
                 last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
-                sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
+                sidebar_expanded: false, liked_view: 1, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
                 catalog, audio_cache: None, downloads: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
@@ -379,7 +379,7 @@ impl Desktop {
         let saved = if remember_session { storage.load(SnapshotKey::Player)? } else { None };
         let mut player = PlayerState::default();
         let mut sidebar_expanded = false;
-        let mut liked_view = 0;
+        let mut liked_view = 1;
         if let Some(snapshot) = &saved {
             let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
             sidebar_expanded = stored.sidebar_expanded;
@@ -478,7 +478,7 @@ impl Desktop {
             crate::local_media::discard_missing(&mut self.player);
         } else {
             self.sidebar_expanded = false;
-            self.liked_view = 0;
+            self.liked_view = 1;
             self.player = PlayerState::default();
             // Electron starts new profiles on System. Saved accounts retain their own preset.
             self.player.preferences.theme_preset = "system".into();
@@ -503,7 +503,7 @@ impl Desktop {
         self.player = PlayerState::default();
         self.last_unmuted_volume = None;
         self.sidebar_expanded = false;
-        self.liked_view = 0;
+        self.liked_view = 1;
         saved
     }
 
