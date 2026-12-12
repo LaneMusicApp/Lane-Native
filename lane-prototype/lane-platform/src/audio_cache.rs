@@ -111,24 +111,19 @@ impl AudioCache {
         audio: &AudioFile,
         generation: u64,
     ) -> io::Result<()> {
-        // A remote source's temporary path is only an identity, not bytes.
-        if audio.is_streaming() {
-            return Ok(());
-        }
+        // A stream's temporary path may be an identity or an incomplete HLS prefix.
+        if audio.is_streaming() { return Ok(()); }
         let input = File::open(audio.path())?;
         let size = input.metadata()?.len();
         self.put_complete_reader(id, quality, input, size, generation)
     }
 
-    pub fn watch_stream(
-        &self,
-        id: &str,
-        quality: AudioQuality,
-        audio: &AudioFile,
-        generation: u64,
-    ) {
-        if let Some(remote) = &audio.1 {
-            remote.attach_cache(self.clone(), id, quality, generation);
+    pub fn watch_stream(&self, id: &str, quality: AudioQuality, audio: &AudioFile, generation: u64) {
+        use crate::catalog::AudioStream;
+        match &audio.1 {
+            Some(AudioStream::Ranges(remote)) => remote.attach_cache(self.clone(), id, quality, generation),
+            Some(AudioStream::Hls(hls)) => hls.attach_cache(self.clone(), id, quality, generation),
+            None => {}
         }
     }
 

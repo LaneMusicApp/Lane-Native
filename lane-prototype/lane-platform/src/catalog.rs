@@ -145,7 +145,12 @@ struct RawChartEntry {
     played_duration_ms: Option<f64>,
 }
 
-pub struct AudioFile(pub(crate) tempfile::NamedTempFile, pub(crate) Option<crate::remote_audio::RemoteAudio>);
+pub(crate) enum AudioStream {
+    Ranges(crate::remote_audio::RemoteAudio),
+    Hls(crate::soundcloud::HlsAudio),
+}
+
+pub struct AudioFile(pub(crate) tempfile::NamedTempFile, pub(crate) Option<AudioStream>);
 
 impl AudioFile {
     pub fn path(&self) -> &Path {
@@ -156,7 +161,7 @@ impl AudioFile {
         // Keep a unique path identity for repeat/reopen; this is not a cache file.
         let identity = tempfile::Builder::new().prefix("lane-stream-").suffix(suffix)
             .tempfile().map_err(|_| "Could not create stream identity")?;
-        Ok(Self(identity, Some(remote)))
+        Ok(Self(identity, Some(AudioStream::Ranges(remote))))
     }
 }
 
@@ -1157,7 +1162,7 @@ impl Catalog {
             playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
             return self.soundcloud.download(raw, cancelled_flag, alternate_deadline, |client, url, suffix, hls| {
                 if hls {
-                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline);
+                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline, progressive);
                 }
                 if progressive {
                     let probe = if let Some(deadline) = alternate_deadline {
