@@ -22,9 +22,13 @@ pub(super) struct NativeOutput {
 
 impl NativeOutput {
     pub(super) fn open(rate: u32, channels: usize, shared: Arc<Shared>) -> Result<Self, String> {
+        let started = Instant::now();
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("No default audio output device")?;
+        crate::catalog::playback_debug(format_args!("stage=output_device elapsed_s={:.3}", started.elapsed().as_secs_f64()));
+        let config_started = Instant::now();
         let supported = device.default_output_config().map_err(|e| format!("Audio device configuration: {e}"))?;
+        crate::catalog::playback_debug(format_args!("stage=output_config elapsed_s={:.3}", config_started.elapsed().as_secs_f64()));
         let config: StreamConfig = supported.clone().into();
         let output_rate = config.sample_rate.0;
         let output_channels = usize::from(config.channels);
@@ -37,6 +41,7 @@ impl NativeOutput {
         macro_rules! build {
             ($sample:ty) => { build_stream::<$sample>(&device, &config, queue.clone(), failed.clone(), shared.clone()) };
         }
+        let build_started = Instant::now();
         let stream = match supported.sample_format() {
             SampleFormat::F32 => build!(f32), SampleFormat::F64 => build!(f64),
             SampleFormat::I8 => build!(i8), SampleFormat::I16 => build!(i16),
@@ -45,7 +50,10 @@ impl NativeOutput {
             SampleFormat::U32 => build!(u32), SampleFormat::U64 => build!(u64),
             other => Err(format!("Unsupported audio device format: {other:?}")),
         }?;
+        crate::catalog::playback_debug(format_args!("stage=output_build elapsed_s={:.3}", build_started.elapsed().as_secs_f64()));
+        let play_started = Instant::now();
         stream.play().map_err(|e| format!("Start audio device: {e}"))?;
+        crate::catalog::playback_debug(format_args!("stage=output_start elapsed_s={:.3} total_s={:.3}", play_started.elapsed().as_secs_f64(), started.elapsed().as_secs_f64()));
         Ok(Self {
             _stream: stream, queue, failed, max_samples,
             resampler: Resampler::new(rate, output_rate, channels, output_channels),

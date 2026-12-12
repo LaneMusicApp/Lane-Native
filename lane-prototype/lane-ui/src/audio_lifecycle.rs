@@ -1,6 +1,6 @@
 //! Single background owner of blocking audio device initialization and teardown.
 //! Jobs are coalesced by cancellation; prepared audio is silent until accepted.
-use std::{path::PathBuf, sync::{Arc, Mutex, mpsc}, thread};
+use std::{path::PathBuf, sync::{Arc, Mutex, mpsc}, thread, time::Instant};
 use lane_core::player_state::Preferences;
 use lane_platform::{catalog::AudioFile, streaming::StreamingPlayer};
 
@@ -48,7 +48,7 @@ impl Pending {
 }
 
 enum Job {
-    Open { slot: Arc<Mutex<Slot>>, source: Source, config: Config, position: u64 },
+    Open { slot: Arc<Mutex<Slot>>, source: Source, config: Config, position: u64, session: u64, queued: Instant },
     Retire(Ready),
 }
 pub struct Lifecycle { send: mpsc::Sender<Job> }
@@ -59,8 +59,10 @@ impl Lifecycle {
             while let Ok(job) = receive.recv() {
                 match job {
                     Job::Retire(ready) => { drop(ready.audio); drop(ready.file); }
-                    Job::Open { slot, source, config, position } => {
+                    Job::Open { slot, source, config, position, session, queued } => {
                         if matches!(*slot.lock().unwrap_or_else(|e| e.into_inner()), Slot::Cancelled) { continue; }
+                        lane_platform::catalog::playback_debug(format_args!("stage=lifecycle_wait session={session} elapsed_s={:.3}", queued.elapsed().as_secs_f64()));
+                        let started = Instant::now();
                         let result = StreamingPlayer::new().and_then(|mut audio| {
                             audio.set_volume(config.volume);
                             audio.set_effects(config.eq_enabled, &config.gains, config.reverb, config.reverb_level);
@@ -72,6 +74,7 @@ impl Lifecycle {
                             }
                             Ok(Ready { audio, file: source.file })
                         });
+                        lane_platform::catalog::playback_debug(format_args!("stage=lifecycle_prepare session={session} elapsed_s={:.3} success={}", started.elapsed().as_secs_f64(), result.is_ok()));
                         let mut target = slot.lock().unwrap_or_else(|e| e.into_inner());
                         if matches!(*target, Slot::Pending) { *target = Slot::Done(result); }
                         else {
@@ -87,7 +90,7 @@ impl Lifecycle {
     }
     pub fn open(&self, source: Source, prefs: &Preferences, session: u64, position_ms: f64, new_history: bool) -> Pending {
         let slot = Arc::new(Mutex::new(Slot::Pending));
-        if self.send.send(Job::Open { slot: slot.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64 }).is_err() {
+        if self.send.send(Job::Open { slot: slot.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64, session, queued: Instant::now() }).is_err() {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Slot::Done(Err("Audio lifecycle worker stopped".into()));
         }
         Pending { slot, session, position_ms, new_history }

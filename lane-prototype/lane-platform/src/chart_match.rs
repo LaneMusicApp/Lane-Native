@@ -171,6 +171,15 @@ pub(crate) fn select(title: &str, artist: &str, candidates: impl IntoIterator<It
     best.map(|(_, track)| track)
 }
 
+/// Search using the leading artist and presentation-clean title, like
+/// Electron's stand-in search. Ranking still checks the full original credits,
+/// recording version and duration before accepting a candidate.
+pub(crate) fn playback_search_query(source: &Track) -> String {
+    let artists = split_artists(&source.artists);
+    let artist = artists.first().map_or(source.artists.trim(), String::as_str);
+    format!("{} {}", artist, base_title(&source.title)).trim().to_owned()
+}
+
 /// Rank only matching recordings of the requested track. A close duration is
 /// mandatory for playback stand-ins; the result never changes queue identity.
 pub(crate) fn playback_candidates(source: &Track, candidates: impl IntoIterator<Item = Track>) -> Vec<Track> {
@@ -190,6 +199,12 @@ mod tests {
     use super::*;
     fn track(id: &str, title: &str, artists: &str) -> Track {
         Track { id: id.into(), title: title.into(), artists: artists.into(), duration_ms: 180_000.0, ..Default::default() }
+    }
+
+    #[test]
+    fn playback_search_clean_title_preserves_recording_variant() {
+        let source = track("sc:1", "Song (Remix) (feat. Guest)", "Artist, Guest");
+        assert_eq!(playback_search_query(&source), "artist song remix");
     }
 
     #[test]

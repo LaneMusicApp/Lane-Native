@@ -371,12 +371,20 @@ impl Catalog {
     }
 
     fn search_lane(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+        self.search_lane_with_timeout(query, kind, None)
+    }
+
+    fn search_lane_with_timeout(&self, query: &str, kind: &str, timeout: Option<Duration>) -> Result<Vec<catalog::SearchResult>, String> {
         #[derive(Deserialize)]
         struct Results {
             items: Vec<catalog::SearchResult>,
         }
-        let request = self.client.get(self.lane.join("/v1/search").expect("valid endpoint"))
+        let mut request = self.client.get(self.lane.join("/v1/search").expect("valid endpoint"))
             .query(&[("q", query), ("type", kind)]);
+        if let Some(timeout) = timeout {
+            if timeout.is_zero() { return Err("Lane search timed out".into()); }
+            request = request.timeout(timeout);
+        }
         Ok(json::<Results>(request, "Lane search")?.items)
     }
 
@@ -426,6 +434,10 @@ impl Catalog {
 
     /// The original browser fallback for regular YouTube video search.
     fn youtube_videos(&self, query: &str) -> Result<Vec<Track>, String> {
+        self.youtube_videos_with_timeout(query, None)
+    }
+
+    fn youtube_videos_with_timeout(&self, query: &str, timeout: Option<Duration>) -> Result<Vec<Track>, String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Video {
@@ -438,7 +450,11 @@ impl Catalog {
             length_seconds: Option<f64>,
             view_count: Option<f64>,
         }
-        let request = self.client.get(format!("{INVIDIOUS}/api/v1/search")).query(&[("q", query), ("type", "video")]);
+        let mut request = self.client.get(format!("{INVIDIOUS}/api/v1/search")).query(&[("q", query), ("type", "video")]);
+        if let Some(timeout) = timeout {
+            if timeout.is_zero() { return Err("YouTube video search timed out".into()); }
+            request = request.timeout(timeout);
+        }
         let videos: Vec<Video> = json(request, "YouTube video search")?;
         Ok(videos.into_iter().filter_map(|video| {
             if video.kind.as_deref() != Some("video") { return None; }
@@ -856,7 +872,7 @@ impl Catalog {
             }
             Err(primary_error.clone())
         };
-        let query = format!("{} {}", track.artists.trim(), track.title.trim());
+        let query = chart_match::playback_search_query(track);
         if track.title.trim().is_empty() || track.artists.trim().is_empty() {
             return fallback();
         }
@@ -870,14 +886,32 @@ impl Catalog {
                     Vec::new()
                 },
             }.into_iter().filter(|t| matches!(audio_source_id(&t.id), Some(AudioSourceId::SoundCloud(_)))).collect(),
-            Some(AudioSourceId::SoundCloud(_)) => self.search_lane(&query, "track").unwrap_or_default()
-                .into_iter().filter_map(|item| match item {
-                    catalog::SearchResult::Track { track, .. } if matches!(audio_source_id(&track.id), Some(AudioSourceId::YouTube(_))) => Some(self.lane_track(track)),
-                    _ => None,
-                }).collect::<Vec<_>>(),
+            Some(AudioSourceId::SoundCloud(_)) => {
+                let timeout = alternate_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3)));
+                let mut tracks = match self.search_lane_with_timeout(&query, "track", timeout) {
+                    Ok(items) => items.into_iter().filter_map(|item| match item {
+                        catalog::SearchResult::Track { track, .. } if matches!(audio_source_id(&track.id), Some(AudioSourceId::YouTube(_))) => Some(self.lane_track(track)),
+                        _ => None,
+                    }).collect::<Vec<_>>(),
+                    Err(error) => {
+                        playback_debug(format_args!("stage=alternate_search_failed track={:?} provider=Lane error={error}", track.id));
+                        Vec::new()
+                    }
+                };
+                if chart_match::playback_candidates(track, tracks.iter().cloned()).is_empty() && !cancelled.load(Ordering::Relaxed) {
+                    let timeout = alternate_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3)));
+                    match self.youtube_videos_with_timeout(&query, timeout) {
+                        Ok(videos) => tracks.extend(videos),
+                        Err(error) => playback_debug(format_args!("stage=alternate_search_failed track={:?} provider=YouTube error={error}", track.id)),
+                    }
+                }
+                tracks
+            },
             _ => return fallback(),
         };
-        for candidate in chart_match::playback_candidates(track, candidates) {
+        let matches = chart_match::playback_candidates(track, candidates);
+        playback_debug(format_args!("stage=alternate_matches track={:?} count={}", track.id, matches.len()));
+        for candidate in matches {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
             if alternate_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
             playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
@@ -887,12 +921,36 @@ impl Catalog {
                 Err(error) => playback_debug(format_args!("stage=alternate_failed original={:?} candidate={:?} error={error}", track.id, candidate.id)),
             }
         }
+        // SoundCloud may contain an independently available upload of the
+        // exact same recording even when its original candidate is unusable.
+        // Match identity and duration; never substitute a preview or remix.
+        if matches!(audio_source_id(&track.id), Some(AudioSourceId::SoundCloud(_)))
+            && !cancelled.load(Ordering::Relaxed)
+            && alternate_deadline.is_none_or(|deadline| Instant::now() < deadline) {
+            match self.soundcloud.search_until(&query, cancelled, alternate_deadline) {
+                Ok(tracks) => {
+                    let matches = chart_match::playback_candidates(track, tracks);
+                    playback_debug(format_args!("stage=alternate_matches track={:?} provider=SoundCloud count={}", track.id, matches.len()));
+                    for candidate in matches {
+                        if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+                        if alternate_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
+                        playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
+                        match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, alternate_deadline) {
+                            Ok(audio) => return Ok(audio),
+                            Err(error) if is_rate_limited(&error) => return Err(error),
+                            Err(error) => playback_debug(format_args!("stage=alternate_failed original={:?} candidate={:?} error={error}", track.id, candidate.id)),
+                        }
+                    }
+                }
+                Err(error) => playback_debug(format_args!("stage=alternate_search_failed track={:?} provider=SoundCloud error={error}", track.id)),
+            }
+        }
         fallback()
     }
 
     /// Acquire the same genuine anonymous visitor context as the desktop
     /// client. Keep it in memory only, never an account token or signed URL.
-    fn youtube_visitor(&self, cancelled: &AtomicBool) -> Option<String> {
+    fn youtube_visitor(&self, cancelled: &AtomicBool, limit: Option<Instant>) -> Option<String> {
         let mut session = self.youtube_visitor.lock().ok()?;
         let now = Instant::now();
         if cancelled.load(Ordering::Relaxed) { return None; }
@@ -900,9 +958,11 @@ impl Catalog {
             return session.id.clone();
         }
         let started = Instant::now();
+        let timeout = limit.map_or(Duration::from_secs(6), |deadline| deadline.saturating_duration_since(started).min(Duration::from_secs(6)));
+        if timeout.is_zero() { return None; }
         let request = self.youtube_direct.get("https://www.youtube.com/sw.js_data")
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .timeout(Duration::from_secs(6));
+            .timeout(timeout);
         let result = send(request, "YouTube visitor session").ok().and_then(|response| {
             let mut raw = String::new();
             response.take(2 * 1024 * 1024).read_to_string(&mut raw).ok()?;
@@ -925,10 +985,11 @@ impl Catalog {
     /// signature deciphering, access-gate overrides or token minting.
     fn download_direct_youtube(
         &self, id: &str, quality: lane_core::player_state::AudioQuality,
-        cancelled: &AtomicBool, progressive: bool, prefetch: bool,
+        cancelled: &AtomicBool, progressive: bool, prefetch: bool, limit: Option<Instant>,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
-        let visitor = self.youtube_visitor(cancelled);
+        let visitor = self.youtube_visitor(cancelled, limit);
         let deadline = Instant::now() + Duration::from_secs(if prefetch { 8 } else if progressive { 18 } else { 40 });
+        let deadline = deadline.min(limit.unwrap_or(deadline));
         let mut last_error = "YouTube direct audio unavailable".to_owned();
         for profile in YOUTUBE_AUDIO_PROFILES {
             if cancelled.load(Ordering::Relaxed) {
@@ -1055,7 +1116,14 @@ impl Catalog {
             return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
         }
         if let AudioSourceId::SoundCloud(raw) = source {
-            if prefetch { return Err("SoundCloud resolution deferred to foreground".into()); }
+            if prefetch && !self.soundcloud.can_prefetch() {
+                return Err("SoundCloud cold discovery deferred to foreground".into());
+            }
+            // Warm public identifiers can resolve and stage a clear stream
+            // ahead of playback, but speculative work never runs a full
+            // alternate-provider chain or an unbounded HLS transfer.
+            let alternate_deadline = if prefetch { Some(Instant::now() + Duration::from_secs(3)) }
+                else { alternate_deadline };
             playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
             return self.soundcloud.download(raw, cancelled_flag, alternate_deadline, |client, url, suffix, hls| {
                 if hls {
@@ -1088,7 +1156,7 @@ impl Catalog {
             // catalog overrides (including loopback tests) isolated from it.
             let mut direct_error = None;
             if matches!(self.lane.as_str().trim_end_matches('/'), LANE_API | "https://lane-app.site") {
-                match self.download_direct_youtube(id, quality, cancelled_flag, progressive, prefetch) {
+                match self.download_direct_youtube(id, quality, cancelled_flag, progressive, prefetch, alternate_deadline) {
                     Ok(audio) => return Ok(audio),
                     Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                     Err(error) => direct_error = Some(error),
@@ -1124,8 +1192,10 @@ impl Catalog {
                     if cancelled() { return Err("Audio load cancelled".into()); }
                     let request = self.client.get(proxy.clone()).query(&[("itag", itag)]);
                     playback_debug(format_args!("stage=relay_format track={id} itag={itag} quality={actual_quality:?}"));
+                    let timeout = Duration::from_secs(if progressive { 6 } else { 12 });
+                    let timeout = alternate_deadline.map_or(timeout, |deadline| timeout.min(deadline.saturating_duration_since(Instant::now())));
                     match self.save_audio_with_timeout(request, ".m4a", "Lane YouTube audio",
-                        Duration::from_secs(if progressive { 6 } else { 12 }), cancelled) {
+                        timeout, cancelled) {
                         Ok(audio) => return Ok((audio, actual_quality)),
                         Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                         Err(error) => relay_error = error,

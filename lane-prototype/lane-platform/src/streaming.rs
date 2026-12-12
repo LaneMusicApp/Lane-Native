@@ -238,8 +238,10 @@ impl StreamingPlayer {
         let thread = std::thread::Builder::new()
             .name("lane-audio-decode".into())
             .spawn(move || {
+                let output_started = std::time::Instant::now();
                 let result = match OutputSink::open(worker_child, sample_rate, channels, &shared) {
                     Ok(mut output) => {
+                        crate::catalog::playback_debug(format_args!("stage=output_open elapsed_s={:.3}", output_started.elapsed().as_secs_f64()));
                         if ready_tx.send(Ok(())).is_err() { return; }
                         decode_loop(format, decoder, track_id, sample_rate.into(), &mut output, &shared, remote_seek)
                     }

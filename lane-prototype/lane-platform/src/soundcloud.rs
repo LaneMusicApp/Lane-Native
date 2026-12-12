@@ -166,10 +166,14 @@ fn suffix(format: &Transcoding) -> Option<&'static str> {
     if format.snipped || !matches!(format.format.protocol.as_str(), "progressive" | "hls") { return None; }
     let mime = format.format.mime_type.to_ascii_lowercase();
     let preset = format.preset.to_ascii_lowercase();
-    if mime.contains("mpegurl") { return None; }
+    // A playlist MIME type is not an encryption flag. Only the explicit
+    // clear HLS protocol is eligible, and its playlist must still pass the
+    // strict key/session-key checks before any media bytes are fetched.
+    if mime.contains("mpegurl") && format.format.protocol != "hls" { return None; }
     if mime.contains("opus") || preset.starts_with("opus") { return Some(".ogg"); }
     if mime.starts_with("audio/mpeg") || preset.starts_with("mp3") { Some(".mp3") }
-    else if mime.starts_with("audio/mp4") || mime.starts_with("audio/aac") || preset.starts_with("aac") { Some(".m4a") }
+    else if mime.starts_with("audio/mp4") || mime.starts_with("audio/aac") || preset.starts_with("aac")
+        || preset.starts_with("mp4") || preset.starts_with("m4a") { Some(".m4a") }
     else { None }
 }
 
@@ -206,6 +210,12 @@ fn bounded_text(response: Response, max: usize) -> Result<String, String> {
 }
 
 impl SoundCloud {
+    /// Look-ahead must never start a cold public-script discovery.
+    pub(crate) fn can_prefetch(&self) -> bool {
+        self.cache.try_lock().is_ok_and(|cache| cache.id.is_some()
+            && cache.blocked_until.is_none_or(|until| Instant::now() >= until))
+    }
+
     pub(crate) fn new() -> Result<Self, String> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -370,6 +380,15 @@ impl SoundCloud {
         let track: Track = serde_json::from_str(&bounded_text(response, MAX_JSON)?)
             .map_err(|_| "Invalid SoundCloud track response")?;
         if raw.parse::<u64>().ok() != Some(track.id) { return Err("SoundCloud track ID mismatch".into()); }
+        // Log only bounded format metadata, never signed URLs or public
+        // client identifiers. Distinguish an empty list from unsupported
+        // codecs, snippets, and encrypted protocols.
+        crate::catalog::playback_debug(format_args!("stage=sc_format_inventory track={raw} count={}", track.media.transcodings.len()));
+        for format in track.media.transcodings.iter().take(24) {
+            let safe = |value: &str| value.chars().filter(|c| c.is_ascii_alphanumeric() || " _-./;=\":".contains(*c)).take(80).collect::<String>();
+            crate::catalog::playback_debug(format_args!("stage=sc_format track={raw} protocol={:?} mime={:?} preset={:?} snipped={} supported={}",
+                safe(&format.format.protocol), safe(&format.format.mime_type), safe(&format.preset), format.snipped, suffix(format).is_some()));
+        }
         let mut last = "SoundCloud playback unavailable".to_owned();
         let candidates = candidates(&track)?;
         crate::catalog::playback_debug(format_args!("stage=sc_formats track={raw} count={}", candidates.len()));
@@ -626,6 +645,20 @@ mod tests {
             item("progressive","audio/mpeg",false)]}})).unwrap();
         let formats: Vec<_> = candidates(&track).unwrap().iter().map(|(_, ext)| *ext).collect();
         assert_eq!(formats, [".mp3",".m4a",".ogg",".mp3"]);
+    }
+
+    #[test]
+    fn playlist_mime_with_known_audio_preset_is_eligible_only_for_clear_hls() {
+        let mut raw = item("hls", "application/vnd.apple.mpegurl", false);
+        raw["preset"] = json!("aac_160k");
+        let format: Transcoding = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(suffix(&format), Some(".m4a"));
+        raw["format"]["protocol"] = json!("encrypted-hls");
+        let format: Transcoding = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(suffix(&format), None);
+        raw["format"]["protocol"] = json!("progressive");
+        let format: Transcoding = serde_json::from_value(raw).unwrap();
+        assert_eq!(suffix(&format), None);
     }
 
     #[test]

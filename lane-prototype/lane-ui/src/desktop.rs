@@ -179,7 +179,6 @@ pub struct Desktop {
     remote_file: Option<Arc<AudioFile>>,
     audio_lifecycle: Lifecycle,
     audio_opening: Option<AudioOpening>,
-    consecutive_source_errors: u8,
     audio_request: Option<(u64, Track)>,
     audio_downloads: AudioDownloads,
     prefetch: Option<Prefetch>,
@@ -343,7 +342,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, consecutive_source_errors: 0, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -397,7 +396,6 @@ impl Desktop {
             remote_file: None,
             audio_lifecycle: Lifecycle::new(),
             audio_opening: None,
-            consecutive_source_errors: 0,
             audio_request: None,
             audio_downloads: Default::default(),
             prefetch: None,
@@ -507,7 +505,6 @@ impl Desktop {
     pub fn select(&mut self, index: usize, shuffle: bool, play: bool) {
         self.radio_refill = None;
         self.last_refill_session = None; self.refill_due = None;
-        self.consecutive_source_errors = 0;
         let tracks = self.library.visible();
         let Some(track) = tracks.get(index) else { return };
         let effect = self.player.edit_queue(0.0, |queue| {
@@ -598,7 +595,6 @@ impl Desktop {
     }
 
     pub fn play_queue_position(&mut self, position: i32) {
-        self.consecutive_source_errors = 0;
         let before = self.vibe_departure();
         let effect = self.player.edit_queue(0.0, |queue| {
             if queue.select(position) { PlaybackAction::Play } else { PlaybackAction::Unchanged }
@@ -637,7 +633,6 @@ impl Desktop {
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: usize, context: &str) {
         self.radio_refill = None;
         self.last_refill_session = None; self.refill_due = None;
-        self.consecutive_source_errors = 0;
         if start >= tracks.len() { return; }
         let position = tracks.iter().skip(start).position(|track| track.only_on_device.is_none()).map(|offset| start + offset)
             .or_else(|| tracks.iter().position(|track| track.only_on_device.is_none()));
@@ -662,7 +657,6 @@ impl Desktop {
     pub fn shuffle_tracks(&mut self, tracks: Vec<Track>, context: &str) {
         self.radio_refill = None;
         self.last_refill_session = None; self.refill_due = None;
-        self.consecutive_source_errors = 0;
         let tracks = tracks.into_iter().filter(|track| track.only_on_device.is_none()).collect();
         let effect = self.player.edit_queue(0.0, |queue| {
             let context = ContextUpdate { context: Some(Some(context.into())), cover: None };
@@ -690,7 +684,6 @@ impl Desktop {
     }
 
     pub fn toggle(&mut self) {
-        self.consecutive_source_errors = 0;
         if self.player.queue().current().is_none() {
             return;
         }
@@ -1089,7 +1082,6 @@ impl Desktop {
                         self.history.start(self.player_owner.as_deref(), track, self.player.queue().context().map(str::to_owned), self.player.duration_ms.max(0.0) as u64);
                     }
                 }
-                self.consecutive_source_errors = 0;
                 audio.play();
                 self.audio = Some(audio);
                 self.remote_file = file;
@@ -1304,16 +1296,10 @@ impl Desktop {
                 }
                 Err(error) => {
                     eprintln!("Remote playback: {error}");
-                    // Skip unavailable sources, but stop after a bounded run of
-                    // failures; an outage must not consume the entire queue.
-                    self.consecutive_source_errors = self.consecutive_source_errors.saturating_add(1);
-                    let cursor = self.player.queue().cursor();
-                    let has_next = cursor >= 0 && (cursor as usize + 1) < self.player.queue().entries().len();
-                    if self.consecutive_source_errors < 3 && has_next && !rate_limited(&error) {
-                        self.skip_without_refill(true, false);
-                    } else {
-                        self.player.update_from_audio(session, Status::Error, Some(error));
-                    }
+                    // Keep the requested track selected on terminal source
+                    // failure. The listener can retry it or explicitly skip.
+                    // Queue advancement is not a substitute for playback.
+                    self.player.update_from_audio(session, Status::Error, Some(error));
                 }
             }
         }
@@ -1405,6 +1391,22 @@ mod audio_download_tests {
         assert!(!cancelled.load(Ordering::Relaxed));
         sender.send(Err("prefetched result".into())).unwrap();
         assert!(matches!(desktop.audio_downloads.take_ready(), Some((99, Err(message))) if message == "prefetched result"));
+    }
+
+    #[test]
+    fn source_failure_keeps_requested_track_and_does_not_skip_queue() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let first = Track { id: "sc:1".into(), ..Track::default() };
+        let next = Track { id: "next".into(), ..Track::default() };
+        desktop.play_tracks(vec![first, next], 0, "test");
+        desktop.player.set_status(Status::Loading, None);
+        let session = desktop.player.queue().session();
+        let (sender, _) = start(&mut desktop.audio_downloads, session);
+        sender.send(Err("Unsupported source".into())).unwrap();
+        desktop.poll_audio_download();
+        assert_eq!(desktop.player.queue().session(), session);
+        assert_eq!(desktop.player.queue().current().unwrap().id, "sc:1");
+        assert_eq!(desktop.player.status, Status::Error);
     }
 
     #[test]
