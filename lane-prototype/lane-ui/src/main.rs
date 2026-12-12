@@ -1507,7 +1507,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         publish_queue_rows(&state.queue_model, rows);
     }
     app.set_queue_position(queue.cursor());
-    app.set_playing(player.status == Status::Playing);
+    let seeking = player.status == Status::Playing && state.desktop.audio.as_ref().is_some_and(|audio| audio.is_seeking());
+    app.set_playing(player.status == Status::Playing && !seeking);
     let character = vibe_taste::Character::from_index(player.preferences.vibe_character);
     let mood = vibe_taste::Mood::from_index(player.preferences.vibe_mood);
     app.set_vibe_character(character.index());
@@ -1529,8 +1530,10 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_double_click_queues(player.preferences.track_double_click_behavior == "queue");
     app.set_shuffle(queue.is_shuffled());
     app.set_repeat(state.desktop.repeat_index());
-    app.set_player_loading(player.status == Status::Loading);
-    app.set_player_error(if player.status == Status::Loading {
+    app.set_player_loading(player.status == Status::Loading || seeking);
+    app.set_player_error(if seeking {
+        "Seeking audio…"
+    } else if player.status == Status::Loading {
         "Loading audio…"
     } else {
         player.error.as_deref().unwrap_or("")

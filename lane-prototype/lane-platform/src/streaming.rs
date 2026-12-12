@@ -28,6 +28,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
+type RemoteSeek = (crate::remote_audio::RemoteAudio, Arc<AtomicBool>);
+
 const SEEK_NONE: u64 = u64::MAX;
 const ACTIVE: u32 = 0;
 const EOF: u32 = 1;
@@ -40,6 +42,7 @@ struct Shared {
     effects: Mutex<PcmEffectsConfig>,
     rate: Mutex<RateConfig>,
     seek_ms: AtomicU64,
+    seeking: AtomicBool,
     position_ms: AtomicU64,
     submitted_ms: AtomicU64,
     stop: AtomicBool,
@@ -55,6 +58,7 @@ impl Shared {
             effects: Mutex::new(PcmEffectsConfig::default()),
             rate: Mutex::new(RateConfig::default()),
             seek_ms: AtomicU64::new(SEEK_NONE),
+            seeking: AtomicBool::new(false),
             position_ms: AtomicU64::new(0),
             submitted_ms: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -186,17 +190,18 @@ impl StreamingPlayer {
         } else {
             open_media_source(Box::new(remote.open(cancelled.clone())), extension)?
         };
-        self.remote_cancel = Some(cancelled);
-        self.start_source(file.path(), position_ms, false, source)
+        self.remote_cancel = Some(cancelled.clone());
+        let remote_seek = (extension == Some("m4a")).then(|| (remote.clone(), cancelled));
+        self.start_source(file.path(), position_ms, false, source, remote_seek)
     }
 
     fn open_file_at(&mut self, path: &Path, position_ms: u64, playing: bool) -> Result<(), String> {
         self.stop_thread();
         let source = open_source(path)?;
-        self.start_source(path, position_ms, playing, source)
+        self.start_source(path, position_ms, playing, source, None)
     }
 
-    fn start_source(&mut self, path: &Path, position_ms: u64, playing: bool, source: AudioSource) -> Result<(), String> {
+    fn start_source(&mut self, path: &Path, position_ms: u64, playing: bool, source: AudioSource, remote_seek: Option<RemoteSeek>) -> Result<(), String> {
         let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = source;
         let child = Arc::new(Mutex::new(None));
         let worker_child = child.clone();
@@ -226,7 +231,7 @@ impl StreamingPlayer {
                 let result = match OutputSink::open(worker_child, sample_rate, channels, &shared) {
                     Ok(mut output) => {
                         if ready_tx.send(Ok(())).is_err() { return; }
-                        decode_loop(format, decoder, track_id, sample_rate.into(), &mut output, &shared)
+                        decode_loop(format, decoder, track_id, sample_rate.into(), &mut output, &shared, remote_seek)
                     }
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
@@ -333,6 +338,8 @@ impl StreamingPlayer {
 
     pub fn submitted_ms(&self) -> u64 { self.shared.submitted_ms.load(Ordering::Relaxed) }
 
+    pub fn is_seeking(&self) -> bool { self.shared.seeking.load(Ordering::Relaxed) }
+
     pub fn bass_level(&self) -> f32 {
         f32::from_bits(self.shared.bass.load(Ordering::Relaxed))
     }
@@ -346,7 +353,9 @@ impl StreamingPlayer {
             return Err("unknown duration".into());
         }
         let target = (self.duration.as_millis() as f32 * fraction.clamp(0.0, 1.0)) as u64;
+        self.shared.seeking.store(true, Ordering::SeqCst);
         self.shared.seek_ms.store(target, Ordering::SeqCst);
+        crate::catalog::playback_debug(format_args!("stage=seek_request position_ms={target}"));
         self.shared.position_ms.store(target, Ordering::SeqCst);
         Ok(())
     }
@@ -591,6 +600,27 @@ impl PcmEffects {
     }
 }
 
+// Open only the chosen indexed segment, while retaining the original byte
+// coordinates and AAC initialization. Symphonia sees its timeline as relative
+// to this segment, so translate the requested timestamp before accurate seek.
+fn indexed_seek(remote: &RemoteSeek, target_ms: u64, track_id: u32, sample_rate: u64)
+    -> Result<Option<(AudioSource, u64, u64)>, String> {
+    let (remote, cancelled) = remote;
+    let seekable = Arc::new(AtomicBool::new(false));
+    let Some((source, base_ms)) = remote.indexed_mp4_at(target_ms, cancelled.clone(), seekable.clone())? else { return Ok(None); };
+    let mut source = open_media_source(Box::new(source), Some("m4a"))?;
+    seekable.store(true, Ordering::Relaxed);
+    if source.track_id != track_id || u64::from(source.sample_rate) != sample_rate {
+        return Err("Indexed MP4 track parameters changed".into());
+    }
+    let relative = target_ms.saturating_sub(base_ms);
+    let time = Time::new(relative / 1000, (relative % 1000) as f64 / 1000.0);
+    let seeked = source.format.seek(symphonia::core::formats::SeekMode::Accurate,
+        symphonia::core::formats::SeekTo::Time { time, track_id: Some(track_id) })
+        .map_err(|error| format!("Indexed MP4 seek failed: {error}"))?;
+    Ok(Some((source, seeked.required_ts, base_ms)))
+}
+
 fn decode_loop(
     mut format: Box<dyn FormatReader>,
     mut decoder: Box<dyn Decoder>,
@@ -598,7 +628,10 @@ fn decode_loop(
     sample_rate: u64,
     output: &mut OutputSink,
     shared: &Shared,
+    remote_seek: Option<RemoteSeek>,
 ) -> Result<(), String> {
+    let mut using_index = false;
+    let mut seek_started: Option<std::time::Instant> = None;
     let mut written_frames: u64 = 0;
     let mut submitted_frames: u64 = 0;
     let mut output_started = false;
@@ -624,19 +657,59 @@ fn decode_loop(
         let seek = shared.seek_ms.swap(SEEK_NONE, Ordering::SeqCst);
         if seek != SEEK_NONE {
             if output_started { output.reset(shared)?; }
-            let time = Time::new(seek / 1000, (seek % 1000) as f64 / 1000.0);
-            let result = format.seek(
-                symphonia::core::formats::SeekMode::Accurate,
-                symphonia::core::formats::SeekTo::Time { time, track_id: Some(track_id) },
-            );
-            if let Ok(seeked) = result {
-                seek_target_ts = Some(seeked.required_ts);
+            let seek_start = std::time::Instant::now();
+            let fast = match remote_seek.as_ref() {
+                Some(remote) => match indexed_seek(remote, seek, track_id, sample_rate) {
+                    Ok(result) => result,
+                    Err(error) if shared.stop.load(Ordering::Relaxed) || error.contains("HTTP 429") => return Err(error),
+                    Err(error) => {
+                        crate::catalog::playback_debug(format_args!("stage=seek_index_failed error={error}"));
+                        None
+                    }
+                },
+                None => None,
+            };
+            let result: Result<u64, String> = if let Some((source, target_ts, base_ms)) = fast {
+                format = source.format;
+                decoder = source.decoder;
+                using_index = true;
+                crate::catalog::playback_debug(format_args!("stage=seek_index position_ms={seek} fragment_ms={base_ms} elapsed_ms={}", seek_start.elapsed().as_millis()));
+                Ok(target_ts)
+            } else {
+                if using_index {
+                    // The current reader's timestamps are fragment-relative.
+                    // Restore the full timeline before a normal fallback seek.
+                    if let Some((remote, cancelled)) = &remote_seek {
+                        let seekable = Arc::new(AtomicBool::new(false));
+                        let source = open_media_source(Box::new(remote.open_with_seekability(cancelled.clone(), seekable.clone())), Some("m4a"))
+                            .or_else(|_| open_media_source(Box::new(remote.open(cancelled.clone())), Some("m4a")))?;
+                        seekable.store(true, Ordering::Relaxed);
+                        format = source.format;
+                        decoder = source.decoder;
+                    }
+                    using_index = false;
+                }
+                crate::catalog::playback_debug(format_args!("stage=seek_fallback position_ms={seek}"));
+                let time = Time::new(seek / 1000, (seek % 1000) as f64 / 1000.0);
+                format.seek(symphonia::core::formats::SeekMode::Accurate,
+                    symphonia::core::formats::SeekTo::Time { time, track_id: Some(track_id) })
+                    .map(|seeked| seeked.required_ts).map_err(|error| error.to_string())
+            };
+            if let Ok(target_ts) = result {
+                seek_target_ts = Some(target_ts);
+                seek_started = Some(seek_start);
                 decoder.reset();
                 lowpass = 0.0;
                 effects = PcmEffects::new(sample_rate.max(1) as f32);
                 shared.bass.store(0.0f32.to_bits(), Ordering::Relaxed);
                 written_frames = seek * sample_rate / 1000;
-                shared.position_ms.store(seek, Ordering::SeqCst);
+                if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                    shared.position_ms.store(seek, Ordering::SeqCst);
+                }
+                if !shared.playing.load(Ordering::SeqCst) && shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                    shared.seeking.store(false, Ordering::SeqCst);
+                }
+                crate::catalog::playback_debug(format_args!("stage=seek_ready position_ms={seek} elapsed_ms={}", seek_start.elapsed().as_millis()));
                 pace_frames = 0;
                 rate_processor = None;
                 started = std::time::Instant::now();
@@ -646,6 +719,7 @@ fn decode_loop(
                 return Err(format!("audio seek failed: {error}"));
             }
         }
+        if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { continue; }
         if !shared.playing.load(Ordering::SeqCst) {
             if pause_started.is_none() {
                 pause_started = Some(std::time::Instant::now());
@@ -742,6 +816,12 @@ fn decode_loop(
                 if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { continue; }
                 output_started = true;
                 if !output.write(samples, shared)? { continue; }
+                if let Some(seek_start) = seek_started.take() {
+                    if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
+                        shared.seeking.store(false, Ordering::SeqCst);
+                    }
+                    crate::catalog::playback_debug(format_args!("stage=seek_pcm elapsed_ms={}", seek_start.elapsed().as_millis()));
+                }
                 if submitted_frames == 0 {
                     crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
                 }
@@ -801,6 +881,67 @@ fn bytemuck_i16(samples: &[i16]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_mp4_seeks_directly_to_fragment_and_back() {
+        use base64::Engine;
+        use std::{io::{BufRead, BufReader}, net::TcpListener};
+        // Synthetic 600 ms stereo silence, ffmpeg global_sidx + empty_moov.
+        let bytes = base64::engine::general_purpose::STANDARD.decode(
+            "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"
+        ).unwrap();
+        let size = bytes.len() as u64;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let observed = ranges.clone();
+        let server = std::thread::spawn(move || {
+            // The two seeks must use the cached initialization and jump
+            // directly to their selected fragments, not preceding fragments.
+            for _ in 0..4 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let (mut socket, _) = loop {
+                    match listener.accept() {
+                        Ok(pair) => break pair,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                        Err(error) => panic!("synthetic range request missing: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (start, end) = value.trim().split_once('-').unwrap();
+                        range = Some((start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap()));
+                    }
+                }
+                drop(reader);
+                let (start, end) = range.unwrap();
+                observed.lock().unwrap().push(start);
+                write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nContent-Type: audio/mp4\r\nConnection: close\r\n\r\n", bytes.len(), end - start + 1).unwrap();
+                let _ = socket.write_all(&bytes[start..=end]);
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let remote = crate::remote_audio::RemoteAudio::probe(reqwest::blocking::Client::new(),
+            reqwest::Url::parse(&format!("http://{address}/synthetic")).unwrap(), "Lane test", Some(size), &cancel).unwrap();
+        let remote = (remote, cancel);
+        for (ms, expected_base) in [(500, 464), (50, 0)] {
+            let (mut source, _, base) = indexed_seek(&remote, ms, 0, 44100).unwrap().unwrap();
+            assert_eq!(base, expected_base);
+            let packet = source.format.next_packet().unwrap();
+            assert!(source.decoder.decode(&packet).unwrap().frames() > 0);
+        }
+        server.join().unwrap();
+        assert_eq!(*ranges.lock().unwrap(), vec![0, 0, 1429, 840]);
+    }
+
 
     #[test]
     fn fragmented_mp4_incremental_probe_decodes_and_seeks() {
@@ -913,7 +1054,7 @@ mod tests {
         shared.volume.store(0.5f32.to_bits(), Ordering::SeqCst);
         let samples = Arc::new(Mutex::new(Vec::new()));
         let worker = shared.clone(); let output = samples.clone();
-        let thread = std::thread::spawn(move || decode_loop(format, decoder, track_id, 8000, &mut OutputSink::Test(output), &worker));
+        let thread = std::thread::spawn(move || decode_loop(format, decoder, track_id, 8000, &mut OutputSink::Test(output), &worker, None));
         let start = std::time::Instant::now();
         while shared.position_ms.load(Ordering::SeqCst) != 100 && start.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(5)); }
         let position = shared.position_ms.load(Ordering::SeqCst);
@@ -936,7 +1077,7 @@ mod tests {
         let shared = Shared::new();
         *shared.rate.lock().unwrap() = RateConfig::new(2.0, 0.0, false);
         let samples = Arc::new(Mutex::new(Vec::new()));
-        decode_loop(format, decoder, track_id, sample_rate.into(), &mut OutputSink::Test(samples.clone()), &shared).unwrap();
+        decode_loop(format, decoder, track_id, sample_rate.into(), &mut OutputSink::Test(samples.clone()), &shared, None).unwrap();
         let samples = samples.lock().unwrap();
         let expected = duration.as_millis() as u64;
         assert!(shared.position_ms.load(Ordering::SeqCst).abs_diff(expected) <= 1);

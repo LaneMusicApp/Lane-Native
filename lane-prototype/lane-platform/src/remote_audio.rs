@@ -22,6 +22,7 @@ pub(crate) struct RemoteAudio {
     user_agent: &'static str,
     length: u64,
     mode: RangeMode,
+    mp4_index: Arc<Mutex<Option<Option<Arc<Mp4Index>>>>>,
 }
 
 fn content_range(response: &Response) -> Option<(u64, u64, u64)> {
@@ -94,7 +95,7 @@ impl RemoteAudio {
                     .map_err(|_| "Remote audio probe did not return the promised bytes")?;
                 let prefix = &prefix[..(end + 1) as usize];
                 if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
-                return Ok(Self { client, url, user_agent, length, mode });
+                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)) });
             }
         }
         Err("Remote audio source does not support verified byte ranges".into())
@@ -107,6 +108,206 @@ impl RemoteAudio {
     pub(crate) fn open_with_seekability(&self, cancelled: Arc<AtomicBool>, seekable: Arc<AtomicBool>) -> RangeSource {
         RangeSource { remote: self.clone(), pos: 0, active: Mutex::new(None), cancelled, seekable }
     }
+}
+
+// ISO BMFF segment index. Keep only the small initialization header and
+// validated time/byte entries, never the audio payload or a second full file.
+const MAX_INIT: usize = 128 * 1024;
+#[derive(Clone, Debug)]
+struct Segment {
+    offset: u64,
+    time: u64,
+    duration: u64,
+}
+struct Mp4Index {
+    init: Vec<u8>,
+    timescale: u64,
+    segments: Vec<Segment>,
+}
+
+fn be32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+fn be64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(bytes.get(at..at.checked_add(8)?)?.try_into().ok()?))
+}
+
+// The optimized path applies to one-track, empty/sample-free fragmented
+// MP4 initialization. Ordinary MP4 and unsupported layouts keep the decoder's
+// original seek path.
+fn empty_fragmented_moov(body: &[u8]) -> bool {
+    fn scan(mut bytes: &[u8], depth: usize, tracks: &mut usize, tables: &mut usize, fragmented: &mut bool) -> Option<()> {
+        if depth > 6 { return None; }
+        while !bytes.is_empty() {
+            let size = be32(bytes, 0)? as usize;
+            if size < 8 || size > bytes.len() { return None; }
+            let kind = bytes.get(4..8)?;
+            let child = &bytes[8..size];
+            match kind {
+                b"trak" => { *tracks += 1; scan(child, depth + 1, tracks, tables, fragmented)?; }
+                b"mdia" | b"minf" | b"stbl" => scan(child, depth + 1, tracks, tables, fragmented)?,
+                b"mvex" => *fragmented = true,
+                b"stsz" => { if be32(child, 8)? != 0 { return None; } *tables += 1; }
+                b"stz2" => return None,
+                _ => {}
+            }
+            bytes = &bytes[size..];
+        }
+        Some(())
+    }
+    let (mut tracks, mut tables, mut fragmented) = (0, 0, false);
+    scan(body, 0, &mut tracks, &mut tables, &mut fragmented).is_some()
+        && tracks == 1 && tables == 1 && fragmented
+}
+
+fn parse_sidx(body: &[u8], end: u64, length: u64, init: Vec<u8>) -> Option<Mp4Index> {
+    let timescale = u64::from(be32(body, 8)?);
+    if timescale == 0 { return None; }
+    let (earliest, first_offset, count_pos) = match *body.first()? {
+        0 => (u64::from(be32(body, 12)?), u64::from(be32(body, 16)?), 22usize),
+        1 => (be64(body, 12)?, be64(body, 20)?, 30usize),
+        _ => return None,
+    };
+    // A nonzero timeline origin or hierarchical index needs a more general
+    // demuxer. Do not guess its timestamp or offset.
+    if earliest != 0 { return None; }
+    let count = u16::from_be_bytes(body.get(count_pos..count_pos + 2)?.try_into().ok()?) as usize;
+    if count == 0 || count > 4096 { return None; }
+    let mut time = 0u64;
+    let mut offset = end.checked_add(first_offset)?;
+    let mut segments = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = count_pos + 2 + i * 12;
+        let size = be32(body, at)?;
+        let duration = u64::from(be32(body, at + 4)?);
+        let _sap = be32(body, at + 8)?;
+        if size == 0 || size & 0x8000_0000 != 0 || duration == 0 || offset < init.len() as u64 + 8 {
+            return None;
+        }
+        segments.push(Segment { offset, time, duration });
+        offset = offset.checked_add(u64::from(size))?;
+        time = time.checked_add(duration)?;
+        if offset > length { return None; }
+    }
+    Some(Mp4Index { init, timescale, segments })
+}
+
+fn read_mp4_index(reader: &mut impl Read, length: u64) -> io::Result<Option<Mp4Index>> {
+    let mut init = Vec::new();
+    let (mut ftyp, mut moov) = (false, false);
+    loop {
+        if init.len() + 8 > MAX_INIT { return Ok(None); }
+        let mut header = [0u8; 8];
+        reader.read_exact(&mut header)?;
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        if size < 8 || size > MAX_INIT - init.len() { return Ok(None); }
+        let kind = &header[4..8];
+        if !matches!(kind, b"ftyp" | b"moov" | b"free" | b"skip" | b"wide" | b"sidx") { return Ok(None); }
+        let mut body = vec![0; size - 8];
+        reader.read_exact(&mut body)?;
+        match kind {
+            b"ftyp" => ftyp = true,
+            b"moov" => moov = empty_fragmented_moov(&body),
+            b"sidx" => {
+                if !ftyp || !moov { return Ok(None); }
+                let end = (init.len() + size) as u64;
+                return Ok(parse_sidx(&body, end, length, init));
+            }
+            _ => {}
+        }
+        init.extend_from_slice(&header);
+        init.extend_from_slice(&body);
+    }
+}
+
+impl Mp4Index {
+    fn segment_at(&self, ms: u64) -> Option<(&Segment, u64)> {
+        let time = ((u128::from(ms) * u128::from(self.timescale)) / 1000).min(u128::from(u64::MAX)) as u64;
+        let seg = self.segments.iter().find(|seg| time >= seg.time && time < seg.time + seg.duration)?;
+        let base_ms = ((u128::from(seg.time) * 1000) / u128::from(self.timescale)) as u64;
+        Some((seg, base_ms))
+    }
+}
+
+impl RemoteAudio {
+    pub(crate) fn indexed_mp4_at(&self, ms: u64, cancelled: Arc<AtomicBool>, seekable: Arc<AtomicBool>)
+        -> Result<Option<(IndexedSource, u64)>, String> {
+        let index = {
+            let mut slot = self.mp4_index.lock().map_err(|_| "MP4 index unavailable")?;
+            if slot.is_none() {
+                let mut reader = self.open(cancelled.clone());
+                let index = read_mp4_index(&mut reader, self.length).map_err(|error| format!("MP4 index download failed: {error}"))?;
+                *slot = Some(index.map(Arc::new));
+            }
+            slot.as_ref().and_then(|index| index.clone())
+        };
+        let Some(index) = index else { return Ok(None); };
+        let Some((segment, base_ms)) = index.segment_at(ms) else { return Ok(None); };
+        let start = segment.offset;
+        // Keep original absolute byte coordinates, including tfhd offsets:
+        // replace skipped data with a synthetic free atom (zeros generated on
+        // demand). No allocation or network transfer proportional to the gap.
+        let gap = u32::try_from(start - index.init.len() as u64).map_err(|_| "MP4 index gap too large")?;
+        let mut free = [0; 8];
+        free[..4].copy_from_slice(&gap.to_be_bytes());
+        free[4..].copy_from_slice(b"free");
+        let mut real = self.open_with_seekability(cancelled.clone(), seekable.clone());
+        real.seek(SeekFrom::Start(start)).map_err(|_| "MP4 range seek failed")?;
+        Ok(Some((IndexedSource { index, free, start, pos: 0, real, seekable, cancelled }, base_ms)))
+    }
+}
+
+pub(crate) struct IndexedSource {
+    index: Arc<Mp4Index>,
+    free: [u8; 8],
+    start: u64,
+    pos: u64,
+    real: RangeSource,
+    seekable: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Read for IndexedSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
+        if out.is_empty() { return Ok(0); }
+        let init_end = self.index.init.len() as u64;
+        let n = if self.pos < init_end {
+            let start = self.pos as usize;
+            let n = out.len().min(self.index.init.len() - start);
+            out[..n].copy_from_slice(&self.index.init[start..start + n]);
+            n
+        } else if self.pos < init_end + 8 {
+            let start = (self.pos - init_end) as usize;
+            let n = out.len().min(8 - start);
+            out[..n].copy_from_slice(&self.free[start..start + n]);
+            n
+        } else if self.pos < self.start {
+            let n = out.len().min((self.start - self.pos) as usize);
+            out[..n].fill(0);
+            n
+        } else {
+            if self.real.pos != self.pos { self.real.seek(SeekFrom::Start(self.pos))?; }
+            self.real.read(out)?
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+impl Seek for IndexedSource {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let next = match target {
+            SeekFrom::Start(pos) => i128::from(pos),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+            SeekFrom::End(delta) => i128::from(self.real.remote.length) + i128::from(delta),
+        };
+        self.pos = u64::try_from(next).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid indexed audio seek"))?;
+        Ok(self.pos)
+    }
+}
+impl MediaSource for IndexedSource {
+    fn is_seekable(&self) -> bool { self.seekable.load(Ordering::Relaxed) }
+    fn byte_len(&self) -> Option<u64> { Some(self.real.remote.length) }
 }
 
 struct BlockResponse {
@@ -193,6 +394,21 @@ impl MediaSource for RangeSource {
 mod tests {
     use super::*;
     use std::{io::{BufRead, BufReader, Write}, net::TcpListener, thread};
+
+    #[test]
+    fn sidx_rejects_hierarchical_and_invalid_ranges() {
+        let mut bytes = vec![0u8; 36];
+        bytes[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        bytes[22..24].copy_from_slice(&1u16.to_be_bytes());
+        bytes[24..28].copy_from_slice(&200u32.to_be_bytes());
+        bytes[28..32].copy_from_slice(&1000u32.to_be_bytes());
+        let index = parse_sidx(&bytes, 128, 328, vec![0; 64]).unwrap();
+        assert_eq!(index.segment_at(999).unwrap().0.offset, 128);
+        assert!(index.segment_at(1000).is_none());
+        assert!(parse_sidx(&bytes, 128, 327, vec![0; 64]).is_none());
+        bytes[24] |= 0x80;
+        assert!(parse_sidx(&bytes, 128, 328, vec![0; 64]).is_none());
+    }
 
     #[test]
     fn progressive_range_reads_and_seeks_without_staging_the_file() {
