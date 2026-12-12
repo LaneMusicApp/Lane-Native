@@ -13,7 +13,7 @@ export global Shell {
     callback window-action(int);
     callback window-resize(int);
     callback open-search();
-    callback search(string);
+    callback search(string, bool);
 }
 
 struct LanePalette { canvas: color, surface: color, elevated: color, panel: color, border: color }

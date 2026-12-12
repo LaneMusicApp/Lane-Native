@@ -1436,6 +1436,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "catalog-smoke" {
         timers.push(visible_smoke::start_catalog(&ui));
     }
+    if options.scenario == "global-search-smoke" {
+        if !seed_fixture_history {
+            return Err("global-search-smoke requires a synthetic Home fixture".into());
+        }
+        timers.push(visible_smoke::start_global_search(&ui));
+    }
+    if matches!(options.scenario.as_str(), "global-search-results-screenshot" | "global-search-empty-screenshot") {
+        if !seed_fixture_history {
+            return Err("global search screenshots require a synthetic Home fixture".into());
+        }
+        visible_smoke::seed_global_search_screenshot(&ui, options.scenario == "global-search-results-screenshot");
+    }
     if matches!(options.scenario.as_str(), "home-account-smoke" | "settings-account-smoke") {
         if !account_enabled { return Err("Account smoke requires the online account service".into()); }
         timers.push(visible_smoke::start_home_account(&ui, options.scenario == "settings-account-smoke")?);
@@ -1559,6 +1571,38 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     sync_history_shortcut(ui, state);
     effects::publish(ui, &state.desktop.player.preferences, &mut state.effects_view);
     publish_search_history(ui, state);
+}
+
+fn search_display_rows(
+    tracks: ModelRc<TrackRow>,
+    collections: ModelRc<CollectionRow>,
+    filter: i32,
+) -> ModelRc<SearchDisplayRow> {
+    use collections::{ALBUM, ARTIST, COUNTRY, LOCAL, OWNED, PLAYLIST, USER};
+    let track_rows = || tracks.iter().map(|track| SearchDisplayRow {
+        kind: SearchDisplayKind::Track, track, ..Default::default()
+    });
+    let collection_row = |collection| SearchDisplayRow {
+        kind: SearchDisplayKind::Collection, collection, ..Default::default()
+    };
+    let mut rows = Vec::new();
+    if matches!(filter, 0 | 2 | 4) {
+        let mut group = |title: &str, entries: Vec<SearchDisplayRow>| {
+            if entries.is_empty() { return; }
+            rows.push(SearchDisplayRow { kind: SearchDisplayKind::Section, title: title.into(), ..Default::default() });
+            rows.extend(entries);
+        };
+        group("PEOPLE", collections.iter().filter(|row| row.kind == USER).map(collection_row).collect());
+        group("SONGS", track_rows().collect());
+        group("ARTISTS", collections.iter().filter(|row| row.kind == ARTIST).map(collection_row).collect());
+        group("ALBUMS", collections.iter().filter(|row| row.kind == ALBUM).map(collection_row).collect());
+        group("PLAYLISTS", collections.iter().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect());
+        group("IN YOUR LIBRARY", collections.iter().filter(|row| matches!(row.kind, 0 | LOCAL)).map(collection_row).collect());
+    } else {
+        rows.extend(collections.iter().map(collection_row));
+        rows.extend(track_rows());
+    }
+    ModelRc::new(VecModel::from(rows))
 }
 
 fn publish_search_history(ui: &MainWindow, state: &mut State) {
@@ -1845,6 +1889,16 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
     let weak = ui.as_weak();
+    ui.on_search_display_rows(search_display_rows);
+    // Match the visual weight of the reference's search labels on Windows.
+    if cfg!(target_os = "windows") {
+        let app = ui.global::<App>();
+        app.set_search_title_weight(500);
+        app.set_search_artist_weight(425);
+        app.set_search_empty_weight(550);
+        // Calibrate the input's Windows rasterization against Lane's Electron frontend.
+        app.set_search_query_weight(600);
+    }
     ui.global::<App>().on_mix_tile_color(mix_tile_color);
     ui.global::<App>().on_country_group(home::country_group);
     ui.global::<App>().on_country_tile(home::country_tile);
@@ -1954,6 +2008,22 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             publish_search_history(&ui, &mut state);
         }
     });
+    ui.global::<App>().on_select_search_filter({
+        let weak = weak.clone();
+        move |filter| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            app.set_search_filter(filter);
+            let mut query = app.get_search_text();
+            if filter != remote::SearchFilter::Users.index()
+                && let Some(text) = query.as_str().trim_start().strip_prefix('@')
+            {
+                query = text.into();
+                app.set_search_text(query.clone());
+            }
+            ui.global::<Shell>().invoke_search(query, false);
+        }
+    });
     ui.global::<App>().on_remove_search_query({
         let weak = weak.clone(); let state = state.clone();
         move |query| if let Some(ui) = weak.upgrade() {
@@ -1992,7 +2062,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 SearchHistoryItem::Query { title } => {
                     drop(state);
                     app.set_search_text(title.as_str().into());
-                    shell.invoke_search(title.into());
+                    shell.invoke_search(title.into(), false);
                 }
                 SearchHistoryItem::Track { track } => {
                     let context = format!("radio:{}", track.id);
@@ -2016,7 +2086,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     ui.global::<Shell>().on_search({
         let weak = weak.clone();
         let state = state.clone();
-        move |query| {
+        move |query, immediate| {
             let Some(ui) = weak.upgrade() else { return };
             let query = query.trim();
             let mut state = state.borrow_mut();
@@ -2025,6 +2095,11 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             app.set_search_active_filter(filter.index());
             let exact = filter == remote::SearchFilter::Users;
             let normalized = query.to_lowercase();
+            let ready = match filter {
+                remote::SearchFilter::Users => !query.strip_prefix('@').unwrap_or(query).is_empty(),
+                remote::SearchFilter::All => !query.is_empty(),
+                _ => normalized.chars().count() >= 2,
+            };
             let local: Vec<_> = if filter.local() && normalized.chars().count() >= 2 {
                 state.liked_rows().filter(|&index| state.track(index).is_some_and(|track|
                     track.title.to_lowercase().contains(&normalized) || track.artists.to_lowercase().contains(&normalized)))
@@ -2036,14 +2111,24 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let rows = local.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
             state.search_results = local;
             ui.set_search_model(ModelRc::new(VecModel::from(rows)));
+            let no_local_results = state.search_results.is_empty() && local_collections.is_empty();
             app.set_search_collections(ModelRc::new(VecModel::from(local_collections)));
             let backend = if state.desktop.account_owner().is_some_and(|owner| owner.starts_with("hyprr:")) { "hyprr" } else { "liner" };
+            let online = state.fetches.is_some();
             if let Some(fetches) = state.fetches.as_mut() {
-                fetches.query(query, backend, filter);
-                ui.set_search_status(if query.is_empty() { "" } else if filter == remote::SearchFilter::Library { if state.search_results.is_empty() && app.get_search_collections().row_count() == 0 { "No library results" } else { "" } } else if exact { "Searching users…" } else { "Searching catalog…" }.into());
-            } else if !query.is_empty() {
-                ui.set_search_status(if exact { "User search needs an Internet connection" } else { "No results" }.into());
+                fetches.query(if ready { query } else { "" }, backend, filter, immediate);
             }
+            let status = match (ready, online, filter) {
+                (false, _, _) => "",
+                (true, _, remote::SearchFilter::Library) if no_local_results => "No library results",
+                (true, _, remote::SearchFilter::Library) => "",
+                (true, true, _) if exact || normalized.chars().count() == 1 => "Searching people…",
+                (true, true, _) => "Searching catalog…",
+                (true, false, _) if exact => "People search needs an Internet connection",
+                (true, false, _) if no_local_results => "Catalog search needs an Internet connection",
+                (true, false, _) => "",
+            };
+            ui.set_search_status(status.into());
             if filter == remote::SearchFilter::Library && normalized.chars().count() >= 2 {
                 state.desktop.player.preferences.record_search_query(query);
                 publish_search_history(&ui, &mut state);
@@ -2345,7 +2430,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 state.desktop.player.preferences.record_search_query(ui.global::<App>().get_search_text().as_str());
                 state.desktop.player.preferences.record_search_item(SearchHistoryItem::Track { track });
                 state.play_catalog(&[index], 0, &context);
-                shell.set_search_open(false);
                 publish_player(&ui, &mut state);
                 return;
             }
@@ -2758,36 +2842,31 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
         publish_player(ui, state);
     }
 
-    if let Some((tracks, remote_collections, people)) = state.fetches.as_mut().and_then(remote::Fetches::poll_search) {
-        let exact = app.get_search_active_filter() == remote::SearchFilter::Users.index();
-        let people_error = people.as_ref().err().cloned();
-        let mut rows = match people {
-            Ok(profiles) => collections::profile_rows(state, profiles),
-            Err(_) => Vec::new(),
-        };
-        rows.extend(app.get_search_collections().iter().filter(|row| row.kind != collections::USER));
-        rows.extend(collections::search_rows(state, remote_collections));
+    if let Some(result) = state.fetches.as_mut().and_then(remote::Fetches::poll_search) {
+        let mut rows = collections::profile_rows(state, result.people);
+        rows.extend(app.get_search_collections().iter());
+        rows.extend(collections::search_rows(state, result.collections));
         let mut ids = HashSet::new();
         rows.retain(|row| ids.insert((if row.kind == collections::OWNED { collections::PLAYLIST } else { row.kind }, row.id.to_string())));
         let has_collections = !rows.is_empty();
         app.set_search_collections(ModelRc::new(VecModel::from(rows)));
-        let track_error = tracks.as_ref().err().cloned();
-        if let Ok(tracks) = tracks {
-            let mut ids: HashSet<_> = state.search_results.iter().filter_map(|&index| state.track(index).map(|track| track.id.clone())).collect();
-            for track in tracks {
-                if ids.insert(track.id.clone()) {
-                    let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track])[0]);
-                    state.search_results.push(index);
-                }
+        let mut ids: HashSet<_> = state.search_results.iter().filter_map(|&index| state.track(index).map(|track| track.id.clone())).collect();
+        for track in result.tracks {
+            if ids.insert(track.id.clone()) {
+                let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track])[0]);
+                state.search_results.push(index);
             }
         }
         let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
         let has_results = !rows.is_empty() || has_collections;
-        let error = if exact { people_error } else { track_error };
-        if (error.is_none() || has_results) && ui.global::<Shell>().get_search_open() {
+        if result.complete && (result.error.is_none() || has_results) && ui.global::<Shell>().get_search_open() {
             state.desktop.player.preferences.record_search_query(app.get_search_text().as_str());
         }
-        ui.set_search_status(if has_results { "".into() } else if let Some(error) = error { error.into() } else { "No results".into() });
+        if has_results {
+            ui.set_search_status("".into());
+        } else if result.complete {
+            ui.set_search_status(result.error.unwrap_or_else(|| "No results".into()).into());
+        }
         ui.set_search_model(ModelRc::new(VecModel::from(rows)));
         publish_player(ui, state);
     }

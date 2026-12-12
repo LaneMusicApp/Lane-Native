@@ -391,7 +391,7 @@ pub fn start_catalog(ui: &MainWindow) -> Timer {
         match step {
             0 => {
                 shell.invoke_open_search();
-                shell.invoke_search("Daft Punk".into());
+                shell.invoke_search("Daft Punk".into(), false);
                 step += 1;
             }
             1 if app.get_popular_model().row_count() > 0 && app.get_trending_model().row_count() > 0 => {
@@ -788,6 +788,90 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
     timer
 }
 
+pub fn seed_global_search_screenshot(ui: &MainWindow, results: bool) {
+    let light = std::env::var_os("LANE_UI_SEARCH_FIXTURE_LIGHT").is_some();
+    let cyrillic = std::env::var_os("LANE_UI_SEARCH_FIXTURE_CYRILLIC").is_some();
+    ui.global::<crate::Theme>().set_preset(if light { 8 } else { 1 });
+    let app = ui.global::<App>();
+    app.set_search_text(if !results { "missing" } else if cyrillic { "Кино" } else { "fixture" }.into());
+    ui.set_search_status("No results".into());
+    if results {
+        ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::TrackRow { index: -11, title: "fixture first song".into(), artists: "Synthetic Artist".into(), duration: "2:43".into(), ..Default::default() },
+            crate::TrackRow { index: -12, title: if cyrillic { "Группа крови" } else { "fixture second song" }.into(),
+                artists: if cyrillic { "Кино" } else { "Synthetic Artist" }.into(), duration: "2:22".into(), ..Default::default() },
+        ])));
+        app.set_search_collections(slint::ModelRc::new(slint::VecModel::from(vec![crate::CollectionRow {
+            kind: crate::collections::ALBUM, id: "fixture-album".into(),
+            title: "fixture album".into(), subtitle: "3 tracks".into(), ..Default::default()
+        }])));
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(450), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(450.0, 242.0) });
+            }
+        });
+    }
+    ui.global::<Shell>().set_search_open(true);
+}
+
+pub fn start_global_search(ui: &MainWindow) -> Timer {
+    let weak = ui.as_weak();
+    let query = ui.get_list_model().row_data(0).expect("fixture search track").title;
+    let mut step = 0;
+    let mut expected_index = -1;
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let shell = ui.global::<Shell>();
+        let window = ui.window();
+        let press = |text: slint::SharedString| window.dispatch_event(WindowEvent::KeyPressed { text });
+        match step {
+            0 => app.invoke_nav(2),
+            1 => {
+                assert!(shell.get_search_open());
+                press(query.clone());
+                press(Key::Return.into());
+            }
+            2 => {
+                assert_eq!(app.get_search_text(), query);
+                let result = ui.get_search_model().row_data(0).expect("offline music result");
+                assert!(result.title.to_lowercase().contains(&query.to_lowercase()));
+                expected_index = result.index;
+                assert_eq!(app.get_search_collections().row_count(), 0);
+                click(window, 450.0, 247.0);
+                press(Key::Return.into());
+                assert_eq!(app.get_now_index(), expected_index, "Return on a result must play immediately");
+            }
+            3 => {
+                assert!(shell.get_search_open(), "playing keeps the search results open");
+                assert_eq!(app.get_now_index(), expected_index);
+                press(Key::Escape.into());
+                assert!(!shell.get_search_open());
+                app.invoke_nav(2);
+            }
+            4 => {
+                let select_modifier = if cfg!(target_os = "macos") { Key::Meta } else { Key::Control };
+                press(select_modifier.into());
+                press("a".into());
+                window.dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
+                window.dispatch_event(WindowEvent::KeyReleased { text: select_modifier.into() });
+                press("zzz-synthetic-no-match".into());
+                assert_eq!(app.get_search_text(), "zzz-synthetic-no-match");
+                assert_eq!(ui.get_search_model().row_count(), 0, "editing must immediately discard old rows");
+                assert_eq!(app.get_search_collections().row_count(), 0);
+                assert_eq!(app.get_now_index(), expected_index);
+                println!("GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false");
+                slint::quit_event_loop().expect("quit global search smoke");
+            }
+            _ => {}
+        }
+        step += 1;
+    });
+    timer
+}
+
 pub fn start_home(ui: &MainWindow) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;
@@ -1024,9 +1108,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 ui.global::<Shell>().set_search_open(true);
             }
             24 => {
-                click(ui.window(), 385.0, 267.0);
+                click(ui.window(), 385.0, 420.0);
                 assert!(opened_collection.get(), "search collections must have their own vertical rows");
-                double_click(ui.window(), 385.0, 331.0);
+                double_click(ui.window(), 385.0, 247.0);
             }
             25 => {
                 assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");
@@ -1034,12 +1118,12 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.invoke_set_double_click_queues(true);
             }
             26 => {
-                double_click(ui.window(), 430.0, 331.0);
+                double_click(ui.window(), 430.0, 247.0);
             }
             27 => {
                 assert_eq!(queued_search_track.get(), 1, "double-click must queue one occurrence");
                 assert_eq!(played_search_track.get(), 1, "double-click to queue must not start playback");
-                click(ui.window(), 475.0, 331.0);
+                click(ui.window(), 475.0, 247.0);
             }
             28 => {
                 assert_eq!(played_search_track.get(), 2, "single click must still play in queue mode");
