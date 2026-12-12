@@ -91,6 +91,7 @@ fn valid_profile_query(username: &str, exact: bool) -> bool {
 #[derive(Clone)]
 pub struct Catalog {
     client: Client,
+    youtube_direct: Client,
     lane: Url,
     soundcloud: crate::soundcloud::SoundCloud,
 }
@@ -172,7 +173,22 @@ impl Catalog {
             .user_agent("Lane/1.8 (native)")
             .build()
             .map_err(|_| "Could not initialize the catalog HTTP client")?;
-        Ok(Self { client, lane, soundcloud: crate::soundcloud::SoundCloud::new()? })
+        // Keep the anonymous player/media transport independent of the Lane
+        // API and restrict redirects to the provider's own media hosts.
+        let youtube_direct = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 5
+                    && youtube_media_url(attempt.url())
+                    && attempt.previous().iter().all(youtube_media_url) {
+                    attempt.follow()
+                } else {
+                    attempt.error("unexpected YouTube redirect")
+                }
+            }))
+            .build().map_err(|_| "Could not initialize direct audio HTTP client")?;
+        Ok(Self { client, youtube_direct, lane, soundcloud: crate::soundcloud::SoundCloud::new()? })
     }
 
     pub fn check_connectivity(&self) -> Result<Vec<ConnectivityCheck>, String> {
@@ -775,6 +791,77 @@ impl Catalog {
         Err(primary_error)
     }
 
+    /// Desktop parity: use the existing Lane client's anonymous direct player
+    /// profiles. Only already-available AAC URLs are accepted; no authentication,
+    /// signature deciphering, access-gate overrides or token minting.
+    fn download_direct_youtube(
+        &self, id: &str, quality: lane_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut last_error = "YouTube direct audio unavailable".to_owned();
+        for profile in YOUTUBE_AUDIO_PROFILES {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Audio load cancelled".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            let mut context = serde_json::json!({
+                "clientName": profile.name, "clientVersion": profile.version,
+                "hl": "ru", "gl": "US"
+            });
+            // Preserve the same guest profile context as the existing client.
+            let extra = if profile.name == "VISIONOS" {
+                serde_json::json!({
+                    "osName": "visionOS", "osVersion": "26.6.0.23O770",
+                    "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+                    "platform": "MOBILE"
+                })
+            } else {
+                serde_json::json!({
+                    "osName": "Android", "osVersion": "12L",
+                    "deviceMake": "Oculus", "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32, "buildId": "SQ3A.220605.009.A1",
+                    "packageName": "com.google.android.apps.youtube.vr.oculus",
+                    "userAgent": profile.user_agent
+                })
+            };
+            if let (Some(client), Some(extra)) = (context.as_object_mut(), extra.as_object()) {
+                client.extend(extra.clone());
+            }
+            let request = self.youtube_direct
+                .post(format!("{}/youtubei/v1/player?prettyPrint=false", profile.origin))
+                .header("User-Agent", profile.user_agent)
+                .header("X-YouTube-Client-Name", profile.header_id)
+                .header("X-YouTube-Client-Version", profile.version)
+                .header("X-Origin", profile.origin)
+                .timeout(remaining.min(Duration::from_secs(8)))
+                .json(&serde_json::json!({
+                    "videoId": id,
+                    "context": { "client": context }
+                }));
+            let response = json::<serde_json::Value>(request, "YouTube direct player");
+            let body = match response {
+                Ok(body) => body,
+                Err(error) if is_rate_limited(&error) => return Err(error),
+                Err(error) => { last_error = error; continue; }
+            };
+            let Some((url, actual_quality)) = direct_aac_format(&body, quality) else {
+                last_error = "YouTube direct player returned no available AAC audio".into();
+                continue;
+            };
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            let request = self.youtube_direct.get(url).header("User-Agent", profile.user_agent);
+            match self.save_audio_with_timeout(request, ".m4a", "YouTube direct audio",
+                timeout.min(Duration::from_secs(30)), || cancelled.load(Ordering::Relaxed)) {
+                Ok(audio) => return Ok((audio, actual_quality)),
+                Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
+                Err(error) => { last_error = error; }
+            }
+        }
+        Err(last_error)
+    }
+
     pub fn download_audio_with_quality(
         &self, id: &str, quality: lane_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
@@ -795,7 +882,17 @@ impl Catalog {
             }).map(|audio| (audio, quality));
         }
         if let AudioSourceId::YouTube(id) = source {
-            // Same public AAC proxy and anonymous Invidious fallback used by Lane.
+            // The desktop client resolves a direct stream first. Keep explicit
+            // catalog overrides (including loopback tests) isolated from it.
+            let mut direct_error = None;
+            if matches!(self.lane.as_str().trim_end_matches('/'), LANE_API | "https://lane-app.site") {
+                match self.download_direct_youtube(id, quality, cancelled_flag) {
+                    Ok(audio) => return Ok(audio),
+                    Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
+                    Err(error) => direct_error = Some(error),
+                }
+            }
+            // Retain the public AAC proxy and anonymous Invidious fallbacks.
             let proxy = self
                 .lane
                 .join(&format!("/v1/public/youtube/stream/{id}"))
@@ -828,7 +925,13 @@ impl Catalog {
             return self
                 .save_audio_with_timeout(request, ".m4a", "Invidious audio", remaining(), cancelled)
                 .map(|audio| (audio, AudioQuality::Standard))
-                .map_err(|fallback| format!("{}; {fallback}", primary.err().unwrap_or_default()));
+                .map_err(|fallback| {
+                    let relay_error = primary.err().unwrap_or_default();
+                    match direct_error {
+                        Some(error) => format!("{error}; {relay_error}; {fallback}"),
+                        None => format!("{relay_error}; {fallback}"),
+                    }
+                });
         }
         Err("No native playback source for this provider".into())
     }
@@ -904,6 +1007,70 @@ impl Catalog {
         if cancelled() { return Err("Audio load cancelled".into()); }
         Ok(AudioFile(file))
     }
+}
+
+struct YoutubeAudioProfile {
+    name: &'static str,
+    version: &'static str,
+    header_id: &'static str,
+    origin: &'static str,
+    user_agent: &'static str,
+}
+
+// Same publicly used playback profiles as Electron's playbackProfiles.ts.
+// Only direct AAC responses are usable with the current Symphonia decoder.
+const YOUTUBE_AUDIO_PROFILES: &[YoutubeAudioProfile] = &[
+    YoutubeAudioProfile {
+        name: "VISIONOS", version: "1.04", header_id: "101",
+        origin: "https://music.youtube.com",
+        user_agent: "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; en_US)",
+    },
+    YoutubeAudioProfile {
+        name: "ANDROID_VR", version: "1.65.10", header_id: "28",
+        origin: "https://www.youtube.com",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    },
+];
+
+fn youtube_media_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.host_str().is_some_and(|host| host == "googlevideo.com" || host.ends_with(".googlevideo.com"))
+        && url.path() == "/videoplayback"
+}
+
+fn direct_aac_format(
+    body: &serde_json::Value,
+    requested: lane_core::player_state::AudioQuality,
+) -> Option<(Url, lane_core::player_state::AudioQuality)> {
+    use lane_core::player_state::AudioQuality;
+    if body.pointer("/playabilityStatus/status")?.as_str()? != "OK" { return None; }
+    let formats = body.pointer("/streamingData/adaptiveFormats")?.as_array()?;
+    let order = match requested {
+        AudioQuality::High => [141, 140, 139],
+        AudioQuality::Standard => [140, 141, 139],
+        AudioQuality::Low => [139, 140, 141],
+    };
+    for itag in order {
+        for format in formats {
+            if format.get("itag").and_then(|v| v.as_u64()) != Some(itag)
+                || !format.get("mimeType").and_then(|v| v.as_str())
+                    .is_some_and(|mime| mime.split(';').next() == Some("audio/mp4")) {
+                continue;
+            }
+            let Some(url) = format.get("url").and_then(|v| v.as_str())
+                .and_then(|url| Url::parse(url).ok()).filter(youtube_media_url) else { continue; };
+            let quality = match itag {
+                141 => AudioQuality::High,
+                139 => AudioQuality::Low,
+                _ => AudioQuality::Standard,
+            };
+            return Some((url, quality));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1121,6 +1288,35 @@ mod audio_transport_tests {
         assert_eq!(audio_source_id("au:abc_123"), Some(AudioSourceId::Audius("abc_123")));
         for id in ["", "yt:short", "au:../x", "sc:bad", "local:abcdefghijk", "https://example.com/x"] {
             assert_eq!(audio_source_id(id), None);
+        }
+    }
+
+    #[test]
+    fn direct_aac_selection_respects_quality_and_rejects_untrusted_media() {
+        use lane_core::player_state::AudioQuality;
+        let mut body = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": 141, "mimeType": "audio/mp4", "url": "https://googlevideo.com.evil.invalid/videoplayback" },
+                { "itag": 141, "mimeType": "audio/mp4", "signatureCipher": "not-a-direct-url" },
+                { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://rr1.googlevideo.com/videoplayback?fixture=1" },
+                { "itag": 139, "mimeType": "audio/mp4", "url": "https://rr2.googlevideo.com/videoplayback?fixture=2" },
+                { "itag": 251, "mimeType": "audio/webm", "url": "https://rr3.googlevideo.com/videoplayback" }
+            ]}
+        });
+        let (url, quality) = direct_aac_format(&body, AudioQuality::High).unwrap();
+        assert_eq!(quality, AudioQuality::Standard);
+        assert_eq!(url.host_str(), Some("rr1.googlevideo.com"));
+        assert_eq!(direct_aac_format(&body, AudioQuality::Low).unwrap().1, AudioQuality::Low);
+        body["playabilityStatus"]["status"] = serde_json::json!("LOGIN_REQUIRED");
+        assert!(direct_aac_format(&body, AudioQuality::Standard).is_none());
+        for raw in [
+            "http://rr1.googlevideo.com/videoplayback",
+            "https://user@rr1.googlevideo.com/videoplayback",
+            "https://rr1.googlevideo.com:8443/videoplayback",
+            "https://rr1.googlevideo.com/other",
+        ] {
+            assert!(!youtube_media_url(&Url::parse(raw).unwrap()));
         }
     }
 
