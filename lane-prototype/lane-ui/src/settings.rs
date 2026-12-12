@@ -174,6 +174,12 @@ const APPEARANCE: &[Entry] = &[
         "любимые треки нравится",
     ),
     (
+        SettingId::Cached,
+        "Cached songs",
+        "",
+        "кэш кэшированные треки cache",
+    ),
+    (
         SettingId::Local,
         "On this device",
         "",
@@ -897,8 +903,9 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
         SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
         | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
-        | SettingId::CacheLimit | SettingId::LocalFiles => {
+        | SettingId::Cached | SettingId::CacheLimit | SettingId::LocalFiles | SettingId::AudioCache => {
             matches(query, &[title, description, keywords])
+                || (id == SettingId::LocalFiles && crate::locale::matches("Open folder", query))
                 || crate::locale::matches(title, query)
                 || crate::locale::matches(description, query)
         }
@@ -1105,6 +1112,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
             .unwrap_or(2) as i32,
     );
     settings.set_show_liked(prefs.show_liked_collection);
+    settings.set_show_cached(prefs.show_cached_collection);
     settings.set_show_local(prefs.show_local_collection);
     settings.set_hide_yandex_imports(prefs.hide_yandex_imports);
     settings.set_hide_spotify_imports(prefs.hide_spotify_imports);
@@ -1189,6 +1197,18 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
         }
     });
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    settings.on_open_local_folder({
+        let weak = ui.as_weak();
+        move || {
+            let weak = weak.clone();
+            let _ = std::thread::Builder::new().name("lane-local-folder".into()).spawn(move || {
+                if !crate::local_media::root().is_some_and(|path| open_music_folder(&path)) {
+                    let _ = weak.upgrade_in_event_loop(|ui| ui.global::<Settings>().set_local_usage("Could not open the music folder.".into()));
+                }
+            });
+        }
+    });
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     settings.on_open_cache_folder({
         let state = state.clone();
         let weak = ui.as_weak();
@@ -1196,10 +1216,7 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
             let Some(cache) = state.borrow().desktop.audio_cache.clone() else { return };
             let weak = weak.clone();
             let _ = std::thread::Builder::new().name("lane-cache-folder".into()).spawn(move || {
-                let dir = cache.directory();
-                let manager = if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                let result = std::fs::create_dir_all(dir).and_then(|_| std::process::Command::new(manager).arg(dir).status());
-                if !result.is_ok_and(|s| cfg!(windows) || s.success()) {
+                if !open_music_folder(cache.directory()) {
                     let _ = weak.upgrade_in_event_loop(|ui| ui.global::<Settings>().set_cache_usage("Could not open the cache folder.".into()));
                 }
             });
@@ -1315,6 +1332,13 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
         }
     });
     timer
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn open_music_folder(dir: &std::path::Path) -> bool {
+    let manager = if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::fs::create_dir_all(dir).and_then(|_| std::process::Command::new(manager).arg(dir).status())
+        .is_ok_and(|s| cfg!(windows) || s.success())
 }
 
 fn start_storage_job(
@@ -1734,6 +1758,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports != value,
                 crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports != value,
                 crate::SettingsToggle::Liked => prefs.show_liked_collection != value,
+                crate::SettingsToggle::Cached => prefs.show_cached_collection != value,
                 crate::SettingsToggle::Local => prefs.show_local_collection != value,
                 crate::SettingsToggle::RememberCategory => prefs.remember_library_category != value,
                 crate::SettingsToggle::RememberLayout => prefs.remember_library_layout != value,
@@ -1752,6 +1777,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     }
                 }
                 crate::SettingsToggle::Liked => prefs.show_liked_collection = value,
+                crate::SettingsToggle::Cached => prefs.show_cached_collection = value,
                 crate::SettingsToggle::Local => prefs.show_local_collection = value,
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports = value,
                 crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports = value,
@@ -1773,7 +1799,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             if changed { state.save_playback_preferences(&ui); }
             if matches!(
                 setting,
-                crate::SettingsToggle::Liked | crate::SettingsToggle::Local
+                crate::SettingsToggle::Liked | crate::SettingsToggle::Local | crate::SettingsToggle::Cached
                 | crate::SettingsToggle::HideYandexImports | crate::SettingsToggle::HideSpotifyImports
             ) {
                 crate::collections::library_rows(&ui, &state);

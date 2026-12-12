@@ -1164,7 +1164,7 @@ impl Desktop {
         let id = track.id.clone();
         let catalog = self.catalog.clone();
         let account = self.account_commands.clone().zip(self.player_owner.clone());
-        let cache = self.audio_cache.clone();
+        let cache = self.audio_cache.as_ref().map(|cache| cache.for_track(&track));
         let downloads = self.downloads.clone();
         let quality = self.player.preferences.audio_quality;
         // Capture at scheduling time: a clear/limit change before the worker
@@ -1286,11 +1286,14 @@ impl Desktop {
                     }
                     // Device preparation may start as soon as the validated
                     // file is available; disk cache copying is not on its path.
-                    if sender.send(Ok(audio.clone())).is_ok()
-                        && !audio.is_streaming()
-                        && let (Some(retrieved_quality), Some(cache), Some(generation)) = (store_quality, cache, generation)
+                    if sender.send(Ok(audio.clone())).is_ok() && !audio.is_streaming()
+                        && let (Some(cache), Some(generation)) = (cache, generation)
                         && !flag.load(Ordering::Relaxed) {
-                        let _ = cache.put(&id, retrieved_quality, &audio, generation);
+                        if let Some(retrieved_quality) = store_quality {
+                            let _ = cache.put(&id, retrieved_quality, &audio, generation);
+                        } else {
+                            let _ = cache.index_existing(generation);
+                        }
                     }
                 }
                 Err(error) => {

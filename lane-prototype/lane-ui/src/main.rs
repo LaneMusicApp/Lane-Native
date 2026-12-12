@@ -1142,7 +1142,7 @@ fn audio_smoke(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
         println!("Lane Native {} ({})", option_env!("LANE_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),

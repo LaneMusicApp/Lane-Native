@@ -30,15 +30,21 @@ any directory on Linux, run these commands from `lane-prototype/` with
 ```sh
 mkdir -p ~/.local/bin ~/.local/opt/lane-native
 install -m 755 scripts/launch ~/.local/opt/lane-native/launch
-ln -sfn "$(pwd -P)" ~/.local/opt/lane-native/checkout
+ln -sfn "$(git rev-parse --path-format=absolute --git-common-dir)" ~/.local/opt/lane-native/repository
 ln -sfn ../opt/lane-native/launch ~/.local/bin/lane-native
 lane-native --which
 lane-native --version
 ```
 
-Rebuild after source changes. The launcher prefers the configured checkout,
-or discovers `lane-prototype/` from the current directory when unconfigured.
-Use `LANE_NATIVE_CHECKOUT=/path/to/checkout lane-native` to override it.
+`lane-native` resolves the **local `main` commit** in that repository, even
+from another branch or outside Git. It builds each new revision once from
+a clean archive, then runs the cached executable with its matching assets.
+It forwards arguments and preserves the caller's directory. It does not
+fetch, switch branches, include uncommitted changes or fall back silently
+after a build error. Update local `main` to pick up upstream changes.
+`lane-native --version` prints the revision and `lane-native --which` the path.
+For an explicit rollback or development build use
+`LANE_NATIVE_CHECKOUT=/path/to/checkout lane-native`.
 
 Or launch the already-built binary without recompiling:
 

@@ -17,6 +17,7 @@ pub const OWNED: i32 = 4;
 pub const COUNTRY: i32 = 5;
 pub const USER: i32 = 6;
 pub const LOCAL: i32 = 7;
+const CACHED: i32 = 8;
 
 #[derive(Default)]
 pub struct Collections {
@@ -268,6 +269,9 @@ fn playlist_local_tracks(description: &str) -> Vec<Track> {
 
 fn all_library_rows(state: &State) -> Vec<CollectionRow> {
     let mut rows = vec![row(0, "likes", "Liked Songs", "", ""), row(LOCAL, "local", "My tracks", "On this device", "")];
+    if state.desktop.audio_cache.is_some() && state.desktop.player.preferences.show_cached_collection {
+        rows.push(row(CACHED, "cached", "Cached songs", "", ""));
+    }
     let mut seen = HashSet::new();
     for (index, playlist) in state.playlists.iter().enumerate() {
         rows.push(owned_playlist(state, playlist, index));
@@ -288,7 +292,7 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
         } else {
             state.saved_collection_dates.get(&(row.kind, row.id.to_string())).copied().unwrap_or_default()
         };
-        (if row.kind == 0 { 0 } else if row.kind == LOCAL { 1 } else { 2 }, std::cmp::Reverse(timestamp))
+        (match row.kind { 0 => 0, LOCAL => 1, CACHED => 2, _ => 3 }, std::cmp::Reverse(timestamp))
     });
     rows
 }
@@ -296,7 +300,7 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
 fn matches_library(row: &CollectionRow, query: &str, language: usize) -> bool {
     query.is_empty() || [&row.title, &row.subtitle].into_iter().any(|text| {
         text.to_lowercase().contains(query)
-            || (matches!(row.kind, 0 | LOCAL) && language != 0
+            || (matches!(row.kind, 0 | LOCAL | CACHED) && language != 0
                 && crate::locale::lookup(language, text).to_lowercase().contains(query))
     })
 }
@@ -337,7 +341,7 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
         }
         (row.kind != 0 || prefs.show_liked_collection)
             && (row.kind != LOCAL || prefs.show_local_collection)
-            && (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL))
+            && (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL | CACHED))
             && matches_library(row, &query, language)
     });
     for row in &mut rows {
@@ -394,6 +398,21 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     app.set_detail_status("Loading…".into());
     app.set_detail_ready(false);
     app.invoke_nav(9);
+    if target.kind == CACHED {
+        let cache = state.desktop.audio_cache.clone();
+        let title = crate::locale::lookup(ui.global::<crate::Language>().get_selected() as usize, "Cached songs").to_owned();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        state.collections.pending = Some(receiver);
+        std::thread::spawn(move || {
+            let result = cache.map_or_else(|| Ok(Vec::new()), |cache| cache.tracks())
+                .map(|tracks| Collection {
+                    playlist_id: None, title, subtitle: String::new(), description: String::new(),
+                    cover_url: String::new(), tracks, related: Vec::new(),
+                }).map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        return;
+    }
     if target.kind == USER {
         state.collections.pending_profile = Some(crate::profile::load(state, &target.id));
         return;
@@ -605,7 +624,7 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
         Ok(collection) => {
             state.collections.dates = collection.tracks.iter()
                 .map(|t| crate::track_search::timestamp(t.playlist_added_at.as_ref())).collect();
-            if target.kind == PLAYLIST {
+            if matches!(target.kind, PLAYLIST | CACHED) {
                 target.artwork = model(crate::account::artwork_slots(state, collection.tracks.iter()));
                 if collection.cover_url.is_empty() && target.artwork.row_count() > 0 {
                     target.cover_slot = 0;

@@ -7,7 +7,10 @@ fn main() {
             .success()
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
-    if let Some(revision) = git(&["describe", "--always", "--dirty", "--abbrev=7"]) {
+    println!("cargo:rerun-if-env-changed=LANE_BUILD_REVISION");
+    if let Ok(revision) = std::env::var("LANE_BUILD_REVISION") {
+        println!("cargo:rustc-env=LANE_REVISION={revision}");
+    } else if let Some(revision) = git(&["describe", "--always", "--dirty", "--abbrev=12"]) {
         println!("cargo:rustc-env=LANE_REVISION={revision}");
         for name in [
             Some("HEAD".to_string()),

@@ -1415,6 +1415,9 @@ component CollectionSearch inherits Rectangle {
     if root.text != "": ChromeButton {
         x: parent.width - 32px; label: "Clear search"; icon: @image-url("icons/close.svg");
         icon-size: 14px; clicked => { root.clear(); }
+    }
+}
+
 component TrackFind inherits Rectangle {
     in-out property <string> query;
     in property <int> count;
@@ -3939,7 +3942,13 @@ component CollectionTile inherits Rectangle {
         width: root.tile-size; height: self.width; border-radius: 8px;
         custom: root.entry.cover-slot; slots: root.entry.artwork;
     }
-    if entry.kind != 0 && entry.kind != 7 && entry.kind != 4 && entry.kind != 1: CoverArt {
+    if entry.kind == 8: Rectangle {
+        x: root.list-layout ? 8px : 0px; y: self.x;
+        width: root.tile-size; height: self.width; border-radius: 8px; clip: true;
+        Image { source: @image-url("icons/cached-backdrop.svg"); width: parent.width; height: parent.height; }
+        Image { source: @image-url("icons/cached.svg"); width: parent.width * 0.44; height: self.width; colorize: white; }
+    }
+    if entry.kind != 0 && entry.kind != 7 && entry.kind != 4 && entry.kind != 1 && entry.kind != 8: CoverArt {
         states [ search when root.search-row: { background: Theme.elevated; radius: 12px; } ]
         x: root.list-layout ? 8px : 0px; y: self.x;
         width: root.tile-size; height: self.width;
@@ -3950,7 +3959,7 @@ component CollectionTile inherits Rectangle {
         x: root.list-layout ? 72px : 0px; y: root.list-layout ? 12px : root.tile-size + 8px;
         width: parent.width - self.x - 8px; overflow: elide;
         text: root.entry.kind == 7 && root.library-actions ? Language.t("On this device") :
-            root.entry.kind == 0 || root.entry.kind == 7 ? Language.t(root.entry.title) : root.entry.title;
+            root.entry.kind == 0 || root.entry.kind == 7 || root.entry.kind == 8 ? Language.t(root.entry.title) : root.entry.title;
         color: Theme.foreground; font-size: root.list-layout ? 16px : 14px;
         font-weight: root.list-layout ? 400 : 500; height: 21px; vertical-alignment: center;
         states [ search when root.search-row: {
@@ -4515,14 +4524,14 @@ component PublicProfilePage inherits VerticalLayout {
 
 component CollectionDetail inherits Rectangle {
     in property <CollectionRow> entry: App.detail;
-    property <bool> playlist: root.entry.kind == 1;
+    property <bool> playlist: root.entry.kind == 1 || root.entry.kind == 8;
     VerticalLayout {
         padding: 20px; spacing: 12px;
         HorizontalLayout {
             height: 32px; spacing: 8px; alignment: start;
             HomeTextButton { text: "‹ Back"; clicked => { App.detail-back(); } }
             if App.detail-tracks.length > 0 && !root.playlist: HomeTextButton { text: "Play"; clicked => { App.play-collection(-1); } }
-            if entry.kind >= 1 && entry.kind != 6 && entry.id != "": HomeTextButton {
+            if entry.kind >= 1 && entry.kind <= 5 && entry.id != "": HomeTextButton {
                 text: App.pin-busy ? "Saving…" : App.detail-pinned ? "Unpin" : "Pin";
                 clicked => { App.pin-collection(root.entry); }
             }
@@ -5152,7 +5161,7 @@ export component MainWindow inherits Window {
                     App.collection-find-request += 1;
                     return accept;
                 }
-                if (App.page == 1 && App.track-count > 0) || (App.page == 9 && App.detail.kind == 1 && App.detail-tracks.length > 0) {
+                if (App.page == 1 && App.track-count > 0) || (App.page == 9 && (App.detail.kind == 1 || App.detail.kind == 8) && App.detail-tracks.length > 0) {
                     App.find-request += 1;
                     return accept;
                 }

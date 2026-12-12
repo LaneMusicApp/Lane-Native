@@ -6,10 +6,10 @@ import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
-export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
-export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Sidebar, Liked, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
+export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Sidebar, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
@@ -71,6 +71,7 @@ export global Settings {
     in property <bool> pause-on-device-change;
     in property <bool> show-liked;
     in property <bool> show-local;
+    in property <bool> show-cached;
     in property <bool> hide-yandex-imports;
     in property <bool> hide-spotify-imports;
     in property <bool> remember-category;
@@ -134,6 +135,7 @@ export global Settings {
     callback set-download-limit(int);
     callback remove-downloads();
     callback open-cache-folder();
+    callback open-local-folder();
     callback search(string);
     callback refresh-shortcuts();
     callback select-page(SettingsPage);
@@ -703,7 +705,11 @@ component DownloadSettings inherits VerticalLayout {
             if entry.id == SettingId.LocalFiles: SettingRow {
                 title: Language.t("Imported files"); description: Settings.local-usage;
                 glyph: @image-url("icons/music.svg"); font-family: Settings.shortcut-font;
-                SettingButton { width: 88px; height: 28px; background: Theme.hover; label: Language.t("Open"); clicked => { root.open-files(); } }
+                HorizontalLayout {
+                    spacing: 6px;
+                    SettingButton { width: 36px; height: 28px; icon: @image-url("icons/history-folder.svg"); description: Language.t("Open folder"); clicked => { Settings.open-local-folder(); } }
+                    SettingButton { width: 88px; height: 28px; background: Theme.hover; label: Language.t("Open"); clicked => { root.open-files(); } }
+                }
             }
         }
         if Settings.query == "": SettingRow {
@@ -1318,10 +1324,12 @@ export component SettingsDialog inherits Rectangle {
                                         title: Language.t(entry.title); description: Language.t(entry.description);
                                         SettingSwitch {
                                             property <SettingsToggle> setting: entry.id == SettingId.Liked ? SettingsToggle.Liked :
+                                                entry.id == SettingId.Cached ? SettingsToggle.Cached :
                                                 entry.id == SettingId.Local ? SettingsToggle.Local :
                                                 entry.id == SettingId.RememberCategory ? SettingsToggle.RememberCategory : SettingsToggle.RememberLayout;
                                             label: entry.title;
                                             checked: entry.id == SettingId.Liked ? Settings.show-liked :
+                                                entry.id == SettingId.Cached ? Settings.show-cached :
                                                 entry.id == SettingId.Local ? Settings.show-local :
                                                 entry.id == SettingId.RememberCategory ? Settings.remember-category : Settings.remember-layout;
                                             toggled(value) => { Settings.set-toggle(self.setting, value); }
@@ -1355,7 +1363,7 @@ export component SettingsDialog inherits Rectangle {
                             for entry in Settings.storage-entries: VerticalLayout {
                             if entry.id != SettingId.LocalFiles: SettingRow {
                                 title: Language.t(entry.title); font-family: Settings.shortcut-font;
-                                description: entry.id == SettingId.AudioCache ? (!Settings.cache-available ? "Sign in to use the account audio cache." :
+                                description: entry.id == SettingId.AudioCache ? (!Settings.cache-available ? Language.t("Sign in to use the account audio cache.") :
                                         Settings.cache-usage != "" ? Settings.cache-usage : Language.t(entry.description)) :
                                     entry.id == SettingId.CacheLimit && Settings.cache-available && Settings.cache-limit == 255 ?
                                         Language.t("No size limit has been set for cached songs.") : Settings.cache-limit == 0 ? Language.t("Off") :

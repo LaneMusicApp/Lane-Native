@@ -8,7 +8,7 @@ use std::{
     time::SystemTime,
 };
 
-use lane_core::player_state::AudioQuality;
+use lane_core::{client_track::Track, player_state::AudioQuality};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::AudioFile;
@@ -17,6 +17,9 @@ use crate::catalog::AudioFile;
 pub struct AudioCache {
     root: PathBuf,
     config: Arc<Mutex<Config>>,
+    // Only the worker handling this track carries metadata. Streaming
+    // workers publish it together with the completed file, never a prefix.
+    track: Option<Arc<Track>>,
 }
 
 struct Config {
@@ -44,6 +47,7 @@ impl AudioCache {
         let owner = format!("{:x}", Sha256::digest(owner.as_bytes()));
         Self {
             root: profile.join("stream-cache").join(owner),
+            track: None,
             config: Arc::new(Mutex::new(Config {
                 limit,
                 generation: 0,
@@ -64,6 +68,72 @@ impl AudioCache {
 
     pub fn generation(&self) -> u64 {
         self.config.lock().expect("cache lock").generation
+    }
+
+    pub fn for_track(&self, track: &Track) -> Self {
+        let mut cache = self.clone();
+        cache.track = Some(Arc::new(Track {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            artists: track.artists.clone(),
+            duration_ms: track.duration_ms,
+            album: track.album.clone(),
+            artist_id: track.artist_id.clone(),
+            artist_list: track.artist_list.clone(),
+            explicit: track.explicit,
+            cover_url: track.cover_url.clone(),
+            ..Track::default()
+        }));
+        cache
+    }
+
+    fn write_metadata(&self, path: &Path) -> io::Result<()> {
+        if let Some(track) = &self.track {
+            let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+            serde_json::to_writer(&mut temp, track.as_ref())?;
+            temp.persist(path.with_extension("json"))?;
+        }
+        Ok(())
+    }
+
+    // Index older entries on a cache hit without copying their audio again.
+    pub fn index_existing(&self, generation: u64) -> io::Result<()> {
+        let Some(track) = &self.track else { return Ok(()) };
+        let config = self.config.lock().expect("cache lock");
+        if generation != config.generation || config.limit == 0 { return Ok(()); }
+        for quality in [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High] {
+            let path = self.path(&track.id, quality);
+            if self.contains(&track.id, quality) && !path.with_extension("json").exists() {
+                self.write_metadata(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tracks(&self) -> io::Result<Vec<Track>> {
+        let config = self.config.lock().expect("cache lock");
+        if config.limit == 0 { return Ok(Vec::new()); }
+        let mut entries = Vec::new();
+        self.visit_entries(|name, meta| {
+            if meta.len() > 0 && meta.len() <= config.limit {
+                entries.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), self.root.join(name)));
+            }
+            Ok(())
+        })?;
+        let generation = config.generation;
+        drop(config);
+        entries.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
+        let mut seen = std::collections::HashSet::new();
+        let tracks = entries.into_iter().filter_map(|(_, path)| {
+            let sidecar = path.with_extension("json");
+            let meta = fs::symlink_metadata(&sidecar).ok()?;
+            if !meta.is_file() || meta.len() > 256 * 1024 { return None; }
+            let track: Track = serde_json::from_reader(File::open(sidecar).ok()?).ok()?;
+            let valid = [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High]
+                .into_iter().any(|q| self.path(&track.id, q) == path);
+            (valid && seen.insert(track.id.clone())).then_some(track)
+        }).collect();
+        Ok(if generation == self.generation() { tracks } else { Vec::new() })
     }
 
     pub fn get(&self, id: &str, quality: AudioQuality) -> Option<AudioFile> {
@@ -171,7 +241,10 @@ impl AudioCache {
         if config.limit != u64::MAX {
             self.trim(config.limit - size, destination.file_name())?;
         }
-        output.persist(destination)?;
+        output.persist(&destination)?;
+        if self.track.as_ref().is_some_and(|track| track.id == id) {
+            self.write_metadata(&destination)?;
+        }
         Ok(())
     }
 
@@ -241,10 +314,13 @@ impl AudioCache {
     }
 
     fn remove_entry(&self, name: &OsStr) -> io::Result<()> {
-        match fs::remove_file(self.root.join(name)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            result => result,
+        let path = self.root.join(name);
+        for file in [&path, &path.with_extension("json")] {
+            if let Err(error) = fs::remove_file(file) && error.kind() != ErrorKind::NotFound {
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     fn trim(&self, budget: u64, exclude: Option<&OsStr>) -> io::Result<()> {
@@ -477,11 +553,20 @@ mod tests {
         assert_eq!(first.usage().unwrap(), (1, 15));
         assert!(second.get("track", AudioQuality::High).is_none());
         assert!(first.get("track", AudioQuality::Low).is_none());
+        let track = Track { id: "track".into(), title: "Synthetic track".into(), ..Track::default() };
+        let worker = first.for_track(&track);
+        worker.index_existing(generation).unwrap();
+        assert_eq!(first.tracks().unwrap(), vec![track.clone()]);
+        worker.put("track", AudioQuality::Low, &audio, generation).unwrap();
+        assert_eq!(first.tracks().unwrap(), vec![track]);
+        assert!(second.tracks().unwrap().is_empty());
         let playing = first.get("track", AudioQuality::High).unwrap();
         first.clear().unwrap();
-        first
+        worker
             .put("track", AudioQuality::High, &audio, generation)
             .unwrap();
+        assert!(first.tracks().unwrap().is_empty());
+        assert!(!first.path("track", AudioQuality::High).with_extension("json").exists());
         assert_eq!(first.usage().unwrap(), (0, 0));
         assert_eq!(fs::read(playing.path()).unwrap(), b"synthetic audio");
     }

@@ -102,7 +102,7 @@ fn noise(x: f32, y: f32) -> f32 {
     let x = x - i as f32 + unskew;
     let y = y - j as f32 + unskew;
     let permute = |n: i32| ((34*n+1)*n).rem_euclid(289);
-    let corner = |dx, dy| {
+    let corner = |dx: i32, dy: i32| {
         let s = (dx+dy) as f32 * 0.21132487;
         let u = x - dx as f32 + s;
         let v = y - dy as f32 + s;
