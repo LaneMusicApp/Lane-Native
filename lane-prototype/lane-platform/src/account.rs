@@ -640,6 +640,30 @@ impl AccountClient {
         Ok((profile.is_following.ok_or(Error::InvalidResponse)?, profile.followers_count))
     }
 
+    pub fn upload_banner(&mut self, jpeg: &[u8]) -> Result<String, Error> {
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let url = endpoint(LEGACY_API, &["v1", "me", "profile-customization", backend]);
+        let banner = format!("data:image/jpeg;base64,{}", general_purpose::STANDARD.encode(jpeg));
+        let value: Value = self.request(Method::PATCH, url, Some(json!({"banner": banner})))?;
+        value["banner"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or(Error::InvalidResponse)
+    }
+
+    pub fn upload_avatar(&mut self, jpeg: &[u8]) -> Result<User, Error> {
+        let url = self.api_url(&["v1", "me", "avatar"])?;
+        let data = format!("data:image/jpeg;base64,{}", general_purpose::STANDARD.encode(jpeg));
+        let response: Value = self.request(Method::POST, url.clone(), Some(json!({"dataUrl":data})))?;
+        let value = response["avatarUrl"].as_str().filter(|s| !s.is_empty()).ok_or(Error::InvalidResponse)?;
+        let avatar = if value.starts_with("data:image/") {
+            value.to_owned()
+        } else {
+            let mut avatar = url.join(value).map_err(|_| Error::InvalidResponse)?;
+            if avatar.scheme() != "https" { return Err(Error::InvalidResponse); }
+            avatar.query_pairs_mut().append_pair("v", &now_ms().to_string());
+            avatar.to_string()
+        };
+        self.update_profile(json!({"avatarUrl": avatar}))
+    }
+
     pub fn playlists(&mut self) -> Result<Vec<UserPlaylist>, Error> {
         self.get::<Page<UserPlaylist>>(self.api_url(&["v1", "me", "playlists"])?)
             .map(|page| page.items)
@@ -742,6 +766,15 @@ impl AccountClient {
             url,
             Some(json!({ "title": title, "isPublic": false })),
         )
+    }
+
+    pub fn linked_provider(&mut self, provider: crate::integrations::Provider) -> Result<Option<crate::integrations::Access>, Error> {
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let url = endpoint(LEGACY_API, &["v1", "me", "integration-sessions", backend, provider.name()]);
+        #[derive(Deserialize)]
+        struct Reply { session: Option<crate::integrations::Access> }
+        let reply: Reply = self.get(url)?;
+        Ok(reply.session.filter(|access| access.active()))
     }
 
     pub fn update_playlist(&mut self, id: &str, patch: Value) -> Result<UserPlaylist, Error> {

@@ -21,6 +21,7 @@ mod discord;
 mod connect;
 mod downloads;
 mod imports;
+mod profile_media;
 mod effects;
 mod lyrics;
 mod home;
@@ -249,6 +250,7 @@ struct State {
     local_likes: Vec<Track>,
     playlists: Vec<lane_core::catalog::UserPlaylist>,
     saved_playlists: Vec<CollectionRow>,
+    youtube_playlists: Vec<CollectionRow>,
     saved_albums: Vec<CollectionRow>,
     saved_artists: Vec<CollectionRow>,
     saved_collection_dates: HashMap<(i32, String), i64>,
@@ -382,6 +384,11 @@ impl State {
         self.collections = collections::Collections::default();
         self.playlists.clear();
         self.saved_playlists.clear();
+        self.youtube_playlists.clear();
+        self.desktop.youtube = None;
+        ui.global::<Settings>().set_youtube_connected(false);
+        ui.global::<Settings>().set_provider_message("".into());
+        ui.global::<Settings>().set_import_message("".into());
         self.saved_albums.clear();
         self.saved_artists.clear();
         self.saved_collection_dates.clear();
@@ -1330,6 +1337,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         local_likes: Vec::new(),
         playlists: Vec::new(),
         saved_playlists: Vec::new(),
+        youtube_playlists: Vec::new(),
         saved_albums: Vec::new(),
         saved_artists: Vec::new(),
         saved_collection_dates: HashMap::new(),
@@ -1484,6 +1492,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "settings-appearance-screenshot" => Some(SettingsPage::Appearance),
         "settings-shortcuts-screenshot" => Some(SettingsPage::Shortcuts),
         "settings-overlay-screenshot" => Some(SettingsPage::Overlay),
+        "settings-youtube-screenshot" => Some(SettingsPage::Youtube),
+        "settings-spotify-screenshot" => Some(SettingsPage::Spotify),
+        "settings-yandex-screenshot" => Some(SettingsPage::Yandex),
+        "settings-connect-screenshot" => Some(SettingsPage::Connect),
+        "settings-discord-screenshot" => Some(SettingsPage::Discord),
+        "settings-profile-screenshot" => Some(SettingsPage::Profile),
         "settings-storage-screenshot" => Some(SettingsPage::Storage),
         "settings-about-screenshot" => Some(SettingsPage::About),
         _ => None,

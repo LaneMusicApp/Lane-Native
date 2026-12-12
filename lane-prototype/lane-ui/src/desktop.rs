@@ -185,6 +185,7 @@ pub struct Desktop {
     catalog: Option<Catalog>,
     pub(crate) audio_cache: Option<AudioCache>,
     pub(crate) downloads: Option<AudioCache>,
+    pub(crate) youtube: Option<Arc<lane_platform::integrations::Access>>,
     remote_file: Option<Arc<AudioFile>>,
     audio_lifecycle: Lifecycle,
     audio_opening: Option<AudioOpening>,
@@ -351,7 +352,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 1, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, downloads: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, downloads: None, youtube: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -404,6 +405,7 @@ impl Desktop {
             catalog,
             audio_cache: None,
             downloads: None,
+            youtube: None,
             remote_file: None,
             audio_lifecycle: Lifecycle::new(),
             audio_opening: None,
@@ -487,6 +489,7 @@ impl Desktop {
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
         ));
         self.downloads = crate::downloads::storage(&owner);
+        self.youtube = None;
         self.session_storage = Some(SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.clone()))?);
         self.player_owner = Some(owner);
         self.last_unmuted_volume = None;
@@ -499,6 +502,7 @@ impl Desktop {
         self.player_owner = None;
         self.audio_cache = None;
         self.downloads = None;
+        self.youtube = None;
         self.clear_playback();
         self.player = PlayerState::default();
         self.last_unmuted_volume = None;
@@ -1166,6 +1170,7 @@ impl Desktop {
         let account = self.account_commands.clone().zip(self.player_owner.clone());
         let cache = self.audio_cache.as_ref().map(|cache| cache.for_track(&track));
         let downloads = self.downloads.clone();
+        let youtube = self.youtube.clone().filter(|_| self.player.preferences.youtube_account_playback);
         let quality = self.player.preferences.audio_quality;
         // Capture at scheduling time: a clear/limit change before the worker
         // starts must invalidate this request too.
@@ -1198,7 +1203,10 @@ impl Desktop {
                     // Try a directly playable public YouTube stream first,
                     // just as look-ahead does. A healthy stream never waits
                     // for the account worker's unrelated network queue.
-                    let direct = if session != 0 && account.is_some() && lane_platform::catalog::youtube_video_id(&id).is_some() {
+                    let linked = youtube.as_ref().and_then(|access| catalog.linked_youtube_audio(access, &id, quality, &flag));
+                    let direct = if let Some((audio, _)) = linked {
+                        Some(audio)
+                    } else if session != 0 && account.is_some() && lane_platform::catalog::youtube_video_id(&id).is_some() {
                         match catalog.prefetch_track_audio_with_quality(&track, quality, &flag) {
                             Ok((audio, retrieved_quality)) => {
                                 store_quality = Some(retrieved_quality);

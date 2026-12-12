@@ -40,6 +40,11 @@ pub(crate) enum Command {
     Preview(String, String, String),
     SetLiked(Box<Track>, bool),
     CreatePlaylist(String),
+    ReadProvider {
+        owner: String,
+        provider: lane_platform::integrations::Provider,
+        result: mpsc::SyncSender<Result<Option<lane_platform::integrations::Access>, &'static str>>,
+    },
     ImportStep {
         owner: String,
         step: crate::imports::Write,
@@ -61,6 +66,7 @@ pub(crate) enum Command {
     ReadProfile(String, String, mpsc::SyncSender<Option<Profile>>),
     Follow(String, bool),
     ShareProfile(bool, String, String),
+    ProfileMedia(String, crate::profile_media::Action),
     SavePins(Vec<Pin>),
     Catalog(lane_core::catalog::DetailKind, String, mpsc::SyncSender<Result<lane_core::catalog::Details, String>>),
     PlaybackUrl {
@@ -102,6 +108,7 @@ enum Event {
     Customization(lane_platform::catalog::ProfileCustomization),
     Followed(String, bool, Option<u64>),
     ProfileShared(bool, String, String),
+    ProfileMedia(String, crate::profile_media::Response),
     Privacy(Privacy),
     ProfileUpdated(User),
     SignedOut(&'static str),
@@ -343,22 +350,46 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 }
                 continue;
             }
+            Command::ReadProvider { owner, provider, result } => {
+                if owner != account_owner || !client.has_session() {
+                    let _ = result.send(Err("Account changed"));
+                    continue;
+                }
+                let _ = result.send(client.linked_provider(provider).map_err(|error| error.message()));
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
             Command::ImportStep { owner, step, result } => {
                 if owner != account_owner || !client.has_session() {
                     let _ = result.send(Err("Account changed"));
                     continue;
                 }
                 let write = match step {
-                    crate::imports::Write::Create(title) => client.create_playlist(&title)
+                    crate::imports::Write::Create(title, source) => client.create_playlist(&title)
                         .and_then(|playlist| client.update_playlist(&playlist.id, serde_json::json!({
-                            "description":"\u{2063}lane-source:spotify"
+                            "description":format!("\u{2063}lane-source:{source}")
                         }))).map(|playlist| playlist.id),
                     crate::imports::Write::Add(id, track) => client.add_playlist_track(&id, &track).map(|_| id),
+                    crate::imports::Write::Like(track) => client.set_liked(&track, true).map(|_| String::new()),
                 };
                 let _ = result.send(write.map_err(|error| error.message()));
                 if !client.has_session() {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
+            Command::ProfileMedia(owner, action) => {
+                if owner != account_owner || !client.has_session() { continue; }
+                let response = crate::profile_media::perform(&mut client, action);
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                } else {
+                    let _ = events.send(Event::ProfileMedia(owner, response));
                 }
                 continue;
             }
@@ -1042,6 +1073,7 @@ pub fn install(
     profile_started: Option<Instant>,
 ) -> Timer {
     let (commands, rx) = mpsc::channel();
+    crate::profile_media::install(ui, state.clone(), commands.clone());
     {
         let mut state = state.borrow_mut();
         state.account_commands = Some(commands.clone());
@@ -1522,6 +1554,9 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             match state.desktop.restore_account_player(owner) {
                 Ok(true) => {
                     state.session_restore_error = false;
+                    crate::profile_media::reset(&auth);
+                    state.youtube_playlists.clear();
+                    ui.global::<crate::Settings>().set_youtube_connected(false);
                     let tracks = state
                         .desktop
                         .player
@@ -1793,6 +1828,11 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 Err(message) => app.set_pin_status(message.into()),
             }
         }
+        Event::ProfileMedia(owner, response) => {
+            if Some(owner.as_str()) == state.desktop.account_owner() {
+                crate::profile_media::apply(ui, state, response);
+            }
+        }
         Event::Profile(profile) => {
             if let Some(privacy) = &profile.privacy {
                 auth.set_privacy(model(privacy_options(privacy)));
@@ -1864,6 +1904,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_username("".into());
             auth.set_email("".into());
             auth.set_bio("".into());
+            crate::profile_media::reset(&auth);
             auth.set_privacy(ModelRc::default());
         }
     }

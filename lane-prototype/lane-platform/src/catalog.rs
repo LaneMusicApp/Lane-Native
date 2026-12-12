@@ -1018,6 +1018,19 @@ impl Catalog {
     /// Desktop parity: use the existing Lane client's anonymous direct player
     /// profiles. Only already-available AAC URLs are accepted; no authentication,
     /// signature deciphering, access-gate overrides or token minting.
+    pub fn linked_youtube_audio(
+        &self, access: &crate::integrations::Access, id: &str, quality: lane_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Option<(AudioFile, lane_core::player_state::AudioQuality)> {
+        let video = youtube_video_id(id)?;
+        let data = access.youtube("player", serde_json::json!({"videoId":video})).ok()?;
+        let (url, quality) = direct_aac_format(&data, quality)?;
+        let remote = crate::remote_audio::RemoteAudio::probe_with_timeout(
+            self.youtube_direct.clone(), url, "Lane", None, cancelled, Duration::from_secs(5),
+        ).ok()?;
+        Some((AudioFile::streaming(remote, ".m4a").ok()?, quality))
+    }
+
     fn download_direct_youtube(
         &self, id: &str, quality: lane_core::player_state::AudioQuality,
         cancelled: &AtomicBool, progressive: bool, prefetch: bool, limit: Option<Instant>,

@@ -2061,7 +2061,8 @@ mod menu_tests {
         assert!(app.get_speed_open(), "fullscreen speed button");
         click(ui.window(), 100.0, 100.0);
         assert!(!app.get_speed_open());
-        click(ui.window(), controls_x + 452.0, top + 186.0);
+        // Queue is the second 35px tool from the right, outside the volume strip.
+        click(ui.window(), controls_x + 544.0 - 1.5 * 35.0, top + 186.0);
         assert!(app.get_fullscreen_queue_open(), "fullscreen queue button");
         assert!(app.get_fullscreen_player(), "opening queue must not close fullscreen");
         click(ui.window(), 820.0, 135.0);

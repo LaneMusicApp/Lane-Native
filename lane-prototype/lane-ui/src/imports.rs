@@ -1,5 +1,6 @@
 use crate::{MainWindow, Settings, State, account::Command};
 use lane_core::client_track::Track;
+use lane_platform::integrations::{Access, Provider};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{cell::RefCell, io::Read, rc::Rc, sync::mpsc, time::Duration};
 
@@ -7,8 +8,15 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const INVALID: &str = "Expected a track CSV from Exportify";
 
 pub(crate) enum Write {
-    Create(String),
+    Create(String, &'static str),
     Add(String, Box<Track>),
+    Like(Box<Track>),
+}
+
+fn linked(commands: &mpsc::Sender<Command>, owner: String, provider: Provider) -> Result<Access, &'static str> {
+    let (result, rx) = mpsc::sync_channel(1);
+    commands.send(Command::ReadProvider { owner, provider, result }).map_err(|_| "Account unavailable")?;
+    rx.recv().map_err(|_| "Account unavailable")??.ok_or("Link this account in Lane Desktop first, then try again.")
 }
 
 // Keep just the current CSV row. Exportify supports escaped quotes, quoted
@@ -67,7 +75,7 @@ fn parse(text: &str) -> Result<Vec<(String, String)>, &'static str> {
     if tracks.is_empty() { Err("The CSV contains no Spotify tracks") } else { Ok(tracks) }
 }
 
-struct Review { title: String, tracks: Vec<Track>, total: usize }
+struct Review { title: String, tracks: Vec<Track>, total: usize, yandex: bool }
 enum ResultState { Progress(String), Review(Review), Done(String) }
 #[derive(Default)]
 struct Import {
@@ -112,11 +120,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             if !settings.get_import_saving() { reset(&settings, &mut current.borrow_mut()); }
         }
     });
-    settings.on_pick_csv({
+    settings.on_import_tracks({
         let weak = ui.as_weak();
         let current = current.clone();
         let state = state.clone();
-        move || {
+        move |yandex| {
             let Some(ui) = weak.upgrade() else { return };
             let settings = ui.global::<Settings>();
             if settings.get_import_busy() { return; }
@@ -124,15 +132,25 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             reset(&settings, &mut import);
             let state = state.borrow();
             import.owner = state.desktop.account_owner().map(str::to_owned);
+            let account = state.account_commands.clone().zip(import.owner.clone());
             let catalog = state.catalog.clone().filter(|_| import.owner.is_some());
             let (send, receive) = mpsc::sync_channel(2);
             import.job = Some(receive);
             settings.set_import_busy(true);
-            settings.set_import_message("Exportify CSV".into());
-            let _ = std::thread::Builder::new().name("lane-exportify".into()).spawn(move || {
+            settings.set_import_yandex(yandex);
+            settings.set_import_message(if yandex { "Reading liked tracks from Yandex Music…" } else { "Exportify CSV" }.into());
+            let _ = std::thread::Builder::new().name("lane-match-import".into()).spawn(move || {
                 let result = (|| {
-                    let Some((title, text)) = pick()? else { return Err("") };
-                    let songs = parse(&text)?;
+                    let (title, songs) = if yandex {
+                        let (commands, owner) = account.ok_or("Sign in to your Lane account to import tracks.")?;
+                        let access = linked(&commands, owner, Provider::Yandex)?;
+                        let songs = access.yandex_likes(|| matches!(send.try_send(ResultState::Progress(
+                            "Reading liked tracks from Yandex Music…".into())), Err(mpsc::TrySendError::Disconnected(_))))?;
+                        ("Music from Yandex".to_owned(), songs)
+                    } else {
+                        let Some((title, text)) = pick()? else { return Err("") };
+                        (title, parse(&text)?)
+                    };
                     let catalog = catalog.ok_or("Sign in to your Lane account to import tracks.")?;
                     let total = songs.len();
                     let mut tracks = Vec::new();
@@ -150,7 +168,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         }
                     }
                     if tracks.is_empty() { return Err("No matching tracks found"); }
-                    Ok(Review { title, total, tracks })
+                    Ok(Review { title, total, tracks, yandex })
                 })();
                 let _ = send.send(result.map_or_else(|e: &str| ResultState::Done(e.into()), ResultState::Review));
             });
@@ -167,6 +185,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             let state = state.borrow();
             if import.owner.as_deref() != state.desktop.account_owner() { return; }
             let (Some(owner), Some(commands), Some(review)) = (import.owner.clone(), state.account_commands.clone(), import.review.take()) else { return };
+            let also_like = review.yandex && state.desktop.player.preferences.yandex_also_like;
             let (send, receive) = mpsc::sync_channel(2);
             import.job = Some(receive);
             settings.set_import_busy(true);
@@ -182,11 +201,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 let mut saved = 0;
                 let total = review.tracks.len();
                 let result = (|| {
-                    let id = write(Write::Create(review.title))?;
+                    let id = write(Write::Create(review.title, if review.yandex { "yandex" } else { "spotify" }))?;
                     for track in review.tracks {
                         if let Err(mpsc::TrySendError::Disconnected(_)) = send.try_send(ResultState::Progress(format!("Saving {saved}/{total}"))) { return Err("Cancelled"); }
-                        write(Write::Add(id.clone(), Box::new(track)))?;
+                        write(Write::Add(id.clone(), Box::new(track.clone())))?;
                         saved += 1;
+                        if also_like { write(Write::Like(Box::new(track)))?; }
                     }
                     Ok("Playlist created")
                 })();
@@ -195,11 +215,83 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             });
         }
     });
+    let (linked_tx, linked_rx) = mpsc::sync_channel(1);
+    settings.on_youtube_link({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let settings = ui.global::<Settings>();
+            let mut state = state.borrow_mut();
+            if settings.get_provider_busy() { return; }
+            if settings.get_youtube_connected() {
+                state.desktop.youtube = None;
+                state.youtube_playlists.clear();
+                settings.set_youtube_connected(false);
+                settings.set_provider_message("".into());
+                crate::collections::library_rows(&ui, &state);
+                return;
+            }
+            let Some((commands, owner)) = state.account_commands.clone().zip(state.desktop.account_owner().map(str::to_owned)) else {
+                settings.set_provider_message("Sign in to Lane first.".into());
+                return;
+            };
+            let sync = state.desktop.player.preferences.youtube_library;
+            settings.set_provider_busy(true);
+            settings.set_provider_message("".into());
+            let send = linked_tx.clone();
+            if std::thread::Builder::new().name("lane-youtube-link".into()).spawn(move || {
+                let result = linked(&commands, owner.clone(), Provider::Youtube).map(|access| {
+                    let playlists = if sync { access.playlists() } else { Ok(vec![]) };
+                    (access, playlists)
+                });
+                let _ = send.send((owner, result));
+            }).is_err() {
+                settings.set_provider_busy(false);
+                settings.set_provider_message("Account unavailable".into());
+            }
+        }
+    });
     let weak = ui.as_weak();
     let timer = Timer::default();
+    let mut prompted = None;
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
+        if let Ok((owner, result)) = linked_rx.try_recv() {
+            settings.set_provider_busy(false);
+            let mut state = state.borrow_mut();
+            if state.desktop.account_owner() == Some(&owner) {
+                match result {
+                    Ok((access, playlists)) => {
+                        settings.set_youtube_connected(true);
+                        state.desktop.youtube = Some(std::sync::Arc::new(access));
+                        match playlists {
+                            Ok(playlists) => state.youtube_playlists = playlists.into_iter()
+                                .map(|(id, title)| crate::collections::row(crate::collections::PLAYLIST, &id, &title, "YouTube", ""))
+                                .collect(),
+                            Err(error) => settings.set_provider_message(error.into()),
+                        }
+                        crate::collections::library_rows(&ui, &state);
+                    }
+                    Err(error) => settings.set_provider_message(error.into()),
+                }
+            }
+        }
+        if settings.get_youtube_connected() && state.borrow().desktop.youtube.as_ref().is_none_or(|a| !a.active()) {
+            settings.invoke_youtube_link();
+        }
+        let session = {
+            let state = state.borrow();
+            let player = &state.desktop.player;
+            (player.preferences.youtube_prompt && player.error.as_deref().is_some_and(|s| s.contains("LOGIN_REQUIRED")))
+                .then(|| player.queue().session())
+        };
+        if session.is_some() && session != prompted && !settings.get_youtube_connected() {
+            settings.invoke_select_page(crate::SettingsPage::Youtube);
+            ui.global::<crate::Shell>().set_settings_open(true);
+        }
+        prompted = session;
         let mut import = current.borrow_mut();
         if import.owner.as_deref() != state.borrow().desktop.account_owner() {
             reset(&settings, &mut import);

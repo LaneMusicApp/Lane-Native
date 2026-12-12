@@ -8,7 +8,7 @@ import { LaneMenu, MenuItem } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
-import { ProfileField, ProfileSettings } from "settings.slint";
+import { ProfileField, ProfileSettings, ProfileCrop } from "settings.slint";
 export { Auth, AuthStep, PrivacyOption }
 import { Language } from "language.slint";
 import { TransportButton, PlayerFrame, QualityMenu } from "player.slint";
@@ -4423,6 +4423,12 @@ component ProfileView inherits VerticalLayout {
                             App.cover-epochs[root.card.banner-slot], App.cover-retry-epoch);
                         width: parent.width; height: parent.height; image-fit: cover;
                     }
+                    if root.own: ChromeButton {
+                        x: parent.width - 44px; y: 8px; width: 36px; height: 36px;
+                        label: Language.t("Upload banner"); icon: @image-url("icons/add.svg");
+                        enabled: !Auth.media-busy && !Auth.locked;
+                        clicked => { Auth.pick-media(true); }
+                    }
                 }
                 Rectangle {
                     x: 18px; y: 60px; width: 104px; height: 104px;
@@ -4434,6 +4440,12 @@ component ProfileView inherits VerticalLayout {
                             source: @image-url("icons/artists.svg"); colorize: Theme.secondary;
                             width: 42px; height: 42px;
                         }
+                    }
+                    if root.own: ChromeButton {
+                        x: 70px; y: 70px; width: 32px; height: 32px;
+                        label: Language.t("Upload avatar"); icon: @image-url("icons/add.svg");
+                        enabled: !Auth.media-busy && !Auth.locked;
+                        clicked => { Auth.pick-media(false); }
                     }
                 }
                 HorizontalLayout {
@@ -6244,8 +6256,10 @@ export component MainWindow inherits Window {
                 open-local-tracks => { root.close-settings(); App.nav(10); }
                 if Settings.page == SettingsPage.Profile: VerticalLayout {
                     spacing: 16px;
-                    if Auth.enabled: ProfileView { own: true; }
-                    ProfileSettings {}
+                    if Auth.enabled && Auth.crop.width == 0: ProfileView { own: true; }
+                    if Auth.enabled && Auth.crop.width > 0: ProfileCrop {}
+                    if Auth.media-message != "": Text { text: Language.t(Auth.media-message); color: Theme.secondary; wrap: word-wrap; }
+                    if Auth.crop.width == 0: ProfileSettings {}
                 }
                 if Settings.page == SettingsPage.Audio: SettingsEqualizer {
                     enabled: App.eq-enabled; gains: App.eq-gains; groups: App.eq-preset-groups;

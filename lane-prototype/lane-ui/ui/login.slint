@@ -39,6 +39,13 @@ export global Auth {
     in-out property <string> email;
     in-out property <string> bio;
     in-out property <[PrivacyOption]> privacy;
+    in property <string> media-message;
+    in property <bool> media-busy;
+    in-out property <image> crop;
+    in property <bool> crop-banner;
+    callback is-media-owner(string) -> bool;
+    callback pick-media(bool);
+    callback save-crop(int, int, int, int);
     callback login(string, string);
     callback retry();
     callback logout();

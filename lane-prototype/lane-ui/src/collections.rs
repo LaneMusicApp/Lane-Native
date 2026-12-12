@@ -60,7 +60,7 @@ fn kind(value: i32) -> DetailKind {
     }
 }
 
-fn row(kind: i32, id: &str, title: &str, subtitle: &str, cover_url: &str) -> CollectionRow {
+pub(super) fn row(kind: i32, id: &str, title: &str, subtitle: &str, cover_url: &str) -> CollectionRow {
     CollectionRow {
         kind, id: id.into(), title: title.into(), subtitle: subtitle.into(),
         cover_url: cover_url.into(), ..Default::default()
@@ -280,6 +280,11 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
     for tile in &state.saved_playlists {
         if seen.insert((PLAYLIST, tile.id.to_string())) { rows.push(tile.clone()); }
     }
+    if state.desktop.player.preferences.youtube_library {
+        for tile in &state.youtube_playlists {
+            if seen.insert((PLAYLIST, tile.id.to_string())) { rows.push(tile.clone()); }
+        }
+    }
     for tile in state.saved_albums.iter().chain(&state.saved_artists) {
         if seen.insert((tile.kind, tile.id.to_string())) { rows.push(tile.clone()); }
     }
@@ -429,8 +434,19 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let subtitle = target.subtitle.to_string();
     let cover_url = target.cover_url.to_string();
     let account = state.account_commands.clone();
+    let youtube = state.desktop.youtube.clone().filter(|_| target_kind == PLAYLIST &&
+        state.youtube_playlists.iter().any(|tile| tile.id == target.id));
     std::thread::spawn(move || {
-        let result = if target_kind == COUNTRY {
+        let result = if let Some(access) = youtube {
+            access.tracks(&target_id).map_err(str::to_owned)
+                .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
+        } else if target_kind == COUNTRY {
+            let Some((backend, username)) = target_id.split_once(':') else {
+                let _ = sender.send(Err("Invalid public profile".into())); return;
+            };
+            catalog.public_profile(username, backend, true).and_then(|profile|
+                profile.map(|profile| profile_collection(&catalog, profile)).ok_or_else(|| "Profile unavailable".into()))
+        } else if target_kind == COUNTRY {
             catalog.country_mix(&target_id, title.split_once(" · ").map_or(title.as_str(), |(_, name)| name))
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
         } else if target_kind == ARTIST && target_id.is_empty() {

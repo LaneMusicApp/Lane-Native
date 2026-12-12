@@ -116,6 +116,10 @@ export global Settings {
     in property <bool> import-busy;
     in property <bool> import-ready;
     in property <bool> import-saving;
+    in property <bool> import-yandex;
+    in property <bool> youtube-connected;
+    in property <string> provider-message;
+    in property <bool> provider-busy;
     in property <string> total-size;
     in property <string> free-space;
     in property <string> local-size;
@@ -129,7 +133,8 @@ export global Settings {
     callback rename-device(string);
     callback pair(string);
     callback transfer(int);
-    callback pick-csv();
+    callback import-tracks(bool);
+    callback youtube-link();
     callback cancel-import();
     callback confirm-import();
     callback set-download-limit(int);
@@ -452,9 +457,16 @@ component ProviderSettings inherits VerticalLayout {
     if !root.spotify: ServiceCard {
         logo: root.yandex ? @image-url("icons/settings-yandex.svg") : @image-url("icons/youtube.svg");
         yandex: root.yandex; tint: root.yandex ? #ffde00 : Theme.secondary;
-        title: root.yandex ? Language.t("Yandex Music") : Language.t("Not signed in");
-        subtitle: Language.t(root.yandex ? "Not signed in" : "Sign in to keep YouTube playback working");
-        ActionButton { width: 100px; label: Language.t("Sign in"); enabled: false; description: "Account sign-in requires the Electron client"; }
+        title: root.yandex ? Language.t("Yandex Music") : Settings.youtube-connected ? "YouTube" : Language.t("Not signed in");
+        subtitle: Language.t(root.yandex ? "Not signed in" : Settings.youtube-connected ? "Connected" : "Sign in to keep YouTube playback working");
+        ActionButton {
+            width: 100px; label: Language.t(!root.yandex && Settings.youtube-connected ? "Sign out" : "Sign in");
+            enabled: root.yandex ? !Settings.import-busy && !Settings.import-ready : !Settings.provider-busy;
+            clicked => { if root.yandex { Settings.import-tracks(true); } else { Settings.youtube-link(); } }
+        }
+    }
+    if root.youtube && (Settings.provider-message != "" || Settings.provider-busy): Text {
+        text: Settings.provider-busy ? "…" : Language.t(Settings.provider-message); color: Theme.secondary; font-size: 13px; wrap: word-wrap;
     }
     if root.spotify: ServiceCard {
         logo: @image-url("icons/spotify.svg"); tint: #1ed760;
@@ -462,10 +474,10 @@ component ProviderSettings inherits VerticalLayout {
         ActionButton {
             width: 132px; label: Language.t("Import") + " CSV";
             enabled: !Settings.import-busy && !Settings.import-ready;
-            clicked => { Settings.pick-csv(); }
+            clicked => { Settings.import-tracks(false); }
         }
     }
-    if root.spotify && (Settings.import-message != "" || Settings.import-busy): SettingCard {
+    if !root.youtube && root.yandex == Settings.import-yandex && (Settings.import-message != "" || Settings.import-busy): SettingCard {
         SettingRow {
             title: Language.t(Settings.import-message);
             HorizontalLayout {
@@ -916,6 +928,44 @@ export component ProfileField inherits VerticalLayout {
     function save() {
         if root.draft == root.value { root.editing = false; }
         else { Auth.update-profile(root.field, root.draft); }
+    }
+}
+
+export component ProfileCrop inherits VerticalLayout {
+    spacing: 10px;
+    private property <float> ratio: Auth.crop-banner ? 4 : 1;
+    private property <int> crop-w: max(1, floor(min(Auth.crop.width, Auth.crop.height * root.ratio) / zoom.value));
+    private property <int> crop-h: max(1, floor(root.crop-w / root.ratio));
+    private property <int> crop-x: round((Auth.crop.width - root.crop-w) * horizontal.value);
+    private property <int> crop-y: round((Auth.crop.height - root.crop-h) * vertical.value);
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: Auth.crop-banner ? 500px : 240px; height: Auth.crop-banner ? 125px : 240px;
+            border-radius: Auth.crop-banner ? 16px : 120px; clip: true;
+            Image {
+                source: Auth.crop; source-clip-x: root.crop-x; source-clip-y: root.crop-y;
+                source-clip-width: root.crop-w; source-clip-height: root.crop-h;
+                image-fit: cover; width: 100%; height: 100%;
+            }
+        }
+    }
+    HorizontalLayout {
+        Text { width: 100px; color: Theme.secondary; text: Language.t("Zoom"); }
+        zoom := Slider { minimum: 1; maximum: 4; value: 1; accessible-label: "Zoom"; }
+    }
+    HorizontalLayout {
+        Text { width: 100px; color: Theme.secondary; text: "X"; }
+        horizontal := Slider { minimum: 0; maximum: 1; value: 0.5; accessible-label: "Horizontal position"; }
+    }
+    HorizontalLayout {
+        Text { width: 100px; color: Theme.secondary; text: "Y"; }
+        vertical := Slider { minimum: 0; maximum: 1; value: 0.5; accessible-label: "Vertical position"; }
+    }
+    HorizontalLayout {
+        spacing: 12px; alignment: end;
+        SettingButton { width: 120px; label: Language.t("Cancel"); clicked => { Auth.crop = @image-url(""); } }
+        ActionButton { width: 120px; label: Language.t("Save"); clicked => { Auth.save-crop(root.crop-x, root.crop-y, root.crop-w, root.crop-h); } }
     }
 }
 
