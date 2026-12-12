@@ -666,43 +666,34 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
 }
 
 const QUALITY_LABELS: &[(AudioQuality, &str)] = &[
-    (AudioQuality::Low, "Low (Data Saver)"),
-    (AudioQuality::Standard, "Standard (AAC)"),
-    (AudioQuality::High, "High (AAC, when available)"),
+    (AudioQuality::Low, "Low Quality (Data Saver)"),
+    (AudioQuality::Standard, "Standard Quality (AAC)"),
+    (AudioQuality::High, "High Quality (AAC 256kbps)"),
 ];
 
-const QUALITY_SEARCH: &[&str] = &[
-    "Streaming Quality",
-    "Choose the preferred quality for YouTube playback.",
-    "качество AAC data saver",
-];
-const AUDIO_VOLUME: &[&str] = &["Volume", "громкость"];
-const AUDIO_EFFECTS: &[&str] = &[
-    "Equalizer",
-    "Presets",
-    "Reverb",
-    "эквалайзер",
-    "реверберация",
-];
-const AUDIO_DIAGNOSTICS: &[&str] = &[
-    "Connectivity checks",
-    "Export diagnostics",
-    "network connection связь сеть диагностика",
-];
+const AUDIO_SEARCH: &str = include_str!("../assets/audio-settings-search.tsv");
 
 fn matches(query: &str, texts: &[&str]) -> bool {
     texts.iter().any(|text| text.to_lowercase().contains(query))
 }
 
 fn matches_playback_translation(pair: usize, query: &str) -> bool {
+    let columns = 1 + 2 * pair..3 + 2 * pair;
+    matches_settings_translation(include_str!("../assets/playback-search.tsv"), columns, query)
+}
+
+fn matches_settings_translation(
+    translations: &str,
+    columns: std::ops::Range<usize>,
+    query: &str,
+) -> bool {
     query.is_empty()
-        || include_str!("../assets/playback-search.tsv")
-            .lines()
+        || translations.lines()
             .filter(|line| !line.starts_with('#'))
             .any(|line| {
                 line.split('\t')
-                    .skip(1 + 2 * pair)
-                    .take(2)
+                    .skip(columns.start)
+                    .take(columns.len())
                     .any(|text| text.to_lowercase().contains(query))
             })
 }
@@ -738,8 +729,8 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Audio => (
             "Audio",
-            "Manage sound and audio effects.",
-            "audio sound звук",
+            "Select the default audio quality for playback.",
+            "",
         ),
         SettingsPage::Shortcuts => (
             "Shortcuts",
@@ -816,23 +807,14 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                         SettingsPage::Storage => STORAGE,
                         _ => &[],
                     };
-                    let tab_matches = if page == SettingsPage::Playback {
-                        matches_playback_translation(0, &query)
-                    } else {
-                        matches(&query, &[title, description, keywords])
+                    let tab_matches = match page {
+                        SettingsPage::Playback => matches_playback_translation(0, &query),
+                        SettingsPage::Audio => matches_settings_translation(AUDIO_SEARCH, 1..7, &query),
+                        _ => matches(&query, &[title, description, keywords]),
                     };
                     (tab_matches
                         || entries.iter().any(|entry| entry_matches(entry, &query))
-                         || page == SettingsPage::Shortcuts && (has_shortcuts || matches(&query, VOLUME_KEYS))
-                        || page == SettingsPage::Audio
-                            && [
-                                QUALITY_SEARCH,
-                                AUDIO_VOLUME,
-                                AUDIO_EFFECTS,
-                                AUDIO_DIAGNOSTICS,
-                            ]
-                            .iter()
-                            .any(|terms| matches(&query, terms)))
+                         || page == SettingsPage::Shortcuts && (has_shortcuts || matches(&query, VOLUME_KEYS)))
                     .then(|| SettingsTab {
                         page,
                         title: title.into(),
@@ -888,11 +870,8 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
             .collect(),
     ));
     publish_shortcuts(settings, prefs);
-    let all_audio = matches(&query, &["Audio", "Sound", "Звук"]);
-    settings.set_show_quality(all_audio || matches(&query, QUALITY_SEARCH));
-    settings.set_show_audio_volume(all_audio || matches(&query, AUDIO_VOLUME));
-    settings.set_show_audio_effects(all_audio || matches(&query, AUDIO_EFFECTS));
-    settings.set_show_diagnostics(all_audio || matches(&query, AUDIO_DIAGNOSTICS));
+    settings.set_show_quality(matches_settings_translation(AUDIO_SEARCH, 2..4, &query));
+    settings.set_show_diagnostics(matches_settings_translation(AUDIO_SEARCH, 6..7, &query));
     if let Some(first) = groups.first().and_then(|group| group.tabs.row_data(0)) {
         let selected = settings.get_page();
         if !groups
@@ -1189,10 +1168,15 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.set_themes(model(
         THEMES.iter().map(|&(_, label)| label.into()).collect(),
     ));
+    settings.set_supported_quality_count(QUALITY_LABELS.len() as i32);
     settings.set_quality_modes(model(
         QUALITY_LABELS
             .iter()
             .map(|&(_, label)| label.into())
+            .chain([
+                "320 kbps (when available)".into(),
+                "Lossless (FLAC/ALAC, when available)".into(),
+            ])
             .collect(),
     ));
     settings.set_version(
@@ -1468,8 +1452,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(&(quality, _)) = QUALITY_LABELS.get(index as usize) else {
                 return;
             };
-            state.borrow_mut().desktop.player.preferences.audio_quality = quality;
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.audio_quality = quality;
             ui.global::<Settings>().set_quality(index);
+            state.save_playback_preferences(&ui);
         }
     });
     settings.on_set_theme({
@@ -1534,11 +1520,19 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    use std::{
+        io::Write,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
     let settings = ui.global::<Settings>();
     let weak = ui.as_weak();
+    let saved_folder = Arc::new(Mutex::new(None::<PathBuf>));
     settings.set_diagnostics_available(true);
     settings.on_run_diagnostics({
         let weak = weak.clone();
+        let saved_folder = saved_folder.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let settings = ui.global::<Settings>();
@@ -1550,53 +1544,68 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 return;
             };
             settings.set_diagnostics_busy(true);
-            settings.set_diagnostics_report("".into());
-            settings.set_diagnostics_message("Checking public services…".into());
-            settings.set_can_export_diagnostics(false);
             let weak = ui.as_weak();
+            let folder = saved_folder.clone();
             let result = std::thread::Builder::new()
                 .name("lane-connectivity-checks".into())
                 .spawn(move || {
                     let result = catalog.check_connectivity();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         let settings = ui.global::<Settings>();
-                        settings.set_diagnostics_busy(false);
-                        match result {
-                            Ok(checks) => {
-                                let report = checks
-                                    .iter()
-                                    .map(|check| {
-                                        let status = check.http_status.map_or_else(
-                                            || check.result.replace('_', " "),
-                                            |status| format!("HTTP {status}"),
-                                        );
-                                        format!(
-                                            "{} · {status} · {} ms",
-                                            check.service, check.elapsed_ms
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                let reachable =
-                                    checks.iter().filter(|check| check.reachable).count();
-                                settings.set_diagnostics_message(
-                                    format!("{reachable} of {} checks passed.", checks.len())
-                                        .into(),
-                                );
-                                settings.set_diagnostics_report(report.into());
-                                settings.set_diagnostics_json(
-                                    serde_json::json!({
-                                        "platform": std::env::consts::OS,
-                                        "version": env!("CARGO_PKG_VERSION"),
-                                        "checks": checks,
-                                    })
-                                    .to_string()
-                                    .into(),
-                                );
-                                settings.set_can_export_diagnostics(true);
+                        let checks = match result {
+                            Ok(checks) => checks,
+                            Err(error) => {
+                                settings.set_diagnostics_busy(false);
+                                settings.set_diagnostics_message(error.into());
+                                return;
                             }
-                            Err(error) => settings.set_diagnostics_message(error.into()),
-                        }
+                        };
+                        let passed = checks.iter().filter(|check| check.reachable).count();
+                        let time = chrono::Local::now();
+                        let summary = format!("{passed}/{} checks ok · {}", checks.len(), time.format("%-I:%M:%S %p"));
+                        settings.set_diagnostics_message(summary.clone().into());
+                        let report = serde_json::json!({
+                            "platform": std::env::consts::OS,
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "checks": checks,
+                        });
+                        let _ = slint::spawn_local(async move {
+                            let chosen = rfd::AsyncFileDialog::new()
+                                .add_filter("JSON report", &["json"])
+                                .set_file_name(format!("lane-connectivity-{}.json", time.format("%Y%m%d-%H%M%S")))
+                                .save_file()
+                                .await;
+                            let settings = ui.global::<Settings>();
+                            if let Some(file) = chosen {
+                                let path = file.path();
+                                let result = std::fs::OpenOptions::new()
+                                    .write(true).create_new(true).open(path)
+                                    .and_then(|mut file| {
+                                        let written = file.write_all(report.to_string().as_bytes());
+                                        if written.is_err() {
+                                            drop(file);
+                                            let _ = std::fs::remove_file(path);
+                                        }
+                                        written
+                                    });
+                                match result {
+                                    Ok(()) => {
+                                        let parent = path.parent().map(PathBuf::from);
+                                        settings.set_diagnostics_saved(parent.is_some());
+                                        *folder.lock().unwrap() = parent;
+                                    }
+                                    Err(error) => {
+                                        let reason = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                            "File already exists. Choose a new filename."
+                                        } else {
+                                            "Couldn't save the report."
+                                        };
+                                        settings.set_diagnostics_message(format!("{summary} · {reason}").into());
+                                    }
+                                }
+                            }
+                            settings.set_diagnostics_busy(false);
+                        });
                     });
                 });
             if result.is_err() {
@@ -1605,29 +1614,22 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
             }
         }
     });
-    settings.on_export_diagnostics(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let settings = ui.global::<Settings>();
-        if !settings.get_can_export_diagnostics() {
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON report", &["json"])
-            .set_file_name("lane-connectivity.json")
-            .save_file()
-        else {
-            return;
-        };
-        use std::io::Write;
-        let result = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .and_then(|mut file| file.write_all(settings.get_diagnostics_json().as_bytes()));
-        settings.set_diagnostics_message(if result.is_ok() {
-            "Connectivity report saved.".into()
-        } else {
-            "Could not save report. Choose a new filename.".into()
+    settings.on_open_diagnostics_folder(move || {
+        let Some(path) = saved_folder.lock().unwrap().clone() else { return };
+        let weak = weak.clone();
+        #[cfg(target_os = "linux")]
+        let file_manager = "xdg-open";
+        #[cfg(target_os = "macos")]
+        let file_manager = "open";
+        #[cfg(target_os = "windows")]
+        let file_manager = "explorer.exe";
+        let _ = std::thread::Builder::new().name("lane-report-folder".into()).spawn(move || {
+            let result = std::process::Command::new(file_manager).arg(path).status();
+            if result.is_err() || (!cfg!(target_os = "windows") && result.is_ok_and(|status| !status.success())) {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    ui.global::<Settings>().set_diagnostics_message("Could not open the saved location.".into());
+                });
+            }
         });
     });
 }
@@ -1700,6 +1702,9 @@ mod tests {
             SettingsPage::Audio
         );
         assert!(groups("no matching setting", false).is_empty());
+        assert_eq!(groups("Качество стриминга", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Audio);
+        assert!(matches_settings_translation(AUDIO_SEARCH, 6..7, "отчёт о соединении"));
+        assert!(!matches_settings_translation(AUDIO_SEARCH, 2..4, "эквалайзер"));
     }
 
     #[test]

@@ -71,8 +71,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
             }
             6 => {
-                assert!(settings.get_show_audio_effects() && !settings.get_show_audio_volume());
-                click(window, right - 182.0, top + 119.0);
+                assert!(!settings.get_show_quality() && !settings.get_show_diagnostics());
+                click(window, right - 182.0, top + 123.0);
                 assert!(app.get_eq_enabled(), "equalizer switch did not change");
                 click(window, left + 222.0, top + 34.0);
                 click(window, left + 102.0, top + 183.0);
@@ -110,11 +110,16 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, left + 106.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Streaming Quality".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
-                assert!(settings.get_show_quality() && !settings.get_show_audio_effects());
+                assert!(settings.get_show_quality() && !settings.get_show_diagnostics());
             }
             9 => {
                 click(window, right - 110.0, top + 124.0);
-                click(window, right - 110.0, top + 168.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(shell.get_settings_open(), "Escape should close only the quality menu");
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
                 assert_eq!(settings.get_quality(), 0, "streaming quality did not select Data Saver");
                 click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Pause on device change".into() });
@@ -130,6 +135,11 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(prefs.track_double_click_behavior, "queue");
                 assert_eq!(prefs.default_playback_context, lane_core::player_state::DefaultPlaybackContext::Empty);
                 assert!(!prefs.pause_on_device_change);
+                assert_eq!(
+                    prefs.audio_quality,
+                    lane_core::player_state::AudioQuality::Low,
+                    "quality selection was not written to the scoped snapshot",
+                );
                 click(window, left + 222.0, top + 34.0);
                 click(window, left + 102.0, top + 183.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);

@@ -45,16 +45,13 @@ export global Settings {
     in property <string> shortcut-message;
     in property <bool> macos;
     in property <bool> show-quality;
-    in property <bool> show-audio-volume;
-    in property <bool> show-audio-effects;
     in property <bool> show-diagnostics;
     in property <bool> diagnostics-available;
     in property <bool> diagnostics-busy;
-    in property <bool> can-export-diagnostics;
-    in property <string> diagnostics-message: "Connectivity checks have not run yet.";
-    in property <string> diagnostics-report;
-    in property <string> diagnostics-json;
+    in property <bool> diagnostics-saved;
+    in property <string> diagnostics-message: "Checks have not been run yet.";
     in property <[string]> quality-modes;
+    in property <int> supported-quality-count;
     in property <int> quality;
     in property <int> volume-step: 5;
     in property <bool> volume-repeats: true;
@@ -95,7 +92,7 @@ export global Settings {
     callback set-volume-step(int);
     callback set-quality(int);
     callback run-diagnostics();
-    callback export-diagnostics();
+    callback open-diagnostics-folder();
     callback set-theme(int);
     callback set-custom-color(string) -> bool;
     callback set-overlay-position(int);
@@ -118,7 +115,7 @@ export global Settings {
     }
 }
 
-component SettingButton inherits Rectangle {
+export component SettingButton inherits Rectangle {
     in property <string> label;
     in property <string> description: root.label;
     in property <bool> selected;
@@ -126,6 +123,7 @@ component SettingButton inherits Rectangle {
     in property <image> icon;
     in property <length> icon-size: 18px;
     in property <bool> trailing-icon;
+    in property <bool> centered-icon;
     in property <bool> left-aligned;
     in property <length> font-size: root.left-aligned ? 14.5px : 13px;
     in property <string> font-family;
@@ -152,12 +150,15 @@ component SettingButton inherits Rectangle {
     forward-focus: keys;
 
     if root.icon.width > 0: Image {
-        x: root.trailing-icon ? parent.width - 26px : 10px;
+        x: root.trailing-icon ? parent.width - 26px :
+            root.centered-icon ? (parent.width - caption.preferred-width - root.icon-size - 4px) / 2 : 10px;
         width: root.icon-size; height: root.icon-size;
-        source: root.icon; colorize: root.selected ? Theme.foreground : Theme.tertiary;
+        source: root.icon;
+        colorize: root.centered-icon ? root.text-color : root.selected ? Theme.foreground : Theme.tertiary;
     }
-    Text {
-        x: root.left-aligned ? (root.trailing-icon ? 12px : 20px + root.icon-size) : 0px;
+    caption := Text {
+        x: root.left-aligned ? (root.trailing-icon ? 12px : 20px + root.icon-size) :
+            root.centered-icon ? root.icon-size + 4px : 0px;
         width: parent.width - self.x - (root.trailing-icon ? 27px : 0px);
         text: root.label; font-size: root.font-size; font-family: root.font-family;
         font-weight: root.font-weight;
@@ -312,6 +313,78 @@ component SettingSelect inherits Rectangle {
             text: label;
             icon: index == root.selected ? @image-url("icons/check.svg") : root.empty-icon;
             clicked => { root.chosen(index); choices.close(); }
+        }
+    }
+}
+
+component AudioQualitySelect inherits Rectangle {
+    private property <int> keyboard-option: -1;
+    function choose(index: int) {
+        Settings.set-quality(index);
+        choices.close();
+    }
+    width: 210px; height: 36px;
+    border-radius: 10px; border-width: 1px; border-color: Theme.ink.transparentize(0.96);
+    background: Theme.ink.transparentize(trigger.hovered ? 0.90 : 0.94);
+    trigger := SettingButton {
+        height: parent.height;
+        label: Settings.quality-modes[Settings.quality];
+        description: "Streaming Quality: " + self.label;
+        font-family: Settings.shortcut-font; font-size: 13px;
+        text-color: Theme.foreground; draw-hover: false;
+        icon: choices.is-open ? @image-url("icons/up.svg") : @image-url("icons/down.svg"); icon-size: 12px;
+        trailing-icon: true; left-aligned: true;
+        clicked => { root.keyboard-option = -1; choices.show(); }
+    }
+    choices := PopupWindow {
+        width: root.width;
+        height: 231.5px;
+        x: 0px; y: root.absolute-position.y + root.height + 6px + self.height > Shell.window-height - 18px
+            ? -self.height - 6px : root.height + 6px;
+        close-policy: close-on-click-outside;
+        option-keys := FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    choices.close();
+                    return accept;
+                }
+                if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                    let current = root.keyboard-option < 0 ? Settings.quality : root.keyboard-option;
+                    root.keyboard-option = clamp(
+                        current + (event.text == Key.UpArrow ? -1 : 1),
+                        0, Settings.supported-quality-count - 1
+                    );
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == " " {
+                    root.choose(root.keyboard-option < 0 ? Settings.quality : root.keyboard-option);
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                border-radius: 12px; border-width: 1px; border-color: Theme.hover;
+                background: Theme.surface.with-alpha(0.82);
+                backdrop-blur: 24px;
+                accessible-role: list;
+                VerticalLayout {
+                    padding: 9px; spacing: 4px;
+                    for label[index] in Settings.quality-modes: SettingButton {
+                        height: 39.5px; label: label; left-aligned: true;
+                        description: self.enabled ? label : label + " — unavailable on Native";
+                        selected: index == Settings.quality;
+                        enabled: index < Settings.supported-quality-count;
+                        font-family: Settings.shortcut-font; font-size: 13px;
+                        text-color: self.selected || self.hovered || index == root.keyboard-option ? Theme.foreground : Theme.secondary;
+                        background: self.selected || index == root.keyboard-option || self.hovered ? Theme.hover : transparent;
+                        trailing-icon: true; icon-size: 12px;
+                        icon: self.selected ? @image-url("icons/check.svg") : @image-url("");
+                        accessible-role: list-item; accessible-item-selected: self.selected;
+                        clicked => { root.choose(index); }
+                    }
+                }
+            }
         }
     }
 }
@@ -715,7 +788,8 @@ export component SettingsDialog inherits Rectangle {
                         }
                     }
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: Settings.page == SettingsPage.Shortcuts ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: Settings.page == SettingsPage.Shortcuts || Settings.page == SettingsPage.Audio
+                        ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
                     content-width: self.visible-width;
                     rows := VerticalLayout {
                         spacing: 16px; alignment: start; padding-bottom: 16px;
@@ -787,12 +861,9 @@ export component SettingsDialog inherits Rectangle {
                         if Settings.page == SettingsPage.Audio && Settings.show-quality: SettingCard {
                             SettingRow {
                                 title: "Streaming Quality";
-                                description: "Choose the preferred quality for YouTube playback.";
-                                SettingSelect {
-                                    width: 210px; label: "Streaming Quality";
-                                    options: Settings.quality-modes; selected: Settings.quality;
-                                    chosen(index) => { Settings.set-quality(index); }
-                                }
+                                description: "Select the default audio quality for playback.";
+                                font-family: Settings.shortcut-font;
+                                AudioQualitySelect {}
                             }
                         }
                         if Settings.page == SettingsPage.Profile: ProfileSettings {}
@@ -1080,25 +1151,38 @@ export component SettingsDialog inherits Rectangle {
                             SettingRow { title: Settings.title; description: "This integration is not available in Native yet."; }
                         }
                         @children
-                        if Settings.page == SettingsPage.Audio && Settings.show-diagnostics && Settings.diagnostics-available: SettingCard {
-                            SettingRow {
-                                title: "Connectivity checks"; description: Settings.diagnostics-message;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    if Settings.can-export-diagnostics: AccountButton {
-                                        width: 84px; height: 32px; label: "Export";
-                                        clicked => { Settings.export-diagnostics(); }
-                                    }
-                                    AccountButton {
-                                        width: 104px; height: 32px;
-                                        label: Settings.diagnostics-busy ? "Checking…" : "Run checks";
-                                        enabled: !Settings.diagnostics-busy;
-                                        clicked => { Settings.run-diagnostics(); }
-                                    }
+                        if Settings.page == SettingsPage.Audio && Settings.show-diagnostics && Settings.diagnostics-available: VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                padding-left: 2px;
+                                Text {
+                                    text: "Connection"; height: 20px; font-size: 14px; font-weight: 600;
+                                    color: Theme.foreground; font-family: Settings.shortcut-font; vertical-alignment: center;
                                 }
                             }
-                            if Settings.diagnostics-report != "": SettingRow {
-                                title: "Results"; description: Settings.diagnostics-report;
+                            SettingCard {
+                                SettingRow {
+                                    title: "Offline report"; description: Settings.diagnostics-message;
+                                    font-family: Settings.shortcut-font;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        if Settings.diagnostics-saved: ChromeButton {
+                                            width: 34px; height: 34px; radius: 8px; icon-size: 18px;
+                                            icon: @image-url("icons/history-folder.svg"); label: "Open saved location";
+                                            rest: Theme.panel;
+                                            clicked => { Settings.open-diagnostics-folder(); }
+                                        }
+                                        SettingButton {
+                                            width: 168px; height: 32px; corner-radius: 8px;
+                                            label: Settings.diagnostics-busy ? "Checking…" : "Run checks and save";
+                                            font-family: Settings.shortcut-font; font-size: 14px; font-weight: 500;
+                                            text-color: Theme.foreground;
+                                            background: self.hovered ? Theme.elevated : Theme.panel;
+                                            enabled: !Settings.diagnostics-busy;
+                                            clicked => { Settings.run-diagnostics(); }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
