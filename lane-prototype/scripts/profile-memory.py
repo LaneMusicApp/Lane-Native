@@ -35,11 +35,11 @@ def measure(binary, scenario):
                     if elapsed > duration / 1000 + 15:
                         raise TimeoutError(scenario)
                     try:
-                        metrics = dict(re.findall(r"^(Pss|Rss|SwapPss):\s+(\d+)", rollup.read_text(), re.M))
+                        metrics = dict(re.findall(r"^(Pss|Rss|SwapPss|Pss_Anon):\s+(\d+)", rollup.read_text(), re.M))
                     except (FileNotFoundError, ProcessLookupError):
                         break
                     if metrics:
-                        samples.append((elapsed, *(int(metrics[k]) / 1024 for k in ("Pss", "Rss", "SwapPss"))))
+                        samples.append((elapsed, *(int(metrics[k]) / 1024 for k in ("Pss", "Rss", "SwapPss", "Pss_Anon"))))
                     time.sleep(0.1)
                 proc.wait(timeout=2)
             except BaseException:
@@ -55,7 +55,8 @@ def measure(binary, scenario):
         if not settled:
             raise RuntimeError("No memory samples; check access to /proc/pid/smaps_rollup")
         return (statistics.median(s[1] for s in settled), max(s[1] for s in samples),
-                statistics.median(s[2] for s in settled), max(s[3] for s in samples), len(samples))
+                statistics.median(s[2] for s in settled), max(s[3] for s in samples),
+                statistics.median(s[4] for s in settled), len(samples))
 
 
 def main():
@@ -65,7 +66,14 @@ def main():
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
-    print("MiB: scenario, binary, run, settled PSS, sampled peak PSS, settled RSS, peak SwapPss, samples")
+    if len({path.stat().st_dev for path in args.binaries}) > 1:
+        parser.error("Use binaries on the same filesystem: mapping tmpfs and disk files can skew PSS.")
+    # Warm both executable files equally before timing their first launch.
+    for path in args.binaries:
+        with path.open("rb") as binary:
+            while binary.read(1024 * 1024):
+                pass
+    print("MiB: scenario, binary, run, settled PSS, sampled peak PSS, settled RSS, peak SwapPss, settled anonymous PSS, samples")
     for scenario in SCENARIOS:
         results = {path.resolve(): [] for path in args.binaries}
         for run in range(args.runs):

@@ -349,11 +349,17 @@ The public repository contains a clean source snapshot of the latest stacked des
   packs directly into the Slint buffer and releases working rasters after
   one idle second while keeping the displayed frame and animation state.
 - Reproduce the short Linux comparison from `lane-prototype/`:
-  `python3 scripts/profile-memory.py /path/to/baseline/lane-ui target/release/lane-ui`.
+  `python3 scripts/profile-memory.py target/release/lane-before target/release/lane-ui`.
+  Copy the release executable from `ab8fde1` to `lane-before` first. See
+  [Linux results and methodology](../docs/SETTINGS_MEMORY_2026-12-12.md).
   This is a focused developer benchmark, not the full release protocol above.
   Physical audio, authenticated provider and cross-platform acceptance remain
   separate gates. The change does not add provider login, Lane Connect, Discord
   RPC, offline downloads or a production updater.
+- Local Linux verification of `bfad349`: locked workspace tests (211 passed,
+  6 ignored), native queue (4 passed), both virtual ALSA transport tests,
+  release build, Settings controls and persistence at 1100×705 and 1200×780,
+  Home, audio transport, global search, local media and playlist search smokes.
 
 ### Combined branch review (12 Dec 2026)
 
