@@ -1086,9 +1086,8 @@ export component SettingsDialog inherits Rectangle {
     }
     border-radius: 24px;
     border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
-    // Live blur forces repeated scene capture/filtering on every scroll or
-    // animated control. Keep the frosted tint and rounded silhouette without
-    // the extra offscreen passes in the default path.
+    // The full-window backdrop already blurs the scene. Only legacy mode
+    // adds a second blur pass under the dialog itself.
     background: Theme.surface.transparentize(Settings.legacy-effects ? 0.50 : 0.08);
     backdrop-blur: Settings.legacy-effects ? 28px : 0px;
     drop-shadow-color: #0000007a; drop-shadow-blur: Settings.legacy-effects ? 90px : 32px;

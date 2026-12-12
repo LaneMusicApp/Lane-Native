@@ -5384,9 +5384,11 @@ export component MainWindow inherits Window {
         if Shell.settings-open && !Auth.locked: Rectangle {
             z: 5;
             border-radius: Shell.edge-to-edge ? 0px : 24px;
-            backdrop-blur: Settings.legacy-effects ? 10px : 0px;
+            backdrop-blur: 10px;
             background: Settings.legacy-effects ? #00000038 : #00000069;
             TouchArea {
+                // Catch wheel events left unhandled by the dialog's scroll views.
+                scroll-event => { return accept; }
                 clicked => {
                     let dx = (self.mouse-x - self.pressed-x) / 1px;
                     let dy = (self.mouse-y - self.pressed-y) / 1px;

@@ -489,6 +489,12 @@ The public repository contains a clean source snapshot of the latest stacked des
   repeated page switches, verifying both scroll offsets actually change and
   recording rendering-notifier frame intervals. Exact-head desktop CI and
   physical Fedora scroll/animation FPS and appearance remain acceptance gates.
+- Modal follow-up (12 Dec): the default backdrop uses one 10 px blur pass.
+  The backdrop consumes wheel events not handled by the dialog. On Linux
+  Wayland the offline smoke reproduced a 120 px Home scroll before the fix.
+  At 1200×780 it now verifies Home stays still when scrolling the backdrop or
+  navigation and scrolls again after dismissal. A synthetic capture confirmed
+  the blur and the 1100×705 profile verified scrolling in both settings panes.
 
 
 ### My Vibe layered rendering (11 Dec 2026)

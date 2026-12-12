@@ -65,6 +65,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
         let left = (width - dialog_width) / 2.0;
         let top = (height - 700.0_f32.min(height * 0.92)) / 2.0;
         let right = left + dialog_width;
+        let scroll_backdrop = || window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(right + 20.0, top + 110.0),
+            delta_x: 0.0, delta_y: -120.0,
+        });
         match step {
             0 => {
                 ui.global::<crate::Language>().invoke_select(0);
@@ -75,11 +79,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
                 drag(window, right + 20.0, top + 110.0, top + 140.0);
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
+                scroll_backdrop();
                 assert!(settings.get_autoplay());
                 click(window, right - 64.0, top + 124.0);
                 assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
             }
             2 => {
+                assert_eq!(app.get_scroll_offset(), 0.0, "scrolling the backdrop moved Home");
                 click(window, right - 85.0, top + 183.0);
                 assert!(app.get_double_click_queues(), "track click mode did not change");
                 click(window, right - 85.0, top + 241.0);
@@ -133,6 +139,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 });
             }
             8 => {
+                assert_eq!(app.get_scroll_offset(), 0.0, "scrolling settings moved Home");
                 click(window, left + 100.0, height - top - 40.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::About, "settings navigation did not scroll");
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
@@ -208,8 +215,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
                 assert_eq!(app.get_volume(), 0.0, "new shortcut did not mute");
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
+                scroll_backdrop();
             }
             11 => {
+                assert!(app.get_scroll_offset() < 0.0, "Home should scroll again after closing settings");
                 click(window, 35.0, height - 40.0);
                 click(window, left + 106.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Switch to main window".into() });
