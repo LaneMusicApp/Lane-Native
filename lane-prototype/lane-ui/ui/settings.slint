@@ -470,17 +470,31 @@ component ThemeColorPicker inherits Rectangle {
     }
 }
 
-component ProfileField inherits VerticalLayout {
+export component ProfileField inherits VerticalLayout {
     in property <string> label;
     in property <string> field;
     in property <string> value;
+    in property <bool> editable;
     property <bool> editing;
     property <string> draft;
     changed value => { self.editing = false; self.draft = ""; }
-    if !root.editing: SettingRow {
-        title: root.label; description: root.value == "" ? "Not set" : root.value;
-        AccountButton {
-            width: 76px; height: 32px; label: "Edit"; description: "Edit " + root.label; enabled: !Auth.busy;
+    if !root.editing: Rectangle {
+        background: hit.has-hover && hit.enabled ? Theme.ink.transparentize(0.94) : transparent;
+        border-radius: 6px;
+        VerticalLayout {
+            padding: 4px;
+            Text {
+                text: root.value == "" ? root.label : (root.field == "username" ? "@" : "") + root.value;
+                color: root.field == "displayName" ? Theme.foreground : Theme.secondary;
+                font-size: root.field == "displayName" ? 22px : 14px;
+                font-weight: root.field == "displayName" ? 650 : 400;
+                wrap: root.field == "bio" ? word-wrap : no-wrap;
+                overflow: elide;
+            }
+        }
+        hit := TouchArea {
+            enabled: root.editable && !Auth.busy;
+            mouse-cursor: text;
             clicked => { root.draft = root.value; root.editing = true; }
         }
     }
@@ -500,11 +514,11 @@ component ProfileField inherits VerticalLayout {
         HorizontalLayout {
             spacing: 8px; alignment: end;
             AccountButton {
-                width: 76px; height: 32px; label: "Cancel"; enabled: !Auth.busy;
+                width: 96px; height: 32px; label: Language.t("Cancel"); enabled: !Auth.busy;
                 clicked => { root.editing = false; }
             }
             AccountButton {
-                width: 76px; height: 32px; label: "Save"; primary: true; enabled: !Auth.busy;
+                width: 96px; height: 32px; label: Language.t("Save"); primary: true; enabled: !Auth.busy;
                 clicked => { root.save(); }
             }
         }
@@ -515,24 +529,19 @@ component ProfileField inherits VerticalLayout {
     }
 }
 
-component ProfileSettings inherits VerticalLayout {
+export component ProfileSettings inherits VerticalLayout {
     spacing: 16px;
     if !Auth.enabled: SettingCard {
         SettingRow { title: "Offline session"; description: "Sign in to Lane to manage your profile and account settings."; }
     }
-    if Auth.enabled: SettingCard {
-        SettingRow { title: Auth.name; description: Auth.email; }
-        ProfileField { label: "Display name"; field: "displayName"; value: Auth.display-name; }
-        ProfileField { label: "Username"; field: "username"; value: Auth.username; }
-        ProfileField { label: "Bio"; field: "bio"; value: Auth.bio; }
-        if Auth.message != "": SettingRow { title: "Account status"; description: Auth.message; }
-        if Auth.stats != "": SettingRow { title: "Listening statistics"; description: Auth.stats; }
+    if Auth.enabled && Auth.privacy.length > 0: Text {
+        text: Language.t("Privacy"); color: Theme.foreground; font-size: 15px; font-weight: 600;
     }
     if Auth.enabled && Auth.privacy.length > 0: SettingCard {
         for option in Auth.privacy: SettingRow {
-            title: option.title;
+            title: Language.t(option.title);
             SettingSwitch {
-                label: option.title; enabled: !Auth.busy; checked: option.checked;
+                label: Language.t(option.title); enabled: !Auth.busy; checked: option.checked;
                 toggled(value) => { Auth.set-privacy(option.key, value); }
             }
         }
@@ -543,8 +552,8 @@ component ProfileSettings inherits VerticalLayout {
             AccountButton { width: 100px; height: 32px; label: "Sync now"; enabled: !Auth.busy; clicked => { Auth.retry(); } }
         }
         SettingRow {
-            title: "Sign out";
-            AccountButton { width: 100px; height: 32px; label: "Sign out"; enabled: !Auth.busy; clicked => { Auth.logout(); } }
+            title: Language.t("Account"); description: Auth.email;
+            AccountButton { width: 100px; height: 32px; label: Language.t("Sign out"); enabled: !Auth.busy; clicked => { Auth.logout(); } }
         }
     }
 }
@@ -945,7 +954,6 @@ export component SettingsDialog inherits Rectangle {
                                 AudioQualitySelect {}
                             }
                         }
-                        if Settings.page == SettingsPage.Profile: ProfileSettings {}
                         if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0: SettingCard {
                             for entry in Settings.storage-entries: SettingRow {
                                 title: Language.t(entry.title);

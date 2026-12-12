@@ -8,6 +8,7 @@ import { LaneMenu, MenuItem } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
+import { ProfileField, ProfileSettings } from "settings.slint";
 export { Auth, AuthStep, PrivacyOption }
 import { Language } from "language.slint";
 export { Language }
@@ -125,6 +126,25 @@ export struct CollectionRow {
     cover-url: string,
     position: int,
     pinned: bool,
+}
+
+export struct ProfileCard {
+    owner: string,
+    username: string,
+    display-name: string,
+    bio: string,
+    avatar-slot: int,
+    banner-slot: int,
+    listened: string,
+    likes: string,
+    followers: string,
+    following-count: string,
+    can-follow: bool,
+    following: bool,
+    can-share: bool,
+    link: string,
+    artist: CollectionRow,
+    tracks: [TrackRow],
 }
 
 export enum SearchDisplayKind { Section, Track, Collection }
@@ -307,6 +327,10 @@ export global App {
     in property <bool> detail-pinned;
     in property <bool> detail-saved;
     in property <bool> detail-ready;
+    in property <ProfileCard> account-profile;
+    in property <ProfileCard> public-profile;
+    callback profile-action(bool, bool);
+    callback play-profile-track(bool, int);
     in-out property <bool> pin-busy;
     in-out property <string> pin-status;
     callback filter-library();
@@ -3683,6 +3707,137 @@ component LocalTracksPage inherits Rectangle {
     }
 }
 
+component ProfileStat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    horizontal-stretch: 1;
+    spacing: 4px;
+    Text {
+        text: root.value == "" ? "—" : root.value; color: Theme.foreground;
+        horizontal-alignment: center; font-size: 18px; font-weight: 650; overflow: elide;
+    }
+    Text {
+        text: root.label; color: Theme.tertiary; horizontal-alignment: center;
+        font-size: 12px; overflow: elide;
+    }
+}
+
+component ProfileView inherits VerticalLayout {
+    in property <bool> own;
+    private property <ProfileCard> card: root.own ? App.account-profile : App.public-profile;
+    spacing: 12px;
+    Rectangle {
+        background: Theme.ink.transparentize(0.94); border-radius: 16px; clip: true;
+        VerticalLayout {
+            Rectangle {
+                height: 166px;
+                Rectangle {
+                    y: 0px; height: 112px;
+                    background: @linear-gradient(125deg, Theme.accent.darker(0.36), Theme.surface);
+                    if root.card.banner-slot > 0: Image {
+                        source: App.cover-for(root.card.banner-slot, self.width, 0px, false,
+                            App.cover-epochs[root.card.banner-slot], App.cover-retry-epoch);
+                        width: parent.width; height: parent.height; image-fit: cover;
+                    }
+                }
+                Rectangle {
+                    x: 18px; y: 60px; width: 104px; height: 104px;
+                    background: Theme.surface; border-radius: 52px;
+                    CoverArt {
+                        width: 96px; height: 96px; radius: 48px;
+                        cover-slot: root.card.avatar-slot;
+                        if root.card.avatar-slot == 0: Image {
+                            source: @image-url("icons/artists.svg"); colorize: Theme.secondary;
+                            width: 42px; height: 42px;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    x: 130px; y: 122px; width: parent.width - 146px; height: 34px;
+                    alignment: end; spacing: 8px;
+                    if root.card.can-share: ChromeButton {
+                        width: 34px; height: 34px; icon: @image-url("icons/share.svg");
+                        label: Language.t("Share"); enabled: !Auth.busy;
+                        clicked => { App.profile-action(root.own, true); }
+                    }
+                    if root.card.can-follow: AccountButton {
+                        width: 115px; height: 34px; primary: !root.card.following;
+                        label: Language.t(root.card.following ? "Unfollow" : "Follow");
+                        enabled: !Auth.busy;
+                        clicked => { App.profile-action(false, false); }
+                    }
+                }
+            }
+            VerticalLayout {
+                padding-left: 18px; padding-right: 18px; padding-bottom: 20px; spacing: 3px;
+                ProfileField {
+                    label: root.own ? Language.t("Display Name") : root.card.username;
+                    value: root.card.display-name; field: "displayName"; editable: root.own;
+                }
+                ProfileField {
+                    label: Language.t("Username (@handle)"); value: root.card.username;
+                    field: "username"; editable: root.own;
+                }
+                if root.own || root.card.bio != "": ProfileField {
+                    label: Language.t("Bio"); value: root.card.bio; field: "bio"; editable: root.own;
+                }
+                if root.card.link != "": LineEdit {
+                    read-only: true; text: root.card.link;
+                    init => { self.focus(); self.select-all(); }
+                }
+                HorizontalLayout {
+                    padding-top: 15px; spacing: 4px;
+                    ProfileStat { label: Language.t("Listening time"); value: root.card.listened; }
+                    ProfileStat { label: Language.t("Liked Songs"); value: root.card.likes; }
+                    ProfileStat { label: Language.t("Followers"); value: root.card.followers; }
+                    ProfileStat { label: Language.t("Following"); value: root.card.following-count; }
+                }
+            }
+        }
+    }
+    if Auth.message != "": Text {
+        text: Language.t(Auth.message); color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+    }
+    if root.card.artist.id != "" || root.card.tracks.length > 0: Text {
+        text: Language.t("Favorite music"); color: Theme.foreground; font-size: 15px; font-weight: 600;
+    }
+    if root.card.artist.id != "": HorizontalLayout {
+        height: 48px; spacing: 12px;
+        CoverArt { width: 48px; height: 48px; radius: 24px; cover-slot: root.card.artist.cover-slot; }
+        Text {
+            text: root.card.artist.title; font-size: 14px; color: Theme.foreground;
+            vertical-alignment: center; overflow: elide;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { Shell.settings-open = false; App.open-collection(root.card.artist); }
+            }
+        }
+    }
+    for track[i] in root.card.tracks: TrackListRow {
+        track: track; number: i + 1; current: track.index == App.now-index;
+        song-card: true;
+        activate => { App.play-profile-track(root.own, i); }
+    }
+}
+
+component PublicProfilePage inherits VerticalLayout {
+    padding: 20px; spacing: 12px;
+    HorizontalLayout {
+        height: 32px; spacing: 12px; alignment: start;
+        HomeTextButton { text: "‹ " + Language.t("Back"); clicked => { App.detail-back(); } }
+        if App.detail-ready: HomeTextButton {
+            text: App.pin-busy ? "Saving…" : App.detail-pinned ? "Unpin" : "Pin";
+            clicked => { App.pin-collection(App.detail); }
+        }
+        Text { text: App.pin-status; color: Theme.secondary; vertical-alignment: center; overflow: elide; }
+    }
+    if !App.detail-ready: Text { text: Language.t(App.detail-status); color: Theme.secondary; }
+    if App.detail-ready: ScrollView {
+        vertical-stretch: 1;
+        ProfileView { width: parent.width; y: 0px; own: false; }
+    }
+}
+
 component CollectionDetail inherits Rectangle {
     in property <CollectionRow> entry: App.detail;
     VerticalLayout {
@@ -3691,7 +3846,7 @@ component CollectionDetail inherits Rectangle {
             height: 32px; spacing: 8px; alignment: start;
             HomeTextButton { text: "‹ Back"; clicked => { App.detail-back(); } }
             if App.detail-tracks.length > 0: HomeTextButton { text: "Play"; clicked => { App.play-collection(0); } }
-            if entry.kind >= 1 && entry.kind != 6 && entry.id != "": HomeTextButton {
+            if entry.kind >= 1 && entry.id != "": HomeTextButton {
                 text: App.pin-busy ? "Saving…" : App.detail-pinned ? "Unpin" : "Pin";
                 clicked => { App.pin-collection(root.entry); }
             }
@@ -3712,7 +3867,7 @@ component CollectionDetail inherits Rectangle {
             height: 145px; spacing: 20px;
             if entry.kind != 5: CoverArt {
                 width: 145px; height: 145px;
-                cover-slot: root.entry.cover-slot; radius: root.entry.kind == 3 || root.entry.kind == 6 ? 73px : 12px;
+                cover-slot: root.entry.cover-slot; radius: root.entry.kind == 3 ? 73px : 12px;
             }
             if entry.kind == 5: MixCover {
                 width: 145px; height: 145px;
@@ -3721,14 +3876,14 @@ component CollectionDetail inherits Rectangle {
             VerticalLayout {
                 alignment: center; spacing: 6px;
                 Text {
-                    text: root.entry.kind == 6 ? "PUBLIC PROFILE" : root.entry.kind == 2 ? "ALBUM" : root.entry.kind == 3 ? "ARTIST" : "PLAYLIST";
+                    text: root.entry.kind == 2 ? "ALBUM" : root.entry.kind == 3 ? "ARTIST" : "PLAYLIST";
                     color: Theme.tertiary; font-size: 12px;
                 }
                 Text { text: root.entry.title; overflow: elide; color: Theme.foreground; font-size: 34px; font-weight: 750; }
-                Text { text: root.entry.subtitle; overflow: elide; color: Theme.secondary; font-size: 14px; wrap: root.entry.kind == 6 ? word-wrap : no-wrap; }
+                Text { text: root.entry.subtitle; overflow: elide; color: Theme.secondary; font-size: 14px; }
                 if App.detail-description != "": Text {
                     text: App.detail-description; color: Theme.secondary; font-size: 13px;
-                    height: root.entry.kind == 6 ? 52px : 34px; wrap: word-wrap; overflow: elide;
+                    height: 34px; wrap: word-wrap; overflow: elide;
                 }
                 Text { text: App.detail-status; color: Theme.tertiary; font-size: 13px; overflow: elide; }
             }
@@ -4388,7 +4543,8 @@ export component MainWindow inherits Window {
                 }
                 if App.page == 3: LibraryIndex { }
                 if App.page == 10: LocalTracksPage { }
-                if App.page == 9: CollectionDetail { }
+                if App.page == 9 && App.detail.kind != 6: CollectionDetail { }
+                if App.page == 9 && App.detail.kind == 6: PublicProfilePage { }
                 if App.page == 7: Rectangle {
                     x: 32px; y: 58px; width: parent.width - 64px; height: parent.height - 58px;
                     Text { text: "Playlists"; color: Theme.foreground; font-size: 32px; font-weight: 750; }
@@ -5192,7 +5348,7 @@ export component MainWindow inherits Window {
                 }
             }
             Rectangle {
-                width: 248px; height: 184px;
+                width: 300px; height: 200px;
                 Image {
                     y: 0px; width: 104px; height: 104px;
                     source: @image-url("icons/logo.svg"); colorize: Theme.foreground;
@@ -5206,15 +5362,15 @@ export component MainWindow inherits Window {
                     }
                 }
                 HorizontalLayout {
-                    y: 158px; width: parent.width; height: 18px; spacing: 8px;
+                    y: 154px; width: parent.width; height: 40px; spacing: 8px;
                     Text {
-                        width: parent.width - 60px; height: 18px;
+                        horizontal-stretch: 1; vertical-alignment: center;
                         color: Theme.secondary; font-size: 11px; overflow: elide;
                         text: Language.t(root.load-label);
                     }
                     Text {
-                        width: 44px; height: 18px; horizontal-alignment: right;
-                        color: Theme.foreground; font-size: 12px; font-weight: 600;
+                        width: 100px; horizontal-alignment: right; vertical-alignment: center;
+                        color: Theme.foreground; font-size: 30px; font-weight: 650;
                         text: root.load-percent + "%";
                     }
                 }
@@ -5245,6 +5401,11 @@ export component MainWindow inherits Window {
                 double-click-queues: App.double-click-queues;
                 changed-track-click(value) => { App.set-double-click-queues(value); }
                 open-local-tracks => { root.close-settings(); App.nav(10); }
+                if Settings.page == SettingsPage.Profile: VerticalLayout {
+                    spacing: 16px;
+                    if Auth.enabled: ProfileView { own: true; }
+                    ProfileSettings {}
+                }
                 if Settings.page == SettingsPage.Audio: SettingsEqualizer {
                     enabled: App.eq-enabled; gains: App.eq-gains; groups: App.eq-preset-groups;
                     toggle(value) => { App.set-eq-enabled(value); }

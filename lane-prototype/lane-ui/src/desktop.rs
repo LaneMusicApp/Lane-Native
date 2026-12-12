@@ -57,12 +57,20 @@ mod synthetic_fixture_tests {
         desktop.player.preferences.volume = 0.25;
         writer.save(desktop.session_snapshot(false), false).unwrap();
         desktop.player.preferences.volume = 0.75;
+        desktop.player.preferences.profile_pins.push(crate::collections::to_pin(&crate::CollectionRow {
+            kind: crate::collections::USER, id: "liner:fixture".into(), title: "Test listener".into(),
+            ..Default::default()
+        }).unwrap());
         writer.save(desktop.session_snapshot(true), true).unwrap();
         let storage = SqliteStorage::open(&db_path).unwrap();
         let saved = storage.load(SnapshotKey::AccountPlayer { owner: "test:owner" }).unwrap().unwrap();
         let session: NativeSession = serde_json::from_slice(&saved.bytes).unwrap();
         assert!(session.sidebar_expanded);
-        assert_eq!(PlayerState::restore(session.player).preferences.volume, 0.75);
+        let preferences = PlayerState::restore(session.player).preferences;
+        assert_eq!(preferences.volume, 0.75);
+        let target = crate::collections::from_pin(&preferences.profile_pins[0]);
+        assert_eq!(target.kind, crate::collections::USER);
+        assert_eq!(target.id, "liner:fixture");
         assert!(storage.load(SnapshotKey::AccountPlayer { owner: "other:owner" }).unwrap().is_none());
         drop(storage);
         drop(writer);

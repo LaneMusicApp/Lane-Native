@@ -24,7 +24,7 @@ mod signup;
 
 use crate::{
     App, Auth, MainWindow, PlaylistTextMatch, PlaylistTrackMatches, PrivacyOption, Shell, State, home::MixCard,
-    collections, liked_thumbs, publish_player, refresh_likes, track_search,
+    collections, liked_thumbs, profile, publish_player, refresh_likes, track_search,
 };
 
 pub(crate) enum Command {
@@ -51,6 +51,9 @@ pub(crate) enum Command {
     MovePlaylistItem(String, String, Option<String>, f64),
     Privacy(Privacy),
     UpdateProfile(serde_json::Value),
+    ReadProfile(String, String, mpsc::SyncSender<Option<Profile>>),
+    Follow(String, bool),
+    ShareProfile(bool, String, String),
     SavePins(Vec<Pin>),
     Catalog(lane_core::catalog::DetailKind, String, mpsc::SyncSender<Result<lane_core::catalog::Details, String>>),
     PlaybackUrl {
@@ -62,7 +65,7 @@ pub(crate) enum Command {
 
 enum Event {
     Signup(signup::Response),
-    User(User, String),
+    User(User, String, bool),
     Likes(Vec<Arc<Track>>, bool),
     LikesFailed(&'static str, bool),
     LikesCurrent,
@@ -83,6 +86,9 @@ enum Event {
     Pins(Vec<Pin>),
     PinsSaved(Result<Vec<Pin>, &'static str>),
     Profile(Profile),
+    Customization(lane_platform::catalog::ProfileCustomization),
+    Followed(String, bool, Option<u64>),
+    ProfileShared(bool, String, String),
     Privacy(Privacy),
     ProfileUpdated(User),
     SignedOut(&'static str),
@@ -258,6 +264,18 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 }
                 continue;
             }
+            Command::ReadProfile(viewer, id, result) => {
+                if viewer != account_owner || viewer.is_empty() || id.is_empty() {
+                    let _ = result.send(None);
+                    continue;
+                }
+                let _ = result.send(client.profile(&id).ok());
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
             Command::Catalog(kind, id, result) => {
                 let response = client.catalog_details(kind, &id).map_err(|error| error.message().to_owned());
                 let _ = result.send(response);
@@ -332,6 +350,12 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             action => {
                 let result = match action {
+                    Command::Follow(owner, follow) => profile::follow_id(&account_owner, &owner)
+                        .ok_or(Error::InvalidResponse)
+                        .and_then(|id| client.follow_user(id, follow))
+                        .map(|(following, count)| Event::Followed(owner, following, count)),
+                    Command::ShareProfile(own, owner, title) => client.share_profile(&owner, &title)
+                        .map(|url| Event::ProfileShared(own, owner, url)),
                     Command::Playlist(id) => client.playlist(&id).map(Event::Playlist),
                     Command::SetLiked(track, liked) if track.id.starts_with("local:") => {
                         let entry = if liked {
@@ -470,7 +494,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         if client.save_session().is_err() {
             issues.push("The system credential store is unavailable. Unlock it and sync again to restore the session after restart.".into());
         }
-        if events.send(Event::User(user, owner)).is_err() {
+        if events.send(Event::User(user, owner, restoring)).is_err() {
             break;
         }
 
@@ -536,6 +560,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         read_section!("Profile", client.profile(&id), |value| Some(
             Event::Profile(value)
         ));
+        read_section!("Profile music", client.profile_customization(), |value| Some(Event::Customization(value)));
         if issues.is_empty() && client.save_session().is_err() {
             issues.push("The system credential store is unavailable. Unlock it and sync again to restore the session after restart.".into());
         }
@@ -1187,9 +1212,8 @@ pub fn install(
             {
                 println!("ACCOUNT_SYNC_READY_MS={}", started.elapsed().as_millis());
             }
-            // Start the splash once the account service is alive and the first
-            // user identity arrives; it stays until Home's artwork settles.
-            if matches!(&event, Event::User(..)) && auth.get_locked() {
+            // A late restore must not restart the eight-second startup deadline.
+            if matches!(&event, Event::User(_, _, false)) && auth.get_locked() {
                 crate::startup::begin(&ui, &state);
             }
             apply(&ui, &mut state.borrow_mut(), event);
@@ -1226,7 +1250,13 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     let app = ui.global::<App>();
     match event {
         Event::Signup(response) => signup::apply(&auth, response),
-        Event::User(user, owner) => {
+        Event::User(user, owner, _) => {
+            let mut card = app.get_account_profile();
+            if card.owner != owner.as_str() {
+                card = Default::default();
+                card.owner = owner.as_str().into();
+                app.set_account_profile(card);
+            }
             if state.fetches.is_none() {
                 state.fetches = state.catalog.clone().map(crate::remote::Fetches::new);
                 state.home_pending = if state.fetches.is_some() { crate::remote::HOME_FEED_COUNT } else { 0 };
@@ -1251,6 +1281,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                     app.set_view_mode(state.desktop.liked_view);
                     crate::settings::publish(ui, &state.desktop.player.preferences);
                     crate::settings::restore_library(ui, state);
+                    collections::publish_pins(ui, state, Vec::new());
                     state.tags.cancel();
                     app.set_tags_enabled(state.desktop.player.preferences.tags_enabled);
                     app.set_liked_tag(0);
@@ -1262,7 +1293,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                     eprintln!("Restore account playback state: {error}");
                 },
             }
-            show_profile_identity(&auth, &user);
+            show_profile_identity(ui, state, &user);
             auth.set_email(user.email.as_deref().unwrap_or("").into());
             let options = privacy_options(&user.privacy);
             if !options.is_empty() {
@@ -1485,36 +1516,46 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
         }
         Event::Profile(profile) => {
-            if let Some(privacy) = profile.privacy {
-                auth.set_privacy(model(privacy_options(&privacy)));
+            if let Some(privacy) = &profile.privacy {
+                auth.set_privacy(model(privacy_options(privacy)));
+                profile::privacy(&app, privacy);
             }
-            let mut stats = Vec::new();
-            if let Some(ms) = profile.listened_duration_ms {
-                let minutes = (ms / 60_000.0) as u64;
-                stats.push(format!(
-                    "Listening time: {} h {} min",
-                    minutes / 60,
-                    minutes % 60
-                ));
+            let mut card = app.get_account_profile();
+            profile::stats(&mut card, &profile);
+            app.set_account_profile(card);
+        }
+        Event::Customization(music) => {
+            let mut card = app.get_account_profile();
+            profile::music(state, &mut card, music);
+            app.set_account_profile(card);
+        }
+        Event::Followed(owner, following, count) => {
+            let mut card = app.get_public_profile();
+            if card.owner == owner.as_str() {
+                card.following = following;
+                if let Some(count) = count { card.followers = count.to_string().into(); }
+                app.set_public_profile(card);
             }
-            if let Some(count) = profile.liked_tracks_count {
-                stats.push(format!("Liked tracks: {count}"));
+            auth.set_busy(false);
+            auth.set_message("".into());
+        }
+        Event::ProfileShared(own, owner, url) => {
+            let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
+            if card.owner == owner.as_str() && card.can_share {
+                card.link = url.into();
+                if own { app.set_account_profile(card); } else { app.set_public_profile(card); }
             }
-            if let Some(count) = profile.followers_count {
-                stats.push(format!("Followers: {count}"));
-            }
-            if let Some(count) = profile.following_count {
-                stats.push(format!("Following: {count}"));
-            }
-            auth.set_stats(stats.join(" · ").into());
+            auth.set_busy(false);
+            auth.set_message("".into());
         }
         Event::Privacy(privacy) => {
+            profile::privacy(&app, &privacy);
             auth.set_privacy(model(privacy_options(&privacy)));
             auth.set_busy(false);
             auth.set_message("".into());
         }
         Event::ProfileUpdated(user) => {
-            show_profile_identity(&auth, &user);
+            show_profile_identity(ui, state, &user);
             auth.set_busy(false);
             auth.set_message("".into());
         }
@@ -1545,17 +1586,27 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_username("".into());
             auth.set_email("".into());
             auth.set_bio("".into());
-            auth.set_stats("".into());
             auth.set_privacy(ModelRc::default());
         }
     }
 }
 
-fn show_profile_identity(auth: &Auth, user: &User) {
+fn show_profile_identity(ui: &MainWindow, state: &mut State, user: &User) {
+    let auth = ui.global::<Auth>();
+    let app = ui.global::<App>();
     auth.set_name(user.name().into());
     auth.set_display_name(user.display_name.as_deref().unwrap_or("").into());
     auth.set_username(user.username.as_deref().unwrap_or("").into());
     auth.set_bio(user.bio.as_deref().unwrap_or("").into());
+    let mut card = app.get_account_profile();
+    card.display_name = auth.get_display_name();
+    card.username = auth.get_username();
+    card.bio = auth.get_bio();
+    let avatar = state.catalog.as_ref().map(|catalog|
+        catalog.profile_media_url(user.avatar_url.as_deref().unwrap_or_default())).unwrap_or_default();
+    card.avatar_slot = state.register_cover(&avatar);
+    app.set_account_profile(card);
+    profile::privacy(&app, &user.privacy);
 }
 
 pub(super) fn publish_likes(ui: &MainWindow, state: &mut State, likes: &[Arc<Track>]) {

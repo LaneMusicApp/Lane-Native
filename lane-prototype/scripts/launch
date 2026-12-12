@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Installed next to a checkout symlink. A configured checkout wins even
+# inside another worktree, so cd never silently switches the running build.
+base=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+repo=${LANE_NATIVE_CHECKOUT:-"$base/checkout"}
+if [[ -z ${LANE_NATIVE_CHECKOUT:-} && ! -L $repo && ! -d $repo ]]; then
+    repo=$(pwd -P)
+    while [[ $repo != / && ! -f $repo/lane-prototype/lane-ui/Cargo.toml ]]; do
+        repo=$(dirname "$repo")
+    done
+fi
+if [[ -d "$repo/lane-prototype" ]]; then repo="$repo/lane-prototype"; fi
+if [[ ! -f "$repo/lane-ui/Cargo.toml" ]]; then
+    echo "Lane checkout unavailable: $repo. Set LANE_NATIVE_CHECKOUT." >&2
+    exit 1
+fi
+repo=$(realpath "$repo")
+binary="$repo/target/release/lane-native"
+if [[ ${1:-} == --which ]]; then
+    echo "$binary"
+    exit 0
+fi
+if [[ ! -x "$binary" ]]; then
+    echo "Build Lane in $repo: cargo build --locked --release -p lane-ui -j 2" >&2
+    exit 1
+fi
+exec "$binary" "$@"

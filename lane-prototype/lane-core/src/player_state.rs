@@ -91,6 +91,9 @@ pub struct Preferences {
     pub eq_custom_presets: Vec<serde_json::Value>,
     pub search_history: Vec<String>,
     pub search_items: Vec<SearchHistoryItem>,
+    /// The sidebar service only accepts playlists, albums and artists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profile_pins: Vec<crate::account::Pin>,
     pub tags_enabled: bool,
     pub track_tags: std::collections::HashMap<String, Vec<crate::track_tags::TrackTag>>,
     pub vibe_character: i32,
@@ -139,6 +142,7 @@ impl Default for Preferences {
             eq_custom_presets: Vec::new(),
             search_history: Vec::new(),
             search_items: Vec::new(),
+            profile_pins: Vec::new(),
             tags_enabled: false,
             track_tags: std::collections::HashMap::new(),
             vibe_character: 0,

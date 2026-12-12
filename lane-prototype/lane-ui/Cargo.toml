@@ -4,6 +4,7 @@ description = "Lane UI prototype: Slint-based native shell"
 publish = false
 edition = "2024"
 build = "build.rs"
+default-run = "lane-native"
 
 [[bin]]
 name = "lane-native"

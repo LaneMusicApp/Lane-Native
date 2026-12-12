@@ -25,6 +25,7 @@ pub struct Collections {
     origin: i32,
     indices: Vec<usize>,
     pending: Option<Receiver<Result<Collection, String>>>,
+    pending_profile: Option<Receiver<Result<crate::profile::Loaded, String>>>,
 }
 
 impl Collections {
@@ -67,6 +68,7 @@ pub fn from_pin(pin: &Pin) -> CollectionRow {
         PinKind::Album => (ALBUM, "Album"),
         PinKind::Artist => (ARTIST, "Artist"),
         PinKind::Playlist => (PLAYLIST, "Playlist"),
+        PinKind::User => (USER, "Profile"),
     };
     if kind == PLAYLIST && let Some(code) = pin.id.strip_prefix("country-mix-") {
         return row(COUNTRY, code, &pin.title, "Country Mix", "");
@@ -79,6 +81,7 @@ pub fn to_pin(row: &CollectionRow) -> Option<Pin> {
     let (kind, id, href) = match row.kind {
         ALBUM => (PinKind::Album, row.id.to_string(), "/collection?type=album&id="),
         ARTIST => (PinKind::Artist, row.id.to_string(), "/artist?id="),
+        USER => (PinKind::User, row.id.to_string(), "/user?id="),
         PLAYLIST => (PinKind::Playlist, row.id.to_string(), "/collection?type=playlist&id="),
         OWNED => (PinKind::Playlist, row.id.to_string(), "/library/playlist?id="),
         COUNTRY => (PinKind::Playlist, format!("country-mix-{}", row.id), "/collection?type=playlist&id="),
@@ -87,7 +90,8 @@ pub fn to_pin(row: &CollectionRow) -> Option<Pin> {
     let encoded = lane_platform::catalog::encode_id(&id);
     Some(Pin {
         kind, title: row.title.to_string(),
-        image_url: (!row.cover_url.is_empty()).then(|| row.cover_url.to_string()),
+        image_url: (!row.cover_url.is_empty() && (kind != PinKind::User || row.cover_url.len() <= 2048))
+            .then(|| row.cover_url.to_string()),
         href: format!("{href}{encoded}"), id,
     })
 }
@@ -97,7 +101,9 @@ pub fn is_pinned(state: &State, target: &CollectionRow) -> bool {
     state.pins.iter().any(|entry| entry.kind == pin.kind && entry.id == pin.id)
 }
 
-pub fn publish_pins(ui: &MainWindow, state: &mut State, pins: Vec<Pin>) {
+pub fn publish_pins(ui: &MainWindow, state: &mut State, mut pins: Vec<Pin>) {
+    pins.retain(|p| p.kind != PinKind::User);
+    pins.extend(state.desktop.player.preferences.profile_pins.iter().filter(|p| p.kind == PinKind::User).cloned());
     let current = state.collections.current.clone();
     let rows: Vec<SidebarPin> = pins.iter().map(|pin| {
         let tile = from_pin(pin);
@@ -105,7 +111,7 @@ pub fn publish_pins(ui: &MainWindow, state: &mut State, pins: Vec<Pin>) {
             title: pin.title.clone().into(),
             cover: slint::Image::default(),
             cover_slot: state.register_cover(&tile.cover_url),
-            round: pin.kind == PinKind::Artist,
+            round: matches!(pin.kind, PinKind::Artist | PinKind::User),
             active: current.as_ref().is_some_and(|entry| entry.kind == tile.kind && entry.id == tile.id),
         }
     }).collect();
@@ -144,6 +150,14 @@ fn toggle_pin(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     } else {
         pins.push(pin);
     }
+    if target.kind == USER {
+        state.desktop.player.preferences.profile_pins = pins.iter()
+            .filter(|p| p.kind == PinKind::User).cloned().collect();
+        app.set_pin_status("".into());
+        publish_pins(ui, state, pins);
+        return;
+    }
+    pins.retain(|p| p.kind != PinKind::User);
     let Some(commands) = state.account_commands.clone() else {
         publish_pins(ui, state, pins);
         return;
@@ -158,36 +172,14 @@ fn toggle_pin(ui: &MainWindow, state: &mut State, target: CollectionRow) {
 
 pub fn profile_rows(state: &mut State, profiles: Vec<lane_platform::catalog::PublicProfile>) -> Vec<CollectionRow> {
     profiles.into_iter().map(|profile| {
-        let title = if profile.display_name.trim().is_empty() { &profile.username } else { &profile.display_name };
-        let mut target = row(USER, &format!("{}:{}", profile.backend, profile.username), title,
-            &format!("@{} · Profile", profile.username), &profile.avatar_url);
-        target.cover_slot = state.register_cover(&profile.avatar_url);
+        let username = &profile.social.username;
+        let title = profile.display_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(username);
+        let avatar = profile.avatar_url.as_deref().unwrap_or_default();
+        let mut target = row(USER, &format!("{}:{username}", profile.backend), title,
+            &format!("@{username} · Profile"), avatar);
+        target.cover_slot = state.register_cover(avatar);
         target
     }).collect()
-}
-
-fn profile_collection(catalog: &Catalog, profile: lane_platform::catalog::PublicProfile) -> Collection {
-    let mut tracks = profile.tracks();
-    for track in &mut tracks { track.cover_url = catalog.media_url(&track.cover_url); }
-    let mut stats = Vec::new();
-    for (count, label) in [(profile.followers_count, "followers"), (profile.following_count, "following"),
-        (profile.liked_tracks_count, "liked tracks")] {
-        if let Some(count) = count.filter(|value| value.is_finite() && *value >= 0.0) {
-            stats.push(format!("{count:.0} {label}"));
-        }
-    }
-    if let Some(ms) = profile.listened_duration_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
-        stats.push(format!("{:.1} h listened", ms / 3_600_000.0));
-    }
-    let subtitle = if stats.is_empty() { format!("@{}", profile.username) }
-        else { format!("@{} · {}", profile.username, stats.join(" · ")) };
-    let title = if profile.display_name.trim().is_empty() { profile.username } else { profile.display_name };
-    let related = profile.artist.filter(|artist| !artist.id.is_empty()).map(|artist| SearchResult::Artist(
-        lane_core::catalog::Artist { id: artist.id, name: artist.name,
-            cover: (!artist.cover_url.is_empty()).then(|| lane_core::catalog::Cover { url: catalog.media_url(&artist.cover_url),
-                width: 0.0, height: 0.0, fallback_url: None }) }
-    )).into_iter().collect();
-    Collection { playlist_id: None, title, subtitle, description: profile.bio, cover_url: profile.avatar_url, tracks, related }
 }
 
 pub fn search_rows(state: &mut State, results: Vec<SearchResult>) -> Vec<CollectionRow> {
@@ -356,6 +348,8 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let app = ui.global::<App>();
     let collections = &mut state.collections;
     collections.pending = None;
+    collections.pending_profile = None;
+    app.set_public_profile(Default::default());
     collections.indices.clear();
     collections.current = Some(target.clone());
     app.set_detail(target.clone());
@@ -367,6 +361,10 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     app.set_detail_status("Loading…".into());
     app.set_detail_ready(false);
     app.invoke_nav(9);
+    if target.kind == USER {
+        state.collections.pending_profile = Some(crate::profile::load(state, &target.id));
+        return;
+    }
     let Some(catalog) = state.catalog.clone() else {
         local_detail(ui, state, &target, "This collection is unavailable offline.");
         return;
@@ -380,13 +378,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let cover_url = target.cover_url.to_string();
     let account = state.account_commands.clone();
     std::thread::spawn(move || {
-        let result = if target_kind == USER {
-            let Some((backend, username)) = target_id.split_once(':') else {
-                let _ = sender.send(Err("Invalid public profile".into())); return;
-            };
-            catalog.public_profile(username, backend, true).and_then(|profile|
-                profile.map(|profile| profile_collection(&catalog, profile)).ok_or_else(|| "Profile unavailable".into()))
-        } else if target_kind == COUNTRY {
+        let result = if target_kind == COUNTRY {
             catalog.country_mix(&target_id, title.split_once(" · ").map_or(title.as_str(), |(_, name)| name))
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
         } else if target_kind == ARTIST && target_id.is_empty() {
@@ -457,6 +449,26 @@ fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, erro
 }
 
 pub fn poll(ui: &MainWindow, state: &mut State) {
+    if let Some(receiver) = &state.collections.pending_profile {
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("Profile unavailable".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        state.collections.pending_profile = None;
+        let app = ui.global::<App>();
+        if app.get_page() == 9 {
+            match result {
+                Ok(loaded) => {
+                    app.set_public_profile(loaded.into_card(state));
+                    app.set_detail_ready(true);
+                    app.set_detail_status("".into());
+                }
+                Err(error) => app.set_detail_status(error.into()),
+            }
+        }
+        return;
+    }
     let Some(receiver) = &state.collections.pending else { return };
     let result = match receiver.try_recv() {
         Ok(result) => result,
@@ -491,7 +503,7 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
             update_saved_status(ui, state);
             app.set_detail_description(collection.description.into());
             app.set_detail_ready(true);
-            app.set_detail_status(if collection.tracks.is_empty() && target.kind == USER { "No public tracks" } else if collection.tracks.is_empty() { "No playable tracks" } else { "" }.into());
+            app.set_detail_status(if collection.tracks.is_empty() { "No playable tracks" } else { "" }.into());
             let indices = state.register_tracks(collection.tracks);
             set_tracks(ui, state, indices);
             app.set_detail_related(model(search_rows(state, collection.related)));
@@ -515,6 +527,7 @@ fn artist_target(state: &State, index: usize) -> Option<CollectionRow> {
 }
 
 pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    crate::profile::install(ui, &state);
     let app = ui.global::<App>();
     app.on_open_chart_artist({
         let weak = ui.as_weak();
@@ -647,6 +660,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 load(&ui, &mut state, target);
             } else {
                 state.collections.pending = None;
+                state.collections.pending_profile = None;
                 ui.global::<App>().invoke_nav(state.collections.origin);
             }
         }

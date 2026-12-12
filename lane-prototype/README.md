@@ -19,9 +19,26 @@ web client; the UI renders the fixture-based mixes in offline mode.
 ## Build and run
 
 ```bash
-cargo build --release -p lane-ui -j 1
-./target/release/lane-ui
+cargo build --locked --release -p lane-ui -j 2
+./target/release/lane-native
 ```
+
+`lane-ui` is still built for existing scripts. To use the same release from
+any directory on Linux, run these commands from `lane-prototype/` with
+`~/.local/bin` on `PATH`:
+
+```sh
+mkdir -p ~/.local/bin ~/.local/opt/lane-native
+install -m 755 scripts/launch ~/.local/opt/lane-native/launch
+ln -sfn "$(pwd -P)" ~/.local/opt/lane-native/checkout
+ln -sfn ../opt/lane-native/launch ~/.local/bin/lane-native
+lane-native --which
+lane-native --version
+```
+
+Rebuild after source changes. The launcher prefers the configured checkout,
+or discovers `lane-prototype/` from the current directory when unconfigured.
+Use `LANE_NATIVE_CHECKOUT=/path/to/checkout lane-native` to override it.
 
 Or launch the already-built binary without recompiling:
 

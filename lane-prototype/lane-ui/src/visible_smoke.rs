@@ -8,6 +8,43 @@ use slint::{
 
 use crate::{App, Auth, MainWindow, Shell, ShortcutAction, ShortcutScope, State};
 
+/// Exercise both layouts without a session or calls to the account service.
+pub fn seed_profile(ui: &MainWindow, state: &State, own: bool) {
+    let app = ui.global::<App>();
+    let mut card = crate::ProfileCard {
+        owner: "liner:fixture".into(), display_name: "Test listener".into(),
+        username: "test_listener".into(), bio: "Music for a rainy afternoon.".into(),
+        can_share: true, can_follow: !own,
+        avatar_slot: state.track_cover_slots.row_data(0).unwrap_or_default(),
+        banner_slot: state.track_cover_slots.row_data(1).unwrap_or_default(),
+        artist: crate::CollectionRow { kind: crate::collections::ARTIST, id: "fixture".into(),
+            title: "Test artist".into(), cover_slot: state.track_cover_slots.row_data(2).unwrap_or_default(),
+            ..Default::default() },
+        tracks: slint::ModelRc::new(slint::VecModel::from(state.liked_rows().take(3)
+            .map(|index| state.track_row(index)).collect::<Vec<_>>())),
+        ..Default::default()
+    };
+    crate::profile::stats(&mut card, &lane_core::account::Profile {
+        listened_duration_ms: Some(5_400_000.0), liked_tracks_count: Some(112),
+        followers_count: Some(12), following_count: Some(9), ..Default::default()
+    });
+    if own {
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_privacy(slint::ModelRc::new(slint::VecModel::from(vec![crate::PrivacyOption {
+            key: 0, checked: true, title: "Public profile".into(),
+        }])));
+        app.set_account_profile(card);
+        app.invoke_nav(4);
+        ui.global::<crate::Settings>().invoke_select_page(crate::SettingsPage::Profile);
+    } else {
+        app.set_detail(crate::CollectionRow { kind: crate::collections::USER, ..Default::default() });
+        app.set_public_profile(card);
+        app.set_detail_ready(true);
+        app.invoke_nav(9);
+    }
+}
+
 pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::path::PathBuf) -> Timer {
     let weak = ui.as_weak();
     let mut step = 0;

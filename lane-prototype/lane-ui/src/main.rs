@@ -28,6 +28,7 @@ mod local_media;
 mod new_releases;
 mod library;
 mod playback_history;
+mod profile;
 mod remote;
 mod vibe;
 mod vibe_language;
@@ -385,6 +386,8 @@ impl State {
         app.set_library_rows(ModelRc::default());
         settings::publish(ui, &self.desktop.player.preferences);
         app.set_search_collections(ModelRc::default());
+        app.set_account_profile(Default::default());
+        app.set_public_profile(Default::default());
         app.set_release_status("".into());
         app.set_release_loading(false);
         app.set_release_opening(-1);
@@ -547,7 +550,7 @@ impl State {
         for model in [ui.get_search_model(), ui.get_history_model(), ui.get_playlist_tracks(),
             ui.get_liked_thumbs(), ui.get_history_thumbs(), app.get_mix_tracks(),
             app.get_popular_model(), app.get_trending_model(), app.get_local_tracks(),
-            app.get_detail_tracks()] {
+            app.get_detail_tracks(), app.get_account_profile().tracks, app.get_public_profile().tracks] {
             keep.extend(model.iter().filter_map(|row| usize::try_from(row.index).ok()));
         }
         for model in [app.get_trends_russia(), app.get_trends_world()] {
@@ -1075,6 +1078,11 @@ fn audio_smoke(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>>
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        println!("Lane Native {} ({})", option_env!("LANE_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            std::env::current_exe()?.display());
+        return Ok(());
+    }
     if let [flag, path] = args.as_slice() {
         if flag == "--audio-smoke" { return audio_smoke(std::path::Path::new(path)); }
     }
@@ -1392,6 +1400,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "history-screenshot" && seed_fixture_history {
         ui.global::<App>().invoke_nav(5);
+    }
+    if matches!(options.scenario.as_str(), "profile-screenshot" | "public-profile-screenshot") {
+        visible_smoke::seed_profile(&ui, &state.borrow(), options.scenario == "profile-screenshot");
     }
     if let Some(page) = match options.scenario.as_str() {
         "settings-screenshot" => Some(SettingsPage::Playback),
@@ -2756,6 +2767,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 if let Some(id) = url.strip_prefix("local-cover:") {
                     let Some(root) = local_media::root() else { return slint::Image::default() };
                     state.covers.get_or_request(key, || CoverSource::Local(root, id.to_owned()))
+                } else if let Some(url) = url.strip_prefix("profile-banner:") {
+                    state.covers.get_or_request(key, || CoverSource::Banner(url.into()))
                 } else {
                     state.covers.get_or_request(key, || CoverSource::Remote(url.clone()))
                 }
