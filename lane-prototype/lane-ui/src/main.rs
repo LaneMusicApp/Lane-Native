@@ -22,6 +22,7 @@ mod home;
 mod history;
 mod home_snapshot;
 mod trends;
+mod track_search;
 mod track_tags;
 mod local_media;
 mod new_releases;
@@ -36,6 +37,7 @@ mod vibe_taste;
 mod vibe_blur;
 mod visible_smoke;
 mod settings;
+mod locale;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod overlay;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -242,8 +244,7 @@ struct State {
     saved_collection_dates: HashMap<(i32, String), i64>,
     pins: Vec<lane_core::account::Pin>,
     account_commands: Option<std::sync::mpsc::Sender<account::Command>>,
-    playlist_tracks: Vec<usize>,
-    playlist_item_ids: Vec<String>,
+    playlist_items: Vec<account::OwnedPlaylistItem>,
     playlist_id: String,
     playlist_revision: f64,
     playlist_context: String,
@@ -284,6 +285,12 @@ impl State {
         self.tags.cancel();
         self.local_media.invalidate();
         ui.global::<App>().set_local_tracks(ModelRc::default());
+        ui.global::<App>().set_local_count(0);
+        ui.global::<App>().set_local_count_ready(false);
+        ui.global::<App>().set_local_dragging(false);
+        ui.global::<App>().set_local_query("".into());
+        ui.global::<App>().set_local_search_open(false);
+        ui.global::<App>().set_local_remove_index(-1);
         ui.global::<App>().set_local_busy(false);
         ui.global::<App>().set_local_status("".into());
         ui.global::<App>().set_tags_enabled(false);
@@ -323,8 +330,7 @@ impl State {
         self.saved_artists.clear();
         self.saved_collection_dates.clear();
         self.pins.clear();
-        self.playlist_tracks.clear();
-        self.playlist_item_ids.clear();
+        self.playlist_items.clear();
         self.playlist_id.clear();
         self.playlist_revision = 0.0;
         self.playlist_context.clear();
@@ -415,7 +421,7 @@ impl State {
         ui.set_sidebar_pins(ModelRc::default());
         ui.set_liked_thumbs(ModelRc::default());
         ui.set_playlists(ModelRc::default());
-        ui.set_playlist_tracks(ModelRc::default());
+        account::clear_playlist_tracks(ui);
         ui.set_playlist_title("".into());
         ui.set_playlist_identity("".into());
         ui.set_playlist_description("".into());
@@ -438,6 +444,7 @@ impl State {
                 index: index as i32,
                 title: track.title.clone(),
                 artists: track.artists.clone(),
+                album: SharedString::default(),
                 duration: track.duration.clone(),
                 only_on_device: SharedString::default(),
             },
@@ -448,6 +455,7 @@ impl State {
                     index: index as i32,
                     title: track.title.as_str().into(),
                     artists: track.artists.as_str().into(),
+                    album: track.album.as_ref().map_or("", |album| album.title.as_str()).into(),
                     duration: time_text(track.duration_ms).into(),
                     only_on_device: track.only_on_device.as_deref().unwrap_or_default().into(),
                 }
@@ -457,6 +465,7 @@ impl State {
                 index: -1,
                 title: SharedString::default(),
                 artists: SharedString::default(),
+                album: SharedString::default(),
                 duration: SharedString::default(),
                 only_on_device: SharedString::default(),
             },
@@ -509,10 +518,11 @@ impl State {
         if self.remote_tracks.len() <= HIGH_WATER { return; }
         let app = ui.global::<App>();
         let mut keep = HashSet::new();
-        for list in [&self.popular, &self.trending, &self.search_results, &self.playlist_tracks,
+        for list in [&self.popular, &self.trending, &self.search_results,
                      &self.visible_likes, &self.playable_likes, &self.local_media.indices] {
             keep.extend(list.iter().copied());
         }
+        keep.extend(self.playlist_items.iter().map(|item| item.track_index));
         keep.extend(self.liked_rows());
         keep.extend(self.offline_likes.iter().flatten().copied());
         keep.extend(self.list_model.iter().filter_map(|row| usize::try_from(row.index).ok()));
@@ -859,11 +869,7 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
     app.set_playable_liked_count(playable.len() as i32);
     let duration = state.liked_rows().filter_map(|index| state.track(index))
         .map(|track| track.duration_ms).sum::<f64>() as u64 / 1000;
-    app.set_likes_duration(if duration >= 3600 {
-        format!("{} hr {} min", duration / 3600, duration / 60 % 60)
-    } else {
-        format!("{} min {} sec", duration / 60, duration % 60)
-    }.into());
+    app.set_likes_duration(duration.min(i32::MAX as u64) as i32);
     let grid_changed = rows_changed || state.visible_likes != visible;
     state.visible_likes = visible;
     state.playable_likes = playable;
@@ -937,6 +943,11 @@ impl FrameStats {
     fn start_navigation(&mut self, page: i32) {
         self.finish_navigation();
         self.navigation = Some((page, Instant::now(), None, Vec::new()));
+    }
+
+    fn begin_window(&mut self) {
+        self.window_start = self.intervals_ms.len();
+        self.last_frame = None;
     }
 
     fn print_window(&mut self, label: &str) {
@@ -1110,6 +1121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let ui = MainWindow::new()?;
+    locale::install(&ui);
     if let Some((width, height)) = std::env::var("LANE_UI_WINDOW_SIZE").ok()
         .and_then(|value| {
             let (width, height) = value.split_once('x')?;
@@ -1243,8 +1255,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         saved_collection_dates: HashMap::new(),
         pins: Vec::new(),
         account_commands: None,
-        playlist_tracks: Vec::new(),
-        playlist_item_ids: Vec::new(),
+        playlist_items: Vec::new(),
         playlist_id: String::new(),
         playlist_revision: 0.0,
         playlist_context: String::new(),
@@ -1318,7 +1329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings::restore_library(&ui, &state);
     }
     lyrics::install(&ui, state.clone());
-    install_window_callbacks(&ui);
+    install_window_callbacks(&ui, &state);
     if parity {
         prepare_parity(&ui, &state);
     }
@@ -1354,6 +1365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.set_track_count(likes.len() as i32);
             app.set_now_liked(likes.iter().any(|&liked| liked as i32 == app.get_now_index()));
             state.offline_likes = Some(likes);
+            local_media::refresh_rows(&ui, &state);
             history::refresh_likes(&ui, &state);
             state.sync_vibe_likes();
             refresh_likes(&ui, &mut state);
@@ -1389,6 +1401,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
     }
+    if matches!(options.scenario.as_str(), "playlist-search-smoke" | "playlist-search-screenshot") {
+        if let Some(timer) = visible_smoke::start_playlist(&ui, state.clone(), options.scenario == "playlist-search-smoke") {
+            timers.push(timer);
+        }
+    }
     if options.scenario == "home-native-pointer-smoke" {
         if !cfg!(target_os = "linux") || !seed_fixture_history {
             return Err("home-native-pointer-smoke requires the Linux synthetic Home fixture".into());
@@ -1404,6 +1421,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "local-smoke" {
         timers.push(visible_smoke::start_local(&ui, state.clone())?);
     }
+    if matches!(options.scenario.as_str(), "local-empty-screenshot" | "local-imported-screenshot" | "local-lyrics-screenshot") {
+        timers.push(visible_smoke::start_local_screenshot(&ui, state.clone(),
+            options.scenario == "local-lyrics-screenshot", options.scenario != "local-empty-screenshot")?);
+    }
     if options.scenario == "visible-smoke" {
         timers.push(visible_smoke::start(&ui));
     }
@@ -1418,6 +1439,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.scenario == "catalog-smoke" {
         timers.push(visible_smoke::start_catalog(&ui));
+    }
+    if options.scenario == "global-search-smoke" {
+        if !seed_fixture_history {
+            return Err("global-search-smoke requires a synthetic Home fixture".into());
+        }
+        timers.push(visible_smoke::start_global_search(&ui));
+    }
+    if matches!(options.scenario.as_str(), "global-search-results-screenshot" | "global-search-empty-screenshot") {
+        if !seed_fixture_history {
+            return Err("global search screenshots require a synthetic Home fixture".into());
+        }
+        visible_smoke::seed_global_search_screenshot(&ui, options.scenario == "global-search-results-screenshot");
     }
     if matches!(options.scenario.as_str(), "home-account-smoke" | "settings-account-smoke") {
         if !account_enabled { return Err("Account smoke requires the online account service".into()); }
@@ -1545,6 +1578,40 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     sync_history_shortcut(ui, state);
     effects::publish(ui, &state.desktop.player.preferences, &mut state.effects_view);
     publish_search_history(ui, state);
+}
+
+fn search_display_rows(
+    tracks: ModelRc<TrackRow>,
+    collections: ModelRc<CollectionRow>,
+    filter: i32,
+    language: i32,
+) -> ModelRc<SearchDisplayRow> {
+    use collections::{ALBUM, ARTIST, COUNTRY, LOCAL, OWNED, PLAYLIST, USER};
+    let track_rows = || tracks.iter().map(|track| SearchDisplayRow {
+        kind: SearchDisplayKind::Track, track, ..Default::default()
+    });
+    let collection_row = |collection| SearchDisplayRow {
+        kind: SearchDisplayKind::Collection, collection, ..Default::default()
+    };
+    let mut rows = Vec::new();
+    if matches!(filter, 0 | 2 | 4) {
+        let mut group = |title: &str, entries: Vec<SearchDisplayRow>| {
+            if entries.is_empty() { return; }
+            let title = locale::lookup(language as usize, title).to_uppercase();
+            rows.push(SearchDisplayRow { kind: SearchDisplayKind::Section, title: title.into(), ..Default::default() });
+            rows.extend(entries);
+        };
+        group("People", collections.iter().filter(|row| row.kind == USER).map(collection_row).collect());
+        group("Songs", track_rows().collect());
+        group("Artists", collections.iter().filter(|row| row.kind == ARTIST).map(collection_row).collect());
+        group("Albums", collections.iter().filter(|row| row.kind == ALBUM).map(collection_row).collect());
+        group("Playlists", collections.iter().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect());
+        group("In your library", collections.iter().filter(|row| matches!(row.kind, 0 | LOCAL)).map(collection_row).collect());
+    } else {
+        rows.extend(collections.iter().map(collection_row));
+        rows.extend(track_rows());
+    }
+    ModelRc::new(VecModel::from(rows))
 }
 
 fn publish_search_history(ui: &MainWindow, state: &mut State) {
@@ -1735,7 +1802,7 @@ struct ParityClick {
     y: f32,
 }
 
-fn install_window_callbacks(ui: &MainWindow) {
+fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
     let shell = ui.global::<Shell>();
     shell.set_minimize_disabled(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some());
     let weak = ui.as_weak();
@@ -1776,25 +1843,32 @@ fn install_window_callbacks(ui: &MainWindow) {
 
     #[cfg(not(target_os = "android"))]
     {
-        use slint::winit_030::{WinitWindowAccessor, winit::window::ResizeDirection};
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::{event::WindowEvent, window::ResizeDirection}};
         // Do not query zoom state inside macOS window events. Sampling the
         // stalled library smoke showed WindowDelegate::is_zoomed repeatedly
         // calling NSWindow::setStyleMask, which generates more window events
         // and starves both rendering and the event-loop timers. Keep macOS
         // maximize state in Shell (updated by the custom button/double-click).
-        #[cfg(not(target_os = "macos"))]
         {
-            use slint::winit_030::EventResult;
             let weak = ui.as_weak();
-            ui.window().on_winit_window_event(move |window, _| {
+            let state = _state.clone();
+            ui.window().on_winit_window_event(move |_window, event| {
                 if let Some(ui) = weak.upgrade() {
-                    let maximized = window.with_winit_window(|native| native.is_maximized()).unwrap_or_default();
-                    let shell = ui.global::<Shell>();
-                    if shell.get_maximized() != maximized {
-                        shell.set_maximized(maximized);
+                    if matches!(event, WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled | WindowEvent::DroppedFile(_))
+                        && let Ok(mut state) = state.try_borrow_mut()
+                        && local_media::drop_event(&ui, &mut state, event) {
+                        return EventResult::PreventDefault;
                     }
-                    if shell.get_edge_to_edge() != maximized {
-                        shell.set_edge_to_edge(maximized);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let maximized = _window.with_winit_window(|native| native.is_maximized()).unwrap_or_default();
+                        let shell = ui.global::<Shell>();
+                        if shell.get_maximized() != maximized {
+                            shell.set_maximized(maximized);
+                        }
+                        if shell.get_edge_to_edge() != maximized {
+                            shell.set_edge_to_edge(maximized);
+                        }
                     }
                 }
                 EventResult::Propagate
@@ -1824,6 +1898,16 @@ fn install_window_callbacks(ui: &MainWindow) {
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
     let weak = ui.as_weak();
+    ui.on_search_display_rows(search_display_rows);
+    // Match the visual weight of the reference's search labels on Windows.
+    if cfg!(target_os = "windows") {
+        let app = ui.global::<App>();
+        app.set_search_title_weight(500);
+        app.set_search_artist_weight(425);
+        app.set_search_empty_weight(550);
+        // Calibrate the input's Windows rasterization against Lane's Electron frontend.
+        app.set_search_query_weight(600);
+    }
     ui.global::<App>().on_mix_tile_color(mix_tile_color);
     ui.global::<App>().on_country_group(home::country_group);
     ui.global::<App>().on_country_tile(home::country_tile);
@@ -1933,6 +2017,22 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             publish_search_history(&ui, &mut state);
         }
     });
+    ui.global::<App>().on_select_search_filter({
+        let weak = weak.clone();
+        move |filter| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            app.set_search_filter(filter);
+            let mut query = app.get_search_text();
+            if filter != remote::SearchFilter::Users.index()
+                && let Some(text) = query.as_str().trim_start().strip_prefix('@')
+            {
+                query = text.into();
+                app.set_search_text(query.clone());
+            }
+            ui.global::<Shell>().invoke_search(query, false);
+        }
+    });
     ui.global::<App>().on_remove_search_query({
         let weak = weak.clone(); let state = state.clone();
         move |query| if let Some(ui) = weak.upgrade() {
@@ -1971,7 +2071,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 SearchHistoryItem::Query { title } => {
                     drop(state);
                     app.set_search_text(title.as_str().into());
-                    shell.invoke_search(title.into());
+                    shell.invoke_search(title.into(), false);
                 }
                 SearchHistoryItem::Track { track } => {
                     let context = format!("radio:{}", track.id);
@@ -1995,7 +2095,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     ui.global::<Shell>().on_search({
         let weak = weak.clone();
         let state = state.clone();
-        move |query| {
+        move |query, immediate| {
             let Some(ui) = weak.upgrade() else { return };
             let query = query.trim();
             let mut state = state.borrow_mut();
@@ -2004,25 +2104,40 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             app.set_search_active_filter(filter.index());
             let exact = filter == remote::SearchFilter::Users;
             let normalized = query.to_lowercase();
+            let ready = match filter {
+                remote::SearchFilter::Users => !query.strip_prefix('@').unwrap_or(query).is_empty(),
+                remote::SearchFilter::All => !query.is_empty(),
+                _ => normalized.chars().count() >= 2,
+            };
             let local: Vec<_> = if filter.local() && normalized.chars().count() >= 2 {
                 state.liked_rows().filter(|&index| state.track(index).is_some_and(|track|
                     track.title.to_lowercase().contains(&normalized) || track.artists.to_lowercase().contains(&normalized)))
                     .take(100).collect()
             } else { Vec::new() };
             let local_collections = if filter.local() && normalized.chars().count() >= 2 {
-                collections::search_library_rows(&state, &normalized)
+                collections::search_library_rows(&state, &normalized, ui.global::<Language>().get_selected() as usize)
             } else { Vec::new() };
             let rows = local.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
             state.search_results = local;
             ui.set_search_model(ModelRc::new(VecModel::from(rows)));
+            let no_local_results = state.search_results.is_empty() && local_collections.is_empty();
             app.set_search_collections(ModelRc::new(VecModel::from(local_collections)));
             let backend = if state.desktop.account_owner().is_some_and(|owner| owner.starts_with("hyprr:")) { "hyprr" } else { "liner" };
+            let online = state.fetches.is_some();
             if let Some(fetches) = state.fetches.as_mut() {
-                fetches.query(query, backend, filter);
-                ui.set_search_status(if query.is_empty() { "" } else if filter == remote::SearchFilter::Library { if state.search_results.is_empty() && app.get_search_collections().row_count() == 0 { "No library results" } else { "" } } else if exact { "Searching users…" } else { "Searching catalog…" }.into());
-            } else if !query.is_empty() {
-                ui.set_search_status(if exact { "User search needs an Internet connection" } else { "No results" }.into());
+                fetches.query(if ready { query } else { "" }, backend, filter, immediate);
             }
+            let status = match (ready, online, filter) {
+                (false, _, _) => "",
+                (true, _, remote::SearchFilter::Library) if no_local_results => "No library results",
+                (true, _, remote::SearchFilter::Library) => "",
+                (true, true, _) if exact || normalized.chars().count() == 1 => "Searching people…",
+                (true, true, _) => "Searching catalog…",
+                (true, false, _) if exact => "People search needs an Internet connection",
+                (true, false, _) if no_local_results => "Catalog search needs an Internet connection",
+                (true, false, _) => "",
+            };
+            ui.set_search_status(status.into());
             if filter == remote::SearchFilter::Library && normalized.chars().count() >= 2 {
                 state.desktop.player.preferences.record_search_query(query);
                 publish_search_history(&ui, &mut state);
@@ -2037,6 +2152,15 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if let Some(ui) = weak.upgrade() {
                 let app = ui.global::<App>();
                 let shell = ui.global::<Shell>();
+                if app.get_page() == 10 && page != 10 && page != 2 {
+                    app.set_local_remove_index(-1);
+                    app.set_local_dragging(false);
+                    app.set_local_search_open(false);
+                    if !app.get_local_query().is_empty() {
+                        app.set_local_query("".into());
+                        if let Ok(state) = state.try_borrow() { local_media::refresh_rows(&ui, &state); }
+                    }
+                }
                 if page != 0 && page != 2 && page != 4 {
                     app.set_vibe_settings_open(false);
                     app.set_vibe_language_picker_open(false);
@@ -2315,7 +2439,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 state.desktop.player.preferences.record_search_query(ui.global::<App>().get_search_text().as_str());
                 state.desktop.player.preferences.record_search_item(SearchHistoryItem::Track { track });
                 state.play_catalog(&[index], 0, &context);
-                shell.set_search_open(false);
                 publish_player(&ui, &mut state);
                 return;
             }
@@ -2728,36 +2851,31 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
         publish_player(ui, state);
     }
 
-    if let Some((tracks, remote_collections, people)) = state.fetches.as_mut().and_then(remote::Fetches::poll_search) {
-        let exact = app.get_search_active_filter() == remote::SearchFilter::Users.index();
-        let people_error = people.as_ref().err().cloned();
-        let mut rows = match people {
-            Ok(profiles) => collections::profile_rows(state, profiles),
-            Err(_) => Vec::new(),
-        };
-        rows.extend(app.get_search_collections().iter().filter(|row| row.kind != collections::USER));
-        rows.extend(collections::search_rows(state, remote_collections));
+    if let Some(result) = state.fetches.as_mut().and_then(remote::Fetches::poll_search) {
+        let mut rows = collections::profile_rows(state, result.people);
+        rows.extend(app.get_search_collections().iter());
+        rows.extend(collections::search_rows(state, result.collections));
         let mut ids = HashSet::new();
         rows.retain(|row| ids.insert((if row.kind == collections::OWNED { collections::PLAYLIST } else { row.kind }, row.id.to_string())));
         let has_collections = !rows.is_empty();
         app.set_search_collections(ModelRc::new(VecModel::from(rows)));
-        let track_error = tracks.as_ref().err().cloned();
-        if let Ok(tracks) = tracks {
-            let mut ids: HashSet<_> = state.search_results.iter().filter_map(|&index| state.track(index).map(|track| track.id.clone())).collect();
-            for track in tracks {
-                if ids.insert(track.id.clone()) {
-                    let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track])[0]);
-                    state.search_results.push(index);
-                }
+        let mut ids: HashSet<_> = state.search_results.iter().filter_map(|&index| state.track(index).map(|track| track.id.clone())).collect();
+        for track in result.tracks {
+            if ids.insert(track.id.clone()) {
+                let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track])[0]);
+                state.search_results.push(index);
             }
         }
         let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
         let has_results = !rows.is_empty() || has_collections;
-        let error = if exact { people_error } else { track_error };
-        if (error.is_none() || has_results) && ui.global::<Shell>().get_search_open() {
+        if result.complete && (result.error.is_none() || has_results) && ui.global::<Shell>().get_search_open() {
             state.desktop.player.preferences.record_search_query(app.get_search_text().as_str());
         }
-        ui.set_search_status(if has_results { "".into() } else if let Some(error) = error { error.into() } else { "No results".into() });
+        if has_results {
+            ui.set_search_status("".into());
+        } else if result.complete {
+            ui.set_search_status(result.error.unwrap_or_else(|| "No results".into()).into());
+        }
         ui.set_search_model(ModelRc::new(VecModel::from(rows)));
         publish_player(ui, state);
     }
@@ -2957,7 +3075,7 @@ fn install_timers(
         let mut hidden = false;
         let mut toggle = false;
         let mut playback_started = None;
-        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "hide") { 16 } else { 250 };
+        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "hide" | "settings-profile") { 16 } else { 250 };
         timer.start(TimerMode::Repeated, Duration::from_millis(interval), move || {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
@@ -3061,6 +3179,70 @@ fn install_timers(
                                 phase_time = 0.0;
                             }
                         }
+                    }
+                }
+                "settings-profile" => {
+                    let settings = ui.global::<Settings>();
+                    let shell = ui.global::<Shell>();
+                    let window = ui.window();
+                    let scale = window.scale_factor();
+                    let size = window.size();
+                    let width = size.width as f32 / scale;
+                    let height = size.height as f32 / scale;
+                    let left = (width - 900.0_f32.min(width - 32.0)) / 2.0;
+                    let top = (height - 700.0_f32.min(height * 0.92)) / 2.0;
+                    match phase {
+                        0 if phase_time >= 0.5 => {
+                            settings.set_profile_scroll(true);
+                            app.invoke_nav(4);
+                            settings.invoke_select_page(SettingsPage::Audio);
+                            assert!(shell.get_settings_open());
+                            println!("SETTINGS_PROFILE mode={}", if settings.get_legacy_effects() { "legacy" } else { "fast" });
+                            phase = 1;
+                            phase_time = 0.0;
+                        }
+                        1 if phase_time >= 0.6 => {
+                            stats.borrow_mut().begin_window();
+                            phase = 2;
+                            phase_time = 0.0;
+                        }
+                        2 | 3 => {
+                            // Wheel events traverse the real ScrollViews instead
+                            // of assigning offsets, so scroll hit testing is exercised.
+                            let nav = phase == 2;
+                            let x = if nav { left + 110.0 } else { width - left - 42.0 };
+                            let delta_y = if (phase_time * 2.0) as u32 % 2 == 0 { -18.0 } else { 18.0 };
+                            window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                                position: slint::LogicalPosition::new(x, top + 330.0),
+                                delta_x: 0.0, delta_y,
+                            });
+                            let value = if nav { settings.get_profile_nav_offset() } else { settings.get_profile_body_offset() };
+                            offset = offset.max(value.abs());
+                            if phase_time >= 2.5 {
+                                let label = if nav { "settings-nav-scroll" } else { "settings-body-scroll" };
+                                stats.borrow_mut().print_window(label);
+                                println!("SETTINGS_SCROLL label={label} max_offset={offset:.2}");
+                                assert!(offset > 1.0, "{label} did not scroll");
+                                stats.borrow_mut().begin_window();
+                                offset = 0.0;
+                                phase += 1;
+                                phase_time = 0.0;
+                            }
+                        }
+                        4 if phase_time >= 0.3 => {
+                            let page = [SettingsPage::Playback, SettingsPage::Appearance, SettingsPage::Shortcuts, SettingsPage::Audio][cycle as usize % 4];
+                            let started = Instant::now();
+                            settings.invoke_select_page(page);
+                            println!("SETTINGS_PAGE cycle={cycle} dispatch_us={}", started.elapsed().as_micros());
+                            cycle += 1;
+                            phase_time = 0.0;
+                            if cycle >= 8 {
+                                stats.borrow_mut().print_window("settings-page-animations");
+                                println!("SETTINGS_PROFILE_OK nav=true body=true pages={cycle}");
+                                phase = 5;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 "nav-cycles" => {

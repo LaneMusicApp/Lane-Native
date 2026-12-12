@@ -20,14 +20,17 @@ use lane_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
+mod signup;
+
 use crate::{
-    App, Auth, MainWindow, PrivacyOption, Shell, State, home::MixCard,
-    collections, liked_thumbs, publish_player, refresh_likes,
+    App, Auth, MainWindow, PlaylistTextMatch, PlaylistTrackMatches, PrivacyOption, Shell, State, home::MixCard,
+    collections, liked_thumbs, publish_player, refresh_likes, track_search,
 };
 
 pub(crate) enum Command {
     Restore,
     Login(String, Zeroizing<String>),
+    Signup(signup::Action),
     Sync,
     HistoryMore(Option<String>),
     RefreshHistory,
@@ -58,6 +61,7 @@ pub(crate) enum Command {
 }
 
 enum Event {
+    Signup(signup::Response),
     User(User, String),
     Likes(Vec<Arc<Track>>, bool),
     LikesFailed(&'static str, bool),
@@ -178,8 +182,19 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
     let mut playback_delivery = crate::playback_history::DeliveryState::default();
     while let Ok(command) = commands.recv() {
         let had_session = client.has_session();
+        let restoring = matches!(command, Command::Restore);
         let user = match command {
             Command::Restore => client.restore(),
+            Command::Signup(action) => {
+                if had_session { continue; }
+                match signup::execute(&mut client, action) {
+                    Ok(user) => Ok(Some(user)),
+                    Err(response) => {
+                        let _ = events.send(Event::Signup(response));
+                        continue;
+                    }
+                }
+            }
             Command::Login(email, password) => {
                 let result = client.login(&email, &password).map(Some);
                 drop(password);
@@ -439,8 +454,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             Err(error) => {
                 let _ = events.send(Event::Failed(
-                    error.message(),
-                    client.has_session() || matches!(error, Error::Vault | Error::InvalidResponse),
+                    if !had_session && !restoring { signup::auth_message(&error) } else { error.message() },
+                    client.has_session() || (restoring && matches!(error, Error::Vault | Error::InvalidResponse)),
                 ));
                 continue;
             }
@@ -596,6 +611,151 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
 }
 
+pub(super) struct OwnedPlaylistItem {
+    pub(super) track_index: usize,
+    id: String,
+    search_text: String,
+}
+
+fn playlist_matches(items: &[OwnedPlaylistItem], query: &track_search::Query) -> Vec<i32> {
+    items.iter().enumerate().filter_map(|(position, item)| {
+        query.matches_text(&item.search_text).then_some(position as i32)
+    }).collect()
+}
+
+fn refresh_playlist_search(ui: &MainWindow, state: &State) {
+    let query = track_search::Query::new(&ui.get_playlist_query());
+    let active = query.is_active();
+    let matches = if active { playlist_matches(&state.playlist_items, &query) } else { Vec::new() };
+    let first = matches.iter().copied().find(|&position| {
+        state.track(state.playlist_items[position as usize].track_index)
+            .is_some_and(|track| track.only_on_device.is_none())
+    });
+    let marks = |text: &str| model(query.highlight_ranges(text).into_iter().map(|range| PlaylistTextMatch {
+        leading: text[..range.start].into(),
+        through_match: text[..range.end].into(),
+    }).collect());
+    let highlights = matches.iter().map(|&position| {
+        let Some(track) = state.track(state.playlist_items[position as usize].track_index) else {
+            return PlaylistTrackMatches::default();
+        };
+        PlaylistTrackMatches {
+            title: marks(&track.title),
+            artists: marks(&track.artists),
+            album: marks(track.album.as_ref().map_or("", |album| album.title.as_str())),
+        }
+    }).collect();
+    ui.set_playlist_first_match(first.unwrap_or(-1));
+    ui.set_playlist_track_matches(model(highlights));
+    ui.set_playlist_matches(model(matches));
+    ui.set_playlist_filter_active(active);
+}
+
+pub(super) fn refresh_playlist_availability(ui: &MainWindow, state: &State) {
+    let first = state.playlist_items.iter().position(|item| {
+        state.track(item.track_index).is_some_and(|track| track.only_on_device.is_none())
+    });
+    ui.set_playlist_first_playable(first.map_or(-1, |position| position as i32));
+    refresh_playlist_search(ui, state);
+}
+
+pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    let weak = ui.as_weak();
+    let search_state = state.clone();
+    ui.on_filter_playlist(move || {
+        if let Some(ui) = weak.upgrade() {
+            refresh_playlist_search(&ui, &search_state.borrow());
+        }
+    });
+    let weak = ui.as_weak();
+    let shuffle_state = state.clone();
+    ui.on_shuffle_playlist(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = shuffle_state.borrow_mut();
+        let tracks = playable_playlist(&state.playlist_items, |index| state.track(index)).map(|(_, track)| track).collect();
+        let context = state.playlist_context.clone();
+        state.desktop.shuffle_tracks(tracks, &context);
+        publish_player(&ui, &mut state);
+    });
+    let weak = ui.as_weak();
+    let queue_state = state.clone();
+    ui.on_enqueue_playlist(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = queue_state.borrow_mut();
+        let tracks = playable_playlist(&state.playlist_items, |index| state.track(index)).map(|(_, track)| track).collect();
+        state.desktop.enqueue_tracks(tracks, false);
+        publish_player(&ui, &mut state);
+    });
+    let weak = ui.as_weak();
+    ui.on_play_playlist_position(move |position| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(position) = usize::try_from(position) else { return };
+        let mut state = state.borrow_mut();
+        let Some((tracks, start)) = playlist_playback(&state.playlist_items, position, |index| state.track(index)) else {
+            return;
+        };
+        let context = state.playlist_context.clone();
+        state.desktop.play_tracks(tracks, start, &context);
+        publish_player(&ui, &mut state);
+    });
+}
+
+pub(super) fn clear_playlist_tracks(ui: &MainWindow) {
+    ui.set_playlist_query("".into());
+    ui.set_playlist_filter_active(false);
+    ui.set_playlist_matches(ModelRc::default());
+    ui.set_playlist_track_matches(ModelRc::default());
+    ui.set_playlist_first_match(-1);
+    ui.set_playlist_first_playable(-1);
+    ui.set_playlist_tracks(ModelRc::default());
+    ui.set_playlist_duration("".into());
+}
+
+pub(super) fn publish_playlist_tracks(ui: &MainWindow, state: &mut State, tracks: Vec<(String, Track)>) {
+    let duration = (tracks.iter().map(|(_, track)| track.duration_ms).sum::<f64>() / 1000.0) as u64;
+    let duration = if duration >= 3600 {
+        format!("{} hr {} min", duration / 3600, duration / 60 % 60)
+    } else {
+        format!("{} min {} sec", duration / 60, duration % 60)
+    };
+    ui.set_playlist_duration(duration.into());
+    let (metadata, tracks): (Vec<_>, Vec<_>) = tracks.into_iter().map(|(id, track)| {
+        ((id, track_search::matching_text(&track)), track)
+    }).unzip();
+    state.playlist_items = state.register_tracks(tracks).into_iter().zip(metadata)
+        .map(|(track_index, (id, search_text))| OwnedPlaylistItem { track_index, id, search_text }).collect();
+    let rows: Vec<_> = state.playlist_items.iter().map(|item| state.track_row(item.track_index)).collect();
+    ui.set_playlist_tracks(model(rows));
+    refresh_playlist_availability(ui, state);
+}
+
+fn playlist_playback<'a>(
+    items: &[OwnedPlaylistItem],
+    position: usize,
+    track_at: impl Fn(usize) -> Option<&'a Track>,
+) -> Option<(Vec<Track>, usize)> {
+    let mut tracks = Vec::with_capacity(items.len());
+    let mut start = None;
+    for (original_position, track) in playable_playlist(items, track_at) {
+        if original_position == position {
+            start = Some(tracks.len());
+        }
+        tracks.push(track);
+    }
+    Some((tracks, start?))
+}
+
+fn playable_playlist<'a, 'b>(
+    items: &'b [OwnedPlaylistItem],
+    track_at: impl Fn(usize) -> Option<&'a Track> + 'b,
+) -> impl Iterator<Item = (usize, Track)> + 'b {
+    items.iter().enumerate().filter_map(move |(position, item)| {
+        let mut track = track_at(item.track_index).filter(|track| track.only_on_device.is_none())?.clone();
+        track.playlist_item_id = Some(item.id.clone());
+        Some((position, track))
+    })
+}
+
 fn encode_artwork(path: &std::path::Path) -> Result<Vec<u8>, &'static str> {
     let invalid = "Could not read the selected JPEG, PNG or WebP image.";
     let mut reader = image::ImageReader::open(path).map_err(|_| invalid)?
@@ -645,6 +805,7 @@ pub fn install(
     } else {
         auth.set_message("The account service could not start. Reopen Lane and try again.".into());
     }
+    signup::install(ui, commands.clone());
     auth.on_login({
         let weak = ui.as_weak();
         let commands = commands.clone();
@@ -652,8 +813,9 @@ pub fn install(
             let Some(ui) = weak.upgrade() else { return };
             let auth = ui.global::<Auth>();
             let email = email.trim().to_lowercase();
-            if !email.contains('@') || password.is_empty() {
-                auth.set_message("Enter your email and password.".into());
+            if !auth.get_locked() || auth.get_busy() { return; }
+            if let Err(message) = signup::validate_credentials(&email, &password) {
+                auth.set_message(message.into());
                 return;
             }
             begin(
@@ -773,14 +935,14 @@ pub fn install(
             ui.set_playlist_editable(false);
             ui.set_playlist_share_link("".into());
             show_playlist_summary(&ui, &mut state, &playlist);
-            state.playlist_tracks.clear();
-            state.playlist_item_ids.clear();
+            state.playlist_items.clear();
             state.playlist_id.clone_from(&id);
-            ui.set_playlist_tracks(ModelRc::default());
+            clear_playlist_tracks(&ui);
             ui.global::<App>().invoke_nav(8);
             begin(&auth, &commands, Command::Playlist(id), "Loading playlist…");
         }
     });
+    install_playlist_page(ui, state.clone());
     ui.global::<App>().on_toggle_like({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -985,11 +1147,11 @@ pub fn install(
                 return;
             }
             let state = state.borrow();
-            let Some(item) = state.playlist_item_ids.get(position as usize) else {
+            let Some(item) = state.playlist_items.get(position as usize) else {
                 return;
             };
             begin(&ui.global::<Auth>(), &commands,
-                Command::RemovePlaylistItem(state.playlist_id.clone(), item.clone()), "Removing track…");
+                Command::RemovePlaylistItem(state.playlist_id.clone(), item.id.clone()), "Removing track…");
         }
     });
     ui.on_move_playlist_item({
@@ -998,43 +1160,16 @@ pub fn install(
         let commands = commands.clone();
         move |from, to| {
             let Some(ui) = weak.upgrade() else { return };
-            if !ui.get_playlist_editable() || from == to { return; }
+            if !ui.get_playlist_editable() || ui.get_playlist_filter_active() || from == to { return; }
             let state = state.borrow();
-            let items = &state.playlist_item_ids;
-            let (Some(item), Some(_)) = (items.get(from as usize), items.get(to as usize)) else { return };
-            let mut before = items.get((to + i32::from(from < to)) as usize).cloned();
-            if item.starts_with(LOCAL_ITEM_PREFIX) || items[to as usize].starts_with(LOCAL_ITEM_PREFIX) { return; }
+            let items = &state.playlist_items;
+            let (Some(item), Some(target)) = (items.get(from as usize), items.get(to as usize)) else { return };
+            let mut before = items.get((to + i32::from(from < to)) as usize).map(|item| item.id.clone());
+            if item.id.starts_with(LOCAL_ITEM_PREFIX) || target.id.starts_with(LOCAL_ITEM_PREFIX) { return; }
             if before.as_deref().is_some_and(|id| id.starts_with(LOCAL_ITEM_PREFIX)) { before = None; }
             begin(&ui.global::<Auth>(), &commands,
-                Command::MovePlaylistItem(state.playlist_id.clone(), item.clone(), before, state.playlist_revision),
+                Command::MovePlaylistItem(state.playlist_id.clone(), item.id.clone(), before, state.playlist_revision),
                 "Saving playlist order…");
-        }
-    });
-    ui.on_play_playlist_position({
-        let weak = ui.as_weak();
-        let state = state.clone();
-        move |position| {
-            let Some(ui) = weak.upgrade() else { return };
-            let Ok(position) = usize::try_from(position) else {
-                return;
-            };
-            let mut state = state.borrow_mut();
-            if position >= state.playlist_item_ids.len() {
-                return;
-            }
-            let tracks = state
-                .playlist_tracks
-                .iter()
-                .zip(&state.playlist_item_ids)
-                .filter_map(|(&index, item_id)| {
-                    let mut track = state.track(index)?.clone();
-                    track.playlist_item_id = Some(item_id.clone());
-                    Some(track)
-                })
-                .collect();
-            let context = state.playlist_context.clone();
-            state.desktop.play_tracks(tracks, position, &context);
-            publish_player(&ui, &mut state);
         }
     });
     let weak = ui.as_weak();
@@ -1084,6 +1219,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     let auth = ui.global::<Auth>();
     let app = ui.global::<App>();
     match event {
+        Event::Signup(response) => signup::apply(&auth, response),
         Event::User(user, owner) => {
             if state.fetches.is_none() {
                 state.fetches = state.catalog.clone().map(crate::remote::Fetches::new);
@@ -1271,30 +1407,20 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             state.playlist_context = format!("playlist:{}", playlist.id);
             state.playlist_id.clone_from(&playlist.id);
             state.playlist_revision = playlist.revision;
-            state.playlist_item_ids = items.iter().map(|item| item.id.clone()).collect();
-            let mut tracks: Vec<Track> = items.into_iter().map(|item| item.track.into()).collect();
+            let mut tracks: Vec<_> = items.into_iter().map(|item| (item.id, item.track.into())).collect();
             let mut local_error = None;
             match read_local_entries(playlist.description.as_deref().unwrap_or_default()) {
                 Ok(entries) => {
-                    let mut local = resolve_local_entries(entries);
-                    for track in &mut local {
+                    tracks.extend(resolve_local_entries(entries).into_iter().filter_map(|mut track| {
                         track.liked_at = None;
-                        if let Some(id) = &track.playlist_item_id { state.playlist_item_ids.push(id.clone()); }
-                    }
-                    tracks.append(&mut local);
+                        Some((track.playlist_item_id.take()?, track))
+                    }));
                 }
                 Err(error) => local_error = Some(error.message()),
             }
-            state.playlist_tracks = state.register_tracks(tracks);
             show_playlist_summary(ui, state, &playlist);
             ui.set_playlist_editable(true);
-            ui.set_playlist_tracks(model(
-                state
-                    .playlist_tracks
-                    .iter()
-                    .map(|&index| state.track_row(index))
-                    .collect(),
-            ));
+            publish_playlist_tracks(ui, state, tracks);
             update_playlist_summary(ui, state, playlist, false);
             auth.set_busy(false);
             auth.set_message(local_error.unwrap_or("").into());
@@ -1312,6 +1438,9 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message(message.unwrap_or("Playlist deleted.").into());
             if state.playlist_id == id {
                 state.playlist_id.clear();
+                state.playlist_context.clear();
+                state.playlist_items.clear();
+                clear_playlist_tracks(ui);
                 ui.set_playlist_identity("".into());
                 ui.set_playlist_editable(false);
                 if app.get_page() == 8 { app.invoke_nav(3); }
@@ -1401,6 +1530,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 publish_player(ui, state);
             }
             auth.set_locked(true);
+            auth.invoke_initialize_form();
             auth.set_recoverable(false);
             auth.set_busy(false);
             auth.set_message(message.into());
@@ -1447,6 +1577,7 @@ fn publish_combined_likes(ui: &MainWindow, state: &mut State) {
     state.liked_ids = tracks.iter().map(|track| track.id.clone()).collect();
     let indices = state.register_tracks(tracks);
     state.liked_indices = Some(indices);
+    crate::local_media::refresh_rows(ui, state);
     crate::history::refresh_likes(ui, state);
     state.tags.invalidate();
     state.sync_vibe_likes();
@@ -1509,6 +1640,36 @@ fn update_playlist_summary(
         state.playlists.insert(0, playlist);
     }
     publish_playlists(ui, state);
+}
+
+#[cfg(test)]
+mod playlist_tests {
+    use super::*;
+
+    #[test]
+    fn filtered_positions_keep_duplicate_occurrences_and_full_playable_context() {
+        let tracks = [
+            Track { id: "a".into(), title: "Unrelated".into(), ..Track::default() },
+            Track { id: "local:b".into(), title: "Match local".into(), only_on_device: Some("Another device".into()), ..Track::default() },
+            Track { id: "c".into(), title: "Match remote".into(), ..Track::default() },
+        ];
+        let items: Vec<_> = [0, 1, 2, 0, 2].into_iter().enumerate().map(|(position, track_index)| {
+            OwnedPlaylistItem {
+                track_index,
+                id: format!("item-{position}"),
+                search_text: track_search::matching_text(&tracks[track_index]),
+            }
+        }).collect();
+
+        assert_eq!(playlist_matches(&items, &track_search::Query::new("match")), [1, 2, 4]);
+        assert!(playlist_matches(&items, &track_search::Query::new("absent")).is_empty());
+        assert!(playlist_playback(&items, 1, |index| tracks.get(index)).is_none());
+
+        let (queue, start) = playlist_playback(&items, 4, |index| tracks.get(index)).unwrap();
+        let occurrences: Vec<_> = queue.iter().map(|t| t.playlist_item_id.as_deref().unwrap()).collect();
+        assert_eq!(occurrences, ["item-0", "item-2", "item-3", "item-4"]);
+        assert_eq!(start, 3);
+    }
 }
 
 fn privacy_options(privacy: &Privacy) -> Vec<PrivacyOption> {

@@ -137,6 +137,16 @@ Lane, уменьшив потребление ресурсов, не измен�
   в Lane; YouTube music через Lane и видео через оригинальный Invidious fallback;
   SoundCloud public search full progressive only, без Go+ preview/blocked.
   Остаются прямой Innertube desktop transport, полный визуальный профиль и bio links.
+  Desktop global search publishes primary public Lane music as soon as it
+  arrives and merges supplemental providers and profiles for the current
+  query. Typing is debounced, Enter submits immediately, and focused results
+  support Enter or Space. Playing a song keeps search open, and Escape closes
+  it. The desktop popup uses the original 660 px input and shared 500 px
+  result panel when space permits, with grouped results and the bundled Inter
+  family for Latin and Cyrillic text. The offline desktop CI scenario `global-search-smoke` uses
+  `lane-ui/assets/home-fixture` to exercise input focus, submission, result
+  activation and stale-row removal. Live catalog ranking and metadata parity
+  and playback on physical audio devices remain separate checks.
 - [ ] B3 (26–33): likes list/grid, paging/mutations, saved albums/artists,
   own/public/saved playlists, cover/description, item IDs, revision/order,
   share and pins; verify real account and offline reconnect.
@@ -153,16 +163,27 @@ Lane, уменьшив потребление ресурсов, не измен�
   toggle, counts, visible-list playback, capped account-local metadata cache,
   one cancellable worker, bounded response/deadlines/backoff. Tests cover tempo,
   multi-genre and title normalization. Pending CI/real provider verification;
-  local files: native My tracks view, device-owned copied audio (2 GiB cap),
-  atomic publish, metadata, embedded cover/lyrics, UUID paths, local-only
-  decode/playback. Local IDs never hit remote catalog/lyrics/history routes.
+  My tracks: desktop picker and file drop, device-owned audio copies (2 GiB
+  per file), atomic import, tag metadata, embedded cover/lyrics and local
+  decoding. Search matches title, artist and album while Play all, Shuffle
+  and Add to queue use the full list. Rows offer likes, playlist addition
+  and custom lyrics. Confirmed removal clears the managed copy, current
+  account’s custom lyrics and queued occurrences and requests the account
+  unlike through the existing sync path. Playlist references
+  stay in place and display as unavailable. Local IDs bypass the remote
+  catalog, lyrics-provider and history routes.
   Decoder-supported formats only; PCM/Ogg/ALAC enabled, Cargo regenerated
   exact lock blob 658729841ff716a1046d4f1c37fa121997ef25df. Compatible local playlist/hidden likes marker
   reader/writer, original UTF-16 description limit, preserve user text and other
   metadata, use stable device identity, refresh server-confirmed mutations;
   unavailable other-device rows marked and excluded from playback/queue. Audio
-  and local cover/lyrics remain private. Pending CI and real-account A/B;
-  file edit/remove, local-row reorder, offline cache/import migration and provider import remain open.
+  and local cover/lyrics remain private. Windows `local-smoke` verified a
+  synthetic grouped drop, metadata after reopening, search, full-list queue,
+  cancel and removal. Platform and queue tests cover source-WAV preservation,
+  unavailable playlist references and duplicate queue occurrences. Windows
+  1280×800 Dark A/B covers empty and imported My tracks and the local lyrics
+  editor. Physical desktop file-drop, live account synchronization, A/B
+  across themes, offline/cache migration and provider import remain open.
   Existing core library/cover logic is not full original workflow.
 
 ### C. Player/audio (38–66)
@@ -181,10 +202,13 @@ Lane, уменьшив потребление ресурсов, не измен�
   import/linked flows as in original, review/matching/progress/cancel; preserve
   source attribution and provider login boundaries.
 - [ ] D2 (75–78): lyrics provider cascade, parsers/cache, synchronized lines,
-  words/letters karaoke, custom lyrics/offset, track comments. Ветка client-effects
-  добавляет LRCLIB fallback, LRC line timing/plain text, bounded cache,
-  active line and seek, in-session offset. Server cascade, word/letter sync,
-  durable custom lyrics, provider selector and comments остаются открытыми.
+  words/letters karaoke, custom lyrics/offset, track comments. Native desktop:
+  LRCLIB fallback, embedded lyrics, bounded cache, LRC/plain rendering and seek.
+  The plain/LRC editor supports paste, file loading and removal. Custom lyrics
+  take priority and persist with timing offsets per backend, account and track.
+  LRC supports repeated cues and file offsets, with enhanced cues rendered as
+  line-level text. Server cascade, word/letter sync, provider selection, track
+  comments and authenticated desktop parity remain open.
 - [ ] D3 (79–83): themes/custom backgrounds/blur, animations/reduced motion,
   accessibility, all 17 original locales (recount on baseline), menus/modals/
   toasts, responsive mobile gestures/safe areas.
@@ -287,7 +311,7 @@ The public repository contains a clean source snapshot of the latest stacked des
 - The focused window supports the Electron defaults for transport, ±5 s seek, volume/mute, search, queue, lyrics and fullscreen player. The volume key step (1/2/5/10%) and key hold behavior are account-scoped preferences.
 - The Linux offline UI smoke covers filtered rows, scroll-to-About, theme selection, audio controls, volume keys and loading the saved preferences. It ran at all three comparison sizes and at 125% scale near the minimum; the Linux CI job exercises the minimum alongside the existing 1200×780 run.
 - Settings follow-up: Playback can pause when the default output changes (PipeWire/WirePlumber on Linux; CPAL on Windows/macOS). A confirmed route change leaves the position paused; resuming reopens playback on the default route. Physical disconnects, suspend, duplicate endpoint names and platform-specific routing still require acceptance tests.
-- Audio filters quality, volume, effects and connectivity independently. The selected AAC preferences apply to subsequent YouTube loads: Low requests itag 139, Standard 140, and High tries 141 with the existing 140 fallback. Real-provider checks, direct Opus selection, 320 kbps and lossless resolution are still open. Diagnostics checks public service reachability and can export a JSON report containing service names, timing, statuses, platform and build version.
+- The selected AAC preferences apply to subsequent YouTube loads: Low requests itag 139, Standard 140, and High tries 141 with the existing 140 fallback. Real-provider checks, direct Opus selection, 320 kbps and lossless resolution are still open. Diagnostics checks public service reachability and can export a JSON report containing service names, timing, statuses, platform and build version.
 - Appearance includes Light, Slint's system color scheme and an account-specific custom hex color, with the original custom palette blends. Cross-screen visual checks for Light/System/Custom and application localization are still open.
 - Storage reports imported file usage and the current account's streaming cache. Stream-cache entries are bounded, written atomically, evicted by recent use, and can be replayed and cleared separately from imported audio. Persistent Liked Songs downloads, a Cached Songs library view and original offline migration are still open.
 - Shortcuts has separate Main App and Miniplayer bindings. The nine Miniplayer actions use the Electron 1.8.19 defaults and support search, recording, duplicate checks, and individual or section reset. Overrides are stored per account; existing Native snapshots use defaults. Overlay opens a separate mini-player with transport, seeking, likes, position, topmost and auto-show from Lane's minimize button. Position/topmost depend on the window manager. Optional global overlay/quick-like shortcuts use native registration on Windows/macOS/X11; the Wayland portal remains open.
@@ -299,8 +323,27 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Playback follow-up: captured 11 matching states against installed Electron 1.8.19 on Linux/X11 in isolated profiles (1200×780, 1×, AMOLED). Both builds place the 598×240 card at (425, 132); the two 34 px segmented controls and two 22 px switches have matching vertical bounds. Captures include all four changed preferences, reopening, English/Russian search, no results, clear, and restoration. Playback tab and row search use the reference strings across 17 locales. Queue mode now applies to shared song rows in Search, Liked Songs, History, collection details and playlists. Dialog backdrop/chrome, precise motion, physical-device behavior and full cross-platform acceptance remain open.
 - Playback verification: Linux locked workspace tests and release build passed. Settings smoke passed at 1200×780 and 1100×705, including reopening saved preferences. The synthetic Home smoke verifies that double-click in Search queues exactly one occurrence without starting playback, and a single click in the same mode still starts the selected track.
 - Playback follow-up: aligned the settings navigation icons and row spacing with Electron, and moved the window buttons behind the backdrop. Dragging the backdrop no longer dismisses settings. Changes to all four Playback controls are persisted immediately in the existing scoped player snapshot; confirmed in a fresh Rust process after terminating before the periodic checkpoint. Linux/X11 comparisons cover 16 states, including minimum window size, English/Russian search, empty search results, restart, drag and both click-to-close paths. The synthetic Home smoke also checks that double-click in play mode dispatches playback exactly once. Typography and modal motion still differ. Electron preloads relevant tracks while the last track is playing; Native requests them on advancing past the end. Physical audio device and cross-platform acceptance remain open.
+- Audio follow-up against installed Electron 1.8.19: aligned the 598×66 quality card, 210 px dropdown and 328 px equalizer panel. The quality dropdown supports keyboard navigation, closes on Escape without dismissing settings, and saves the selection in the scoped snapshot on change. Sound, Genres, Accents and My presets reuse the PCM equalizer and its 18 factory curves. Editing a dimmed band enables EQ, double-click resets that band, and Reset flattens the curve while keeping the on/off state. Custom presets can be named, recalled and deleted. Volume and reverb remain in the player. Settings search uses the original Audio strings across 17 locales and keeps the EQ visible when filtering the other rows in Audio. Connection runs checks and offers to save a JSON report in one action; after a successful save it can open the report's folder.
+- Audio verification: locked workspace tests and release build passed on Linux. X11 comparisons used empty, isolated libraries in AMOLED at 1200×780 and 1100×705. The pointer walkthrough verified three EQ categories, drag-to-+7 dB at 500 Hz, double-click and global reset, custom preset creation/reapply/delete, search (including Russian), scrolling, and the saved state in a new Native process. A loopback service and test file chooser verified report writing, the open-folder path, and cancellation without modifying the saved report. The settings smoke passed at both X11 sizes and at 1100×705 on headless Wayland, including Escape, keyboard selection and reopening the scoped snapshot before a periodic checkpoint.
+- Audio is still partial: only the three AAC preferences resolve in Native. The two higher-quality entries are visibly disabled pending 320 kbps and lossless resolution on the original authenticated playback route, and the Standard codec differs. Native probes are not the complete Electron diagnostic suite. Visual differences include text metrics, backdrop and menu motion; real-device audio and cross-platform checks remain open.
 - Remaining settings screens: interface language, provider accounts and imports (YouTube/Yandex/Spotify), Lane Connect, Discord RPC, profile media customization and signed update flows. The development build does not use the stable update channel. Electron 1.8.19 does not offer Liquid Glass on desktop.
 - The [desktop settings audit](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) inventories all 13 Electron tabs, including integration placeholders, nested states, scroll, settings search and motion. Dialog/backdrop, tab selection, dropdown and control transitions remain open for Native parity.
+
+### Combined branch review (12 Dec 2026)
+
+- `feat/settings-electron-parity` includes the settings performance branch and the Slint integration branch. The integration CI passed Linux, Windows and Windows Snap but failed the macOS global-search smoke: the synthetic Command+A gesture inserted a literal `a` instead of replacing the query. Use Slint's normalized Control modifier, matching the existing playlist keyboard smoke. The assertions for query replacement, clearing stale rows and preserving playback are unchanged. Exact-head Linux/Windows/macOS CI is required before merging the combined branch.
+
+### Settings: Appearance color picker (12 Dec 2026)
+
+- Appearance follow-up (12 Dec): the Custom theme swatch opens a 410 px picker with the seven Electron suggestions, hue/saturation/brightness controls, HEX input and a draft preview. Save uses the existing account-scoped preference; Escape or Cancel discards the draft. Linux locked workspace tests (176 passed, six ignored), release build and offline settings smoke passed at 1200×780 and 1100×705. The smoke opens the picker, dismisses with Escape, selects a suggestion, checks that the saved color changes only on Save, and reopens the snapshot. Slider interaction, visual comparison and Windows/macOS acceptance have not been verified.
+
+### Settings: Overlay and imported-playlist visibility (12 Dec 2026)
+
+- Reference `e88f753`, native upstream `55ded52`; local base `4f97f5c` contains both PR #8 (`34f235a`) and PR #12 (`20f9a18`). The [tab matrix](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) records remaining work.
+- Implemented inline Overlay global binding capture/reset using the shared shortcut registry. Settings search now indexes the Electron navigation strings for all 13 tabs. Overlay row search includes all 17 locales. Appearance and Overlay changes enqueue scoped snapshot writes on change.
+- Spotify and Yandex Music are **partial**: their independent Library visibility switches recognize the reference `lane-source` marker. Existing snapshots show both providers by default. Filtering leaves playlist IDs, pins, search and server contents intact. Legacy Spotify localStorage import metadata is not migrated. Account sign-in/import is **absent**.
+- **Verified locally**: locked workspace tests (176 passed, six ignored), release build, Linux offline settings smoke including restored preferences at 1200×780, 1100×705 and 125% scale. Signed updates, live integrations and physical-device acceptance remain unverified.
+- Linux `settings-profile`, fast path, 1100×705, synthetic library, one 20 s run each with the pre-change release binary and rebuilt binary: navigation scroll p95 19.96 → 17.78 ms, body scroll 19.87 → 17.86 ms; page-switch interval p95 150.68 → 154.11 ms (includes scheduled gaps). Mean nav frame interval 16.79 → 16.63 ms (~59.6 → 60.1 frames/s during the sample). Process peak RSS 116792 → 116700 KiB, process CPU 9% → 10%. No per-process GPU measurement; a single run does not establish a performance improvement.
 
 ## Post-Codex regression audit (10 Dec 2026)
 
@@ -393,6 +436,24 @@ The public repository contains a clean source snapshot of the latest stacked des
 - The combined head must pass fresh desktop CI before promotion. Provider
   timeouts, authenticated account writes, actual-device audio and measured
   60 FPS remain open. No production release or backend changes.
+
+
+### Settings viewport responsiveness (11 Dec 2026)
+
+- Replace repeated live stacked backdrop blurs with a stable tinted glass
+  panel and dimmer, and reduce the shadow extent. The default retains panel
+  dimensions, colors, keyboard controls, settings, and a 120 ms fade; the glass
+  is intentionally more opaque. `LANE_UI_SETTINGS_RENDER=legacy` restores the
+  previous visual effects for A/B comparison.
+- Fade a flat scrim rather than compositing the whole scrolling subtree at
+  fractional opacity. Avoid rebuilding shortcut models on unrelated page
+  changes and re-opening an unchanged search; refresh hidden shortcut data
+  when entering its page.
+- Existing cross-platform settings pointer/keyboard/persistence smoke remains.
+  Add Linux A/B profiling of real wheel events in both settings panes and
+  repeated page switches, verifying both scroll offsets actually change and
+  recording rendering-notifier frame intervals. Exact-head desktop CI and
+  physical Fedora scroll/animation FPS and appearance remain acceptance gates.
 
 
 ### My Vibe layered rendering (11 Dec 2026)

@@ -1,0 +1,223 @@
+import { ChromeButton, Theme } from "chrome.slint";
+import { Settings, SettingButton, SettingSwitch } from "settings.slint";
+
+export struct EqPreset { id: string, name: string, active: bool, custom: bool }
+export struct EqPresetGroup { presets: [EqPreset] }
+
+component FrequencyBand inherits VerticalLayout {
+    in property <string> frequency;
+    in property <string> label;
+    in property <float> gain;
+    in property <bool> eq-enabled;
+    callback adjust(float);
+    spacing: 8px;
+    horizontal-stretch: 1;
+    Text {
+        height: 15px; text: (root.gain > 0 ? "+" : "") + root.gain;
+        color: Theme.foreground; opacity: root.eq-enabled ? 1 : 0.55;
+        font-family: Settings.shortcut-font; font-size: 10px; font-weight: 500;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    Rectangle {
+        height: 112px;
+        slider := Rectangle {
+            width: 18px; height: parent.height;
+            border-radius: 4px;
+            border-width: keys.has-focus && !hit.pressed ? 1px : 0px;
+            border-color: Theme.secondary;
+            accessible-role: AccessibleRole.slider; accessible-label: root.frequency + " Hz";
+            accessible-value: root.gain + " dB";
+            accessible-value-minimum: -12;
+            accessible-value-maximum: 12;
+            accessible-action-increment => { root.adjust(root.gain + 0.5); }
+            accessible-action-decrement => { root.adjust(root.gain - 0.5); }
+            forward-focus: keys;
+            Rectangle {
+                width: 4px; height: parent.height; border-radius: 2px;
+                background: Theme.foreground.transparentize(root.eq-enabled ? 0.88 : 0.94);
+            }
+            Rectangle {
+                y: (12 - root.gain) / 24 * (parent.height - self.height);
+                width: 14px; height: 10px; border-radius: 4px;
+                background: Theme.foreground.transparentize(root.eq-enabled ? 0 : 0.5);
+            }
+            keys := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.UpArrow || event.text == Key.RightArrow { root.adjust(root.gain + 0.5); return accept; }
+                    if event.text == Key.DownArrow || event.text == Key.LeftArrow { root.adjust(root.gain - 0.5); return accept; }
+                    if event.text == Key.Home { root.adjust(-12); return accept; }
+                    if event.text == Key.End { root.adjust(12); return accept; }
+                    return reject;
+                }
+            }
+            hit := TouchArea {
+                mouse-cursor: MouseCursor.ns-resize;
+                function update-gain() {
+                    let value = clamp((self.mouse-y - 5px) / (self.height - 10px), 0, 1);
+                    root.adjust(round((12 - value * 24) * 2) / 2);
+                }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        keys.focus(); self.update-gain();
+                    }
+                }
+                moved => { if self.pressed { self.update-gain(); } }
+                double-clicked => { root.adjust(0); }
+            }
+        }
+    }
+    Text {
+        height: 15px; text: root.label;
+        color: Theme.tertiary; opacity: root.eq-enabled ? 1 : 0.5;
+        font-family: Settings.shortcut-font; font-size: 10px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+export component SettingsEqualizer inherits Rectangle {
+    in property <bool> enabled;
+    in property <[float]> gains;
+    in property <[EqPresetGroup]> groups;
+    callback toggle(bool);
+    callback edit-band(int, float);
+    callback apply-preset(string, bool);
+    callback save-preset(string) -> bool;
+    callback delete-preset(string);
+    callback reset();
+    private property <int> category;
+    private property <bool> naming;
+    private property <[EqPreset]> presets: groups[category].presets;
+    private property <[string]> labels: ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+    private property <[string]> frequencies: ["32", "64", "125", "250", "500", "1000", "2000", "4000", "8000", "16000"];
+    height: panel.preferred-height + 40px;
+    border-radius: 14px;
+    background: Theme.ink.transparentize(Theme.light ? 0.95 : 0.93);
+
+    panel := VerticalLayout {
+        width: min(328px, parent.width - 32px); y: 20px;
+        spacing: 16px;
+        Rectangle {
+            height: 40px;
+            Text {
+                x: 0px; y: 0px; height: 19.5px; text: "Equalizer";
+                font-family: Settings.shortcut-font; font-size: 13px; font-weight: 600;
+                color: Theme.foreground; vertical-alignment: center;
+            }
+            Text {
+                x: 0px; y: 23.5px; height: 16.5px; text: "Make the music sound your way";
+                font-family: Settings.shortcut-font; font-size: 11px;
+                color: Theme.tertiary; vertical-alignment: center;
+            }
+            SettingSwitch {
+                x: parent.width - self.width; y: 0px;
+                label: "Equalizer"; checked: root.enabled;
+                toggled(value) => { root.toggle(value); }
+            }
+        }
+        Rectangle {
+            height: 36.5px; border-radius: 9px;
+            background: Theme.ink.transparentize(0.95);
+            HorizontalLayout {
+                padding: 4px; spacing: 4px;
+                for title[index] in ["Sound", "Genres", "Accents", "My presets"]: SettingButton {
+                    height: 28.5px; horizontal-stretch: 1; corner-radius: 6px;
+                    label: title; font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
+                    selected: root.category == index; draw-hover: false;
+                    background: self.selected ? Theme.ink.transparentize(0.90) : transparent;
+                    text-color: self.selected ? Theme.foreground : Theme.tertiary;
+                    accessible-role: tab; accessible-item-selected: self.selected;
+                    clicked => { root.category = index; }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            if root.presets.length > 0: Rectangle {
+                height: ceil(root.presets.length / 3) * 31.75px - 4px;
+                for preset[index] in root.presets: Rectangle {
+                    x: Math.mod(index, 3) * (parent.width + 4px) / 3;
+                    y: floor(index / 3) * 31.75px + 0.75px;
+                    width: (parent.width - 8px) / 3; height: 27px;
+                    choice := SettingButton {
+                        width: parent.width; height: parent.height; corner-radius: 7px;
+                        label: preset.name; font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
+                        selected: preset.active;
+                        background: self.selected ? Theme.foreground : Theme.ink.transparentize(self.hovered ? 0.90 : 0.93);
+                        text-color: self.selected ? Theme.surface : Theme.secondary;
+                        clicked => { root.apply-preset(preset.id, preset.custom); }
+                    }
+                    if preset.custom: ChromeButton {
+                        x: parent.width - 12px; y: -4px; width: 16px; height: 16px; radius: 8px;
+                        icon-size: 12px; icon: @image-url("icons/close.svg");
+                        label: "Delete " + preset.name;
+                        rest: Theme.foreground; hover-background: Theme.foreground; tint: Theme.surface;
+                        opacity: choice.hovered || self.hovered || self.focused ? 1 : 0;
+                        clicked => { root.delete-preset(preset.id); }
+                    }
+                }
+            }
+            if root.category == 3 && !root.naming: Rectangle {
+                height: 34.5px;
+                Image {
+                    width: parent.width; height: parent.height;
+                    source: @image-url("icons/eq-save-outline.svg");
+                    colorize: Theme.ink; opacity: Theme.light ? 0.12 : 0.06;
+                }
+                SettingButton {
+                    width: parent.width; height: parent.height; corner-radius: 6px; label: "Save";
+                    enabled: root.presets.length < 12;
+                    font-family: Settings.shortcut-font; font-size: 11px;
+                    icon: @image-url("icons/add.svg"); icon-size: 12px; centered-icon: true;
+                    draw-hover: false;
+                    clicked => { root.naming = true; }
+                }
+            }
+            if root.category == 3 && root.naming: HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    height: 24.5px; horizontal-stretch: 1; border-radius: 6px;
+                    background: Theme.ink.transparentize(0.90);
+                    Text {
+                        x: 8px; text: "Preset name"; visible: name.text == "";
+                        font-family: Settings.shortcut-font; font-size: 12px;
+                        color: Theme.tertiary; vertical-alignment: center;
+                    }
+                    name := TextInput {
+                        x: 8px; width: parent.width - 16px; height: parent.height;
+                        init => { self.focus(); }
+                        accessible-label: "Preset name"; single-line: true;
+                        font-family: Settings.shortcut-font; font-size: 12px;
+                        color: Theme.foreground; vertical-alignment: center;
+                        accepted => { save.clicked(); }
+                    }
+                }
+                save := SettingButton {
+                    width: 42px; height: 24.5px; corner-radius: 6px;
+                    label: "Save"; font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
+                    enabled: name.text != "" && root.presets.length < 12;
+                    background: Theme.foreground; text-color: Theme.surface;
+                    clicked => { if self.enabled && root.save-preset(name.text) { root.naming = false; } }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            for gain[index] in root.gains: FrequencyBand {
+                width: (panel.width - 36px) / 10;
+                gain: gain; frequency: root.frequencies[index]; label: root.labels[index];
+                eq-enabled: root.enabled;
+                adjust(value) => { root.edit-band(index, value); }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            SettingButton {
+                width: 45px; height: 16.5px; label: "Reset"; draw-hover: false;
+                font-family: Settings.shortcut-font; font-size: 11px;
+                icon: @image-url("icons/reset.svg"); icon-size: 12px; centered-icon: true;
+                text-color: self.hovered ? Theme.foreground : Theme.tertiary;
+                clicked => { root.reset(); }
+            }
+        }
+    }
+}

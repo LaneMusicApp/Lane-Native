@@ -203,25 +203,28 @@ jobs:
           set -euo pipefail
           ./target/release/lane-ui | tee window-state-smoke.log
           grep -F 'WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true' window-state-smoke.log
-      - name: Import WAV and reopen My tracks (offline smoke)
+      - name: Exercise My tracks and playlist search (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2
         shell: bash
         env:
           LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: local-smoke
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export LANE_SLINT_DATA_DIR="$RUNNER_TEMP/lane-local-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee local-smoke.log
-          elif [[ "$RUNNER_OS" == 'Windows' ]]; then
-            ./target/release/lane-ui.exe | tee local-smoke.log
-          else
-            ./target/release/lane-ui | tee local-smoke.log
-          fi
-          grep -F 'LOCAL_MEDIA_SMOKE_OK imported=1 metadata=true reopen=true' local-smoke.log
+          launcher=(./target/release/lane-ui)
+          case "$RUNNER_OS" in
+            Linux) launcher=(xvfb-run -a -s '-screen 0 1280x800x24' "${launcher[@]}") ;;
+            Windows) launcher=(./target/release/lane-ui.exe) ;;
+          esac
+          run_smoke() (
+            export LANE_UI_SCENARIO="$1"
+            export LANE_SLINT_DATA_DIR="$RUNNER_TEMP/lane-$1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            "${launcher[@]}" | tee "$1.log"
+            grep -F "$2" "$1.log"
+          )
+          run_smoke local-smoke 'LOCAL_MEDIA_SMOKE_OK imported=2 metadata=true reopen=true search=true queue=true remove=true'
+          run_smoke playlist-search-smoke 'PLAYLIST_SEARCH_SMOKE_OK matches=3 queue=4 keyboard=true'
       - name: Exercise Settings controls and persistence (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2
@@ -245,6 +248,34 @@ jobs:
             ./target/release/lane-ui | tee settings-smoke.log
           fi
           grep -F 'SETTINGS_SMOKE_OK' settings-smoke.log
+      - if: runner.os == 'Linux'
+        name: Compare settings scrolling and page animations
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_PROFILE: '1'
+          LANE_UI_SCENARIO: settings-profile
+          LANE_UI_DURATION_MS: '20000'
+          LANE_UI_WINDOW_SIZE: '1100x705'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          for mode in legacy fast; do
+            export LANE_UI_SETTINGS_RENDER="$mode"
+            export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-settings-profile.XXXXXX")"
+            log="settings-profile-$mode.log"
+            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee "$log"
+            grep -F "SETTINGS_PROFILE mode=$mode" "$log"
+            grep -F 'SETTINGS_PROFILE_OK nav=true body=true pages=8' "$log"
+            for label in settings-nav-scroll settings-body-scroll settings-page-animations; do
+              grep -F "FRAME_STATS label=$label " "$log"
+            done
+            rm -rf -- "$LANE_SLINT_DATA_DIR"
+          done
+          # Runner rendering/load vary; report actual frame intervals without
+          # imposing a hardware-specific 60 FPS threshold.
       - name: Exercise the synthetic Home page (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2
@@ -264,6 +295,24 @@ jobs:
             ./target/release/lane-ui | tee home-smoke.log
           fi
           grep -F 'HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
+      - name: Exercise global music search (offline smoke)
+        working-directory: lane-prototype
+        timeout-minutes: 2
+        shell: bash
+        env:
+          LANE_UI_OFFLINE: '1'
+          LANE_UI_SCENARIO: global-search-smoke
+          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-search.XXXXXX")"
+          case "$RUNNER_OS" in
+            Linux) xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui ;;
+            Windows) ./target/release/lane-ui.exe ;;
+            *) ./target/release/lane-ui ;;
+          esac | tee global-search-smoke.log
+          grep -F 'GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false' global-search-smoke.log
       - if: runner.os == 'Linux'
         name: Exercise Daily Mix with real X11 pointer events (fresh process)
         working-directory: lane-prototype
@@ -378,7 +427,8 @@ jobs:
             lane-prototype/home-lower.png
             lane-prototype/history.png
             lane-prototype/home-wide-timing.log
-            lane-prototype/nav-cycles.log
+            lane-prototype/nav-cycles-*.log
+            lane-prototype/settings-profile-*.log
       - if: always() && runner.os == 'Linux' && steps.home_account.outcome == 'failure'
         name: Require live account smoke when credentials are configured
         run: exit 1

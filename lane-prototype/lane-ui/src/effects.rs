@@ -4,7 +4,7 @@ use lane_audio::{clamp_eq_gain, normalize_eq_gains, EQ_MAX_CUSTOM_PRESETS, EQ_PR
 use lane_core::player_state::Preferences;
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use crate::{App, EqPresetRow, MainWindow, State};
+use crate::{App, EqPreset, EqPresetGroup, MainWindow, State};
 
 struct Preset {
     id: &'static str,
@@ -98,7 +98,6 @@ pub(crate) struct ViewCache {
     gain_model: Option<Rc<VecModel<f32>>>,
     reverb: Option<(bool, f32)>,
     rate: Option<(RateConfig, bool)>,
-    category: Option<i32>,
     custom: Vec<Value>,
 }
 
@@ -112,7 +111,6 @@ pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCach
         app.set_keep_speed(prefs.keep_speed_across_tracks);
         cache.rate = Some((rate, prefs.keep_speed_across_tracks));
     }
-    let category = app.get_eq_category().clamp(0, 3);
     let gains = normalize_eq_gains(&prefs.eq_gains);
     let changed = cache.gains != Some(gains) || cache.enabled != prefs.is_eq_enabled;
     if changed {
@@ -135,21 +133,20 @@ pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCach
         app.set_reverb_level(reverb.1);
         cache.reverb = Some(reverb);
     }
-    if changed || cache.category != Some(category) || cache.custom != prefs.eq_custom_presets {
+    if changed || cache.custom != prefs.eq_custom_presets {
         let custom = custom_presets(&prefs.eq_custom_presets);
-        let rows: Vec<EqPresetRow> = if category == 3 {
-            custom.iter().map(|p| EqPresetRow {
-                id: p.id.as_str().into(), name: p.name.as_str().into(), active: gains == p.gains, custom: true,
-            }).collect()
-        } else {
-            PRESETS.iter().filter(|p| p.category == category).map(|p| EqPresetRow {
-                id: p.id.into(), name: p.name.into(), active: gains == p.gains, custom: false,
-            }).collect()
-        };
+        let group = |presets: Vec<EqPreset>| EqPresetGroup { presets: ModelRc::new(VecModel::from(presets)) };
+        let mut groups: Vec<_> = (0..3).map(|category| {
+            group(PRESETS.iter().filter(|p| p.category == category).map(|p| EqPreset {
+                id: p.id.into(), name: p.name.into(), active: prefs.is_eq_enabled && gains == p.gains, custom: false,
+            }).collect())
+        }).collect();
+        groups.push(group(custom.iter().map(|p| EqPreset {
+            id: p.id.as_str().into(), name: p.name.as_str().into(), active: prefs.is_eq_enabled && gains == p.gains, custom: true,
+        }).collect()));
         app.set_eq_custom_count(custom.len() as i32);
-        app.set_eq_presets(ModelRc::new(VecModel::from(rows)));
+        app.set_eq_preset_groups(ModelRc::new(VecModel::from(groups)));
         cache.custom.clone_from(&prefs.eq_custom_presets);
-        cache.category = Some(category);
     }
     cache.gains = Some(gains);
     cache.enabled = prefs.is_eq_enabled;
@@ -176,11 +173,29 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     callback!(on_set_eq_band, |index,value| |prefs: &mut Preferences| {
         if let Ok(index) = usize::try_from(index) {
             let mut gains = normalize_eq_gains(&prefs.eq_gains);
-            if let Some(gain) = gains.get_mut(index) { *gain = clamp_eq_gain(value); prefs.eq_gains = gains.to_vec(); }
+            if let Some(gain) = gains.get_mut(index) {
+                *gain = clamp_eq_gain(value);
+                prefs.eq_gains = gains.to_vec();
+                prefs.is_eq_enabled = true;
+            }
         }
     });
     callback!(on_apply_eq_preset, |id,custom| |prefs: &mut Preferences| { apply_preset(prefs, id.as_str(), custom); });
-    callback!(on_save_eq_preset, |name| |prefs: &mut Preferences| { save_custom(prefs, name.as_str()); });
+    app.on_save_eq_preset({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |name| {
+            let Some(ui) = weak.upgrade() else { return false };
+            let mut state = state.borrow_mut();
+            let state = &mut *state;
+            if !save_custom(&mut state.desktop.player.preferences, name.as_str()) {
+                return false;
+            }
+            publish(&ui, &state.desktop.player.preferences, &mut state.effects_view);
+            state.save_playback_preferences(&ui);
+            true
+        }
+    });
     callback!(on_delete_eq_preset, |id| |prefs: &mut Preferences| { remove_custom(prefs, id.as_str()); });
     callback!(on_reset_eq, | | |prefs: &mut Preferences| { prefs.eq_gains = vec![0.0; 10]; });
     callback!(on_set_reverb_enabled, |enabled| |prefs: &mut Preferences| {
@@ -201,13 +216,13 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     callback!(on_reset_speed, | | |prefs: &mut Preferences| {
         prefs.playback_rate = 1.0; prefs.pitch_semitones = 0.0;
     });
-    let weak = ui.as_weak();
-    app.on_set_eq_category(move |category| {
-        let Some(ui) = weak.upgrade() else { return };
-        ui.global::<App>().set_eq_category(category.clamp(0, 3));
-        let mut state = state.borrow_mut();
-        let state = &mut *state;
-        publish(&ui, &state.desktop.player.preferences, &mut state.effects_view);
+    app.on_set_eq_category({
+        let weak = ui.as_weak();
+        move |category| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<App>().set_eq_category(category.clamp(0, 3));
+            }
+        }
     });
 }
 

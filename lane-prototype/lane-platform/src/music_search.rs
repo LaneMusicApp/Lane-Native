@@ -1,0 +1,542 @@
+//! Catalog-only YouTube Music search through the public Lane web transport.
+use std::{collections::HashSet, time::Duration};
+
+use lane_core::catalog::{
+    Album, AlbumCredit, Artist, ArtistCredit, Cover, Playlist, SearchResult, Track,
+};
+use reqwest::{Url, blocking::Client};
+use serde_json::{Value, json};
+
+const PROXY_PATH: &str = "/v1/public/youtube/innertube/search";
+const ARTIST: &str = "MUSIC_PAGE_TYPE_ARTIST";
+const ALBUM: &str = "MUSIC_PAGE_TYPE_ALBUM";
+const PLAYLIST: &str = "MUSIC_PAGE_TYPE_PLAYLIST";
+
+pub(super) fn search(
+    client: &Client,
+    origin: &Url,
+    query: &str,
+    kind: &str,
+) -> Result<Vec<SearchResult>, String> {
+    // Match the original client's catalog locale. It keeps Cyrillic artist
+    // names where the English Music response uses a transliterated name.
+    let mut payload = json!({
+        "query": query,
+        "context": {
+            "client": {"clientName": "WEB_REMIX", "clientVersion": "1.20260911.08.00", "hl": "ru", "gl": "US"},
+            "user": {"lockedSafetyMode": false}
+        }
+    });
+    let params = match kind {
+        "all" => None,
+        "track" => Some("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"),
+        "artist" => Some("EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"),
+        "album" => Some("EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D"),
+        "playlist" => Some("EgWKAQIoAWoKEAkQBRAKEAMQBA%3D%3D"),
+        _ => return Err("Invalid music search type".into()),
+    };
+    if let Some(params) = params {
+        payload["params"] = params.into();
+    }
+    let request = client
+        .post(origin.join(PROXY_PATH).expect("valid Lane origin"))
+        .timeout(Duration::from_secs(6))
+        .json(&payload);
+    let response: Value = super::json(request, "YouTube Music search")?;
+    Ok(map(&response)
+        .into_iter()
+        .filter(|item| kind == "all" || identity(item).0 == kind)
+        .collect())
+}
+
+fn values(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn text(value: &Value) -> Option<String> {
+    let value = value["simpleText"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            values(&value["runs"])
+                .iter()
+                .filter_map(|run| run["text"].as_str())
+                .collect()
+        });
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn browse_kind(endpoint: &Value) -> Option<&str> {
+    endpoint
+        .pointer(
+            "/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+        )?
+        .as_str()
+}
+
+fn linked_artist(run: &Value) -> Option<ArtistCredit> {
+    let endpoint = &run["navigationEndpoint"]["browseEndpoint"];
+    if !matches!(
+        browse_kind(endpoint),
+        Some(ARTIST | "MUSIC_PAGE_TYPE_USER_CHANNEL")
+    ) {
+        return None;
+    }
+    Some(ArtistCredit {
+        id: endpoint["browseId"]
+            .as_str()
+            .filter(|id| super::valid_id(id))?
+            .into(),
+        name: run["text"].as_str()?.trim().into(),
+    })
+    .filter(|artist| !artist.name.is_empty())
+}
+
+fn cover(thumbnail: &Value) -> Option<Cover> {
+    let root = thumbnail
+        .pointer("/musicThumbnailRenderer/thumbnail")
+        .unwrap_or(thumbnail);
+    values(&root["thumbnails"])
+        .iter()
+        .filter_map(|item| {
+            let url = item["url"].as_str()?;
+            let parsed = Url::parse(url).ok()?;
+            if parsed.scheme() != "https" {
+                return None;
+            }
+            Some(Cover {
+                url: url.into(),
+                width: item["width"].as_f64().unwrap_or_default(),
+                height: item["height"].as_f64().unwrap_or_default(),
+                fallback_url: None,
+            })
+        })
+        .max_by(|a, b| {
+            let rank = |item: &Cover| {
+                (
+                    item.width > 0.0 && item.width == item.height,
+                    item.width.max(item.height),
+                )
+            };
+            rank(a)
+                .partial_cmp(&rank(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+fn duration_ms(text: &str) -> Option<f64> {
+    let parts: Vec<_> = text
+        .trim()
+        .split(':')
+        .map(str::parse::<u64>)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let seconds = match parts.as_slice() {
+        [minutes, seconds] if *seconds < 60 && *minutes < 1000 => minutes * 60 + seconds,
+        [hours, minutes, seconds] if *seconds < 60 && *minutes < 60 && *hours < 1000 => {
+            hours * 3600 + minutes * 60 + seconds
+        }
+        _ => return None,
+    };
+    (seconds > 0).then_some(seconds as f64 * 1000.0)
+}
+
+fn explicit(value: &Value) -> bool {
+    values(&value["badges"]).iter().any(|badge| {
+        badge
+            .pointer("/musicInlineBadgeRenderer/icon/iconType")
+            .and_then(Value::as_str)
+            == Some("MUSIC_EXPLICIT_BADGE")
+    })
+}
+
+fn search_item(row: &Value, is_card: bool) -> Option<SearchResult> {
+    let columns = &row["flexColumns"];
+    let title_field = if is_card {
+        &row["title"]
+    } else {
+        columns.pointer("/0/musicResponsiveListItemFlexColumnRenderer/text")?
+    };
+    let metadata_field = if is_card {
+        &row["subtitle"]
+    } else {
+        &columns[1]["musicResponsiveListItemFlexColumnRenderer"]["text"]
+    };
+    let title = text(title_field)?;
+    let metadata = values(&metadata_field["runs"]);
+    let play = row.get(if is_card { "thumbnailOverlay" } else { "overlay" })
+        .and_then(|overlay| overlay.pointer("/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint"));
+    let mut links = vec![
+        &row["navigationEndpoint"],
+        &title_field["runs"][0]["navigationEndpoint"],
+        &row["onTap"],
+    ];
+    links.extend(play);
+    if is_card {
+        for button in values(&row["buttons"]) {
+            links.push(&button["buttonRenderer"]["command"]);
+            links.push(&button["buttonRenderer"]["navigationEndpoint"]);
+        }
+    }
+    let mut artists: Vec<_> = metadata.iter().filter_map(linked_artist).collect();
+    let artwork = cover(&row["thumbnail"]);
+    for browse in links.iter().map(|link| &link["browseEndpoint"]) {
+        let Some(id) = browse["browseId"].as_str().filter(|id| super::valid_id(id)) else {
+            continue;
+        };
+        match browse_kind(browse) {
+            Some(ARTIST) => {
+                return Some(SearchResult::Artist(Artist {
+                    id: id.into(),
+                    name: title,
+                    cover: artwork,
+                }));
+            }
+            Some(ALBUM) => {
+                return Some(SearchResult::Album(Album {
+                    id: id.into(),
+                    title,
+                    artists,
+                    cover: artwork,
+                    year: metadata
+                        .iter()
+                        .filter_map(|run| run["text"].as_str())
+                        .find_map(|text| {
+                            (text.len() == 4)
+                                .then(|| text.parse::<u16>().ok())
+                                .flatten()
+                                .map(f64::from)
+                        }),
+                }));
+            }
+            Some(PLAYLIST) => {
+                return Some(SearchResult::Playlist(Playlist {
+                    id: id.into(),
+                    title,
+                    cover: artwork,
+                    author: metadata
+                        .iter()
+                        .find_map(|run| run["text"].as_str())
+                        .map(str::to_owned),
+                }));
+            }
+            _ => {}
+        }
+    }
+    let watch = links
+        .iter()
+        .map(|link| &link["watchEndpoint"])
+        .find(|watch| watch["videoId"].is_string());
+    let id = row
+        .pointer("/playlistItemData/videoId")
+        .and_then(Value::as_str)
+        .or_else(|| watch.and_then(|watch| watch["videoId"].as_str()))?;
+    if id.len() != 11
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    let video_type = links.iter().find_map(|link| {
+        link.pointer(
+        "/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType"
+    ).and_then(Value::as_str)
+    });
+    if is_video(video_type, artwork.as_ref()) {
+        return None;
+    }
+    if artists.is_empty()
+        && let Some(name) = metadata
+            .iter()
+            .filter_map(|run| run["text"].as_str())
+            .map(str::trim)
+            .find(|name| {
+                name.chars().any(char::is_alphabetic)
+                    && !matches!(
+                        name.to_lowercase().as_str(),
+                        "song" | "track" | "песня" | "трек"
+                    )
+            })
+    {
+        artists.push(ArtistCredit {
+            id: String::new(),
+            name: name.into(),
+        });
+    }
+    let fixed = row.pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs");
+    let duration = metadata
+        .iter()
+        .chain(fixed.into_iter().flat_map(values))
+        .find_map(|run| duration_ms(run["text"].as_str()?));
+    let album = metadata.iter().find_map(|run| {
+        let endpoint = &run["navigationEndpoint"]["browseEndpoint"];
+        if browse_kind(endpoint) != Some(ALBUM) {
+            return None;
+        }
+        Some(AlbumCredit {
+            id: endpoint["browseId"]
+                .as_str()
+                .filter(|id| super::valid_id(id))?
+                .into(),
+            title: run["text"].as_str()?.into(),
+        })
+    });
+    Some(SearchResult::Track {
+        track: Track {
+            id: id.into(),
+            title,
+            artists,
+            album,
+            duration_ms: duration.unwrap_or_default(),
+            plays: None,
+            cover: artwork,
+            explicit: Some(explicit(row)),
+            music_video_type: video_type.map(str::to_owned),
+            catalog_unavailable: None,
+        },
+        viewer: None,
+    })
+}
+
+pub(super) fn is_video(kind: Option<&str>, cover: Option<&Cover>) -> bool {
+    match kind {
+        Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC") => true,
+        Some("MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC") => false,
+        _ => cover
+            .and_then(|cover| Url::parse(&cover.url).ok())
+            .is_some_and(|url| {
+                let host = url.host_str().unwrap_or_default();
+                host.strip_suffix(".ytimg.com").is_some_and(|label| {
+                    label == "i"
+                        || label.strip_prefix('i').is_some_and(|digit| {
+                            digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit()
+                        })
+                }) && (url.path().starts_with("/vi/") || url.path().starts_with("/vi_webp/"))
+            }),
+    }
+}
+
+fn identity(item: &SearchResult) -> (&'static str, &str) {
+    match item {
+        SearchResult::Track { track, .. } => ("track", &track.id),
+        SearchResult::Artist(item) => ("artist", &item.id),
+        SearchResult::Album(item) => ("album", &item.id),
+        SearchResult::Playlist(item) => ("playlist", &item.id),
+    }
+}
+
+fn map(response: &Value) -> Vec<SearchResult> {
+    let sections = response.pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .map(values).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |item: Option<SearchResult>| {
+        if let Some(item) = item {
+            let (kind, id) = identity(&item);
+            if seen.insert((kind, id.to_owned())) {
+                out.push(item);
+            }
+        }
+    };
+    for section in sections {
+        let items = if let Some(card) = section.get("musicCardShelfRenderer") {
+            add(search_item(card, true));
+            &card["contents"]
+        } else if let Some(shelf) = section.get("musicShelfRenderer") {
+            &shelf["contents"]
+        } else {
+            &section["itemSectionRenderer"]["contents"]
+        };
+        for item in values(items) {
+            if let Some(row) = item.get("musicResponsiveListItemRenderer") {
+                add(search_item(row, false));
+            }
+        }
+    }
+    out
+}
+
+fn normalized(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|ch| match ch {
+            'ё' => 'е',
+            '!' => 'i',
+            '$' => 's',
+            ch if ch.is_alphanumeric() => ch,
+            _ => ' ',
+        })
+        .collect()
+}
+
+pub(super) fn ordered_music(
+    query: &str,
+    songs: Vec<SearchResult>,
+    mixed: Vec<SearchResult>,
+) -> (Vec<Track>, Vec<SearchResult>) {
+    fn playable_song(item: SearchResult) -> Option<Track> {
+        match item {
+            SearchResult::Track { track, .. }
+                if track.catalog_unavailable != Some(true)
+                    && !is_video(track.music_video_type.as_deref(), track.cover.as_ref()) =>
+            {
+                Some(track)
+            }
+            _ => None,
+        }
+    }
+
+    let query = normalized(query);
+    let terms: Vec<_> = query
+        .split_whitespace()
+        .filter(|term| {
+            !matches!(
+                *term,
+                "the"
+                    | "a"
+                    | "an"
+                    | "of"
+                    | "in"
+                    | "on"
+                    | "to"
+                    | "and"
+                    | "or"
+                    | "feat"
+                    | "ft"
+                    | "official"
+                    | "audio"
+                    | "video"
+                    | "music"
+                    | "lyrics"
+                    | "и"
+                    | "в"
+                    | "на"
+                    | "с"
+                    | "со"
+                    | "к"
+                    | "по"
+                    | "о"
+                    | "об"
+                    | "из"
+                    | "клип"
+                    | "трек"
+                    | "песня"
+            )
+        })
+        .collect();
+    let (matched, other): (Vec<_>, Vec<_>) =
+        songs
+            .into_iter()
+            .filter_map(playable_song)
+            .partition(|track| {
+                let title_and_artists = normalized(&format!(
+                    "{} {}",
+                    track.title,
+                    track
+                        .artists
+                        .iter()
+                        .map(|artist| artist.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+                let hits = terms
+                    .iter()
+                    .filter(|&&term| title_and_artists.contains(term))
+                    .count();
+                hits >= if terms.len() <= 2 {
+                    terms.len()
+                } else {
+                    (terms.len() * 3).div_ceil(4)
+                }
+            });
+    let (mixed_songs, collections): (Vec<_>, Vec<_>) = mixed
+        .into_iter()
+        .partition(|item| matches!(item, SearchResult::Track { .. }));
+    let mut seen = HashSet::new();
+    let tracks = matched
+        .into_iter()
+        .chain(mixed_songs.into_iter().filter_map(playable_song))
+        .chain(other)
+        .filter(|track| seen.insert(track.id.clone()))
+        .take(30)
+        .collect();
+    (tracks, collections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, title: &str, artist: &str, kind: &str) -> Value {
+        json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": id},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": title}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": artist, "navigationEndpoint": {"browseEndpoint": {
+                        "browseId": "UCFixtureArtist", "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {"pageType": ARTIST}}}}},
+                    {"text": " • "}, {"text": "2:30"}
+                ]}}}
+            ],
+            "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {
+                "playNavigationEndpoint": {"watchEndpoint": {"videoId": id,
+                    "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": kind}}}}
+            }}}}
+        }})
+    }
+
+    fn response(rows: Vec<Value>) -> Value {
+        json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [
+            {"tabRenderer": {"content": {"sectionListRenderer": {"contents": [
+                {"musicShelfRenderer": {"contents": rows}}
+            ]}}}}
+        ]}}})
+    }
+
+    #[test]
+    fn keeps_music_found_only_in_mixed_and_promotes_matching_songs() {
+        let exact = row("fixture0001", "До свидания", "Ёлка", "MUSIC_VIDEO_TYPE_ATV");
+        let unrelated = row(
+            "fixture0002",
+            "Unrelated",
+            "Example",
+            "MUSIC_VIDEO_TYPE_ATV",
+        );
+        let mixed_only = row(
+            "fixture0003",
+            "До свидания (живьём)",
+            "Ёлка",
+            "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC",
+        );
+        let video = row("fixture0004", "До свидания", "Ёлка", "MUSIC_VIDEO_TYPE_OMV");
+        let (tracks, _) = ordered_music(
+            "елка до свидания",
+            map(&response(vec![unrelated, exact.clone()])),
+            map(&response(vec![video, mixed_only, exact])),
+        );
+        assert_eq!(
+            tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["fixture0001", "fixture0003", "fixture0002"]
+        );
+        assert_eq!(tracks[0].duration_ms, 150_000.0);
+        assert_eq!(tracks[0].artists[0].name, "Ёлка");
+    }
+
+    #[test]
+    fn video_thumbnail_is_a_fallback_when_music_type_is_missing() {
+        let thumbnail = Cover {
+            url: "https://i9.ytimg.com/vi_webp/fixture0001/default.webp".into(),
+            width: 120.0,
+            height: 90.0,
+            fallback_url: None,
+        };
+        assert!(is_video(None, Some(&thumbnail)));
+        assert!(!is_video(Some("MUSIC_VIDEO_TYPE_ATV"), Some(&thumbnail)));
+    }
+}

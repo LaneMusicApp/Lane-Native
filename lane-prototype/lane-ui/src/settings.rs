@@ -49,6 +49,8 @@ const GROUPS: &[(&str, &[SettingsPage])] = &[
     ),
 ];
 
+// Keep the renderer and preference IDs stable; only the popup follows AppearanceTab.
+const THEME_ORDER: [i32; 11] = [10, 9, 8, 1, 0, 2, 3, 4, 5, 6, 7];
 const THEMES: &[(&str, &str)] = &[
     ("amoled", "AMOLED"),
     ("dark", "Dark"),
@@ -94,6 +96,12 @@ const PLAYBACK: &[Entry] = &[
 
 const APPEARANCE: &[Entry] = &[
     (
+        SettingId::Language,
+        "Language",
+        "Select the interface language",
+        "",
+    ),
+    (
         SettingId::Theme,
         "Theme",
         "Choose the overall appearance of the app.",
@@ -101,9 +109,9 @@ const APPEARANCE: &[Entry] = &[
     ),
     (
         SettingId::CustomColor,
-        "Custom color",
-        "Set the color used by the Custom theme.",
-        "hex цвет",
+        "Theme color",
+        "Pick a color. Lane softens it and adapts the rest of the palette.",
+        "custom color hex цвет",
     ),
     (
         SettingId::Sidebar,
@@ -141,31 +149,31 @@ const OVERLAY: &[Entry] = &[
     (
         SettingId::OverlayEnabled,
         "Enable overlay",
-        "Use a floating desktop mini-player.",
+        "Show a floating miniature player above other windows.",
         "показать оверлей",
     ),
     (
         SettingId::OverlayPosition,
         "Position",
-        "Choose where the overlay starts on supported window managers.",
+        "Choose where the overlay appears on your desktop.",
         "позиция left center right",
     ),
     (
         SettingId::OverlayGlobal,
         "Global shortcut",
-        "Configure the overlay shortcut with the other system-wide shortcuts.",
+        "Toggle the desktop overlay from any application across the system.",
         "горячая клавиша",
     ),
     (
         SettingId::OverlayAutoShow,
         "Auto-show on minimize",
-        "Show the overlay when you minimize Lane.",
+        "Automatically show the overlay when Lane is minimized.",
         "свернуть",
     ),
     (
         SettingId::OverlayTopmost,
         "Always on top",
-        "Keep the overlay above other windows where supported.",
+        "Keep the overlay floating above other windows.",
         "поверх окон",
     ),
 ];
@@ -349,15 +357,17 @@ const SHORTCUTS: &[Shortcut] = &[
     ),
 ];
 
+const TOGGLE_OVERLAY: Shortcut = shortcut(
+    Action::ToggleOverlay,
+    "toggleOverlay",
+    "Toggle miniplayer overlay",
+    "Show or hide the floating overlay from anywhere in the OS.",
+    Text('o'),
+    ALT | SHIFT,
+);
+
 const SYSTEM_SHORTCUTS: &[Shortcut] = &[
-    shortcut(
-        Action::ToggleOverlay,
-        "toggleOverlay",
-        "Toggle miniplayer overlay",
-        "Show or hide the floating overlay from anywhere in the OS.",
-        Text('o'),
-        ALT | SHIFT,
-    ),
+    TOGGLE_OVERLAY,
     shortcut(
         Action::QuickLike,
         "quickLikeSong",
@@ -666,46 +676,39 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
 }
 
 const QUALITY_LABELS: &[(AudioQuality, &str)] = &[
-    (AudioQuality::Low, "Low (Data Saver)"),
-    (AudioQuality::Standard, "Standard (AAC)"),
-    (AudioQuality::High, "High (AAC, when available)"),
+    (AudioQuality::Low, "Low Quality (Data Saver)"),
+    (AudioQuality::Standard, "Standard Quality (AAC)"),
+    (AudioQuality::High, "High Quality (AAC 256kbps)"),
 ];
 
-const QUALITY_SEARCH: &[&str] = &[
-    "Streaming Quality",
-    "Choose the preferred quality for YouTube playback.",
-    "качество AAC data saver",
-];
-const AUDIO_VOLUME: &[&str] = &["Volume", "громкость"];
-const AUDIO_EFFECTS: &[&str] = &[
-    "Equalizer",
-    "Presets",
-    "Reverb",
-    "эквалайзер",
-    "реверберация",
-];
-const AUDIO_DIAGNOSTICS: &[&str] = &[
-    "Connectivity checks",
-    "Export diagnostics",
-    "network connection связь сеть диагностика",
-];
+const AUDIO_SEARCH: &str = include_str!("../assets/audio-settings-search.tsv");
 
 fn matches(query: &str, texts: &[&str]) -> bool {
     texts.iter().any(|text| text.to_lowercase().contains(query))
 }
 
 fn matches_playback_translation(pair: usize, query: &str) -> bool {
+    let columns = 1 + 2 * pair..3 + 2 * pair;
+    matches_settings_translation(include_str!("../assets/playback-search.tsv"), columns, query)
+}
+
+fn matches_settings_translation(
+    translations: &str,
+    columns: std::ops::Range<usize>,
+    query: &str,
+) -> bool {
     query.is_empty()
-        || include_str!("../assets/playback-search.tsv")
-            .lines()
+        || translations.lines()
             .filter(|line| !line.starts_with('#'))
             .any(|line| {
                 line.split('\t')
-                    .skip(1 + 2 * pair)
-                    .take(2)
+                    .skip(columns.start)
+                    .take(columns.len())
                     .any(|text| text.to_lowercase().contains(query))
             })
 }
+
+const OVERLAY_SEARCH: &str = include_str!("../assets/overlay-search.tsv");
 
 fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bool {
     match id {
@@ -713,6 +716,17 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
         SettingId::TrackClick => matches_playback_translation(2, query),
         SettingId::Resume => matches_playback_translation(3, query),
         SettingId::PauseOnDeviceChange => matches_playback_translation(4, query),
+        SettingId::OverlayEnabled => matches_settings_translation(OVERLAY_SEARCH, 3..5, query),
+        SettingId::OverlayPosition => matches_settings_translation(OVERLAY_SEARCH, 5..7, query),
+        SettingId::OverlayGlobal => matches_settings_translation(OVERLAY_SEARCH, 7..9, query),
+        SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
+        SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
+        SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
+        | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory => {
+            matches(query, &[title, description, keywords])
+                || crate::locale::matches(title, query)
+                || crate::locale::matches(description, query)
+        }
         _ => matches(query, &[title, description, keywords]),
     }
 }
@@ -738,8 +752,8 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Audio => (
             "Audio",
-            "Manage sound and audio effects.",
-            "audio sound звук",
+            "Select the default audio quality for playback.",
+            "",
         ),
         SettingsPage::Shortcuts => (
             "Shortcuts",
@@ -758,42 +772,42 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Youtube => (
             "YouTube",
-            "YouTube account and library synchronization.",
+            "Sign in to your YouTube account to prevent playback errors.",
             "sign in google import playback видео",
         ),
         SettingsPage::Yandex => (
             "Yandex Music",
-            "Yandex Music account and playlist import.",
+            "Import your liked tracks from Yandex Music.",
             "яндекс музыка импорт",
         ),
         SettingsPage::Spotify => (
             "Spotify",
-            "Spotify account and playlist import.",
+            "Sign in to import personal playlists.",
             "спотифай импорт",
         ),
         SettingsPage::Connect => (
             "Lane Connect",
-            "Sync playback and themes across devices.",
+            "Play on one device and control it from another signed in to the same account.",
             "devices sync remote устройства",
         ),
         SettingsPage::Discord => (
             "Discord RPC",
-            "Show your listening activity in Discord.",
+            "Show what you're listening to on Discord with album art, artist badge and progress bar.",
             "rich presence artwork timeline дискорд",
         ),
         SettingsPage::Profile => (
             "Profile",
-            "Manage your Lane account and privacy.",
+            "Your profile and appearance.",
             "avatar name email biography statistics public sign out privacy sync профиль приватность аккаунт",
         ),
         SettingsPage::Storage => (
             "Cache & Storage",
-            "Manage local music, downloads and cache.",
+            "Downloads, imported music and temporary files.",
             "disk folder files offline cache storage хранилище кэш загрузки",
         ),
         SettingsPage::About => (
             "About",
-            "Version and information about Lane.",
+            "Modern desktop music streaming player with syllable-synced lyrics",
             "updates version Telegram support GitHub о приложении обновления поддержка",
         ),
     }
@@ -801,6 +815,15 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
 
 fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
     let query = query.trim().to_lowercase();
+    let translated_tabs: Vec<&str> = if query.is_empty() {
+        Vec::new()
+    } else {
+        include_str!("../assets/settings-nav-search.tsv").lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, texts)| texts.split('\t').any(|text| text.contains(query.as_str())))
+            .map(|(tab, _)| tab)
+            .collect()
+    };
     GROUPS
         .iter()
         .filter_map(|(group, pages)| {
@@ -816,23 +839,15 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                         SettingsPage::Storage => STORAGE,
                         _ => &[],
                     };
-                    let tab_matches = if page == SettingsPage::Playback {
-                        matches_playback_translation(0, &query)
-                    } else {
-                        matches(&query, &[title, description, keywords])
+                    let tab_matches = match page {
+                        SettingsPage::Playback => matches_playback_translation(0, &query),
+                        SettingsPage::Overlay => matches_settings_translation(OVERLAY_SEARCH, 1..3, &query),
+                        SettingsPage::Audio => matches_settings_translation(AUDIO_SEARCH, 1..7, &query),
+                        _ => matches(&query, &[title, description, keywords]),
                     };
-                    (tab_matches
+                    (tab_matches || translated_tabs.contains(&title)
                         || entries.iter().any(|entry| entry_matches(entry, &query))
-                         || page == SettingsPage::Shortcuts && (has_shortcuts || matches(&query, VOLUME_KEYS))
-                        || page == SettingsPage::Audio
-                            && [
-                                QUALITY_SEARCH,
-                                AUDIO_VOLUME,
-                                AUDIO_EFFECTS,
-                                AUDIO_DIAGNOSTICS,
-                            ]
-                            .iter()
-                            .any(|terms| matches(&query, terms)))
+                         || page == SettingsPage::Shortcuts && (has_shortcuts || matches(&query, VOLUME_KEYS)))
                     .then(|| SettingsTab {
                         page,
                         title: title.into(),
@@ -867,7 +882,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
     settings.set_theme_entries(model(
         appearance
             .iter()
-            .filter(|row| matches!(row.id, SettingId::Theme | SettingId::Sidebar))
+            .filter(|row| matches!(row.id, SettingId::Language | SettingId::Theme | SettingId::Sidebar))
             .cloned()
             .collect(),
     ));
@@ -882,17 +897,14 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
             .filter(|row| {
                 !matches!(
                     row.id,
-                    SettingId::Theme | SettingId::Sidebar | SettingId::CustomColor
+                    SettingId::Language | SettingId::Theme | SettingId::Sidebar | SettingId::CustomColor
                 )
             })
             .collect(),
     ));
     publish_shortcuts(settings, prefs);
-    let all_audio = matches(&query, &["Audio", "Sound", "Звук"]);
-    settings.set_show_quality(all_audio || matches(&query, QUALITY_SEARCH));
-    settings.set_show_audio_volume(all_audio || matches(&query, AUDIO_VOLUME));
-    settings.set_show_audio_effects(all_audio || matches(&query, AUDIO_EFFECTS));
-    settings.set_show_diagnostics(all_audio || matches(&query, AUDIO_DIAGNOSTICS));
+    settings.set_show_quality(matches_settings_translation(AUDIO_SEARCH, 2..4, &query));
+    settings.set_show_diagnostics(matches_settings_translation(AUDIO_SEARCH, 6..7, &query));
     if let Some(first) = groups.first().and_then(|group| group.tabs.row_data(0)) {
         let selected = settings.get_page();
         if !groups
@@ -907,6 +919,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
 
 pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     let settings = ui.global::<Settings>();
+    publish_overlay_binding(&settings, prefs);
     settings.set_autoplay(prefs.autoplay_similar);
     settings.set_resume(prefs.default_playback_context == DefaultPlaybackContext::Resume);
     settings.set_pause_on_device_change(prefs.pause_on_device_change);
@@ -918,6 +931,8 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     );
     settings.set_show_liked(prefs.show_liked_collection);
     settings.set_show_local(prefs.show_local_collection);
+    settings.set_hide_yandex_imports(prefs.hide_yandex_imports);
+    settings.set_hide_spotify_imports(prefs.hide_spotify_imports);
     settings.set_remember_category(prefs.remember_library_category);
     settings.set_remember_layout(prefs.remember_library_layout);
     settings.set_volume_step(match prefs.volume_shortcut_step {
@@ -946,10 +961,13 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
         (crate::desktop::cache_limit_bytes(prefs.audio_cache_limit_gb) >> 30) as i32,
     );
     settings.set_theme(theme);
+    settings.set_theme_row(THEME_ORDER.iter().position(|&id| id == theme).unwrap() as i32);
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
     settings.set_global_enabled(prefs.global_shortcuts_enabled);
-    publish_shortcuts(&settings, prefs);
+    if settings.get_page() == SettingsPage::Shortcuts {
+        publish_shortcuts(&settings, prefs);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1131,7 +1149,8 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn parse_color(value: &str) -> Option<u32> {
-    let color = value.trim().strip_prefix('#')?;
+    let value = value.trim();
+    let color = value.strip_prefix('#').unwrap_or(value);
     (color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(color, 16).ok())
         .flatten()
@@ -1152,6 +1171,7 @@ pub(super) fn restore_library(ui: &MainWindow, state: &State) {
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let settings = ui.global::<Settings>();
     let shortcut_feedback = Rc::new(Timer::default());
+    settings.set_legacy_effects(std::env::var("LANE_UI_SETTINGS_RENDER").as_deref() == Ok("legacy"));
     settings.set_macos(cfg!(target_os = "macos"));
     if let Some(font) = shortcut_font() {
         settings.set_shortcut_font(font.family.as_str().into());
@@ -1179,17 +1199,26 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let state = state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                publish_shortcuts(&ui.global::<Settings>(), &state.borrow().desktop.player.preferences);
+                let settings = ui.global::<Settings>();
+                if settings.get_page() == SettingsPage::Shortcuts {
+                    publish_shortcuts(&settings, &state.borrow().desktop.player.preferences);
+                }
             }
         }
     });
+    settings.set_theme_order(model(THEME_ORDER.to_vec()));
     settings.set_themes(model(
-        THEMES.iter().map(|&(_, label)| label.into()).collect(),
+        THEME_ORDER.iter().map(|&id| THEMES[id as usize].1.into()).collect(),
     ));
+    settings.set_supported_quality_count(QUALITY_LABELS.len() as i32);
     settings.set_quality_modes(model(
         QUALITY_LABELS
             .iter()
             .map(|&(_, label)| label.into())
+            .chain([
+                "320 kbps (when available)".into(),
+                "Lossless (FLAC/ALAC, when available)".into(),
+            ])
             .collect(),
     ));
     settings.set_version(
@@ -1225,6 +1254,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     }
     settings.on_select_page({
         let weak = ui.as_weak();
+        let state = state.clone();
         move |page| {
             if let Some(ui) = weak.upgrade() {
                 let settings = ui.global::<Settings>();
@@ -1234,6 +1264,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_title(title.into());
                 settings.set_description(description.into());
                 settings.set_page(page);
+                if page == SettingsPage::Shortcuts {
+                    // A hidden page may have skipped a preferences refresh.
+                    if let Ok(state) = state.try_borrow() {
+                        publish_shortcuts(&settings, &state.desktop.player.preferences);
+                    }
+                }
             }
         }
     });
@@ -1243,6 +1279,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |text| {
             if let Some(ui) = weak.upgrade() {
                 let settings = ui.global::<Settings>();
+                if settings.get_query() == text && settings.get_recording() == Action::None {
+                    return;
+                }
                 settings.set_recording(Action::None);
                 settings.set_shortcut_message("".into());
                 search(
@@ -1388,13 +1427,21 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let app = ui.global::<App>();
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
-            let playback_changed = match setting {
+            let changed = match setting {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar != value,
                 crate::SettingsToggle::PauseOnDeviceChange => prefs.pause_on_device_change != value,
                 crate::SettingsToggle::Resume => (prefs.default_playback_context == DefaultPlaybackContext::Resume) != value,
                 crate::SettingsToggle::VolumeRepeats => prefs.volume_shortcut_repeats != value,
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled != value,
-                _ => false,
+                crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports != value,
+                crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports != value,
+                crate::SettingsToggle::Liked => prefs.show_liked_collection != value,
+                crate::SettingsToggle::Local => prefs.show_local_collection != value,
+                crate::SettingsToggle::RememberCategory => prefs.remember_library_category != value,
+                crate::SettingsToggle::RememberLayout => prefs.remember_library_layout != value,
+                crate::SettingsToggle::OverlayEnabled => prefs.overlay.enabled != value,
+                crate::SettingsToggle::OverlayTopmost => prefs.overlay.topmost != value,
+                crate::SettingsToggle::OverlayAutoShow => prefs.overlay.auto_show != value,
             };
             match setting {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar = value,
@@ -1408,6 +1455,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 }
                 crate::SettingsToggle::Liked => prefs.show_liked_collection = value,
                 crate::SettingsToggle::Local => prefs.show_local_collection = value,
+                crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports = value,
+                crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports = value,
                 crate::SettingsToggle::RememberCategory => {
                     prefs.remember_library_category = value;
                     prefs.library_category = if value { app.get_library_tab() } else { 0 };
@@ -1423,10 +1472,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled = value,
             }
             publish(&ui, prefs);
-            if playback_changed { state.save_playback_preferences(&ui); }
+            if changed { state.save_playback_preferences(&ui); }
             if matches!(
                 setting,
                 crate::SettingsToggle::Liked | crate::SettingsToggle::Local
+                | crate::SettingsToggle::HideYandexImports | crate::SettingsToggle::HideSpotifyImports
             ) {
                 crate::collections::library_rows(&ui, &state);
             }
@@ -1455,8 +1505,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(&(quality, _)) = QUALITY_LABELS.get(index as usize) else {
                 return;
             };
-            state.borrow_mut().desktop.player.preferences.audio_quality = quality;
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.audio_quality = quality;
             ui.global::<Settings>().set_quality(index);
+            state.save_playback_preferences(&ui);
         }
     });
     settings.on_set_theme({
@@ -1469,9 +1521,19 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             };
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
+            if prefs.theme_preset == id { return; }
             prefs.theme_preset = id.into();
             publish(&ui, prefs);
+            state.save_playback_preferences(&ui);
         }
+    });
+    settings.on_parse_theme_color(|text| {
+        parse_color(&text).map_or_else(slint::Color::default, |rgb| {
+            slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+        })
+    });
+    settings.on_format_theme_color(|color| {
+        format!("#{:02X}{:02X}{:02X}", color.red(), color.green(), color.blue()).into()
     });
     settings.on_set_custom_color({
         let weak = ui.as_weak();
@@ -1487,6 +1549,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let prefs = &mut state.desktop.player.preferences;
             prefs.custom_color = format!("#{color:06x}");
             publish(&ui, prefs);
+            state.save_playback_preferences(&ui);
             true
         }
     });
@@ -1496,14 +1559,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |position| {
             let Some(ui) = weak.upgrade() else { return };
             if (0..=2).contains(&position) {
-                state
-                    .borrow_mut()
-                    .desktop
-                    .player
-                    .preferences
-                    .overlay
-                    .position = position;
+                let mut state = state.borrow_mut();
+                if state.desktop.player.preferences.overlay.position == position { return; }
+                state.desktop.player.preferences.overlay.position = position;
                 ui.global::<Settings>().set_overlay_position(position);
+                state.save_playback_preferences(&ui);
             }
         }
     });
@@ -1521,11 +1581,19 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    use std::{
+        io::Write,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
     let settings = ui.global::<Settings>();
     let weak = ui.as_weak();
+    let saved_folder = Arc::new(Mutex::new(None::<PathBuf>));
     settings.set_diagnostics_available(true);
     settings.on_run_diagnostics({
         let weak = weak.clone();
+        let saved_folder = saved_folder.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let settings = ui.global::<Settings>();
@@ -1537,53 +1605,68 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 return;
             };
             settings.set_diagnostics_busy(true);
-            settings.set_diagnostics_report("".into());
-            settings.set_diagnostics_message("Checking public services…".into());
-            settings.set_can_export_diagnostics(false);
             let weak = ui.as_weak();
+            let folder = saved_folder.clone();
             let result = std::thread::Builder::new()
                 .name("lane-connectivity-checks".into())
                 .spawn(move || {
                     let result = catalog.check_connectivity();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         let settings = ui.global::<Settings>();
-                        settings.set_diagnostics_busy(false);
-                        match result {
-                            Ok(checks) => {
-                                let report = checks
-                                    .iter()
-                                    .map(|check| {
-                                        let status = check.http_status.map_or_else(
-                                            || check.result.replace('_', " "),
-                                            |status| format!("HTTP {status}"),
-                                        );
-                                        format!(
-                                            "{} · {status} · {} ms",
-                                            check.service, check.elapsed_ms
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                let reachable =
-                                    checks.iter().filter(|check| check.reachable).count();
-                                settings.set_diagnostics_message(
-                                    format!("{reachable} of {} checks passed.", checks.len())
-                                        .into(),
-                                );
-                                settings.set_diagnostics_report(report.into());
-                                settings.set_diagnostics_json(
-                                    serde_json::json!({
-                                        "platform": std::env::consts::OS,
-                                        "version": env!("CARGO_PKG_VERSION"),
-                                        "checks": checks,
-                                    })
-                                    .to_string()
-                                    .into(),
-                                );
-                                settings.set_can_export_diagnostics(true);
+                        let checks = match result {
+                            Ok(checks) => checks,
+                            Err(error) => {
+                                settings.set_diagnostics_busy(false);
+                                settings.set_diagnostics_message(error.into());
+                                return;
                             }
-                            Err(error) => settings.set_diagnostics_message(error.into()),
-                        }
+                        };
+                        let passed = checks.iter().filter(|check| check.reachable).count();
+                        let time = chrono::Local::now();
+                        let summary = format!("{passed}/{} checks ok · {}", checks.len(), time.format("%-I:%M:%S %p"));
+                        settings.set_diagnostics_message(summary.clone().into());
+                        let report = serde_json::json!({
+                            "platform": std::env::consts::OS,
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "checks": checks,
+                        });
+                        let _ = slint::spawn_local(async move {
+                            let chosen = rfd::AsyncFileDialog::new()
+                                .add_filter("JSON report", &["json"])
+                                .set_file_name(format!("lane-connectivity-{}.json", time.format("%Y%m%d-%H%M%S")))
+                                .save_file()
+                                .await;
+                            let settings = ui.global::<Settings>();
+                            if let Some(file) = chosen {
+                                let path = file.path();
+                                let result = std::fs::OpenOptions::new()
+                                    .write(true).create_new(true).open(path)
+                                    .and_then(|mut file| {
+                                        let written = file.write_all(report.to_string().as_bytes());
+                                        if written.is_err() {
+                                            drop(file);
+                                            let _ = std::fs::remove_file(path);
+                                        }
+                                        written
+                                    });
+                                match result {
+                                    Ok(()) => {
+                                        let parent = path.parent().map(PathBuf::from);
+                                        settings.set_diagnostics_saved(parent.is_some());
+                                        *folder.lock().unwrap() = parent;
+                                    }
+                                    Err(error) => {
+                                        let reason = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                            "File already exists. Choose a new filename."
+                                        } else {
+                                            "Couldn't save the report."
+                                        };
+                                        settings.set_diagnostics_message(format!("{summary} · {reason}").into());
+                                    }
+                                }
+                            }
+                            settings.set_diagnostics_busy(false);
+                        });
                     });
                 });
             if result.is_err() {
@@ -1592,31 +1675,30 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
             }
         }
     });
-    settings.on_export_diagnostics(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let settings = ui.global::<Settings>();
-        if !settings.get_can_export_diagnostics() {
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON report", &["json"])
-            .set_file_name("lane-connectivity.json")
-            .save_file()
-        else {
-            return;
-        };
-        use std::io::Write;
-        let result = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .and_then(|mut file| file.write_all(settings.get_diagnostics_json().as_bytes()));
-        settings.set_diagnostics_message(if result.is_ok() {
-            "Connectivity report saved.".into()
-        } else {
-            "Could not save report. Choose a new filename.".into()
+    settings.on_open_diagnostics_folder(move || {
+        let Some(path) = saved_folder.lock().unwrap().clone() else { return };
+        let weak = weak.clone();
+        #[cfg(target_os = "linux")]
+        let file_manager = "xdg-open";
+        #[cfg(target_os = "macos")]
+        let file_manager = "open";
+        #[cfg(target_os = "windows")]
+        let file_manager = "explorer.exe";
+        let _ = std::thread::Builder::new().name("lane-report-folder".into()).spawn(move || {
+            let result = std::process::Command::new(file_manager).arg(path).status();
+            if result.is_err() || (!cfg!(target_os = "windows") && result.is_ok_and(|status| !status.success())) {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    ui.global::<Settings>().set_diagnostics_message("Could not open the saved location.".into());
+                });
+            }
         });
     });
+}
+
+fn publish_overlay_binding(settings: &Settings, prefs: &Preferences) {
+    let binding = TOGGLE_OVERLAY.effective_binding(ShortcutScope::System, prefs);
+    settings.set_overlay_shortcut_customized(binding != TOGGLE_OVERLAY.default_binding());
+    settings.set_overlay_shortcut(shortcut_caps(&binding).join(" + ").into());
 }
 
 fn update_shortcut(
@@ -1653,6 +1735,9 @@ fn update_shortcut(
     }
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
+    if scope == ShortcutScope::System && shortcut.action == Action::ToggleOverlay {
+        publish_overlay_binding(&settings, prefs);
+    }
     search(&settings, prefs, &settings.get_query());
     true
 }
@@ -1687,6 +1772,10 @@ mod tests {
             SettingsPage::Audio
         );
         assert!(groups("no matching setting", false).is_empty());
+        assert_eq!(groups("playlist mit importierten titeln ausblenden", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Yandex);
+        assert_eq!(groups("Качество стриминга", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Audio);
+        assert!(matches_settings_translation(AUDIO_SEARCH, 6..7, "отчёт о соединении"));
+        assert!(!matches_settings_translation(AUDIO_SEARCH, 2..4, "эквалайзер"));
     }
 
     #[test]
@@ -1700,6 +1789,8 @@ mod tests {
         assert_eq!(groups("queue behavior", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
         assert_eq!(matching_entries(APPEARANCE, "overall appearance").len(), 1);
         assert_eq!(matching_entries(APPEARANCE, "remember").len(), 2);
+        assert_eq!(matching_entries(APPEARANCE, "язык")[0].id, SettingId::Language);
+        assert_eq!(matching_entries(APPEARANCE, "idioma")[0].id, SettingId::Language);
         assert!(matching_entries(APPEARANCE, "youtube").is_empty());
         for query in ["volume step", "when holding a key", "шаг громкости"] {
             assert!(matches(query, VOLUME_KEYS));

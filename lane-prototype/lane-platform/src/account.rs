@@ -98,6 +98,58 @@ struct LoginResponse {
     user: User,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailCapabilities {
+    pub registration_verification: bool,
+    pub password_reset: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailReceipt {
+    pub challenge: String,
+    pub retry_after: u32,
+}
+
+impl EmailReceipt {
+    fn validate(self) -> Result<Self, Error> {
+        if self.challenge.len() != 36 || self.retry_after > 3600
+            || !self.challenge.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+        {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(self)
+    }
+}
+
+pub struct Verification {
+    pub challenge: String,
+    pub code: Zeroizing<String>,
+}
+
+pub struct Registration {
+    pub email: String,
+    pub password: Zeroizing<String>,
+    pub username: String,
+    pub display_name: String,
+    pub verification: Option<Verification>,
+}
+
+impl Registration {
+    fn body(&self) -> Value {
+        let mut body = json!({
+            "email": self.email, "password": self.password.as_str(),
+            "username": self.username, "displayName": self.display_name,
+        });
+        if let Some(verification) = &self.verification {
+            body["challenge"] = json!(verification.challenge);
+            body["code"] = json!(verification.code.as_str());
+        }
+        body
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Error {
     Network,
@@ -118,6 +170,11 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
+    EmailAlreadyUsed,
+    UsernameTaken,
+    InvalidUsername,
+    EmailCodeRequired,
+    InvalidEmailCode,
     InvalidCredentials,
     AccountNotFound,
     InvalidRefreshToken,
@@ -143,6 +200,10 @@ impl Error {
             Self::Proof => "The sign-in check could not be completed. Try again.",
             Self::Expired => "Your session has expired. Sign in again.",
             Self::Vault => "The system credential store is unavailable. Unlock it and try again.",
+            Self::Http { code: Some(ErrorCode::EmailAlreadyUsed), .. } => "This email is already in use.",
+            Self::Http { code: Some(ErrorCode::UsernameTaken), .. } => "This username is already taken. Please choose another.",
+            Self::Http { code: Some(ErrorCode::InvalidUsername), .. } => "Username must be 3-30 lowercase letters, numbers, or underscores.",
+            Self::Http { code: Some(ErrorCode::InvalidEmailCode), .. } => "The code is incorrect or expired.",
             Self::Http {
                 status: 401,
                 code: Some(ErrorCode::InvalidCredentials | ErrorCode::AccountNotFound),
@@ -250,6 +311,34 @@ impl AccountClient {
             ),
             Err(error) => return Err(error),
         };
+        self.adopt_session(backend, response)
+    }
+
+    pub fn email_capabilities(&self) -> Result<EmailCapabilities, Error> {
+        send(&self.http, Method::GET, endpoint(ACCOUNT_API, &["v1", "auth", "email-capabilities"]), None, None)
+    }
+
+    pub fn request_email_code(&self, email: &str, reset: bool) -> Result<EmailReceipt, Error> {
+        let purpose = if reset { "reset" } else { "register" };
+        send::<EmailReceipt>(&self.http, Method::POST, endpoint(ACCOUNT_API, &["v1", "auth", "email-code"]),
+            None, Some(json!({ "email": email, "purpose": purpose })))?.validate()
+    }
+
+    pub fn reset_password(&self, email: &str, password: &str, verification: &Verification) -> Result<(), Error> {
+        send::<Value>(&self.http, Method::POST, endpoint(ACCOUNT_API, &["v1", "auth", "reset-password"]),
+            None, Some(json!({
+                "email": email, "password": password, "challenge": verification.challenge,
+                "code": verification.code.as_str(),
+            }))).map(|_| ())
+    }
+
+    pub fn register(&mut self, input: &Registration) -> Result<User, Error> {
+        // Never send registration or email codes to the legacy login fallback.
+        let response = self.auth_request(Backend::Hyprr, "register", &input.email, || input.body())?;
+        self.adopt_session(Backend::Hyprr, response)
+    }
+
+    fn adopt_session(&mut self, backend: Backend, response: LoginResponse) -> Result<User, Error> {
         if response.user.id.is_empty()
             || response.tokens.access_token.is_empty()
             || response.tokens.refresh_token.is_empty()
@@ -330,21 +419,31 @@ impl AccountClient {
         email: &str,
         password: &str,
     ) -> Result<LoginResponse, Error> {
+        self.auth_request(backend, "login", email, || json!({ "email": email, "password": password }))
+    }
+
+    fn auth_request(
+        &self,
+        backend: Backend,
+        purpose: &str,
+        email: &str,
+        make_body: impl Fn() -> Value,
+    ) -> Result<LoginResponse, Error> {
         let client = match backend {
             Backend::Hyprr => &self.http,
             Backend::Liner => &self.legacy_login,
         };
         for attempt in 0..2 {
-            let proof = challenge(client, backend, email);
+            let proof = challenge(client, backend, purpose, email);
             let result = proof.and_then(|proof| {
-                let mut body = json!({ "email": email, "password": password });
+                let mut body = make_body();
                 if let Some(proof) = proof {
                     body["pow"] = proof;
                 }
                 send(
                     client,
                     Method::POST,
-                    endpoint(backend.origin(), &["v1", "auth", "login"]),
+                    endpoint(backend.origin(), &["v1", "auth", purpose]),
                     None,
                     Some(body),
                 )
@@ -1041,9 +1140,17 @@ pub fn playlist_description(description: &str) -> String {
     playlist_markers().replace_all(description, "").trim().to_owned()
 }
 
+fn playlist_marker<'a>(description: &'a str, kind: &str) -> Option<&'a str> {
+    playlist_markers().captures_iter(description)
+        .find_map(|marker| (marker.get(1)?.as_str() == kind).then(|| marker.get(2).unwrap().as_str()))
+}
+
+pub fn playlist_source(description: &str) -> Option<&str> {
+    playlist_marker(description, "source")
+}
+
 pub fn playlist_cover(description: &str) -> Option<&str> {
-    let url = playlist_markers().captures_iter(description)
-        .find_map(|marker| (marker.get(1)?.as_str() == "cover").then(|| marker.get(2).unwrap().as_str()))?;
+    let url = playlist_marker(description, "cover")?;
     ["https://", "http://", "data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"]
         .iter().any(|prefix| url.starts_with(prefix)).then_some(url)
 }
@@ -1222,13 +1329,13 @@ struct HumanCheck {
     edge: bool,
 }
 
-fn challenge(client: &Client, backend: Backend, email: &str) -> Result<Option<Value>, Error> {
+fn challenge(client: &Client, backend: Backend, purpose: &str, email: &str) -> Result<Option<Value>, Error> {
     let challenge: Challenge = match send(
         client,
         Method::POST,
         endpoint(backend.origin(), &["v1", "auth", "challenge"]),
         None,
-        Some(json!({ "purpose": "login", "email": email })),
+        Some(json!({ "purpose": purpose, "email": email })),
     ) {
         Ok(challenge) => challenge,
         Err(Error::Http { status: 404, .. }) => return Ok(None),
@@ -1308,6 +1415,20 @@ fn solve(challenge: Challenge) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_receipts_bound_cooldown_and_validate_challenge_before_use() {
+        let receipt = |challenge: &str, retry_after| {
+            serde_json::from_value::<EmailReceipt>(json!({"challenge": challenge, "retryAfter": retry_after}))
+                .ok().and_then(|r| r.validate().ok())
+        };
+        let id = "00000000-0000-0000-0000-000000000000";
+        assert!(receipt(id, 3600).is_some());
+        assert!(receipt(id, 3601).is_none());
+        assert!(receipt(id, -1).is_none());
+        assert!(receipt("short", 0).is_none());
+        assert!(receipt(&"z".repeat(36), 0).is_none());
+    }
 
     #[test]
     fn saved_collections_accept_current_and_legacy_snapshots() {
@@ -1413,7 +1534,7 @@ mod tests {
         let client = AccountClient::new().unwrap();
         let email = "lane-smoke@example.invalid";
         for backend in [Backend::Hyprr, Backend::Liner] {
-            assert!(challenge(&client.http, backend, email).is_ok());
+            assert!(challenge(&client.http, backend, "login", email).is_ok());
             assert!(matches!(
                 send::<User>(
                     &client.http,

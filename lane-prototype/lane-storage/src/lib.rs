@@ -1,6 +1,6 @@
 //! SQLite adapter. File locations, imports and execution on a worker belong to the caller.
 
-use std::{path::Path, time::Duration};
+use std::{borrow::Cow, path::Path, time::Duration};
 
 use lane_core::{
     library::LikedSnapshot,
@@ -131,7 +131,7 @@ impl SnapshotStorage for SqliteStorage {
             .db
             .query_row(
                 "SELECT version, bytes FROM snapshots WHERE kind = ?1 AND owner = ?2",
-                params![kind, owner],
+                params![kind, owner.as_ref()],
                 |row| {
                     Ok(Snapshot {
                         version: row.get(0)?,
@@ -153,14 +153,14 @@ impl SnapshotStorage for SqliteStorage {
             let version = expected.checked_add(1).ok_or(Error::VersionExhausted)?;
             let changed = self.db.execute(
                 "UPDATE snapshots SET version = ?1, bytes = ?2 WHERE kind = ?3 AND owner = ?4 AND version = ?5",
-                params![version, bytes, kind, owner, expected],
+                params![version, bytes, kind, owner.as_ref(), expected],
             )?;
             (changed, version)
         } else {
             let changed = self.db.execute(
                 "INSERT INTO snapshots (kind, owner, version, bytes) VALUES (?1, ?2, 1, ?3)
                  ON CONFLICT(kind, owner) DO NOTHING",
-                params![kind, owner, bytes],
+                params![kind, owner.as_ref(), bytes],
             )?;
             (changed, 1)
         };
@@ -172,11 +172,13 @@ impl SnapshotStorage for SqliteStorage {
     }
 }
 
-fn columns(key: SnapshotKey<'_>) -> (i32, &str) {
+fn columns(key: SnapshotKey<'_>) -> (i32, Cow<'_, str>) {
     match key {
-        SnapshotKey::Player => (0, ""),
-        SnapshotKey::AccountPlayer { owner } => (0, owner),
-        SnapshotKey::LikedSongs { owner } => (1, owner),
-        SnapshotKey::GuestPins => (2, ""),
+        SnapshotKey::Player => (0, "".into()),
+        SnapshotKey::AccountPlayer { owner } => (0, owner.into()),
+        SnapshotKey::LikedSongs { owner } => (1, owner.into()),
+        SnapshotKey::GuestPins => (2, "".into()),
+        // Owners and track IDs can both contain separators. Prefix the owner length.
+        SnapshotKey::TrackLyrics { owner, track_id } => (3, format!("{}:{owner}{track_id}", owner.len()).into()),
     }
 }

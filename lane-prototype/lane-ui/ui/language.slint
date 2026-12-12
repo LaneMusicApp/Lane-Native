@@ -1,0 +1,14 @@
+export global Language {
+    in property <[string]> names;
+    in property <int> selected;
+    callback select(int);
+    pure callback translate(int, string, string) -> string;
+    pure callback song-count(int, int) -> string;
+    pure callback track-count(int, int) -> string;
+    public pure function t(source: string) -> string {
+        return root.selected == 0 ? source : root.translate(root.selected, source, "");
+    }
+    public pure function format(source: string, value: string) -> string {
+        return root.translate(root.selected, source, value);
+    }
+}

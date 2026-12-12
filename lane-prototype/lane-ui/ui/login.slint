@@ -1,10 +1,32 @@
+import { Language } from "language.slint";
+import { AppearancePicker } from "appearance-picker.slint";
+
 export struct PrivacyOption {
     key: int,
     title: string,
     checked: bool,
 }
 
+export enum AuthStep { Login, Register, Profile, Verify, Code, NewPassword }
+
 export global Auth {
+    in-out property <AuthStep> step;
+    in-out property <string> handle;
+    in-out property <string> name-draft;
+    in-out property <bool> reset-available;
+    in-out property <bool> reset;
+    in-out property <bool> reset-done;
+    in-out property <string> challenge;
+    in-out property <string> issued-email;
+    in-out property <string> code;
+    in-out property <int> countdown;
+    in-out property <int> resend-at;
+    pure callback filter-code(string) -> string;
+    pure callback normalize-email(string) -> string;
+    callback remaining(int) -> int;
+    callback initialize-form();
+    callback advance(string, string, string);
+    callback send-code(string);
     in-out property <bool> enabled;
     in-out property <bool> locked;
     in-out property <bool> busy;
@@ -25,6 +47,11 @@ export global Auth {
 }
 
 export component AccountButton inherits Rectangle {
+    in property <bool> tab;
+    in property <bool> form-button;
+    in property <bool> verification;
+    in property <bool> resend;
+    in property <bool> link;
     in property <string> label;
     in property <string> description: root.label;
     in property <bool> primary;
@@ -35,7 +62,8 @@ export component AccountButton inherits Rectangle {
     border-width: 1px;
     border-color: keys.has-focus ? #ffffff60 : transparent;
     opacity: root.enabled ? 1 : 0.6;
-    background: primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : (hit.has-hover ? #333335 : #29292b);
+    background: root.link ? transparent : root.verification ? (primary ? (hit.has-hover ? white : #f4f4f5) : (hit.has-hover ? #3a3a40 : #303035)) :
+        primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : root.tab ? (hit.has-hover ? #28282a : #19191b) : (hit.has-hover ? #333335 : #29292b);
     animate background, border-color { duration: 150ms; }
     accessible-role: button;
     accessible-label: root.description;
@@ -44,11 +72,13 @@ export component AccountButton inherits Rectangle {
     forward-focus: keys;
 
     Text {
+        width: parent.width;
         text: root.label;
-        color: root.primary ? #111111 : #ffffffd9;
-        font-size: 13px;
-        font-weight: 600;
-        horizontal-alignment: center;
+        color: root.primary ? #111111 : root.resend ? white : root.link ? (hit.has-hover ? white : #ffffffbf) : #ffffffd9;
+        font-size: root.resend ? 14px : root.link ? 12px : root.verification ? (root.primary ? 15px : 21px) : root.form-button ? 14px : 13px;
+        font-weight: root.link ? 400 : root.form-button || root.tab ? 500 : 600;
+        horizontal-alignment: root.resend ? left : root.link ? right : center;
+        overflow: elide;
         vertical-alignment: center;
     }
     keys := FocusScope {
@@ -72,36 +102,82 @@ component LoginField inherits Rectangle {
     in property <string> label;
     in property <string> placeholder;
     in property <bool> secret;
-    in property <bool> enabled;
+    in property <bool> enabled: Auth.locked && !Auth.busy && !Auth.recoverable;
+    in property <bool> handle;
+    in property <bool> verification;
+    in property <bool> digits;
+    private property <bool> revealed;
+    private property <bool> invalid: !Auth.busy && !Auth.recoverable && Auth.message != "";
     in-out property <string> text <=> editor.text;
     callback accepted;
     public function activate() { editor.focus(); }
-    height: 42px;
-    background: #121212;
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: editor.has-focus ? #ffffff70 : #ffffff29;
+    public function conceal() { root.revealed = false; }
+    height: digits ? 56px : verification ? 48px : 44px;
+    background: verification ? #151517 : #111112;
+    border-radius: verification ? 10px : 8px;
+    border-width: (verification ? editor.has-focus : root.invalid) ? 2px : 1px;
+    border-color: verification ? (editor.has-focus ? white : #71717a) : root.invalid ? #ff2020 : editor.has-focus ? #ffffff29 : #00000036;
     animate border-color { duration: 150ms; }
     Text {
-        x: 12px;
+        x: 0px; y: root.verification ? -29px : -24px; height: root.verification ? 21px : 18px; text: root.label;
+        color: root.verification ? #f4f4f5 : #ffffffbf; font-size: root.verification ? 14px : 12px; font-weight: 500;
+        vertical-alignment: center;
+    }
+    if root.handle: Text { x: 15px; text: "@"; font-size: 14px; color: #ffffff70; vertical-alignment: center; }
+    Text {
+        x: editor.x;
         text: root.placeholder;
         visible: root.text == "";
-        color: #ffffff60;
-        font-size: 14px;
+        color: root.digits ? #a1a1aa : #ffffff66;
+        width: editor.width; font-size: editor.font-size; letter-spacing: editor.letter-spacing;
+        horizontal-alignment: editor.horizontal-alignment;
         vertical-alignment: center;
     }
     editor := TextInput {
-        x: 12px;
-        width: parent.width - 24px;
+        x: root.handle ? 39px : 15px;
+        width: parent.width - self.x - (root.secret && !root.verification ? 46px : 15px);
         height: parent.height;
         single-line: true;
-        input-type: root.secret ? InputType.password : InputType.text;
+        input-type: root.secret && !root.revealed ? InputType.password : InputType.text;
         enabled: root.enabled;
         accessible-label: root.label;
         color: white;
-        font-size: 14px;
+        font-size: root.digits ? 24px : root.verification ? 16px : 14px;
+        letter-spacing: root.digits ? 8.64px : 0px;
+        horizontal-alignment: root.digits ? center : left;
         vertical-alignment: center;
         accepted => { root.accepted(); }
+        edited => {
+            if root.digits && Auth.filter-code(self.text) != self.text { self.text = Auth.filter-code(self.text); }
+            Auth.message = ""; Auth.reset-done = false;
+        }
+    }
+    if root.secret && !root.verification: Rectangle {
+        x: parent.width - 43px; y: 8px; width: 28px; height: 28px;
+        accessible-role: button;
+        accessible-label: Language.t(root.revealed ? "Hide password" : "Show password");
+        accessible-enabled: root.enabled;
+        accessible-action-default => { if root.enabled { root.revealed = !root.revealed; } }
+        Image {
+            width: 16px; height: 16px; x: 6px; y: 6px;
+            source: root.revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+            opacity: reveal.has-hover || reveal-keys.has-focus ? 1 : 0.45;
+            animate opacity { duration: 150ms; }
+        }
+        reveal-keys := FocusScope {
+            enabled: root.enabled;
+            key-pressed(event) => {
+                if event.text == " " || event.text == Key.Return {
+                    root.revealed = !root.revealed;
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        reveal := TouchArea {
+            enabled: root.enabled; mouse-cursor: pointer;
+            clicked => { root.revealed = !root.revealed; }
+        }
     }
 }
 
@@ -111,11 +187,92 @@ export component LoginScreen inherits Rectangle {
     callback drag(bool);
     private property <bool> entering;
     private property <bool> locked: Auth.locked;
-    function submit() {
-        if !Auth.busy && !Auth.recoverable {
-            Auth.login(address.text, secret.text);
-            secret.text = "";
+    private property <AuthStep> step: Auth.step;
+    private property <bool> signing-in: step == AuthStep.Login;
+    private property <bool> registering: step == AuthStep.Register;
+    private property <bool> profile: step == AuthStep.Profile;
+    private property <bool> request: step == AuthStep.Verify;
+    private property <bool> verifying: step == AuthStep.Code;
+    private property <bool> changing: step == AuthStep.NewPassword;
+    private property <bool> email-flow: request || verifying || changing;
+    private property <bool> reuse: request && Auth.countdown > 0 && Auth.issued-email == Auth.normalize-email(address.text);
+    private property <bool> error: !Auth.busy && Auth.message != "";
+    private property <bool> forgot: signing-in && Auth.reset-available && !Auth.recoverable;
+    private property <bool> reset-done: Auth.reset-done;
+    changed reset-done => { if self.reset-done { address.text = Auth.issued-email; root.clear-secrets(); } }
+    function clear-secrets() {
+        secret.text = "";
+        confirmation.text = "";
+        secret.conceal();
+        confirmation.conceal();
+        Auth.challenge = "";
+        Auth.issued-email = "";
+        Auth.countdown = 0;
+        Auth.code = "";
+        Auth.reset = false;
+    }
+    function select-mode(mode: AuthStep) {
+        if !Auth.busy && !Auth.recoverable && mode != root.step && !(root.profile && mode == AuthStep.Register) {
+            Auth.message = "";
+            Auth.reset-done = false;
+            confirmation.text = "";
+            Auth.step = mode;
         }
+    }
+    function back() {
+        Auth.message = "";
+        if root.changing {
+            Auth.step = AuthStep.Code;
+        } else if root.profile {
+            Auth.step = AuthStep.Register;
+        } else if Auth.reset && root.verifying {
+            secret.text = "";
+            confirmation.text = "";
+            Auth.code = "";
+            Auth.step = AuthStep.Verify;
+        } else if Auth.reset {
+            root.clear-secrets();
+            Auth.step = AuthStep.Login;
+        } else {
+            Auth.challenge = "";
+            Auth.issued-email = "";
+            Auth.countdown = 0;
+            Auth.code = "";
+            Auth.step = AuthStep.Profile;
+        }
+    }
+    function submit() {
+        if root.ready {
+            if root.signing-in {
+                Auth.login(address.text, secret.text);
+            } else if root.request {
+                Auth.send-code(address.text);
+            } else {
+                Auth.advance(address.text, secret.text, confirmation.text);
+            }
+        }
+    }
+    changed step => {
+        secret.conceal();
+        confirmation.conceal();
+        focus-next.start();
+    }
+    focus-next := Timer {
+        running: false; interval: 16ms;
+        triggered => {
+            self.stop();
+            if root.ready {
+                if root.profile { handle.activate(); }
+                else if root.verifying { code.activate(); }
+                else if root.changing { secret.activate(); }
+                else if address.visible { address.activate(); }
+            }
+        }
+    }
+    Timer {
+        running: root.locked && Auth.countdown > 0;
+        interval: 1s;
+        triggered => { Auth.countdown = Auth.remaining(Auth.resend-at); }
     }
     changed locked => {
         if self.locked {
@@ -123,15 +280,16 @@ export component LoginScreen inherits Rectangle {
             entrance.start();
         } else {
             address.text = "";
-            secret.text = "";
+            root.clear-secrets();
+            Auth.handle = "";
+            Auth.name-draft = "";
+            Auth.step = AuthStep.Login;
+            Auth.reset-done = false;
         }
     }
     property <bool> ready: Auth.locked && !Auth.busy && !Auth.recoverable;
     changed ready => {
-        if self.ready {
-            if address.text == "" { address.activate(); }
-            else { secret.activate(); }
-        }
+        if self.ready { focus-next.start(); }
     }
     entrance := Timer {
         interval: 16ms;
@@ -145,29 +303,12 @@ export component LoginScreen inherits Rectangle {
         WindowMoveArea { enabled: !root.maximized; }
         double-clicked => { root.drag(true); }
     }
-    Rectangle {
-        x: -parent.width * 0.12; y: -parent.height * 0.32;
-        width: parent.width * 0.38; height: parent.height * 1.4;
-        transform-rotation: 28deg;
-        background: #ffffff06;
-    }
-    Rectangle {
-        x: parent.width * 0.62; y: -parent.height * 0.42;
-        width: parent.width * 0.20; height: parent.height * 1.5;
-        transform-rotation: 28deg;
-        background: #0000001f;
-    }
-    Rectangle {
-        x: parent.width * 0.80; y: parent.height * 0.35;
-        width: parent.width * 0.28; height: parent.height * 1.1;
-        transform-rotation: 28deg;
-        background: #ffffff05;
-    }
+    Image { width: 100%; height: 100%; source: @image-url("icons/login-background.svg"); image-fit: fill; }
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + (root.entering ? 8px : 0px);
         width: min(780px, parent.width - 32px);
-        height: 398px;
+        height: max(398px, form.height + 68px);
         opacity: root.entering ? 0 : 1;
         animate y, opacity { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
         border-radius: 22px;
@@ -185,65 +326,160 @@ export component LoginScreen inherits Rectangle {
             clip: true;
             border-radius: 14px;
             background: #303033;
-            Rectangle {
-                x: parent.width * 0.70; y: -parent.height * 0.2;
-                width: parent.width * 0.42; height: parent.height * 1.15;
-                transform-rotation: -28deg;
-                background: #0000001f;
-            }
-            Rectangle {
-                x: parent.width * 0.42; y: parent.height * 0.44;
-                width: parent.width * 0.20; height: parent.height * 0.9;
-                transform-rotation: -28deg;
-                background: #ffffff06;
-            }
+            Image { width: 100%; height: 100%; source: @image-url("icons/login-brand.svg"); image-fit: fill; }
             Image { x: 28px; y: 24px; width: 30px; height: 30px; source: @image-url("icons/logo.svg"); }
             Text { x: 68px; y: 24px; height: 30px; text: "Lane"; color: white; font-size: 17px; font-weight: 600; vertical-alignment: center; }
-            Text {
-                x: 28px; y: parent.height - 139px; width: parent.width - 56px;
-                text: "Your music, your\nway"; color: white; font-size: 29px; font-weight: 700;
-                letter-spacing: -0.8px;
+            AppearancePicker {
+                x: 28px; y: 54px + (headline.y - 54px - self.height) / 3;
+                login: true; enabled: root.ready;
+            }
+            headline := Text {
+                x: 28px; y: tagline.y - self.height - 8px; width: parent.width - 56px;
+                height: self.preferred-height;
+                text: Language.t("Your music, your way"); color: white; font-size: 29px; font-weight: 700;
+                letter-spacing: -1.3px;
                 wrap: word-wrap;
             }
-            Text {
-                x: 28px; y: parent.height - 62px; width: parent.width - 56px;
-                text: "Sign in and pick up right where you left off."; color: #ffffffa6; font-size: 14px;
+            tagline := Text {
+                x: 28px; y: parent.height - self.height - 26px; width: parent.width - 56px; height: self.preferred-height;
+                text: Language.t("Sign in and pick up right where you left off."); color: #ffffffa6; font-size: 14px;
                 wrap: word-wrap;
             }
         }
-        form := VerticalLayout {
+        form := Rectangle {
             x: brand.x + brand.width + 36px;
             width: parent.width - self.x - 36px;
-            height: parent.height;
-            alignment: center;
-            spacing: 6px;
-            Text { text: "Sign in to your account"; color: white; font-size: 22px; font-weight: 650; }
-            Rectangle { height: 14px; }
-            Text { text: "Email"; color: #ffffffbf; font-size: 12px; }
-            address := LoginField {
-                label: "Email"; placeholder: "you@example.com";
-                enabled: Auth.locked && !Auth.busy && !Auth.recoverable;
-                accepted => { secret.activate(); }
+            y: (parent.height - self.height) / 2;
+            height: self.button-y + (root.email-flow ? 48px : 44px);
+            private property <length> first-y: root.registering ? 116px : root.reset-done ? 85px + status.preferred-height : 82px;
+            private property <length> button-y: (root.profile ? display-name.y + 64px : root.registering ? 342px :
+                root.request ? (Auth.reset ? 136px : info.y + info.height + 16px) : root.verifying ? code.y + 120px :
+                root.changing ? confirmation.y + 64px : self.first-y + 145px + (root.forgot ? 24px : 0px))
+                + (root.error ? (root.email-flow ? message.height + 34px : max(7px, message.height - 8px)) : 0px);
+            HorizontalLayout {
+                visible: root.signing-in || root.registering || root.profile;
+                x: 0px; y: 0px; height: 38px; spacing: 8px;
+                AccountButton {
+                    width: (form.width - 8px) / 2; height: 38px;
+                    label: Language.t("Sign in"); primary: root.signing-in; tab: true;
+                    enabled: root.ready; clicked => { root.select-mode(AuthStep.Login); }
+                }
+                AccountButton {
+                    width: (form.width - 8px) / 2; height: 38px;
+                    label: Language.t("Create account"); primary: !root.signing-in; tab: true;
+                    enabled: root.ready; clicked => { root.select-mode(AuthStep.Register); }
+                }
             }
-            Rectangle { height: 4px; }
-            Text { text: "Password"; color: #ffffffbf; font-size: 12px; }
-            secret := LoginField {
-                label: "Password"; placeholder: "Your password"; secret: true;
-                enabled: Auth.locked && !Auth.busy && !Auth.recoverable;
+            if root.registering || root.profile: Rectangle {
+                x: 0px; y: 59px; width: step-label.preferred-width + 20px; height: 24px; border-radius: 8px; background: #ffffff14;
+                step-label := Text {
+                    text: Language.format("Step {step} of {total}", root.profile ? "2" : "1"); color: #ffffffa6; font-size: 11px;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+            status := Text {
+                visible: root.profile || root.reset-done;
+                x: 0px; y: root.profile ? 91px : 58px; width: parent.width; wrap: word-wrap;
+                text: Language.t(root.profile ? "Set up your profile" : "Password updated. Sign in with your new password.");
+                color: #ffffffbf; font-size: root.profile ? 13px : 14px;
+            }
+            if root.request || root.verifying || root.changing: Text {
+                x: 0px; y: 0px;
+                text: Language.t(root.changing ? "New password" : root.request && Auth.reset ? "Forgot your password?" : "Verify your email");
+                font-size: 22px; font-weight: 600; color: white;
+            }
+            info := Text {
+                visible: (root.request && !Auth.reset) || root.verifying;
+                x: 0px; y: 44px; width: parent.width;
+                height: root.verifying ? max(23px, self.preferred-height * 1.3) : max(22px, self.preferred-height); wrap: word-wrap;
+                text: root.verifying ? Language.format(Auth.reset ? "If a Lane account uses {email}, you’ll receive a code." :
+                    "We sent a code to {email}.", Auth.issued-email) : address.text;
+                color: #dedee3; font-size: 14px;
+            }
+            address := LoginField {
+                visible: root.signing-in || root.registering || (root.request && Auth.reset);
+                y: root.request ? 72px : form.first-y;
+                verification: root.request;
+                label: Language.t("Email"); placeholder: root.request ? "" : Language.t("you@example.com");
                 accepted => { root.submit(); }
             }
-            Text {
-                text: Auth.message; min-height: 34px;
-                color: Auth.busy ? #ffffffa6 : #ff8989;
-                font-size: 12px; wrap: word-wrap;
+            secret := LoginField {
+                y: root.changing ? 72px : address.y + 81px;
+                visible: root.signing-in || root.registering || root.changing;
+                label: Language.t("Password"); placeholder: root.changing ? "" : Language.t(root.signing-in ? "Your password" : "At least 8 characters");
+                secret: true; verification: root.changing;
+                accepted => { root.submit(); }
+            }
+            hint := Text {
+                visible: root.changing; y: secret.y + 56px; width: parent.width; height: self.preferred-height;
+                text: Language.t("Password must contain at least 8 characters."); wrap: word-wrap; font-size: 13px; color: #dedee3;
+            }
+            confirmation := LoginField {
+                y: root.changing ? hint.y + hint.height + 45px : secret.y + 81px; visible: root.registering || root.changing;
+                label: Language.t("Confirm password"); placeholder: root.changing ? "" : Language.t("Repeat your password");
+                secret: true; verification: root.changing;
+                accepted => { root.submit(); }
+            }
+            handle := LoginField {
+                visible: root.profile; y: 147px; label: Language.t("Username (@handle)"); handle: true; text <=> Auth.handle;
+                placeholder: Language.t("soundwave");
+                accepted => { root.submit(); }
+            }
+            username-hint := Text {
+                visible: root.profile; width: parent.width; wrap: word-wrap; height: self.preferred-height;
+                x: 0px; y: 196px; text: Language.t("3-30 lowercase characters, numbers or underscores."); font-size: 11px; color: #ffffff80;
+            }
+            display-name := LoginField {
+                visible: root.profile; y: username-hint.y + username-hint.height + 38px; label: Language.t("Display Name"); text <=> Auth.name-draft;
+                placeholder: Language.t("Your name or alias");
+                accepted => { root.submit(); }
+            }
+            code := LoginField {
+                visible: root.verifying; y: info.y + info.height + 45px; label: Language.t("Six-digit code"); text <=> Auth.code;
+                verification: true; digits: true; placeholder: "••••••";
+                accepted => { root.submit(); }
+            }
+            if root.forgot || root.verifying: AccountButton {
+                link: true; resend: root.verifying;
+                x: root.verifying ? 0px : parent.width - self.width; width: 236px; height: root.verifying ? 32px : 24px;
+                y: root.verifying ? code.y + 72px : secret.y + 48px;
+                label: root.forgot ? Language.t("Forgot your password?") : Auth.countdown > 0 ?
+                    Language.format("Resend in {seconds} s", Auth.countdown) : Language.t("Resend code");
+                enabled: root.ready && Auth.countdown == 0;
+                clicked => {
+                    if root.forgot {
+                        root.clear-secrets();
+                        Auth.reset = true;
+                        root.select-mode(AuthStep.Verify);
+                    } else { Auth.send-code(address.text); }
+                }
+            }
+            if root.email-flow && root.error: Rectangle {
+                y: message.y - 9px; height: message.height + 18px; border-radius: 10px;
+                background: #3a2127; border-width: 1px; border-color: #a44754;
+            }
+            message := Text {
+                x: root.email-flow ? 13px : 0px;
+                y: form.button-y - self.height - (root.email-flow ? 25px : 7px);
+                visible: root.error; text: Language.t(Auth.message); color: root.email-flow ? #ffd7dd : #ff2020;
+                font-size: root.email-flow ? 14px : 12px; wrap: word-wrap; width: parent.width - 2 * self.x; height: self.preferred-height;
+            }
+            if !root.signing-in && !root.registering: AccountButton {
+                x: 0px; y: form.button-y + (root.email-flow ? 0px : 4px); height: root.email-flow ? 48px : 36px; width: root.email-flow ? 48px : 110px;
+                verification: root.email-flow; description: Language.t("Back");
+                form-button: true; label: root.email-flow ? "←" : "←  " + self.description; enabled: root.ready; clicked => { root.back(); }
             }
             if !Auth.recoverable: AccountButton {
-                label: Auth.busy ? "Please wait…" : "Sign in"; primary: true; height: 44px;
-                enabled: !Auth.busy;
+                x: root.signing-in || root.registering ? 0px : root.email-flow ? 56px : 120px;
+                y: form.button-y; width: parent.width - self.x;
+                label: Language.t(Auth.busy ? Auth.message : root.signing-in ? "Sign in" : root.request && !root.reuse ? "Send code" :
+                    root.changing ? "Save new password" : root.profile || (root.verifying && !Auth.reset) ? "Create account" : "Continue");
+                verification: root.email-flow;
+                primary: true; form-button: true; height: root.email-flow ? 48px : 44px; enabled: root.ready;
                 clicked => { root.submit(); }
             }
             if Auth.recoverable: HorizontalLayout {
-                spacing: 8px;
+                y: form.button-y; height: 40px; spacing: 8px;
                 AccountButton { label: "Retry session"; primary: true; enabled: !Auth.busy; clicked => { Auth.retry(); } }
                 AccountButton { label: "Forget session"; enabled: !Auth.busy; clicked => { Auth.logout(); } }
             }

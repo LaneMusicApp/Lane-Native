@@ -376,7 +376,8 @@ impl Desktop {
             sidebar_expanded = stored.sidebar_expanded;
             liked_view = stored.liked_view.clamp(0, 1);
             player = PlayerState::restore(stored.player);
-            if catalog.is_none() && player.queue().current().is_some_and(|track| !indices.contains_key(&track.id)) {
+            crate::local_media::discard_missing(&mut player);
+            if catalog.is_none() && player.queue().current().is_some_and(|track| !track.id.starts_with("local:") && !indices.contains_key(&track.id)) {
                 let _ = player.stop_and_clear();
             }
         }
@@ -464,10 +465,13 @@ impl Desktop {
             self.sidebar_expanded = stored.sidebar_expanded;
             self.liked_view = stored.liked_view.clamp(0, 1);
             self.player = PlayerState::restore(stored.player);
+            crate::local_media::discard_missing(&mut self.player);
         } else {
             self.sidebar_expanded = false;
             self.liked_view = 0;
             self.player = PlayerState::default();
+            // Electron starts new profiles on System. Saved accounts retain their own preset.
+            self.player.preferences.theme_preset = "system".into();
         }
         self.audio_cache = Some(AudioCache::new(
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
@@ -609,6 +613,13 @@ impl Desktop {
             queue.remove(position).unwrap_or(PlaybackAction::Unchanged)
         });
         self.finish_vibe_departure(before, false, false);
+        self.apply(effect);
+    }
+
+    pub(crate) fn remove_local_from_queue(&mut self, id: &str) {
+        let effect = self.player.edit_queue(0.0, |queue| {
+            queue.discard_unavailable(|track| track.id == id)
+        });
         self.apply(effect);
     }
 
