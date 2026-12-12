@@ -943,7 +943,9 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
                 app.invoke_nav(2);
             }
             4 => {
-                let select_modifier = if cfg!(target_os = "macos") { Key::Meta } else { Key::Control };
+                // Slint normalizes the macOS Command key to Control, including
+                // the synthetic keyboard events used by the playlist smoke.
+                let select_modifier = Key::Control;
                 press(select_modifier.into());
                 press("a".into());
                 window.dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
