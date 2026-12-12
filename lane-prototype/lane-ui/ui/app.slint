@@ -4879,12 +4879,15 @@ export component MainWindow inherits Window {
             x: surface.x + (surface.width - self.width) / 2 - 3px; y: Shell.search-open ? 68px : 56px;
             width: min(660px, surface.width - 24px); height: 54px;
             opacity: Shell.search-open ? 1 : 0;
-            property <length> space-below: surface.y + surface.height - self.y - 8px;
+            property <length> panel-y: self.y + self.height + 8px;
+            property <length> available-panel-height: max(0px, surface.y + surface.height - self.panel-y - 8px);
+            property <length> panel-blur: 40px;
+            property <color> panel-tint: Theme.panel.transparentize(0.10);
             property <bool> loading: root.search-status == "Searching catalog…" || root.search-status == "Searching people…";
             animate opacity, y { duration: 180ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
             visible: Shell.search-open || self.opacity > 0;
-            border-radius: 12px; background: Theme.panel.transparentize(0.08);
-            backdrop-blur: 24px;
+            border-radius: 12px; background: self.panel-tint;
+            backdrop-blur: self.panel-blur;
             border-width: 1px; border-color: Theme.border.transparentize(0.6);
             if !search-box.loading: Image {
                 x: 18px; width: 19px; height: 19px; source: @image-url("icons/search.svg");
@@ -4920,94 +4923,106 @@ export component MainWindow inherits Window {
                 icon: @image-url("icons/clear.svg"); icon-size: 18px; label: Language.t("Clear search");
                 clicked => { search-input.text = ""; Shell.search("", false); search-input.focus(); }
             }
-            if search-input.text == "" && App.search-history.length > 0: Rectangle {
-                x: 0; y: 62px; width: parent.width;
-                height: min(search-box.space-below - self.y, 440px, 42px + App.search-history.length * 52px);
-                border-radius: 12px; background: Theme.panel; clip: true;
-                Text { x: 14px; y: 8px; height: 26px; text: Language.t("Recent searches"); color: Theme.foreground; font-size: 13px; font-weight: 600; }
-                AccountButton { x: parent.width - 96px; y: 6px; width: 84px; height: 28px;
-                    label: Language.t("Clear"); clicked => { App.clear-search-history(); }
-                }
-                ListView {
-                    y: 40px; height: parent.height - self.y;
-                    for item in App.search-history: Rectangle {
-                        height: 52px;
-                        background: history-hit.has-hover ? #ffffff0d : transparent;
-                        if item.kind == 0: Image {
-                            x: 14px; y: 17px; width: 18px; height: 18px;
-                            source: @image-url("icons/search-library.svg"); colorize: Theme.secondary;
-                        }
-                        if item.kind != 0: CoverArt {
-                            x: 8px; y: 6px; width: 40px; height: 40px;
-                            cover-slot: item.cover-slot; radius: 5px;
-                        }
-                        Text { x: 56px; y: item.subtitle == "" ? 0px : 6px; width: parent.width - 106px;
-                            height: item.subtitle == "" ? parent.height : 21px; text: item.title; color: Theme.foreground;
-                            font-size: 14px; vertical-alignment: center; overflow: elide; }
-                        if item.subtitle != "": Text { x: 56px; y: 27px; width: parent.width - 106px;
-                            text: item.subtitle; color: Theme.secondary; font-size: 12px; overflow: elide; }
-                        history-hit := TouchArea {
-                            x: 0px; width: parent.width - 44px; mouse-cursor: MouseCursor.pointer;
-                            clicked => { App.open-search-item(item.key); if item.kind == 0 { search-input.focus(); } }
-                        }
-                        ChromeButton { x: parent.width - 39px; width: 32px; height: 32px;
-                            icon: @image-url("icons/close.svg"); label: Language.t("Remove");
-                            clicked => { App.remove-search-item(item.key); }
-                        }
+        }
+        // Each panel needs to sample the page behind its own opacity group during the fade.
+        if (Shell.search-open || search-box.opacity > 0) && search-input.text == "" && App.search-history.length > 0: Rectangle {
+            x: search-box.x; y: search-box.panel-y; width: search-box.width;
+            height: min(search-box.available-panel-height, 440px, 42px + App.search-history.length * 52px);
+            opacity: search-box.opacity;
+            border-radius: 14px; background: search-box.panel-tint; clip: true;
+            backdrop-blur: search-box.panel-blur;
+            border-width: 1px; border-color: Theme.border.transparentize(0.6);
+            Text {
+                x: 20px; y: 8px; height: 26px;
+                text: Language.t("Recent searches"); color: Theme.secondary;
+                font-family: "Inter"; font-size: 13px; font-weight: 500; letter-spacing: -0.325px;
+            }
+            AccountButton {
+                x: parent.width - 96px; y: 6px; width: 84px; height: 28px;
+                themed-link: true; label: Language.t("Clear");
+                description: Language.selected == 0 ? "Clear all" : self.label;
+                clicked => { App.clear-search-history(); }
+            }
+            ListView {
+                y: 40px; height: parent.height - self.y;
+                for item in App.search-history: Rectangle {
+                    height: 52px;
+                    background: history-hit.has-hover ? #ffffff0d : transparent;
+                    if item.kind == 0: Image {
+                        x: 14px; y: 17px; width: 18px; height: 18px;
+                        source: @image-url("icons/search-library.svg"); colorize: Theme.secondary;
+                    }
+                    if item.kind != 0: CoverArt {
+                        x: 8px; y: 6px; width: 40px; height: 40px;
+                        cover-slot: item.cover-slot; radius: 5px;
+                    }
+                    Text { x: 56px; y: item.subtitle == "" ? 0px : 6px; width: parent.width - 106px;
+                        height: item.subtitle == "" ? parent.height : 21px; text: item.title; color: Theme.foreground;
+                        font-size: 14px; vertical-alignment: center; overflow: elide; }
+                    if item.subtitle != "": Text { x: 56px; y: 27px; width: parent.width - 106px;
+                        text: item.subtitle; color: Theme.secondary; font-size: 12px; overflow: elide; }
+                    history-hit := TouchArea {
+                        x: 0px; width: parent.width - 44px; mouse-cursor: MouseCursor.pointer;
+                        clicked => { App.open-search-item(item.key); if item.kind == 0 { search-input.focus(); } }
+                    }
+                    ChromeButton { x: parent.width - 39px; width: 32px; height: 32px;
+                        icon: @image-url("icons/close.svg"); label: Language.t("Remove");
+                        clicked => { App.remove-search-item(item.key); }
                     }
                 }
             }
-            if search-input.text != "": Rectangle {
-                x: 0px; y: 62px; width: parent.width;
-                height: max(0px, min(search-box.space-below - self.y, 500px));
-                border-radius: 14px; background: Theme.panel.transparentize(0.08); clip: true;
-                backdrop-blur: 24px;
-                border-width: 1px; border-color: Theme.border.transparentize(0.6);
-                Flickable {
-                    x: 1px; y: 1px; width: parent.width - 2px; height: 48px;
-                    content-width: filter-strip.preferred-width; content-height: self.height;
-                    filter-strip := HorizontalLayout {
-                        x: 0px; y: 12px; width: self.preferred-width; height: 30px;
-                        padding-left: 14px; padding-right: 14px; spacing: 6px;
-                        for entry[index] in [
-                            { label: "All", icon: @image-url("icons/grid-fill.svg") },
-                            { label: "People", icon: @image-url("icons/artists.svg") },
-                            { label: "Library", icon: @image-url("icons/library.svg") },
-                            { label: "Songs", icon: @image-url("icons/music.svg") },
-                            { label: "YouTube", icon: @image-url("icons/youtube.svg") },
-                            { label: "SoundCloud", icon: @image-url("icons/soundcloud.svg") },
-                            { label: "Artists", icon: @image-url("icons/artists.svg") },
-                            { label: "Albums", icon: @image-url("icons/album-fill.svg") },
-                            { label: "Playlists", icon: @image-url("icons/playlists.svg") },
-                        ]: SearchFilterButton {
-                            label: Language.t(entry.label); icon: entry.icon;
-                            selected: App.search-active-filter == index;
-                            clicked => { App.select-search-filter(index); }
-                        }
+        }
+        if (Shell.search-open || search-box.opacity > 0) && search-input.text != "": Rectangle {
+            x: search-box.x; y: search-box.panel-y; width: search-box.width;
+            height: min(search-box.available-panel-height, 500px);
+            opacity: search-box.opacity;
+            border-radius: 14px; background: search-box.panel-tint; clip: true;
+            backdrop-blur: search-box.panel-blur;
+            border-width: 1px; border-color: Theme.border.transparentize(0.6);
+            Flickable {
+                x: 1px; y: 1px; width: parent.width - 2px; height: 48px;
+                content-width: filter-strip.preferred-width; content-height: self.height;
+                filter-strip := HorizontalLayout {
+                    x: 0px; y: 12px; width: self.preferred-width; height: 30px;
+                    padding-left: 14px; padding-right: 14px; spacing: 6px;
+                    for entry[index] in [
+                        { label: "All", icon: @image-url("icons/grid-fill.svg") },
+                        { label: "People", icon: @image-url("icons/artists.svg") },
+                        { label: "Library", icon: @image-url("icons/library.svg") },
+                        { label: "Songs", icon: @image-url("icons/music.svg") },
+                        { label: "YouTube", icon: @image-url("icons/youtube.svg") },
+                        { label: "SoundCloud", icon: @image-url("icons/soundcloud.svg") },
+                        { label: "Artists", icon: @image-url("icons/artists.svg") },
+                        { label: "Albums", icon: @image-url("icons/album-fill.svg") },
+                        { label: "Playlists", icon: @image-url("icons/playlists.svg") },
+                    ]: SearchFilterButton {
+                        label: Language.t(entry.label); icon: entry.icon;
+                        selected: App.search-active-filter == index;
+                        clicked => { App.select-search-filter(index); }
                     }
                 }
-                if root.search-model.length == 0 && App.search-collections.length == 0 && root.search-status != "" && !search-box.loading: VerticalLayout {
-                    y: 49px; height: max(0px, parent.height - self.y);
-                    alignment: center; spacing: 6px;
-                    Text {
-                        text: root.search-status == "No results" || root.search-status == "No library results" ? Language.t("No results found") : root.search-status;
-                        font-family: "Inter"; font-size: 14px; font-weight: App.search-empty-weight;
-                        line-height-factor: 1.5; color: Theme.foreground;
-                        overflow: elide; horizontal-alignment: center;
-                        accessible-live-region: polite;
-                    }
-                    if root.search-status == "No results" || root.search-status == "No library results": Text {
-                        text: Language.t("Try another search term."); font-family: "Inter"; font-size: 12px;
-                        font-weight: 400; line-height-factor: 1.5; color: Theme.tertiary;
-                        horizontal-alignment: center;
-                    }
+            }
+            if root.search-model.length == 0 && App.search-collections.length == 0 && root.search-status != "" && !search-box.loading: VerticalLayout {
+                y: 49px; height: max(0px, parent.height - self.y);
+                alignment: center; spacing: 6px;
+                Text {
+                    text: root.search-status == "No results" || root.search-status == "No library results" ? Language.t("No results found") : root.search-status;
+                    font-family: "Inter"; font-size: 14px; font-weight: App.search-empty-weight;
+                    line-height-factor: 1.5; color: Theme.foreground;
+                    overflow: elide; horizontal-alignment: center;
+                    accessible-live-region: polite;
                 }
-                if App.search-collections.length + root.search-model.length > 0: SearchResults {
-                    x: 15px; y: 57px; width: parent.width - 30px; height: max(0px, parent.height - self.y - 8px);
-                    rows: root.search-display-rows(root.search-model, App.search-collections, App.search-active-filter, Language.selected);
-                    query: search-input.text;
-                    active-filter: App.search-active-filter;
+                if root.search-status == "No results" || root.search-status == "No library results": Text {
+                    text: Language.t("Try another search term."); font-family: "Inter"; font-size: 12px;
+                    font-weight: 400; line-height-factor: 1.5; color: Theme.tertiary;
+                    horizontal-alignment: center;
                 }
+            }
+            if App.search-collections.length + root.search-model.length > 0: SearchResults {
+                x: 15px; y: 57px; width: parent.width - 30px; height: max(0px, parent.height - self.y - 8px);
+                rows: root.search-display-rows(root.search-model, App.search-collections, App.search-active-filter, Language.selected);
+                query: search-input.text;
+                active-filter: App.search-active-filter;
             }
         }
         fullscreen-player := FullscreenPlayer {

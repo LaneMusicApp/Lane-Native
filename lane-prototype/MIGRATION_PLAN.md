@@ -143,7 +143,10 @@ Lane, уменьшив потребление ресурсов, не измен�
   support Enter or Space. Playing a song keeps search open, and Escape closes
   it. The desktop popup uses the original 660 px input and shared 500 px
   result panel when space permits, with grouped results and the bundled Inter
-  family for Latin and Cyrillic text. The offline desktop CI scenario `global-search-smoke` uses
+  family for Latin and Cyrillic text. The backdrop uses 2 px blur and 12%
+  black. The input, history and results each use 40 px blur and a 90% theme
+  panel tint. The history header uses a secondary label and a flat Clear link.
+  The offline desktop CI scenario `global-search-smoke` uses
   `lane-ui/assets/home-fixture` to exercise input focus, submission, result
   activation and stale-row removal. Live catalog ranking and metadata parity
   and playback on physical audio devices remain separate checks.
