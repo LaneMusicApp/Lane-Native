@@ -1180,11 +1180,17 @@ pub fn install(
     let mut profile_started = profile_started;
     ui.on_account_ready(move || {
         let Some(ui) = weak.upgrade() else { return };
+        let auth = ui.global::<Auth>();
         while let Ok(event) = events.try_recv() {
             if matches!(&event, Event::SyncDone(message) if message.is_empty())
                 && let Some(started) = profile_started.take()
             {
                 println!("ACCOUNT_SYNC_READY_MS={}", started.elapsed().as_millis());
+            }
+            // Start the splash once the account service is alive and the first
+            // user identity arrives; it stays until Home's artwork settles.
+            if matches!(&event, Event::User(..)) && auth.get_locked() {
+                crate::startup::begin(&ui, &state);
             }
             apply(&ui, &mut state.borrow_mut(), event);
             next_after_event.set(Instant::now() + Duration::from_secs(120));

@@ -4110,6 +4110,10 @@ component AudioEffectsPanel inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    in property <bool> loading;
+    in property <int> load-percent;
+    in property <string> load-label;
+    callback start-loading();
     title: "Lane · Slint";
     icon: @image-url("icons/logo.svg");
     preferred-width: 1200px; preferred-height: 780px;
@@ -4222,6 +4226,7 @@ export component MainWindow inherits Window {
 
     shortcuts := FocusScope {
         key-pressed(event) => {
+            if root.loading { return accept; }
             if Auth.locked { return reject; }
             if App.lyrics-editor-open {
                 if event.text == Key.Escape { App.close-lyrics-editor(); return accept; }
@@ -5158,10 +5163,47 @@ export component MainWindow inherits Window {
             }
         }
         login := LoginScreen {
-            z: 4; visible: Auth.locked;
+            z: 4; visible: Auth.locked && !root.loading;
             edge-to-edge: Shell.edge-to-edge;
             maximized: Shell.maximized;
             drag(double) => { root.drag-window(double); }
+        }
+        if root.loading: Rectangle {
+            z: 4; background: Theme.canvas;
+            border-radius: Shell.edge-to-edge ? 0px : 24px;
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag-window(false); }
+                }
+            }
+            Rectangle {
+                width: 248px; height: 184px;
+                Image {
+                    y: 0px; width: 104px; height: 104px;
+                    source: @image-url("icons/logo.svg"); colorize: Theme.foreground;
+                }
+                Rectangle {
+                    y: 142px; height: 4px; background: Theme.ink.transparentize(0.86); border-radius: 2px;
+                    Rectangle {
+                        x: 0px; width: parent.width * root.load-percent / 100;
+                        border-radius: 2px; background: Theme.accent;
+                        animate width { duration: 85ms; easing: ease-out; }
+                    }
+                }
+                HorizontalLayout {
+                    y: 158px; width: parent.width; height: 18px; spacing: 8px;
+                    Text {
+                        width: parent.width - 60px; height: 18px;
+                        color: Theme.secondary; font-size: 11px; overflow: elide;
+                        text: Language.t(root.load-label);
+                    }
+                    Text {
+                        width: 44px; height: 18px; horizontal-alignment: right;
+                        color: Theme.foreground; font-size: 12px; font-weight: 600;
+                        text: root.load-percent + "%";
+                    }
+                }
+            }
         }
         window-controls := WindowControls {
             z: 5; fullscreen: App.fullscreen-player && !Auth.locked;

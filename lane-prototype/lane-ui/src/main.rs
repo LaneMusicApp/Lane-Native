@@ -37,6 +37,7 @@ mod vibe_taste;
 mod vibe_blur;
 mod visible_smoke;
 mod settings;
+mod startup;
 mod locale;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod overlay;
@@ -190,6 +191,7 @@ struct VibeLaunch {
 }
 
 struct State {
+    startup: Option<Rc<Timer>>,
     session_restore_error: bool,
     desktop: Desktop,
     library: Library,
@@ -1202,6 +1204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         desktop.library.visible().iter().map(|track| track.id.clone()).collect()
     };
     let state = Rc::new(RefCell::new(State {
+        startup: None,
         session_restore_error: false,
         desktop,
         library,
@@ -1336,6 +1339,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prepare_parity(&ui, &state);
     }
     let mut timers = install_timers(&ui, state.clone(), &options, stats.clone());
+    if options.scenario == "idle" && !parity {
+        startup::install(&ui, &state);
+    }
     timers.push(settings::install_storage(&ui, state.clone()));
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
