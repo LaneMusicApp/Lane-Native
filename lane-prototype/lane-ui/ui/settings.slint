@@ -122,7 +122,6 @@ export global Settings {
     in property <string> download-status;
     in property <bool> download-likes;
     in property <int> download-limit;
-    in property <float> local-fraction;
     in property <float> music-fraction;
     callback change-option(IntegrationOption, bool);
     callback set-discord-format(int);
@@ -322,6 +321,7 @@ component SettingRow inherits HorizontalLayout {
     in property <string> font-family;
     in property <length> control-bottom-padding;
     in property <image> glyph;
+    in property <length> description-width: 1000px;
     min-height: root.description == "" ? 52px : 58px;
     padding-left: 16px; padding-right: 16px;
     padding-top: 10px; padding-bottom: 10px;
@@ -335,7 +335,7 @@ component SettingRow inherits HorizontalLayout {
         horizontal-stretch: 1;
         alignment: center;
         Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-family: root.font-family; letter-spacing: root.font-family == "" ? 0px : -0.0675px; font-weight: 500; wrap: word-wrap; min-height: 18px; }
-        if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; font-family: root.font-family; wrap: word-wrap; min-height: 17px; }
+        if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; font-family: root.font-family; wrap: word-wrap; min-height: 17px; max-width: root.description-width; }
     }
     VerticalLayout {
         alignment: center;
@@ -408,7 +408,7 @@ component ServiceCard inherits Rectangle {
             Text { text: root.title; height: 22px; color: Theme.foreground; font-family: Settings.shortcut-font; font-size: 15px; font-weight: 600; overflow: elide; }
             Rectangle {
                 height: 20px;
-                Text { text: root.subtitle; color: Theme.secondary; font-family: Settings.shortcut-font; font-size: 13px; overflow: elide; vertical-alignment: center; }
+                Text { x: 0px; width: parent.width; text: root.subtitle; color: Theme.secondary; font-family: Settings.shortcut-font; font-size: 13px; overflow: elide; vertical-alignment: center; }
                 if root.link: Rectangle { x: 0px; y: 18px; width: 88px; height: 1px; background: Theme.tertiary; }
                 if root.link: TouchArea { width: 92px; x: 0px; mouse-cursor: pointer; clicked => { Settings.open-about-link(3); } }
             }
@@ -422,6 +422,7 @@ component IntegrationRows inherits SettingCard {
     in property <bool> youtube;
     for row in root.entries: SettingRow {
         title: Language.t(row.title); description: Language.t(row.description);
+        description-width: 414px;
         font-family: Settings.shortcut-font;
         glyph: !root.youtube ? @image-url("") :
             row.option == IntegrationOption.AccountPlayback ? @image-url("icons/radio.svg") :
@@ -540,6 +541,7 @@ component ConnectSettings inherits VerticalLayout {
     SettingCard {
         SettingRow {
             title: Language.t("Sync theme across all devices"); font-family: Settings.shortcut-font;
+            description-width: 400px;
             description: Language.t("Theme changes smoothly appear on linked Lane Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");
             SettingSwitch {
                 checked: Settings.sync-theme; label: Language.t("Sync theme across all devices");
@@ -678,8 +680,7 @@ component DownloadSettings inherits VerticalLayout {
     SettingCard {
         if Settings.query == "": SettingRow {
             title: Language.t("Liked songs"); glyph: @image-url("icons/liked.svg"); font-family: Settings.shortcut-font;
-            description: !Settings.cache-available ? Language.t("Sign in to your Lane account to import tracks.") :
-                !Settings.download-likes ? Language.t("Automatic downloads are off") : Language.t(Settings.download-status);
+            description: !Settings.download-likes ? Language.t("Automatic downloads are off") : Language.t(Settings.download-status);
             HorizontalLayout {
                 spacing: 8px;
                 if root.confirm: SettingButton { width: 72px; height: 28px; label: Language.t("Cancel"); clicked => { root.confirm = false; } }

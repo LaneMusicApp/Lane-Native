@@ -111,6 +111,10 @@ const THEMES: &[(&str, &str)] = &[
 
 type Entry = (SettingId, &'static str, &'static str, &'static str);
 
+pub(super) fn theme_index(preset: &str) -> Option<i32> {
+    THEMES.iter().position(|(id, _)| *id == preset).map(|n| n as i32)
+}
+
 const PLAYBACK: &[Entry] = &[
     (
         SettingId::Autoplay,
@@ -1254,7 +1258,6 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
             settings.set_local_size("".into());
             settings.set_total_size("".into());
             settings.set_music_fraction(0.);
-            settings.set_local_fraction(0.);
             settings.set_cache_has_files(false);
             last_update = None;
         }
@@ -1272,7 +1275,6 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
                     settings.set_local_size(format_bytes(music).into());
                     settings.set_download_size(format_bytes(usage.downloads.1).into());
                     settings.set_total_size(format_bytes(total).into());
-                    settings.set_local_fraction(usage.local.1 as f32 / total.max(1) as f32);
                     settings.set_music_fraction(music as f32 / total.max(1) as f32);
                     settings.set_free_space(usage.free.map(format_bytes).unwrap_or_default().into());
                     settings.set_local_usage(
