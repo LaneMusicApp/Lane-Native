@@ -7,6 +7,8 @@ import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
+export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes }
+export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
 export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Sidebar, Liked, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
@@ -95,6 +97,44 @@ export global Settings {
     in property <string> cache-usage;
     in property <string> cache-size;
     in property <string> local-usage;
+    in property <[IntegrationRow]> youtube-rows;
+    in property <[IntegrationRow]> discord-display;
+    in property <[IntegrationRow]> discord-buttons;
+    in property <bool> show-presence;
+    in property <bool> presence;
+    in property <bool> presence-available;
+    in property <string> discord-user;
+    in property <int> discord-format;
+    in property <bool> also-like;
+    in property <bool> sync-theme;
+    in property <string> device-name;
+    in property <string> pairing-code;
+    in property <string> pairing-status;
+    in property <[string]> peers;
+    in property <string> import-message;
+    in property <bool> import-busy;
+    in property <bool> import-ready;
+    in property <bool> import-saving;
+    in property <string> total-size;
+    in property <string> free-space;
+    in property <string> local-size;
+    in property <string> download-size;
+    in property <string> download-status;
+    in property <bool> download-likes;
+    in property <int> download-limit;
+    in property <float> local-fraction;
+    in property <float> music-fraction;
+    callback change-option(IntegrationOption, bool);
+    callback set-discord-format(int);
+    callback rename-device(string);
+    callback pair(string);
+    callback transfer(int);
+    callback pick-csv();
+    callback cancel-import();
+    callback confirm-import();
+    callback set-download-limit(int);
+    callback remove-downloads();
+    callback open-cache-folder();
     callback search(string);
     callback refresh-shortcuts();
     callback select-page(SettingsPage);
@@ -281,10 +321,15 @@ component SettingRow inherits HorizontalLayout {
     in property <string> description;
     in property <string> font-family;
     in property <length> control-bottom-padding;
+    in property <image> glyph;
     min-height: root.description == "" ? 52px : 58px;
     padding-left: 16px; padding-right: 16px;
     padding-top: 10px; padding-bottom: 10px;
     spacing: 14px;
+    if root.glyph.width > 0: VerticalLayout {
+        alignment: start; padding-top: 1px;
+        Image { width: 18px; height: 18px; source: root.glyph; colorize: Theme.tertiary; }
+    }
     VerticalLayout {
         spacing: 3px;
         horizontal-stretch: 1;
@@ -327,6 +372,344 @@ component SettingSelect inherits Rectangle {
             text: Language.t(label);
             icon: index == root.selected ? @image-url("icons/check.svg") : root.empty-icon;
             clicked => { root.chosen(index); choices.close(); }
+        }
+    }
+}
+
+component SectionHeading inherits Text {
+    font-family: Settings.shortcut-font; font-size: 14px; font-weight: 600;
+    color: Theme.foreground; height: 21px; vertical-alignment: center;
+}
+
+component ActionButton inherits SettingButton {
+    height: 42px; corner-radius: 12px; font-size: 14px;
+    font-family: Settings.shortcut-font;
+    background: Theme.foreground.with-alpha(self.hovered ? 0.88 : 1);
+    text-color: Theme.surface;
+}
+
+component ServiceCard inherits Rectangle {
+    in property <image> logo;
+    in property <color> tint: Theme.secondary;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> link;
+    in property <bool> yandex;
+    height: 92px; border-radius: 16px; background: Theme.ink.transparentize(0.91);
+    HorizontalLayout {
+        padding: 14px; spacing: 16px;
+        Rectangle {
+            width: 64px; height: 64px; border-radius: 14px;
+            background: root.yandex ? #171717 : Theme.ink.transparentize(0.92);
+            Image { width: 30px; height: 30px; source: root.logo; colorize: root.tint; }
+        }
+        VerticalLayout {
+            alignment: center; spacing: 3px; horizontal-stretch: 1;
+            Text { text: root.title; height: 22px; color: Theme.foreground; font-family: Settings.shortcut-font; font-size: 15px; font-weight: 600; overflow: elide; }
+            Rectangle {
+                height: 20px;
+                Text { text: root.subtitle; color: Theme.secondary; font-family: Settings.shortcut-font; font-size: 13px; overflow: elide; vertical-alignment: center; }
+                if root.link: Rectangle { x: 0px; y: 18px; width: 88px; height: 1px; background: Theme.tertiary; }
+                if root.link: TouchArea { width: 92px; x: 0px; mouse-cursor: pointer; clicked => { Settings.open-about-link(3); } }
+            }
+        }
+        VerticalLayout { alignment: center; @children }
+    }
+}
+
+component IntegrationRows inherits SettingCard {
+    in property <[IntegrationRow]> entries;
+    in property <bool> youtube;
+    for row in root.entries: SettingRow {
+        title: Language.t(row.title); description: Language.t(row.description);
+        font-family: Settings.shortcut-font;
+        glyph: !root.youtube ? @image-url("") :
+            row.option == IntegrationOption.AccountPlayback ? @image-url("icons/radio.svg") :
+            row.option == IntegrationOption.Prompt ? @image-url("icons/artists.svg") : @image-url("icons/playlists.svg");
+        if row.option == IntegrationOption.Format: SettingSelect {
+            width: 210px; label: Language.t(row.title);
+            enabled: Settings.presence;
+            options: ["Lane (Default)", "Artist", "Song Title", "Artist - Song", "Song - Artist"];
+            selected: Settings.discord-format;
+            chosen(index) => { Settings.set-discord-format(index); }
+        }
+        if row.option != IntegrationOption.Format: SettingSwitch {
+            label: Language.t(row.title); checked: row.checked;
+            enabled: root.youtube || Settings.presence;
+            toggled(value) => { Settings.change-option(row.option, value); }
+        }
+    }
+}
+
+component ProviderSettings inherits VerticalLayout {
+    private property <bool> spotify: Settings.page == SettingsPage.Spotify;
+    private property <bool> yandex: Settings.page == SettingsPage.Yandex;
+    private property <bool> youtube: Settings.page == SettingsPage.Youtube;
+    spacing: 28px;
+    if !root.spotify: ServiceCard {
+        logo: root.yandex ? @image-url("icons/settings-yandex.svg") : @image-url("icons/youtube.svg");
+        yandex: root.yandex; tint: root.yandex ? #ffde00 : Theme.secondary;
+        title: root.yandex ? Language.t("Yandex Music") : Language.t("Not signed in");
+        subtitle: Language.t(root.yandex ? "Not signed in" : "Sign in to keep YouTube playback working");
+        ActionButton { width: 100px; label: Language.t("Sign in"); enabled: false; description: "Account sign-in requires the Electron client"; }
+    }
+    if root.spotify: ServiceCard {
+        logo: @image-url("icons/spotify.svg"); tint: #1ed760;
+        title: "Exportify CSV"; subtitle: "exportify.app ↗"; link: true;
+        ActionButton {
+            width: 132px; label: Language.t("Import") + " CSV";
+            enabled: !Settings.import-busy && !Settings.import-ready;
+            clicked => { Settings.pick-csv(); }
+        }
+    }
+    if root.spotify && (Settings.import-message != "" || Settings.import-busy): SettingCard {
+        SettingRow {
+            title: Language.t(Settings.import-message);
+            HorizontalLayout {
+                spacing: 6px;
+                if !Settings.import-saving && (Settings.import-ready || Settings.import-busy): AccountButton {
+                    width: 94px; height: 34px; label: Language.t("Cancel"); clicked => { Settings.cancel-import(); }
+                }
+                if Settings.import-ready: AccountButton {
+                    primary: true; width: 100px; height: 34px; label: Language.t("Import"); clicked => { Settings.confirm-import(); }
+                }
+            }
+        }
+    }
+    if root.youtube && Settings.youtube-rows.length > 0: VerticalLayout {
+        spacing: 8px;
+        SectionHeading { text: Language.t("Playback"); }
+        IntegrationRows { entries: Settings.youtube-rows; youtube: true; }
+    }
+    if !root.youtube: VerticalLayout {
+        spacing: 8px;
+        SectionHeading { text: Language.t("Import"); }
+        SettingCard {
+            if root.yandex: SettingRow {
+                glyph: @image-url("icons/heart.svg"); font-family: Settings.shortcut-font;
+                title: Language.t("Also add to Liked Songs");
+                description: Language.t("Save matched tracks to the playlist and to your Liked Songs in Lane.");
+                SettingSwitch {
+                    label: Language.t("Also add to Liked Songs"); checked: Settings.also-like;
+                    toggled(value) => { Settings.change-option(IntegrationOption.AlsoLike, value); }
+                }
+            }
+            visibility := SettingRow {
+                glyph: @image-url("icons/eye-off.svg"); font-family: Settings.shortcut-font;
+                title: Language.t(root.spotify ? "Hide Spotify imports from the library" : "Hide the imported tracks playlist");
+                SettingSwitch {
+                    label: visibility.title;
+                    checked: root.spotify ? Settings.hide-spotify-imports : Settings.hide-yandex-imports;
+                    toggled(value) => { Settings.set-toggle(root.spotify ? SettingsToggle.HideSpotifyImports : SettingsToggle.HideYandexImports, value); }
+                }
+            }
+        }
+    }
+}
+
+component DiscordSettings inherits VerticalLayout {
+    spacing: 18px;
+    ServiceCard {
+        logo: @image-url("icons/discord.svg");
+        title: Settings.discord-user != "" ? Settings.discord-user : Language.t("Discord not connected");
+        subtitle: Language.t(!Settings.presence ? "Disabled" : Settings.discord-user != "" ? "Ready" : "Waiting for Discord");
+    }
+    if Settings.show-presence: SettingCard {
+        SettingRow {
+            title: Language.t("Discord Rich Presence"); font-family: Settings.shortcut-font;
+            SettingSwitch {
+                enabled: Settings.presence-available; label: Language.t("Discord Rich Presence"); checked: Settings.presence;
+                toggled(value) => { Settings.change-option(IntegrationOption.Presence, value); }
+            }
+        }
+    }
+    if Settings.discord-display.length > 0: VerticalLayout {
+        spacing: 8px;
+        SectionHeading { text: Language.t("Display Options"); }
+        IntegrationRows { entries: Settings.discord-display; }
+    }
+    if Settings.discord-buttons.length > 0: VerticalLayout {
+        spacing: 8px;
+        SectionHeading { text: Language.t("Profile Buttons"); }
+        IntegrationRows { entries: Settings.discord-buttons; }
+    }
+}
+
+component ConnectSettings inherits VerticalLayout {
+    spacing: 16px;
+    SettingCard {
+        SettingRow {
+            title: Language.t("Sync theme across all devices"); font-family: Settings.shortcut-font;
+            description: Language.t("Theme changes smoothly appear on linked Lane Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");
+            SettingSwitch {
+                checked: Settings.sync-theme; label: Language.t("Sync theme across all devices");
+                toggled(value) => { Settings.change-option(IntegrationOption.SyncTheme, value); }
+            }
+        }
+        SettingRow {
+            title: Language.t("Device name"); description: Language.t("How this device shows up on your other devices.");
+            font-family: Settings.shortcut-font;
+            Rectangle {
+                width: 206px; height: 36px; border-radius: 10px; background: Theme.hover;
+                TextInput {
+                    x: 12px; width: parent.width - 24px; height: parent.height;
+                    text: Settings.device-name; font-size: 13px; color: Theme.foreground;
+                    single-line: true; vertical-alignment: center; accessible-label: Language.t("Device name");
+                    accepted => { Settings.rename-device(self.text); self.text = Settings.device-name; }
+                    changed has-focus => {
+                        if !self.has-focus && self.text != Settings.device-name { Settings.rename-device(self.text); self.text = Settings.device-name; }
+                    }
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 8px;
+        SectionHeading { text: Language.t("Online now"); }
+        SettingCard {
+            VerticalLayout {
+                padding: 8px; spacing: 8px;
+                Rectangle {
+                    height: 48px; background: Theme.hover; border-radius: 12px;
+                    Image { x: 14px; width: 18px; height: 18px; source: @image-url("icons/monitor.svg"); colorize: Theme.foreground; }
+                    Text { x: 46px; width: parent.width - 190px; text: Settings.device-name; color: Theme.foreground; font-size: 13px; overflow: elide; }
+                    Text { x: parent.width - 138px; width: 126px; horizontal-alignment: right; text: Language.t("This device"); color: Theme.secondary; font-size: 12px; }
+                }
+                for peer[index] in Settings.peers: SettingButton {
+                    label: peer; description: Language.format("Playing on {name}", peer);
+                    height: 42px; left-aligned: true; icon: @image-url("icons/monitor.svg");
+                    clicked => { Settings.transfer(index); }
+                }
+                Text {
+                    text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status : "Sign in to the same account on your devices to switch playback between them.");
+                    wrap: word-wrap; color: Theme.tertiary; font-size: 12px; min-height: 28px;
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 8px;
+        SectionHeading { text: Language.t("Pair by code"); }
+        SettingCard {
+            VerticalLayout {
+                padding: 14px; spacing: 12px;
+                Text {
+                    text: Language.t("If the devices don't find each other on their own: create a code on one and enter it on the other.");
+                    color: Theme.tertiary; font-size: 12px; wrap: word-wrap;
+                }
+                if Settings.pairing-code == "": HorizontalLayout {
+                    spacing: 8px;
+                    SettingButton {
+                        width: 38px; height: 38px; label: "+"; description: Language.t("Create code");
+                        font-size: 20px; background: Theme.hover; clicked => { Settings.pair("+"); }
+                    }
+                    Rectangle {
+                        border-radius: 10px; background: Theme.hover; horizontal-stretch: 1;
+                        if code.text == "": Text { x: 12px; width: parent.width - 24px; text: Language.t("Enter a code from another device"); font-size: 13px; color: Theme.tertiary; overflow: elide; }
+                        code := TextInput {
+                            x: 12px; width: parent.width - 24px; height: 38px; single-line: true; font-size: 13px;
+                            vertical-alignment: center; color: Theme.foreground; accessible-label: Language.t("Pairing code");
+                            accepted => { Settings.pair(self.text); }
+                        }
+                    }
+                    SettingButton {
+                        width: 38px; height: 38px; background: Theme.hover; icon: @image-url("icons/share.svg");
+                        description: Language.t("Link"); enabled: code.text != "";
+                        clicked => { Settings.pair(code.text); }
+                    }
+                }
+                if Settings.pairing-code != "": HorizontalLayout {
+                    spacing: 8px;
+                    saved := TextInput { text: Settings.pairing-code; read-only: true; color: Theme.foreground; horizontal-stretch: 1; font-size: 14px; vertical-alignment: center; }
+                    SettingButton { width: 86px; background: Theme.hover; label: Language.t("Copy"); clicked => { saved.select-all(); saved.copy(); } }
+                    SettingButton { width: 46px; background: Theme.hover; label: "×"; description: Language.t("Unlink this device"); clicked => { Settings.pair(""); } }
+                }
+            }
+        }
+    }
+}
+
+component Quota inherits HorizontalLayout {
+    in property <bool> downloads;
+    spacing: 4px;
+    for gb in root.downloads ? [2, 5, 20, 255] : [0, 1, 3, 10, 255]: SettingButton {
+        width: gb == 255 ? 84px : 46px; height: 27px; corner-radius: 9px;
+        label: gb == 255 ? Language.t("No limit") : gb == 0 ? Language.t("Off") : gb + " GB";
+        selected: gb == (root.downloads ? Settings.download-limit : Settings.cache-limit);
+        background: self.selected ? Theme.foreground : Theme.hover;
+        text-color: self.selected ? Theme.surface : Theme.secondary;
+        font-size: 11px; enabled: Settings.cache-available && !Settings.cache-busy;
+        animate background { duration: 200ms; }
+        clicked => {
+            if root.downloads { Settings.set-download-limit(gb); }
+            else { Settings.set-cache-limit(gb); }
+        }
+    }
+}
+
+component UsageSummary inherits VerticalLayout {
+    spacing: 12px; padding-top: 16px; padding-bottom: 8px;
+    HorizontalLayout {
+        Text { text: Settings.total-size == "" ? "—" : Settings.total-size; font-size: 28px; font-weight: 650; color: Theme.foreground; }
+        Text { text: Settings.free-space == "" ? "" : Language.format("{size} free", Settings.free-space); horizontal-alignment: right; vertical-alignment: bottom; color: Theme.tertiary; font-size: 12px; }
+    }
+    Rectangle {
+        height: 8px; border-radius: 4px; background: Settings.total-size == "" || Settings.total-size == "0 B" ? Theme.hover : Theme.tertiary;
+        Rectangle { x: 0px; width: parent.width * Settings.music-fraction; border-radius: 4px; background: Theme.foreground; }
+    }
+    HorizontalLayout {
+        spacing: 8px; alignment: start;
+        for label[index] in ["Your music", "Cache"]: HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: 7px; height: 7px; border-radius: 4px; background: index == 0 ? Theme.foreground : Theme.tertiary; }
+            }
+            Text { text: Language.t(label) + " " + (index == 0 ? Settings.local-size : Settings.cache-size); color: Theme.tertiary; font-size: 12px; }
+        }
+    }
+}
+
+component DownloadSettings inherits VerticalLayout {
+    callback open-files();
+    property <bool> confirm;
+    spacing: 8px;
+    SectionHeading { text: Language.t("Downloads"); }
+    SettingCard {
+        if Settings.query == "": SettingRow {
+            title: Language.t("Liked songs"); glyph: @image-url("icons/liked.svg"); font-family: Settings.shortcut-font;
+            description: !Settings.cache-available ? Language.t("Sign in to your Lane account to import tracks.") :
+                !Settings.download-likes ? Language.t("Automatic downloads are off") : Language.t(Settings.download-status);
+            HorizontalLayout {
+                spacing: 8px;
+                if root.confirm: SettingButton { width: 72px; height: 28px; label: Language.t("Cancel"); clicked => { root.confirm = false; } }
+                SettingButton {
+                    width: root.confirm ? 144px : 88px; height: 28px; background: Theme.hover; font-size: 11px;
+                    label: root.confirm ? Language.format("Remove {size}?", Settings.download-size) : Settings.download-size;
+                    enabled: !Settings.cache-busy && Settings.download-size != "" && Settings.download-size != "0 B";
+                    clicked => { if root.confirm { Settings.remove-downloads(); } root.confirm = !root.confirm; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    SettingSwitch {
+                        label: Language.t("Liked songs"); checked: Settings.download-likes; enabled: Settings.cache-available;
+                        toggled(value) => { Settings.change-option(IntegrationOption.DownloadLikes, value); }
+                    }
+                }
+            }
+        }
+        for entry in Settings.storage-entries: VerticalLayout {
+            if entry.id == SettingId.LocalFiles: SettingRow {
+                title: Language.t("Imported files"); description: Settings.local-usage;
+                glyph: @image-url("icons/music.svg"); font-family: Settings.shortcut-font;
+                SettingButton { width: 88px; height: 28px; background: Theme.hover; label: Language.t("Open"); clicked => { root.open-files(); } }
+            }
+        }
+        if Settings.query == "": SettingRow {
+            title: Language.t("Space for downloads"); font-family: Settings.shortcut-font;
+            description: Settings.download-limit == 255 ? Language.t("Downloads use the available space on your device.") :
+                Language.format("About {count} songs. Downloads pause when full.", "" + Settings.download-limit * 256);
+            Quota { downloads: true; }
         }
     }
 }
@@ -547,6 +930,7 @@ export component ProfileSettings inherits VerticalLayout {
         }
     }
     if Auth.enabled: SettingCard {
+        SettingRow { title: Auth.email; }
         SettingRow {
             title: "Account synchronization";
             AccountButton { width: 100px; height: 32px; label: "Sync now"; enabled: !Auth.busy; clicked => { Auth.retry(); } }
@@ -869,7 +1253,7 @@ export component SettingsDialog inherits Rectangle {
                         }
                     }
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: Settings.page == SettingsPage.Shortcuts || Settings.page == SettingsPage.Audio
+                    vertical-scrollbar-policy: Settings.page == SettingsPage.Shortcuts || Settings.page == SettingsPage.Audio || Settings.page == SettingsPage.Discord
                         ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
                     content-width: self.visible-width;
                     rows := VerticalLayout {
@@ -954,17 +1338,28 @@ export component SettingsDialog inherits Rectangle {
                                 AudioQualitySelect {}
                             }
                         }
-                        if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0: SettingCard {
-                            for entry in Settings.storage-entries: SettingRow {
-                                title: Language.t(entry.title);
-                                description: entry.id == SettingId.LocalFiles && Settings.local-usage != "" ? Settings.local-usage :
-                                    entry.id == SettingId.AudioCache ? (!Settings.cache-available ? "Sign in to use the account audio cache." :
+                        if Settings.page == SettingsPage.Storage && Settings.query == "": UsageSummary {}
+                        if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0 && Settings.storage-entries[0].id == SettingId.LocalFiles: DownloadSettings {
+                            open-files => { root.open-local-tracks(); }
+                        }
+                        if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0 && (Settings.storage-entries.length > 1 || Settings.storage-entries[0].id != SettingId.LocalFiles): VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                SectionHeading { text: Language.t("Cache"); horizontal-stretch: 1; }
+                                if Settings.cache-available: SettingButton {
+                                    width: 36px; height: 22px; icon: @image-url("icons/history-folder.svg");
+                                    description: Language.t("Open Cache Folder"); clicked => { Settings.open-cache-folder(); }
+                                }
+                            }
+                            SettingCard {
+                            for entry in Settings.storage-entries: VerticalLayout {
+                            if entry.id != SettingId.LocalFiles: SettingRow {
+                                title: Language.t(entry.title); font-family: Settings.shortcut-font;
+                                description: entry.id == SettingId.AudioCache ? (!Settings.cache-available ? "Sign in to use the account audio cache." :
                                         Settings.cache-usage != "" ? Settings.cache-usage : Language.t(entry.description)) :
                                     entry.id == SettingId.CacheLimit && Settings.cache-available && Settings.cache-limit == 255 ?
-                                        Language.t("No size limit has been set for cached songs.") : Language.t(entry.description);
-                                if entry.id == SettingId.LocalFiles: AccountButton {
-                                    width: 100px; height: 32px; label: "Open"; clicked => { root.open-local-tracks(); }
-                                }
+                                        Language.t("No size limit has been set for cached songs.") : Settings.cache-limit == 0 ? Language.t("Off") :
+                                        Language.format("About {count} songs. Least recently played songs are removed first.", "" + Settings.cache-limit * 256);
                                 if entry.id == SettingId.AudioCache: HorizontalLayout {
                                     spacing: 6px;
                                     if body.confirm-cache-clear: AccountButton {
@@ -973,7 +1368,7 @@ export component SettingsDialog inherits Rectangle {
                                     }
                                     AccountButton {
                                         width: body.confirm-cache-clear ? 172px : 112px; height: 32px;
-                                        label: body.confirm-cache-clear ? Language.format("Clear {size}?", Settings.cache-size) : Language.t("Clear");
+                                        label: body.confirm-cache-clear ? Language.format("Clear {size}?", Settings.cache-size) : Settings.cache-size == "" ? "0 B" : Settings.cache-size;
                                         enabled: Settings.cache-has-files && !Settings.cache-busy;
                                         clicked => {
                                             if body.confirm-cache-clear {
@@ -985,14 +1380,9 @@ export component SettingsDialog inherits Rectangle {
                                         }
                                     }
                                 }
-                                if entry.id == SettingId.CacheLimit && Settings.cache-available: SettingSelect {
-                                    width: 126px; label: entry.title;
-                                    enabled: !Settings.cache-busy;
-                                    options: ["Off", "1 GB", "3 GB", "10 GB", "No limit"];
-                                    selected: Settings.cache-limit == 0 ? 0 : Settings.cache-limit == 1 ? 1 :
-                                        Settings.cache-limit == 3 ? 2 : Settings.cache-limit == 10 ? 3 : 4;
-                                    chosen(index) => { Settings.set-cache-limit([0, 1, 3, 10, 255][index]); }
-                                }
+                                if entry.id == SettingId.CacheLimit: Quota {}
+                            }
+                            }
                             }
                         }
                         if Settings.page == SettingsPage.Shortcuts: VerticalLayout {
@@ -1146,20 +1536,24 @@ export component SettingsDialog inherits Rectangle {
                                             width: 48px; height: 48px; source: @image-url("icons/logo.svg");
                                             colorize: Theme.foreground;
                                         }
-                                        Text { text: "Lane Native"; font-size: 22px; font-weight: 600; color: Theme.foreground; }
+                                        Text { text: "Lane"; font-size: 22px; font-weight: 600; color: Theme.foreground; }
                                     }
                                     Rectangle { vertical-stretch: 1; }
-                                    Text {
-                                        text: "Updates"; font-size: 15px; font-weight: 600; color: Theme.foreground;
-                                    }
-                                    Text {
-                                        text: Settings.about-message == "" ? "This development build has no automatic update channel." : Settings.about-message;
-                                        font-size: 13px; wrap: word-wrap; color: Theme.secondary;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        ActionButton {
+                                            width: 188px; label: Language.t("Check for updates");
+                                            icon: @image-url("icons/reset.svg"); centered-icon: true;
+                                            clicked => { Settings.open-about-link(4); }
+                                        }
+                                        Text { text: Settings.about-message; font-size: 13px; wrap: word-wrap; color: Theme.secondary; vertical-alignment: center; horizontal-stretch: 1; }
                                     }
                                     if Settings.about-links-available: HorizontalLayout {
                                         spacing: 8px;
-                                        for label[index] in ["Telegram", "Support", "GitHub"]: AccountButton {
+                                        for label[index] in ["Channel", "Support", "GitHub"]: SettingButton {
                                             label: Language.t(label); height: 38px; horizontal-stretch: 1;
+                                            background: Theme.hover; centered-icon: true; text-color: Theme.foreground;
+                                            icon-size: 15px; icon: index == 0 ? @image-url("icons/share.svg") : index == 1 ? @image-url("icons/settings-info.svg") : @image-url("icons/github.svg");
                                             clicked => { Settings.open-about-link(index); }
                                         }
                                     }
@@ -1241,19 +1635,10 @@ export component SettingsDialog inherits Rectangle {
                             if Settings.overlay-message != "": SettingRow { title: Settings.overlay-message; }
                             if Settings.shortcut-message != "": SettingRow { title: Settings.shortcut-message; }
                         }
-                        if Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify: SettingCard {
-                            SettingRow { title: Settings.title; description: "Account sign-in and import are not available in Native yet."; }
-                            import-visibility := SettingRow {
-                                title: Language.t(Settings.page == SettingsPage.Spotify ? "Hide Spotify imports from the library" : "Hide the imported tracks playlist");
-                                SettingSwitch {
-                                    label: import-visibility.title;
-                                    checked: Settings.page == SettingsPage.Spotify ? Settings.hide-spotify-imports : Settings.hide-yandex-imports;
-                                    toggled(value) => { Settings.set-toggle(Settings.page == SettingsPage.Spotify ? SettingsToggle.HideSpotifyImports : SettingsToggle.HideYandexImports, value); }
-                                }
-                            }
-                        }
-                        if (Settings.page == SettingsPage.Overlay && !Settings.overlay-available) || Settings.page == SettingsPage.Youtube
-                            || Settings.page == SettingsPage.Connect || Settings.page == SettingsPage.Discord: SettingCard {
+                        if Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify || Settings.page == SettingsPage.Youtube: ProviderSettings {}
+                        if Settings.page == SettingsPage.Discord: DiscordSettings {}
+                        if Settings.page == SettingsPage.Connect: ConnectSettings {}
+                        if Settings.page == SettingsPage.Overlay && !Settings.overlay-available: SettingCard {
                             SettingRow { title: Settings.title; description: "This integration is not available in Native yet."; }
                         }
                         @children

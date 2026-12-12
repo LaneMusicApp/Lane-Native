@@ -39,6 +39,11 @@ pub(crate) enum Command {
     Playlist(String),
     SetLiked(Box<Track>, bool),
     CreatePlaylist(String),
+    ImportStep {
+        owner: String,
+        step: crate::imports::Write,
+        result: mpsc::SyncSender<Result<String, &'static str>>,
+    },
     EditPlaylist(String, String, String, bool),
     DeletePlaylist(String),
     PlaylistCover(String, Option<std::path::PathBuf>),
@@ -317,6 +322,25 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     Err(error) => {
                         let _ = events.send(Event::Failed(error.message(), false));
                     }
+                }
+                continue;
+            }
+            Command::ImportStep { owner, step, result } => {
+                if owner != account_owner || !client.has_session() {
+                    let _ = result.send(Err("Account changed"));
+                    continue;
+                }
+                let write = match step {
+                    crate::imports::Write::Create(title) => client.create_playlist(&title)
+                        .and_then(|playlist| client.update_playlist(&playlist.id, serde_json::json!({
+                            "description":"\u{2063}lane-source:spotify"
+                        }))).map(|playlist| playlist.id),
+                    crate::imports::Write::Add(id, track) => client.add_playlist_track(&id, &track).map(|_| id),
+                };
+                let _ = result.send(write.map_err(|error| error.message()));
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
                 }
                 continue;
             }

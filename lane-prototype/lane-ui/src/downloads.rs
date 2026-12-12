@@ -1,0 +1,101 @@
+//! Explicit downloads are separate from the evictable streaming cache.
+use crate::{MainWindow, Settings, State};
+use lane_core::player_state::AudioQuality;
+use lane_platform::{audio_cache::AudioCache, catalog::AudioFile};
+use slint::{ComponentHandle, Timer, TimerMode};
+use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::{Duration, Instant}};
+
+pub(super) fn storage(owner: &str) -> Option<AudioCache> {
+    let path = crate::desktop::profile_dir().ok()?.join("downloads");
+    Some(AudioCache::new(&path, owner, u64::MAX))
+}
+
+const QUALITIES: [AudioQuality; 3] = [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low];
+
+pub(super) fn get(files: &AudioCache, id: &str, quality: AudioQuality) -> Option<AudioFile> {
+    files.get_playable(id, quality).or_else(|| QUALITIES.into_iter()
+        .filter(|q| *q != quality).find_map(|q| files.get_playable(id, q)))
+}
+
+struct Job {
+    owner: String,
+    cancel: Arc<AtomicBool>,
+    status: mpsc::Receiver<String>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Release); }
+}
+
+pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
+    let timer = Timer::default();
+    let weak = ui.as_weak();
+    let mut current: Option<Job> = None;
+    let mut next = Instant::now();
+    timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let settings = ui.global::<Settings>();
+        let state = state.borrow();
+        let owner = state.desktop.account_owner();
+        if !settings.get_download_likes() || owner.is_none() ||
+            current.as_ref().is_some_and(|job| Some(job.owner.as_str()) != owner) {
+            current = None;
+            settings.set_download_status("".into());
+            next = Instant::now();
+            return;
+        }
+        if let Some(job) = &current {
+            match job.status.try_recv() {
+                Ok(text) => settings.set_download_status(text.into()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    current = None;
+                    next = Instant::now() + Duration::from_secs(60);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if Instant::now() < next || state.catalog_likes.is_empty() { return; }
+        let (Some(owner), Some(catalog)) = (owner, state.catalog.clone()) else { return };
+        let Some(files) = state.desktop.downloads.clone() else { return };
+        let generation = files.generation();
+        let quality = state.desktop.player.preferences.audio_quality;
+        let tracks = state.catalog_likes.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (send, status) = mpsc::sync_channel(2);
+        current = Some(Job { owner: owner.to_owned(), cancel, status });
+        let weak = ui.as_weak();
+        let _ = std::thread::Builder::new().name("lane-liked-downloads".into()).spawn(move || {
+            let Ok((_, mut used)) = files.usage() else { return };
+            let mut failed = false;
+            for track in tracks {
+                if flag.load(Ordering::Acquire) || generation != files.generation() { return; }
+                if track.id.starts_with("local:") || track.only_on_device.is_some() ||
+                    QUALITIES.into_iter().any(|q| files.contains(&track.id, q)) { continue; }
+                let (reply, budget) = mpsc::sync_channel(1);
+                if weak.upgrade_in_event_loop(move |ui| {
+                    let settings = ui.global::<Settings>();
+                    let _ = reply.send(settings.get_download_limit());
+                }).is_err() { return; }
+                let Ok(gb) = budget.recv_timeout(Duration::from_secs(2)) else { return };
+                let limit = if gb == 255 { u64::MAX } else { (gb as u64) << 30 };
+                if used >= limit { let _ = send.send("Download limit reached".into()); return; }
+                let _ = send.try_send("Downloading…".into());
+                let Ok((audio, actual)) = catalog.download_track_audio_with_quality(&track, quality, &flag) else {
+                    failed = true;
+                    continue;
+                };
+                let Ok(meta) = audio.path().metadata() else { continue };
+                if meta.len() > limit - used { let _ = send.send("Download limit reached".into()); return; }
+                if flag.load(Ordering::Acquire) { return; }
+                if files.put(&track.id, actual, &audio, generation).is_err() {
+                    failed = true; break;
+                }
+                used += meta.len();
+            }
+            let _ = send.send(if failed { "Some songs could not be downloaded. Retrying automatically." } else { "" }.into());
+        });
+    });
+    timer
+}

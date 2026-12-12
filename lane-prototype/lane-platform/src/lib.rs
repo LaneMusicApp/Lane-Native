@@ -15,6 +15,7 @@ pub mod account;
 pub mod audio_cache;
 pub mod audio_adapter;
 pub mod catalog;
+pub mod connect;
 pub mod streaming;
 pub mod lyrics;
 pub mod track_tags;

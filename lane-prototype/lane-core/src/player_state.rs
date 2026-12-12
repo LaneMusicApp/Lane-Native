@@ -63,9 +63,47 @@ impl SearchHistoryItem {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiscordPreferences {
+    pub enabled: bool,
+    pub format: u8,
+    pub timeline: bool,
+    pub artwork: bool,
+    pub artist_badge: bool,
+    pub paused: bool,
+    pub listen_button: bool,
+    pub download_button: bool,
+}
+
+impl Default for DiscordPreferences {
+    fn default() -> Self {
+        Self {
+            // Upgrading an existing native profile must not start broadcasting.
+            enabled: false,
+            format: 0,
+            timeline: true,
+            artwork: true,
+            artist_badge: true,
+            paused: true,
+            listen_button: true,
+            download_button: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default = "legacy_preferences", rename_all = "camelCase")]
 pub struct Preferences {
+    pub discord: DiscordPreferences,
+    pub youtube_account_playback: bool,
+    pub youtube_prompt: bool,
+    pub youtube_library: bool,
+    pub yandex_also_like: bool,
+    pub device_name: String,
+    pub sync_theme: bool,
+    pub download_likes: bool,
+    pub download_limit_gb: u8,
     pub volume: f64,
     pub volume_shortcut_step: u8,
     pub volume_shortcut_repeats: bool,
@@ -157,6 +195,15 @@ impl Default for Preferences {
             show_local_collection: true,
             hide_yandex_imports: false,
             hide_spotify_imports: false,
+            discord: DiscordPreferences::default(),
+            youtube_account_playback: true,
+            youtube_prompt: true,
+            youtube_library: true,
+            yandex_also_like: false,
+            device_name: String::new(),
+            sync_theme: false,
+            download_likes: false,
+            download_limit_gb: 5,
             remember_library_category: false,
             remember_library_layout: false,
             library_category: 0,

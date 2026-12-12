@@ -322,20 +322,20 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_select_page(crate::SettingsPage::Spotify);
             }
             14 => {
-                click(window, right - 64.0, top + 180.0);
+                click(window, right - 64.0, top + 271.0);
                 assert!(settings.get_hide_spotify_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "spotify"));
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 settings.invoke_select_page(crate::SettingsPage::Yandex);
             }
             15 => {
-                click(window, right - 64.0, top + 180.0);
+                click(window, right - 64.0, top + 329.0);
                 assert!(settings.get_hide_yandex_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 assert!(app.get_library_rows().iter().any(|r| r.id == "unmarked"));
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert!(restored.player.preferences.hide_yandex_imports && restored.player.preferences.hide_spotify_imports);
-                click(window, right - 64.0, top + 180.0);
+                click(window, right - 64.0, top + 329.0);
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 settings.invoke_set_theme(10);
                 settings.invoke_search("Custom color".into());

@@ -184,6 +184,7 @@ pub struct Desktop {
     audio_dir: Option<PathBuf>,
     catalog: Option<Catalog>,
     pub(crate) audio_cache: Option<AudioCache>,
+    pub(crate) downloads: Option<AudioCache>,
     remote_file: Option<Arc<AudioFile>>,
     audio_lifecycle: Lifecycle,
     audio_opening: Option<AudioOpening>,
@@ -350,7 +351,7 @@ impl Desktop {
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
-                catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
+                catalog, audio_cache: None, downloads: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
         }
         let raw = match std::fs::read(assets.join("data/liked-tracks.json")) {
@@ -402,6 +403,7 @@ impl Desktop {
             player,
             catalog,
             audio_cache: None,
+            downloads: None,
             remote_file: None,
             audio_lifecycle: Lifecycle::new(),
             audio_opening: None,
@@ -484,6 +486,7 @@ impl Desktop {
         self.audio_cache = Some(AudioCache::new(
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
         ));
+        self.downloads = crate::downloads::storage(&owner);
         self.session_storage = Some(SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.clone()))?);
         self.player_owner = Some(owner);
         self.last_unmuted_volume = None;
@@ -495,6 +498,7 @@ impl Desktop {
         self.session_storage = None;
         self.player_owner = None;
         self.audio_cache = None;
+        self.downloads = None;
         self.clear_playback();
         self.player = PlayerState::default();
         self.last_unmuted_volume = None;
@@ -1161,6 +1165,7 @@ impl Desktop {
         let catalog = self.catalog.clone();
         let account = self.account_commands.clone().zip(self.player_owner.clone());
         let cache = self.audio_cache.clone();
+        let downloads = self.downloads.clone();
         let quality = self.player.preferences.audio_quality;
         // Capture at scheduling time: a clear/limit change before the worker
         // starts must invalidate this request too.
@@ -1171,7 +1176,8 @@ impl Desktop {
         std::thread::Builder::new().name("lane-audio-fetch".into()).spawn(move || {
             let started = Instant::now();
             playback_debug(format_args!("stage=fetch session={session} track={id:?} quality={quality:?}"));
-            let cached = cache.as_ref().and_then(|cache| {
+            let cached = downloads.as_ref().and_then(|files| crate::downloads::get(files, &id, quality))
+                .or_else(|| cache.as_ref().and_then(|cache| {
                 cache.get_playable(&id, quality).or_else(|| {
                     // The direct YouTube AAC path currently falls back from
                     // High to Standard. Reuse that actual-quality cache entry.
@@ -1179,7 +1185,7 @@ impl Desktop {
                         cache.get_playable(&id, lane_core::player_state::AudioQuality::Standard)
                     } else { None }
                 })
-            });
+            }));
             playback_debug(format_args!("stage=cache session={session} track={id:?} hit={} elapsed_ms={}", cached.is_some(), started.elapsed().as_millis()));
             if flag.load(Ordering::Relaxed) {
                 let _ = sender.send(Err("Audio load cancelled".into()));

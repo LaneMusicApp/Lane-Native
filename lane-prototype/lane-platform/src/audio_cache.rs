@@ -32,6 +32,14 @@ impl Config {
 }
 
 impl AudioCache {
+    pub fn directory(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn contains(&self, id: &str, quality: AudioQuality) -> bool {
+        fs::symlink_metadata(self.path(id, quality)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    }
+
     pub fn new(profile: &Path, owner: &str, limit: u64) -> Self {
         let owner = format!("{:x}", Sha256::digest(owner.as_bytes()));
         Self {

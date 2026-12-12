@@ -16,6 +16,9 @@ mod audio_lifecycle;
 mod collections;
 mod covers;
 mod desktop;
+mod discord;
+mod downloads;
+mod imports;
 mod effects;
 mod lyrics;
 mod home;
@@ -1351,6 +1354,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         startup::install(&ui, &state);
     }
     timers.push(settings::install_storage(&ui, state.clone()));
+    timers.push(discord::install(&ui, state.clone()));
+    timers.push(downloads::install(&ui, state.clone()));
+    timers.push(imports::install(&ui, state.clone()));
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
         timers.push(overlay::install(&ui));
