@@ -855,13 +855,13 @@ fn click(window: &Window, x: f32, y: f32) {
 // Locate a real visible hit target with pointer moves instead of assuming
 // variable-height ListView rows have identical pixel offsets on every OS.
 // No callbacks are invoked and no data are mutated by the probe.
-fn smoke_target_y(
+fn find_smoke_target_y(
     ui: &MainWindow,
     x: f32,
     range: std::ops::Range<i32>,
     collection: &str,
     track: i32,
-) -> f32 {
+) -> Option<f32> {
     let app = ui.global::<App>();
     app.set_smoke_collection_target(collection.into());
     app.set_smoke_track_target(track);
@@ -886,10 +886,27 @@ fn smoke_target_y(
         (Some(first), Some(last)) => {
             let y = (first + last) as f32 / 2.0;
             eprintln!("visible hit target: collection={collection:?} track={track} x={x} y={y}");
-            y
+            Some(y)
         },
-        _ => panic!("missing visible hit target: collection={collection:?} track={track} x={x}"),
+        _ => None,
     }
+}
+
+fn smoke_target_y(ui: &MainWindow, x: f32, range: std::ops::Range<i32>, collection: &str, track: i32) -> f32 {
+    find_smoke_target_y(ui, x, range, collection, track)
+        .unwrap_or_else(|| panic!("missing visible hit target: collection={collection:?} track={track} x={x}"))
+}
+
+// Scroll within the actual search panel and let the next timer tick
+// observe the settled viewport instead of assuming every row is visible.
+fn scroll_search_smoke(ui: &MainWindow, attempts: &mut usize, down: bool) {
+    *attempts += 1;
+    assert!(*attempts <= 8, "search result did not become visible after scrolling");
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(450.0, 450.0),
+        delta_x: 0.0,
+        delta_y: if down { -192.0 } else { 192.0 },
+    });
 }
 
 fn double_click(window: &Window, x: f32, y: f32) {
@@ -1134,7 +1151,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
     let history_position = Rc::new(Cell::new(-1));
     let played_search_track = Rc::new(Cell::new(0));
     let queued_search_track = Rc::new(Cell::new(0));
-    let opened_collection = Rc::new(Cell::new(false));
+    let opened_collection = Rc::new(RefCell::new(String::new()));
+    let mut search_phase = 0;
+    let mut search_scroll_attempts = 0;
     let pinned_collection = Rc::new(Cell::new(false));
     let collection_enqueues = Rc::new(Cell::new(0));
     let timer = Timer::default();
@@ -1394,7 +1413,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![track])));
                 app.on_open_collection({
                     let action = opened_collection.clone();
-                    move |entry| action.set(entry.id.as_str() == "second")
+                    move |entry| *action.borrow_mut() = entry.id.to_string()
                 });
                 app.on_play_index({
                     let played = played_search_track.clone();
@@ -1420,13 +1439,36 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 let ids: Vec<_> = visible.iter().filter(|row| row.kind == crate::SearchDisplayKind::Collection)
                     .map(|row| row.collection.id.to_string()).collect();
                 assert_eq!(ids, ["first", "second"], "grouped collections must have distinct rows in catalog order");
-                let first_y = smoke_target_y(&ui, 385.0, 185..635, "first", -1);
-                let second_y = smoke_target_y(&ui, 385.0, 185..635, "second", -1);
-                assert!(first_y < second_y, "collection rows must be vertically distinct");
-                click(ui.window(), 385.0, second_y);
-                assert!(opened_collection.get(), "search collections must have their own vertical rows");
+                if search_phase == 0 {
+                    eprintln!("grouped search: {} tracks, {} display rows, window={:?}",
+                        ui.get_search_model().row_count(), visible.row_count(), ui.window().size());
+                    let Some(first_y) = find_smoke_target_y(&ui, 385.0, 185..635, "first", -1) else {
+                        scroll_search_smoke(&ui, &mut search_scroll_attempts, true);
+                        return;
+                    };
+                    if let Some(second_y) = find_smoke_target_y(&ui, 385.0, 185..635, "second", -1) {
+                        assert!(first_y < second_y, "collection rows must be vertically distinct");
+                    }
+                    click(ui.window(), 385.0, first_y);
+                    assert_eq!(&*opened_collection.borrow(), "first", "first collection must open itself");
+                    search_phase = 1;
+                    search_scroll_attempts = 0;
+                }
+                if search_phase == 1 {
+                    let Some(second_y) = find_smoke_target_y(&ui, 385.0, 185..635, "second", -1) else {
+                        scroll_search_smoke(&ui, &mut search_scroll_attempts, true);
+                        return;
+                    };
+                    click(ui.window(), 385.0, second_y);
+                    assert_eq!(&*opened_collection.borrow(), "second", "second collection must open itself");
+                    search_phase = 2;
+                    search_scroll_attempts = 0;
+                }
                 let track = ui.get_search_model().row_data(0).expect("fixture search track").index;
-                let y = smoke_target_y(&ui, 385.0, 185..635, "", track);
+                let Some(y) = find_smoke_target_y(&ui, 385.0, 185..635, "", track) else {
+                    scroll_search_smoke(&ui, &mut search_scroll_attempts, false);
+                    return;
+                };
                 double_click(ui.window(), 385.0, y);
             }
             25 => {
