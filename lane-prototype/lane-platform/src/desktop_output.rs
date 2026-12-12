@@ -7,7 +7,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait}};
 use super::{Shared, SEEK_NONE, FAILED};
 

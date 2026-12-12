@@ -609,15 +609,6 @@ impl Desktop {
         self.apply(effect);
     }
 
-    /// Play a subset of the visible library as its own queue (Daily Mix).
-    pub fn play_indices(&mut self, indices: &[usize], start: usize, context: &str) {
-        let library = self.library.visible();
-        let tracks: Vec<_> = indices.iter()
-            .filter_map(|index| library.get(*index).map(|track| (**track).clone()))
-            .collect();
-        self.play_tracks(tracks, start, context);
-    }
-
     pub fn play_vibe(&mut self, profile: crate::vibe_session::Profile, tracks: Vec<Track>) {
         let context = profile.character.context(profile.mood, profile.language);
         self.vibe_profile = Some(profile);

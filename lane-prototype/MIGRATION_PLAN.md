@@ -421,3 +421,5 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Add synthetic format-selection and URL-boundary regression coverage. Live provider and physical playback on the user's actual network remain unverified; this is not full WEB_REMIX/Opus parity. Cover failures and recommendations remain separate acceptance items.
 
 - Opt-in local playback diagnostics: `LANE_PLAYBACK_DEBUG=1` records track ID/title, queue session, cache hit/miss, provider selection, HTTP result and elapsed time, media readiness, output opening, and first PCM submission. It never logs request headers, signed stream URLs, credentials or response bodies; normal playback remains quiet. A prefetched download starts with session 0.
+
+- Remove obsolete unused prototype helpers and redundant stored sample rate/import reported by the Fedora release build; keep active `VibeView` rendering, palette, render modes and playback queue logic unchanged.

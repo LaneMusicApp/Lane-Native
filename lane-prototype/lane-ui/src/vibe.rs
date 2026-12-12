@@ -317,24 +317,8 @@ impl VibeRenderer {
         }
     }
 
-    pub fn mode(&self) -> VibeRenderMode {
-        self.mode
-    }
-
     pub fn phase(&self) -> f32 {
         self.phase
-    }
-
-    /// Experimental A/B cycle: Native -> Retimed -> Layered -> Procedural -> Native.
-    pub fn cycle(&mut self) -> VibeRenderMode {
-        let next = match self.mode {
-            VibeRenderMode::Native => VibeRenderMode::Retimed,
-            VibeRenderMode::Retimed => VibeRenderMode::Layered,
-            VibeRenderMode::Layered => VibeRenderMode::Procedural,
-            VibeRenderMode::Procedural => VibeRenderMode::Native,
-        };
-        self.set_mode(next);
-        next
     }
 
     /// Size of the stage in logical pixels.
@@ -380,11 +364,6 @@ impl VibeRenderer {
 
     pub fn trigger_like(&mut self) {
         self.pulse = 1.0;
-    }
-
-    pub fn palette_from_cover(&mut self, rgba: &[u8], width: u32, height: u32) {
-        self.target_palette = palette_from_pixels(rgba, width, height);
-        self.has_track = true;
     }
 
     pub fn set_mood(&mut self, mood: crate::vibe_taste::Mood) {
@@ -435,10 +414,6 @@ impl VibeRenderer {
             self.palette[i] = lerp(self.palette[i], target[i], blend);
         }
         true
-    }
-
-    pub fn render(&mut self) -> Image {
-        Image::from_rgba8_premultiplied(self.render_pixels())
     }
 
     fn render_pixels(&mut self) -> SharedPixelBuffer<Rgba8Pixel> {
