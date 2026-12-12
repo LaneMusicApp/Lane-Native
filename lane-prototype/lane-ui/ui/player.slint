@@ -1,0 +1,140 @@
+import { ChromeButton, Theme } from "chrome.slint";
+import { Language } from "language.slint";
+
+// Keep the hit area fixed while the icon and the round mini-player plate grow.
+export component TransportButton inherits Rectangle {
+    in property <bool> mini;
+    in property <bool> playing;
+    in property <bool> loading;
+    callback clicked;
+    width: mini ? 34px : 56px;
+    height: self.width;
+    button := ChromeButton {
+        width: parent.width; height: parent.height;
+        label: Language.t(root.loading ? "Cancel loading" : root.playing ? "Pause" : "Play");
+        primary: root.mini; radius: root.mini ? 18px : 8px;
+        hover-background: transparent; expand-on-hover: root.mini;
+        clicked => { root.clicked(); }
+    }
+    private property <color> ink: !mini || Theme.light ? white : black;
+    private property <float> scale: button.pressed ? 0.95 : button.hovered ? (mini ? 1.05 : 1.1) : 1;
+    private property <float> p: playing ? 1 : 0;
+    animate p { duration: 230ms; easing: ease-in-out; }
+    animate scale { duration: 150ms; easing: ease-out; }
+    // Two halves share an edge in play state, then separate into pause bars.
+    Path {
+        visible: !root.loading;
+        width: (root.mini ? 16px : 38.5px) * root.scale; height: self.width;
+        x: (parent.width - self.width) / 2 + (root.mini ? 0.5px : 1.75px) * (1 - root.p);
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 24; viewbox-height: 24; fill: root.ink;
+        MoveTo { x: 4 - 2*root.p; y: 5 + root.p; }
+        CubicTo { control-1-x: 4 - 2*root.p; control-1-y: 1.3; control-2-x: 6 - 4*root.p; control-2-y: 1.3 + root.p; x: 8.6 - 2.6*root.p; y: 2.4 - 0.4*root.p; }
+        QuadraticTo { control-x: 12 - 2*root.p; control-y: 4.2 - 2.2*root.p; x: 12.1 - 2.1*root.p; y: 4.2 + 1.8*root.p; }
+        LineTo { x: 12.1 - 2.1*root.p; y: 19.8 - 1.8*root.p; }
+        QuadraticTo { control-x: 12 - 2*root.p; control-y: 19.8 + 2.2*root.p; x: 8.6 - 2.6*root.p; y: 21.6 + 0.4*root.p; }
+        CubicTo { control-1-x: 6 - 4*root.p; control-1-y: 22.7 - root.p; control-2-x: 4 - 2*root.p; control-2-y: 22.7; x: 4 - 2*root.p; y: 19 - root.p; }
+        Close {}
+        MoveTo { x: 12 + 2*root.p; y: 4.2 + 1.8*root.p; }
+        QuadraticTo { control-x: 12 + 2*root.p; control-y: 4.2 - 2.2*root.p; x: 16 + 2*root.p; y: 6.4 - 4.4*root.p; }
+        QuadraticTo { control-x: 21.4 + 0.6*root.p; control-y: 9.35 - 7.35*root.p; x: 21.4 + 0.6*root.p; y: 9.35 - 3.35*root.p; }
+        CubicTo { control-1-x: 23.55 - 1.55*root.p; control-1-y: 10.51; control-2-x: 23.55 - 1.55*root.p; control-2-y: 13.49; x: 21.4 + 0.6*root.p; y: 14.65 + 3.35*root.p; }
+        QuadraticTo { control-x: 21.4 + 0.6*root.p; control-y: 14.65 + 7.35*root.p; x: 16 + 2*root.p; y: 17.6 + 4.4*root.p; }
+        QuadraticTo { control-x: 12 + 2*root.p; control-y: 19.8 + 2.2*root.p; x: 12 + 2*root.p; y: 19.8 - 1.8*root.p; }
+        Close {}
+    }
+    if loading: Image {
+        source: @image-url("icons/transport-loading.svg"); colorize: root.ink;
+        width: root.mini ? 16px : 31.5px; height: self.width;
+        transform-rotation: mod(animation-tick() / 1ms, 1000) * 0.36deg;
+    }
+}
+
+// The top contour is one translucent path: overlapping plates would darken
+// the joins between the toolbar, the 6px rim and the window controls.
+export component PlayerFrame inherits Rectangle {
+    in property <length> toolbar-width;
+    private property <float> w: self.width / 1px;
+    private property <float> left: (self.width - toolbar-width) / 2px;
+    private property <float> right: w - left;
+    private property <color> shade: #12171e3d;
+    Path {
+        x: 0px; y: 0px; width: root.width; height: 48px;
+        viewbox-width: root.w; viewbox-height: 48; fill: root.shade;
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: 0; y: 48; }
+        LineTo { x: 6; y: 48; }
+        QuadraticTo { control-x: 6; control-y: 36; x: 18; y: 36; }
+        LineTo { x: 24; y: 36; }
+        QuadraticTo { control-x: 40; control-y: 36; x: 40; y: 20; }
+        LineTo { x: 40; y: 18; }
+        QuadraticTo { control-x: 40; control-y: 6; x: 52; y: 6; }
+        LineTo { x: root.left - 12; y: 6; }
+        QuadraticTo { control-x: root.left; control-y: 6; x: root.left; y: 18; }
+        LineTo { x: root.left; y: 20; }
+        QuadraticTo { control-x: root.left; control-y: 36; x: root.left + 16; y: 36; }
+        LineTo { x: root.right - 16; y: 36; }
+        QuadraticTo { control-x: root.right; control-y: 36; x: root.right; y: 20; }
+        LineTo { x: root.right; y: 18; }
+        QuadraticTo { control-x: root.right; control-y: 6; x: root.right + 12; y: 6; }
+        LineTo { x: root.w - 104; y: 6; }
+        QuadraticTo { control-x: root.w - 96; control-y: 6; x: root.w - 96; y: 14; }
+        LineTo { x: root.w - 96; y: 21; }
+        QuadraticTo { control-x: root.w - 96; control-y: 36; x: root.w - 81; y: 36; }
+        LineTo { x: root.w - 14; y: 36; }
+        QuadraticTo { control-x: root.w - 6; control-y: 36; x: root.w - 6; y: 44; }
+        LineTo { x: root.w - 6; y: 48; }
+        LineTo { x: root.w; y: 48; }
+        LineTo { x: root.w; y: 0; }
+        Close {}
+    }
+    for side in [false, true]: Rectangle {
+        x: side ? parent.width - self.width : 0px; y: 48px;
+        width: 6px; height: parent.height - 54px; background: root.shade;
+    }
+    Rectangle { y: parent.height - 6px; height: 6px; background: root.shade; }
+}
+
+export component QualityMenu inherits Rectangle {
+    in property <int> selected;
+    callback choose(int);
+    width: 268px; height: options.preferred-height + 22px;
+    background: #12171e80; backdrop-blur: 32px;
+    border-radius: 16px; drop-shadow-blur: 38px; drop-shadow-offset-y: 14px; drop-shadow-color: #00000038;
+    TouchArea {}
+    options := VerticalLayout {
+        x: 11px; y: 11px; width: parent.width - 22px; spacing: 4px;
+        Text { text: Language.t("Visual quality"); font-size: 13px; font-weight: 600; color: white; }
+        Text {
+            text: Language.t("Choose fullscreen effects. Lighter modes use less power and run more smoothly.");
+            font-size: 11px; color: #ffffffa6; wrap: word-wrap;
+        }
+        Rectangle { height: 4px; }
+        for option[i] in [
+            {title: "All effects", hint: "Live background and blurred lyric edges"},
+            {title: "Balanced", hint: "Gentler background motion, no lyric blur"},
+            {title: "Lite", hint: "Slower live background with fewer frames"},
+            {title: "Blurred cover only", hint: "Static blurred cover instead of a live background"}
+        ]: Rectangle {
+            property <bool> active: i == root.selected;
+            property <color> ink: active ? #202622 : hover.hovered ? white : #ffffffc7;
+            background: active ? #ebf0ebd9 : hover.hovered ? #ffffff24 : #ffffff1a;
+            animate background { duration: 120ms; }
+            height: max(51px, hint.preferred-height + 36px);
+            border-radius: 10px;
+            Text { x: 10px; y: 8px; text: Language.t(option.title); color: parent.ink; font-size: 12px; font-weight: 600; }
+            hint := Text {
+                x: 10px; y: 27px; width: parent.width - (parent.active ? 47px : 20px);
+                text: Language.t(option.hint); wrap: word-wrap; font-size: 11px; color: parent.ink; opacity: 0.7;
+            }
+            if active: Image {
+                x: parent.width - 27px; width: 17px; height: 17px;
+                source: @image-url("icons/check.svg"); colorize: #202622;
+            }
+            hover := ChromeButton {
+                width: parent.width; height: parent.height; hover-background: transparent;
+                label: Language.t(option.title); clicked => { root.choose(i); }
+            }
+        }
+    }
+}

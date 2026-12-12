@@ -11,6 +11,7 @@ import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.s
 import { ProfileField, ProfileSettings } from "settings.slint";
 export { Auth, AuthStep, PrivacyOption }
 import { Language } from "language.slint";
+import { TransportButton, PlayerFrame, QualityMenu } from "player.slint";
 export { Language }
 export { OverlayWindow } from "overlay.slint";
 import "../assets/fonts/Inter-VariableFont.ttf";
@@ -168,6 +169,16 @@ export global App {
     in property <int> cover-retry-epoch: 0;
     in-out property <length> scroll-offset: 0px;
     in-out property <bool> fullscreen-player: false;
+    in property <image> backdrop-frame;
+    in property <int> visual-quality;
+    in-out property <bool> quality-open;
+    in-out property <bool> devices-open;
+    in-out property <bool> volume-open;
+    callback choose-quality(int);
+    callback backdrop-tick(bool);
+    public function volume-wheel(step: float) {
+        root.set-volume(pow(clamp(round(sqrt(root.volume) * 100) / 100 + step, 0, 1), 2));
+    }
     in-out property <bool> fullscreen-queue-open: false;
     in-out property <bool> playing: false;
     in property <bool> vibe-playing: false;
@@ -188,6 +199,7 @@ export global App {
     in-out property <string> now-title;
     in-out property <string> now-artists;
     in-out property <int> now-index: -1;
+    in property <bool> now-explicit;
     in property <int> queue-position: -1;
     in-out property <int> queue-context-position: -1;
     in-out property <length> queue-context-x;
@@ -199,6 +211,7 @@ export global App {
     in-out property <bool> shuffle: false;
     in-out property <int> repeat: 0;
     in-out property <color> progress-tint: #ffffff1f;
+    in property <color> light-progress-tint;
     in-out property <string> player-error;
     in-out property <float> volume: 1;
     in-out property <bool> effects-open: false;
@@ -217,6 +230,7 @@ export global App {
     in property <float> reverb-level: 0.35;
     in-out property <bool> lyrics-open: false;
     in-out property <bool> lyrics-tab: false;
+    in property <bool> lyrics-pending;
     in property <[LyricRow]> lyrics-lines;
     in property <bool> lyrics-synced: false;
     in property <int> lyrics-current: -1;
@@ -1727,6 +1741,8 @@ component PlayerSlider inherits Rectangle {
     accessible-value: round(value * 100) + "%";
     Rectangle {
         height: 6px; border-radius: 3px;
+        transform-scale-y: hit.pressed ? 150% : hit.has-hover ? 120% : 100%;
+        animate transform-scale-y { duration: 150ms; easing: ease-out; }
         background: hit.has-hover || hit.pressed ? #ffffff4d : #ffffff29;
         animate background { duration: 150ms; }
             Rectangle {
@@ -1752,6 +1768,11 @@ component PlayerSlider inherits Rectangle {
         enabled: root.enabled;
         property <float> fraction: clamp(self.mouse-x / max(1px, self.width), 0, 1);
         mouse-cursor: pointer;
+        scroll-event(event) => {
+            if !root.live || event.delta-y == 0px || event.modifiers.control { return reject; }
+            App.volume-wheel(event.delta-y > 0px ? 0.04 : -0.04);
+            return accept;
+        }
         moved => { if root.live && self.pressed { root.change(self.fraction); } }
         pointer-event(event) => {
             if event.button == PointerEventButton.left {
@@ -1762,53 +1783,132 @@ component PlayerSlider inherits Rectangle {
     }
 }
 
+component ExplicitMark inherits Rectangle {
+    width: 14px; height: 14px; border-radius: 3px; background: #ffffff99;
+    Text { text: "E"; color: black; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+component FullscreenLyrics inherits Rectangle {
+    property <int> active: App.lyrics-current;
+    property <length> target;
+    property <bool> manual;
+    property <length> follow: clamp(target, 0px, max(0px, lines.content-height - self.height));
+    animate follow { duration: 450ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    changed follow => { if !manual { lines.content-y = -self.follow; } }
+    changed active => { if active < 0 { self.target = 0px; } }
+    resume := Timer {
+        interval: 6000ms;
+        triggered => { root.manual = false; lines.content-y = -root.follow; self.stop(); }
+    }
+    lines := Flickable {
+        content-width: self.width;
+        content-height: max(self.height, words.preferred-height + (App.lyrics-synced ? self.height * 0.55 : 32px));
+        flicked => { root.manual = true; resume.restart(); }
+        words := VerticalLayout {
+            x: 24px; y: 16px; width: root.width - 48px;
+            height: self.preferred-height;
+            for line[i] in App.lyrics-lines: Rectangle {
+                property <bool> current: i == root.active;
+                property <length> destination: current ? self.y + self.height/2 + 16px - root.height * 0.42 : -1px;
+                changed destination => { if current { root.target = destination; } }
+                height: lyric.preferred-height + 24px;
+                background: jump.has-hover ? #ffffff12 : transparent;
+                border-radius: 12px;
+                property <length> edge: min(self.y + 16px + lines.content-y, root.height - (self.y + 16px + self.height + lines.content-y));
+                opacity: clamp(1 + edge / max(1px, self.height), 0, 1);
+                lyric := Text {
+                    x: 10px; width: parent.width - 20px; vertical-alignment: center;
+                    text: line.text; font-size: clamp(root.width * 0.055, 22px, 38px);
+                    font-weight: 700; letter-spacing: -0.6px; wrap: word-wrap;
+                    color: parent.current || jump.has-hover ? white : App.lyrics-synced ? #ffffff4d : #ffffffc7;
+                    animate color { duration: 450ms; easing: ease-out; }
+                }
+                if App.visual-quality == 0 && !current && !jump.has-hover && App.lyrics-synced: Rectangle {
+                    backdrop-blur: clamp((abs(i - root.active) - 1) * 0.6px, 0px, 3px);
+                }
+                jump := TouchArea {
+                    mouse-cursor: pointer;
+                    enabled: App.lyrics-synced && line.timestamp-ms >= 0 && App.duration-seconds > 0;
+                    clicked => {
+                        resume.stop(); root.manual = false;
+                        root.target = parent.y + parent.height / 2 + 16px - root.height * 0.42;
+                        lines.content-y = -root.follow;
+                        App.seek(clamp((line.timestamp-ms + App.lyrics-offset) / (1000 * App.duration-seconds), 0, 1));
+                    }
+                }
+            }
+        }
+    }
+}
+
 component FullscreenPlayer inherits Rectangle {
     out property <[float]> cover-bounds: [(row.x + art.x) / 1px, row.y / 1px, art.width / 1px, art.height / 1px];
     property <int> cover-slot: root.visible && App.now-index >= 0 ? App.track-cover-slots[App.now-index] : 0;
-    property <length> cover-size: min(self.height * 0.28, self.width * 0.26, 340px);
-    property <length> controls-width: min(self.width * 0.46, 544px);
+    property <bool> has-lyrics: App.lyrics-lines.length > 0;
+    property <bool> pending: App.lyrics-pending;
+    property <bool> vertical;
+    changed has-lyrics => { if !pending { self.vertical = has-lyrics; } }
+    changed pending => { if !pending { self.vertical = has-lyrics; } }
+    property <length> cover-size: vertical ? min(self.width / 2 - 66px, self.height * 0.54, 460px) : min(self.height * 0.28, self.width * 0.26, 340px);
+    property <length> controls-width: vertical ? self.cover-size : min(self.width * 0.46, 544px);
     property <length> gap: clamp(self.width * 0.04, 24px, 56px);
-    background: Theme.surface;
+    background: #0a0a0a;
     clip: true;
-
+    property <bool> animated: root.visible && root.cover-slot > 0 && App.visual-quality != 3 && !Auth.locked;
+    changed animated => { if !self.animated { App.backdrop-tick(false); } }
+    Timer {
+        running: root.animated;
+        interval: App.visual-quality == 2 ? 42ms : App.visual-quality == 1 ? 21ms : 16ms;
+        triggered => { App.backdrop-tick(true); }
+    }
     backdrop := Image {
         width: parent.width * 1.05; height: parent.height * 1.05;
-        image-fit: cover; opacity: self.source.width > 0 ? 0.5 : 0;
+        image-fit: cover; opacity: self.source.width > 0 && live.opacity < 1 ? 0.5 : 0;
         animate opacity { duration: 650ms; easing: ease-in-out; }
         source: App.cover-for(root.cover-slot, 128px, 0px, true, App.cover-epochs[root.cover-slot], App.cover-retry-epoch);
+    }
+    live := Image {
+        source: App.backdrop-frame; image-fit: fill;
+        opacity: self.source.width > 0 ? 1 : 0;
+        animate opacity { duration: 500ms; easing: ease-out; }
     }
     Rectangle {
         background: @linear-gradient(90deg, #0a0e1429 0%, #0a0e146b 48%, #0a0e14cc 100%);
     }
-    Rectangle {
-        border-radius: Shell.edge-to-edge ? 0px : 16px;
-        border-width: Shell.edge-to-edge ? 0px : 6px;
-        border-color: #12171e3d;
-    }
+    PlayerFrame { toolbar-width: toolbar.width; }
     TouchArea { }
+    if root.has-lyrics: FullscreenLyrics {
+        x: parent.width / 2 - 8px; width: parent.width - self.x - 30px;
+        y: 54px; height: parent.height - 84px;
+    }
     row := Rectangle {
-        x: (parent.width - self.width) / 2;
+        x: (root.vertical ? (parent.width - 32px) / 2 - self.width : parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + 12px;
-        width: root.cover-size + root.controls-width + root.gap;
-        height: root.cover-size;
+        width: root.vertical ? root.cover-size : root.cover-size + root.controls-width + root.gap;
+        height: root.cover-size + (root.vertical ? 205px : 0px);
+        animate x, y { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
         art := CoverArt {
             x: 0px; y: 0px; width: root.cover-size; height: self.width;
+            animate width { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
             radius: 16px; cover-slot: root.cover-slot; background: #0003;
-            drop-shadow-color: #0007; drop-shadow-offset-y: 24px; drop-shadow-blur: 40px;
+            drop-shadow-color: #00000073; drop-shadow-offset-y: 24px; drop-shadow-blur: 80px;
             if root.cover-slot == 0: Image {
                 source: @image-url("icons/music.svg"); width: 64px; height: 64px; colorize: #fff6;
             }
         }
         controls := Rectangle {
-            x: art.width + root.gap;
-            width: root.controls-width; height: 198px;
+            x: root.vertical ? 0px : root.cover-size + root.gap;
+            y: root.vertical ? root.cover-size + 24px : (parent.height - self.height) / 2;
+            width: root.controls-width; height: root.vertical ? 181px : 197px;
+            animate x, y, width { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
             Text {
                 x: 0px; y: 0px; width: parent.width - 52px; height: 27px;
-                text: App.now-title; color: white; font-size: 22px; font-weight: 650; overflow: elide;
+                text: App.now-title; color: white; font-size: 22px; font-weight: 650; letter-spacing: -0.66px; overflow: elide;
             }
             Text {
-                x: 0px; y: 31px; width: parent.width - 52px; height: 20px;
-                text: App.now-artists; color: fullscreen-artist-hit.has-hover ? white : #ffffffa6; font-size: 15px; overflow: elide;
+                x: 0px; y: 30px; width: parent.width - (App.now-explicit ? 72px : 52px); height: 21px;
+                text: App.now-artists; color: fullscreen-artist-hit.has-hover ? white : #ffffff99; font-size: 15px; overflow: elide;
+                if App.now-explicit: ExplicitMark { x: min(parent.width, parent.preferred-width) + 5px; }
                 fullscreen-artist-hit := TouchArea {
                     x: 0px; width: min(parent.width, parent.preferred-width);
                     mouse-cursor: pointer; enabled: App.now-artists != "";
@@ -1817,7 +1917,7 @@ component FullscreenPlayer inherits Rectangle {
             }
             ChromeButton {
                 x: parent.width - 40px; y: 6px; width: 40px; height: 40px;
-                radius: 12px; rest: #ffffff26;
+                radius: 12px; rest: #ffffff26; hover-background: #ffffff40; tint: white; selected: true; nav: true;
                 label: App.now-liked ? "Unlike" : "Like";
                 icon: App.now-liked ? @image-url("icons/check.svg") : @image-url("icons/heart.svg");
                 icon-size: 20px;
@@ -1826,7 +1926,7 @@ component FullscreenPlayer inherits Rectangle {
                 clicked => { App.toggle-like(App.now-index); }
             }
             timeline := PlayerSlider {
-                x: 0px; y: 52px; height: 28px;
+                x: 0px; y: 51px; height: 28px;
                 label: "Seek"; value: App.progress; step: 5 / max(1, App.duration-seconds);
                 enabled: App.duration-seconds > 0;
                 change(value) => { App.seek(value); }
@@ -1843,72 +1943,74 @@ component FullscreenPlayer inherits Rectangle {
                 horizontal-alignment: right; text: App.duration-text;
             }
             HorizontalLayout {
-                y: 98px; height: 56px; alignment: center;
-                spacing: clamp(root.width * 0.015, 2px, 10px);
+                y: 97px; height: 56px; alignment: center;
+                spacing: clamp(root.width * (root.vertical ? 0.0075 : 0.015), 2px, 10px);
                 ChromeButton {
-                    width: 44px; height: 56px; icon-size: 24px;
+                    width: 44px; height: 56px; icon-size: 26px;
                     icon: @image-url("icons/shuffle.svg"); label: "Shuffle"; nav: true;
-                    tint: App.shuffle ? #fff : #ffffff80; selected: App.shuffle;
+                    tint: App.shuffle ? #fff : #ffffff66; selected: App.shuffle;
                     hover-background: transparent; clicked => { App.toggle-shuffle(); }
                 }
                 ChromeButton {
-                    width: 44px; height: 56px; icon-size: 34px;
+                    width: 44px; height: 56px; icon-size: 34px; tint: white;
                     icon: @image-url("icons/previous.svg"); label: "Previous";
                     hover-background: transparent; clicked => { App.prev-track(); }
                 }
-                ChromeButton {
-                    width: 56px; height: 56px; icon-size: 38px; selected: true; nav: true; expand-on-hover: true;
-                    icon: App.player-loading ? @image-url("icons/transport-loading.svg") : @image-url("icons/transport-play.svg"); alternate-icon: @image-url("icons/transport-pause.svg");
-                    label: App.player-loading ? "Cancel loading" : App.playing ? "Pause" : "Play"; show-alternate: App.playing;
-                    hover-background: transparent; clicked => { App.play-pause(); }
+                TransportButton {
+                    playing: App.playing; loading: App.player-loading;
+                    clicked => { App.play-pause(); }
                 }
                 ChromeButton {
-                    width: 44px; height: 56px; icon-size: 34px;
+                    width: 44px; height: 56px; icon-size: 34px; tint: white;
                     icon: @image-url("icons/next.svg"); label: "Next";
                     hover-background: transparent; clicked => { App.next-track(); }
                 }
                 ChromeButton {
-                    width: 44px; height: 56px; icon-size: 24px; nav: true;
+                    width: 44px; height: 56px; icon-size: 26px; nav: true;
                     icon: App.repeat == 2 ? @image-url("icons/repeat-one.svg") : @image-url("icons/repeat.svg");
                     label: App.repeat == 0 ? "Repeat off" : App.repeat == 1 ? "Repeat all" : "Repeat one";
-                    tint: App.repeat != 0 ? #fff : #ffffff80; selected: App.repeat != 0;
+                    tint: App.repeat != 0 ? #fff : #ffffff66; selected: App.repeat != 0;
                     hover-background: transparent; clicked => { App.cycle-repeat(); }
                 }
             }
-            ChromeButton {
-                x: parent.width - 109px; y: 170px; width: 35px; height: 32px;
-                label: "Queue"; icon: @image-url("icons/queue.svg");
-                selected: App.fullscreen-queue-open;
-                clicked => { App.fullscreen-queue-open = !App.fullscreen-queue-open; }
+            // Native shortcuts appear on hover/focus without displacing volume.
+            for tool[i] in [
+                { label: "Speed and pitch", icon: @image-url("icons/speed.svg") },
+                { label: "Audio effects", icon: @image-url("icons/eq.svg") },
+                { label: "Queue", icon: @image-url("icons/queue.svg") },
+                { label: "Lyrics", icon: @image-url("icons/music.svg") }
+            ]: ChromeButton {
+                width: min(35px, parent.width * 0.095); height: 32px;
+                x: i < 2 ? i * self.width : parent.width - (4 - i) * self.width;
+                y: parent.height - 28px;
+                label: Language.t(tool.label); icon: tool.icon; tint: white;
+                opacity: self.hovered || self.focused || controls.reveal-tools ? 1 : 0;
+                animate opacity { duration: 150ms; }
+                changed hovered => { if self.hovered { controls.reveal-tools = true; tool-timeout.restart(); } }
+                clicked => {
+                    if i == 0 { App.effects-open = false; App.speed-open = true; }
+                    if i == 1 { App.speed-open = false; App.effects-open = true; }
+                    if i == 2 { App.fullscreen-queue-open = !App.fullscreen-queue-open; }
+                    if i == 3 { App.lyrics-open = true; App.request-lyrics(); }
+                }
             }
-            ChromeButton {
-                x: parent.width - 72px; y: 170px; width: 35px; height: 32px;
-                label: "Lyrics"; icon: @image-url("icons/music.svg");
-                clicked => { App.lyrics-open = true; App.request-lyrics(); }
-            }
-            ChromeButton {
-                x: parent.width - 35px; y: 170px; width: 35px; height: 32px;
-                label: "Audio effects"; icon: @image-url("icons/eq.svg");
-                selected: App.eq-active || App.reverb-enabled || App.effects-open;
-                clicked => { App.speed-open = false; App.effects-open = true; }
-            }
-            ChromeButton {
-                x: 0px; y: 170px; width: 35px; height: 32px;
-                label: "Speed and pitch"; icon: @image-url("icons/speed.svg");
-                selected: App.speed-open || App.playback-rate != 1 || App.pitch-semitones != 0;
-                clicked => { App.effects-open = false; App.speed-open = true; }
+            property <bool> reveal-tools;
+            tool-timeout := Timer {
+                interval: 1800ms;
+                triggered => { controls.reveal-tools = false; self.stop(); }
             }
             Rectangle {
-                width: min(parent.width * 0.6, max(0px, parent.width - 109px));
-                x: max(0px, min((parent.width - self.width) / 2, parent.width - 109px - self.width));
-                y: 174px; height: 24px;
+                width: root.vertical ? min(parent.width * 0.6, 204px) : parent.width * 0.6;
+                height: root.vertical ? 28px : 24px; y: parent.height - self.height;
                 property <float> level: sqrt(App.volume);
                 ChromeButton {
-                    x: 0px; width: 28px; height: 24px; icon-size: 16px;
-                    label: App.volume == 0 ? "Unmute" : "Mute"; tint: #ffffffb3;
+                    x: 0px; width: 24px; icon-size: root.vertical ? 18px : 16px;
+                    label: App.volume == 0 ? "Unmute" : "Mute"; tint: white;
+                    hover-background: transparent;
                     icon: App.volume == 0 ? @image-url("icons/mute.svg") : parent.level < 0.5
                         ? @image-url("icons/volume-low.svg") : @image-url("icons/volume.svg");
                     clicked => { App.toggle-mute(); }
+                    wheel(step) => { App.volume-wheel(step); return accept; }
                 }
                 PlayerSlider {
                     x: 34px; width: parent.width - self.x;
@@ -1918,10 +2020,35 @@ component FullscreenPlayer inherits Rectangle {
             }
         }
     }
+    toolbar := Rectangle {
+        y: 0px; height: 36px; width: root.has-lyrics ? 70px : 40px;
+        animate width { duration: 180ms; easing: ease-out; }
+        quality := ChromeButton {
+            x: 6px; y: 3px; width: 28px; height: 28px;
+            icon: @image-url("icons/visual-quality.svg"); icon-size: 16px; tint: white;
+            label: Language.t("Visual quality"); hover-background: #ffffff15;
+            selected: App.quality-open; nav: true; rest: App.quality-open ? #ffffff1a : transparent;
+            clicked => { App.quality-open = !App.quality-open; }
+        }
+        if root.has-lyrics: ChromeButton {
+            x: 36px; y: 3px; width: 28px; height: 28px;
+            icon: @image-url("icons/music.svg"); icon-size: 16px; tint: white;
+            label: App.lyrics-source; hover-background: #ffffff15;
+            clicked => { App.lyrics-open = true; App.request-lyrics(); }
+        }
+    }
     ChromeButton {
-        x: 0px; y: 0px; width: 40px; height: 36px; radius: 8px;
-        icon: @image-url("icons/down.svg"); icon-size: 14px; label: "Close player";
+        x: 0px; y: 0px; width: 40px; height: 36px; radius: 8px; tint: white;
+        icon: @image-url("icons/down.svg"); icon-size: 18px; label: Language.t("Close player");
         clicked => { App.close-fullscreen(); }
+    }
+    if App.quality-open: Rectangle {
+        TouchArea { clicked => { App.quality-open = false; } }
+        QualityMenu {
+            x: toolbar.x + 6px; y: 39px;
+            selected: App.visual-quality;
+            choose(i) => { App.choose-quality(i); App.quality-open = false; }
+        }
     }
 }
 
@@ -3906,19 +4033,20 @@ component CollectionDetail inherits Rectangle {
 
 component LaneMiniPlayer inherits Rectangle {
     property <float> scrub-ratio: clamp(scrub.mouse-x / root.width, 0, 1);
-    property <bool> volume-open: false;
+    property <bool> volume-open <=> App.volume-open;
     property <float> volume-level: sqrt(App.volume);
     property <bool> volume-hovered: volume-button.hovered || volume-hover.has-hover || volume-drag.has-hover || volume-drag.pressed;
     changed volume-hovered => {
-        if self.volume-hovered {
+        if self.volume-hovered && !App.fullscreen-player && !App.devices-open {
             volume-close.stop();
+            App.speed-open = false; App.effects-open = false;
             self.volume-open = true;
         } else {
             volume-close.restart();
         }
     }
     volume-close := Timer {
-        interval: 170ms;
+        interval: 140ms;
         triggered => { root.volume-open = false; self.stop(); }
     }
     height: 64px;
@@ -3928,22 +4056,24 @@ component LaneMiniPlayer inherits Rectangle {
 
     Rectangle {
         clip: true;
-        border-radius: 4px;
+        border-radius: 4px; border-bottom-right-radius: Shell.edge-to-edge ? 0px : 12px;
         Rectangle {
             x: 0; y: 0; width: parent.width * (scrub.pressed ? root.scrub-ratio : App.progress);
-            background: App.progress-tint;
+            background: Theme.light ? App.light-progress-tint : App.progress-tint;
         }
     }
     scrub := TouchArea {
+        enabled: App.duration-seconds > 0;
         mouse-cursor: pointer;
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down { App.volume-open = false; App.speed-open = false; App.effects-open = false; }
             if event.kind == PointerEventKind.up && event.button == PointerEventButton.left && App.duration-seconds > 0 {
                 App.seek(root.scrub-ratio);
             }
         }
     }
     CoverArt {
-        x: 18px; y: 13px; width: 38px; height: 38px;
+        x: 18px; y: 13.5px; width: 38px; height: 38px;
         radius: 8px; track-index: App.now-index;
         ChromeButton {
             width: 38px; height: 38px; label: "Open fullscreen player";
@@ -3958,22 +4088,37 @@ component LaneMiniPlayer inherits Rectangle {
         }
     }
     track-info := VerticalLayout {
-        x: 72px; y: 0; height: parent.height;
-        width: min(174px, max(0px, title.preferred-width, artist.preferred-width));
+        x: 72px; y: 0.5px; height: parent.height;
+        width: min(144px, max(0px, title.preferred-width, artist.preferred-width + badges));
+        property <length> badges: (App.now-local ? 20px : 0px) + (App.now-explicit ? 19px : 0px);
         spacing: 4px; alignment: center;
         title := Text {
             text: App.now-title; font-size: 16px; color: Theme.foreground;
             overflow: elide; height: 18px; vertical-alignment: center;
-            TouchArea { mouse-cursor: pointer; clicked => { App.open-fullscreen(); } }
-        }
-        artist := Text {
-            text: App.now-artists; font-size: 13px; font-weight: 300;
-            color: mini-artist-hit.has-hover ? Theme.foreground : Theme.tertiary; overflow: elide; height: 15px; vertical-alignment: center;
-            mini-artist-hit := TouchArea {
-                x: 0px; width: min(parent.width, parent.preferred-width);
-                mouse-cursor: pointer; enabled: App.now-artists != "";
-                clicked => { App.open-player-artist(App.now-index); }
+            ChromeButton {
+                x: 0px; width: min(parent.width, parent.preferred-width); height: parent.height;
+                label: Language.t("Open player"); hover-background: transparent;
+                clicked => { App.open-fullscreen(); }
             }
+        }
+        Rectangle {
+            height: 15px;
+            if App.now-local: Image {
+                x: 0px; width: 13px; height: 13px;
+                source: @image-url("icons/local.svg"); colorize: Theme.secondary;
+            }
+            artist := Text {
+                x: App.now-local ? 20px : 0px;
+                width: max(0px, parent.width - track-info.badges);
+                text: App.now-artists; font-size: 13px; font-weight: 300;
+                color: mini-artist-hit.has-hover ? Theme.foreground : Theme.tertiary; overflow: elide; vertical-alignment: center;
+                mini-artist-hit := TouchArea {
+                    x: 0px; width: min(parent.width, parent.preferred-width);
+                    mouse-cursor: pointer; enabled: App.now-artists != "";
+                    clicked => { App.open-player-artist(App.now-index); }
+                }
+            }
+            if App.now-explicit: ExplicitMark { x: artist.x + min(artist.width, artist.preferred-width) + 5px; background: Theme.secondary; }
         }
     }
     ChromeButton {
@@ -3986,22 +4131,17 @@ component LaneMiniPlayer inherits Rectangle {
         disabled-opacity: 1;
         clicked => { App.toggle-like(App.now-index); }
     }
-    HorizontalLayout {
+    Rectangle {
         x: (parent.width - self.width) / 2; y: 15px; width: 110px; height: 34px;
-        spacing: 8px; alignment: center;
-        ChromeButton { label: "Previous"; icon: @image-url("icons/previous.svg"); clicked => { App.prev-track(); } }
-        ChromeButton {
-            label: App.player-loading ? "Cancel loading" : App.playing ? "Pause" : "Play";
-            width: 34px; height: 34px; radius: 17px; primary: true; expand-on-hover: true; icon-size: 16px;
-            icon: App.player-loading ? @image-url("icons/transport-loading.svg") : @image-url("icons/transport-play.svg");
-            alternate-icon: @image-url("icons/transport-pause.svg"); show-alternate: App.playing;
-            clicked => { App.play-pause(); }
-        }
-        ChromeButton { label: "Next"; icon: @image-url("icons/next.svg"); clicked => { App.next-track(); } }
+        TouchArea {}
+        ChromeButton { x: 0px; label: "Previous"; icon: @image-url("icons/previous.svg"); clicked => { App.prev-track(); } }
+        TransportButton { mini: true; loading: App.player-loading; playing: App.playing; clicked => { App.play-pause(); } }
+        ChromeButton { x: 80px; label: "Next"; icon: @image-url("icons/next.svg"); clicked => { App.next-track(); } }
     }
     tools := Rectangle {
         x: parent.width - self.width - 18px; y: 14px;
-        width: 269px; height: 36px; border-radius: 8px; background: Theme.elevated;
+        width: 269px; height: 36px; border-radius: 8px; background: Theme.light ? #ebebed : #141414;
+        TouchArea {}
         HorizontalLayout {
             padding: 3px; spacing: 2px;
             ChromeButton { label: "Shuffle"; icon: @image-url("icons/shuffle.svg"); selected: App.shuffle; clicked => { App.toggle-shuffle(); } }
@@ -4010,27 +4150,35 @@ component LaneMiniPlayer inherits Rectangle {
                 icon: App.repeat == 2 ? @image-url("icons/repeat-one.svg") : @image-url("icons/repeat.svg");
                 selected: App.repeat != 0; clicked => { App.cycle-repeat(); }
             }
-            ChromeButton { label: "Equalizer"; icon: @image-url("icons/eq.svg"); selected: App.eq-active || App.effects-open; clicked => { App.speed-open = false; App.effects-open = !App.effects-open; } }
-            ChromeButton { label: "Speed and pitch"; icon: @image-url("icons/speed.svg"); selected: App.speed-open || App.playback-rate != 1 || App.pitch-semitones != 0; clicked => { App.effects-open = false; App.speed-open = !App.speed-open; } }
+            ChromeButton { label: "Equalizer"; icon: @image-url("icons/eq.svg"); selected: App.eq-active || App.effects-open;
+                clicked => { App.volume-open = false; Shell.queue-open = false; App.speed-open = false; App.effects-open = !App.effects-open; }
+            }
+            ChromeButton { label: "Speed and pitch"; icon: @image-url("icons/speed.svg"); selected: App.speed-open || App.playback-rate != 1 || App.pitch-semitones != 0;
+                clicked => { App.volume-open = false; Shell.queue-open = false; App.effects-open = false; App.speed-open = !App.speed-open; }
+            }
             volume-button := ChromeButton {
                 label: "Volume";
                 icon: App.volume == 0 ? @image-url("icons/mute.svg") : root.volume-level < 0.5 ? @image-url("icons/volume-low.svg") : @image-url("icons/volume.svg");
                 selected: root.volume-open;
+                wheel(step) => { App.volume-wheel(step); root.volume-open = true; return accept; }
                 clicked => { root.volume-open = true; if !root.volume-hovered { volume-close.restart(); } }
             }
-            ChromeButton { label: "Lane Connect"; icon: @image-url("icons/connect.svg"); enabled: false; disabled-opacity: 0.55; }
+            ChromeButton { label: "Lane Connect"; icon: @image-url("icons/connect.svg"); selected: App.devices-open;
+                clicked => { App.volume-open = false; App.effects-open = false; App.speed-open = false; App.devices-open = !App.devices-open; }
+            }
             ChromeButton { label: "Fullscreen player"; icon: @image-url("icons/fullscreen.svg"); clicked => { App.open-fullscreen(); } }
             Rectangle {
                 width: 7px; height: 30px;
                 Rectangle { width: 1px; height: 16px; background: #ffffff1a; }
             }
-            ChromeButton { label: "Queue"; icon: @image-url("icons/queue.svg"); icon-size: 20px; selected: Shell.queue-open; clicked => { Shell.queue-open = !Shell.queue-open; } }
+            ChromeButton { label: "Queue"; icon: @image-url("icons/queue.svg"); icon-size: 20px; selected: Shell.queue-open;
+                clicked => { App.volume-open = false; App.speed-open = false; App.effects-open = false; Shell.queue-open = !Shell.queue-open; }
+            }
         }
     }
     volume-popup := Rectangle {
         x: tools.x + 123px; y: -116px;
-        width: 46px; height: 128px; border-radius: 12px; background: #101010e8;
-        border-width: 1px; border-color: #ffffff19;
+        width: 46px; height: 128px; border-radius: 12px; background: #00000066; backdrop-blur: 12px;
         opacity: root.volume-open ? 1 : 0;
         // Keep the hit target active from the first hover, even before the
         // opacity animation has advanced on a freshly opened popup.
@@ -4045,21 +4193,30 @@ component LaneMiniPlayer inherits Rectangle {
             }
             Image {
                 y: 8px; width: 14px; height: 14px; source: volume-button.icon;
-                colorize: root.volume-level >= 0.88 ? #231b18 : Theme.foreground;
+                colorize: root.volume-level >= 0.88 ? #231b18 : white;
             }
             Text {
                 y: 98px; height: 18px; text: round(root.volume-level * 100) + "%";
                 font-size: 11px; font-weight: 600;
-                color: root.volume-level >= 0.18 ? #231b18 : Theme.foreground;
+                color: root.volume-level >= 0.18 ? #231b18 : white;
                 horizontal-alignment: center; vertical-alignment: center;
             }
         }
         volume-drag := TouchArea {
             enabled: root.volume-open; x: 4px; y: 4px; width: 38px; height: 120px;
-            property <float> level: clamp(1 - self.mouse-y / self.height, 0, 1);
+            property <float> level: round(clamp(1 - self.mouse-y / self.height, 0, 1) * 100) / 100;
             mouse-cursor: ns-resize;
             moved => { if self.pressed { App.set-volume(self.level * self.level); } }
-            clicked => { App.set-volume(self.level * self.level); }
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    App.set-volume(self.level * self.level);
+                }
+            }
+            scroll-event(event) => {
+                if event.modifiers.control || event.delta-y == 0px { return reject; }
+                App.volume-wheel(event.delta-y > 0px ? 0.04 : -0.04);
+                return accept;
+            }
         }
     }
     if App.player-error != "": Rectangle {
@@ -4355,7 +4512,11 @@ export component MainWindow inherits Window {
     property <length> pin-menu-y;
     property <float> queue-visibility: Shell.queue-open && self.show-player && !Shell.search-open && !App.fullscreen-player ? 1 : 0;
     property <bool> fullscreen-active: App.fullscreen-player;
-    changed fullscreen-active => { App.lyrics-tab = false; if !self.fullscreen-active { App.fullscreen-queue-open = false; } }
+    changed fullscreen-active => {
+        App.lyrics-tab = false; App.quality-open = false; App.volume-open = false;
+        App.speed-open = false; App.effects-open = false; App.devices-open = false;
+        if !self.fullscreen-active { App.fullscreen-queue-open = false; }
+    }
     property <float> fullscreen-visibility: App.fullscreen-player ? 1 : 0;
     animate fullscreen-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     animate queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
@@ -4410,6 +4571,9 @@ export component MainWindow inherits Window {
                 else if App.daily-context-mix > 0 { App.daily-context-mix = -1; }
                 else if App.vibe-settings-open && App.vibe-language-picker-open { App.vibe-language-picker-open = false; }
                 else if App.vibe-settings-open { App.vibe-settings-open = false; }
+                else if App.quality-open { App.quality-open = false; }
+                else if App.devices-open { App.devices-open = false; }
+                else if App.volume-open { App.volume-open = false; }
                 else if App.lyrics-open { App.lyrics-open = false; }
                 else if App.speed-open { App.speed-open = false; }
                 else if App.effects-open { App.effects-open = false; }

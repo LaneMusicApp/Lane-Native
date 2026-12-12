@@ -92,6 +92,9 @@ export component ChromeButton inherits Rectangle {
     in property <brush> hover-background: Theme.hover;
     in property <length> caption-left: icon-left + icon-size + 12px;
     out property <bool> hovered: pointer.has-hover;
+    out property <bool> pressed: pointer.pressed;
+    callback wheel(float) -> EventResult;
+    wheel(step) => { return reject; }
     out property <bool> focused: keys.has-focus;
     callback clicked;
     width: 30px;
@@ -149,6 +152,10 @@ export component ChromeButton inherits Rectangle {
     pointer := TouchArea {
         enabled: root.enabled;
         mouse-cursor: MouseCursor.pointer;
+        scroll-event(event) => {
+            if event.modifiers.control || event.delta-y == 0px { return reject; }
+            return root.wheel(event.delta-y > 0px ? 0.04 : -0.04);
+        }
         clicked => { root.clicked(); }
     }
 }

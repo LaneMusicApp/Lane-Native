@@ -14,6 +14,7 @@ slint::include_modules!();
 mod account;
 mod audio_lifecycle;
 mod collections;
+mod backdrop;
 mod covers;
 mod desktop;
 mod discord;
@@ -224,6 +225,7 @@ struct State {
     shown_index: Option<usize>,
     effects_view: effects::ViewCache,
     lyrics_view: lyrics::View,
+    backdrop: Option<backdrop::Renderer>,
     shown_queue_session: Option<u64>,
     fetches: Option<remote::Fetches>,
     remote_tracks: HashMap<usize, Track>,
@@ -263,6 +265,49 @@ struct State {
 }
 
 impl State {
+    fn cover_image(&mut self, key: CoverKey) -> slint::Image {
+        if let Some(files) = self.library.covers.get(key.cover) {
+            self.covers.get_or_request(key, || CoverSource::File(files.path(key.size).to_path_buf()))
+        } else if let Some(url) = self.remote_covers.get(key.cover - self.library.covers.len()) {
+            if let Some(id) = url.strip_prefix("local-cover:") {
+                let Some(root) = local_media::root() else { return slint::Image::default() };
+                self.covers.get_or_request(key, || CoverSource::Local(root, id.to_owned()))
+            } else if let Some(url) = url.strip_prefix("profile-banner:") {
+                self.covers.get_or_request(key, || CoverSource::Banner(url.into()))
+            } else {
+                self.covers.get_or_request(key, || CoverSource::Remote(url.clone()))
+            }
+        } else {
+            slint::Image::default()
+        }
+    }
+
+    fn update_backdrop(&mut self, ui: &MainWindow, active: bool) {
+        let app = ui.global::<App>();
+        let slot = self.shown_index.and_then(|index| self.track_cover_slots.row_data(index)).unwrap_or(0);
+        if !active || slot <= 0 || ui.global::<Auth>().get_locked() {
+            self.backdrop = None;
+            app.set_backdrop_frame(slint::Image::default());
+            return;
+        }
+        if ui.window().is_minimized() || !ui.window().is_visible() { return; }
+        let cover = slot as usize - 1;
+        let pixels = if self.backdrop.as_ref().and_then(|b| b.cover) == Some(cover) {
+            None
+        } else {
+            let key = CoverKey { cover, size: backdrop::SIZE as u16, corner_radius: 0, blurred: false };
+            if self.covers.pixels(key).is_none() {
+                self.cover_image(key);
+                return;
+            }
+            self.covers.pixels(key)
+        };
+        if self.backdrop.is_none() { self.backdrop = backdrop::Renderer::start(); }
+        if let Some(frame) = self.backdrop.as_mut().and_then(|b| b.tick(cover, pixels, app.get_visual_quality())) {
+            app.set_backdrop_frame(frame);
+        }
+    }
+
     fn save_playback_preferences(&mut self, ui: &MainWindow) {
         let expanded = ui.global::<Shell>().get_expanded();
         if let Err(error) = self.desktop.queue_session(expanded) {
@@ -289,6 +334,7 @@ impl State {
         ui.global::<App>().set_home_share_open(false);
         ui.global::<App>().set_home_share_link("".into());
         self.lyrics_view.reset(ui);
+        self.update_backdrop(ui, false);
         self.tags.cancel();
         self.local_media.invalidate();
         ui.global::<App>().set_local_tracks(ModelRc::default());
@@ -1244,6 +1290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shown_index: None,
         effects_view: effects::ViewCache::default(),
         lyrics_view: lyrics::View::default(),
+        backdrop: None,
         shown_queue_session: None,
         fetches: if account_enabled { None } else { catalog.clone().map(remote::Fetches::new) },
         remote_tracks: HashMap::new(),
@@ -1529,6 +1576,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_now_index(index.map_or(-1, |index| index as i32));
         app.set_now_title(current.map_or("", |track| track.title.as_str()).into());
         app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
+        app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
         app.set_now_local(current.is_some_and(|track| track.id.starts_with("local:")));
         app.set_now_liked(current.is_some_and(|track| if state.liked_indices.is_some() {
             state.liked_ids.contains(&track.id)
@@ -1539,6 +1587,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             ui.global::<Shell>().set_queue_open(false);
         }
         app.set_progress_tint(slint::Color::from_argb_u8(31, 255, 255, 255));
+        app.set_light_progress_tint(slint::Color::from_argb_u8(15, 0, 0, 0));
     }
     if player.status == Status::Playing && state.liked_indices.is_none() {
         if let Some(index) = index {
@@ -1596,7 +1645,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     } else {
         player.error.as_deref().unwrap_or("")
     }.into());
-    app.set_fullscreen_player(player.fullscreen);
+    app.set_visual_quality(i32::from(player.preferences.fullscreen_visual_quality.min(3)));
+    app.set_fullscreen_player(player.fullscreen && current.is_some());
     if artwork_changed {
         update_player_colors(ui, state, None);
     }
@@ -1686,10 +1736,12 @@ fn update_player_colors(ui: &MainWindow, state: &mut State, ready: Option<CoverK
         let height = pixels.height() as usize;
         let step_x = (width / 32).max(1);
         let step_y = (height / 32).max(1);
-        app.set_progress_tint(progress_tint(pixels.as_slice().chunks_exact(width.max(1))
+        let (dark, light) = progress_tints(pixels.as_slice().chunks_exact(width.max(1))
             .step_by(step_y).flat_map(|row| row.iter().step_by(step_x))
             .filter(|pixel| pixel.a >= 128)
-            .map(|pixel| [pixel.r, pixel.g, pixel.b])));
+            .map(|pixel| [pixel.r, pixel.g, pixel.b]));
+        app.set_progress_tint(dark);
+        app.set_light_progress_tint(light);
     }
 }
 
@@ -1698,9 +1750,9 @@ fn time_text(ms: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-// Dark theme branch of MiniPlayer.tsx: weighted hue from sufficiently
+// MiniPlayer.tsx: weighted hue from sufficiently
 // saturated pixels, with an achromatic fallback.
-fn progress_tint(pixels: impl Iterator<Item = [u8; 3]>) -> slint::Color {
+fn progress_tints(pixels: impl Iterator<Item = [u8; 3]>) -> (slint::Color, slint::Color) {
     let mut total = [0.0; 3];
     let mut weighted = [0.0; 3];
     let mut count = 0.0_f32;
@@ -1722,18 +1774,15 @@ fn progress_tint(pixels: impl Iterator<Item = [u8; 3]>) -> slint::Color {
         weighted.map(|channel| channel / weights)
     } else { total.map(|channel| channel / count.max(1.0_f32)) });
     if saturation < 0.12 {
-        return slint::Color::from_argb_u8(if lightness < 0.5 { 36 } else { 23 }, 255, 255, 255);
+        return (slint::Color::from_argb_u8(if lightness < 0.5 { 36 } else { 23 }, 255, 255, 255),
+            slint::Color::from_argb_u8(11, 0, 0, 0));
     }
     let alpha = if lightness < 0.25 { 56 } else if lightness < 0.5 { 46 } else { 31 };
     let lightness = if lightness < 0.45 { 0.70 } else { lightness.clamp(0.65, 0.82) };
-    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation.max(0.70);
-    let x = chroma * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
-    let rgb = match hue as u8 {
-        0 => [chroma, x, 0.0], 1 => [x, chroma, 0.0], 2 => [0.0, chroma, x],
-        3 => [0.0, x, chroma], 4 => [x, 0.0, chroma], _ => [chroma, 0.0, x],
-    };
-    let [r, g, b] = rgb.map(|channel| ((channel + lightness - chroma / 2.0) * 255.0).round() as u8);
-    slint::Color::from_argb_u8(alpha, r, g, b)
+    let dark = hsl_color(hue * 60., saturation.max(0.70), lightness);
+    let light = hsl_color(hue * 60., saturation.max(0.80), 0.50);
+    (slint::Color::from_argb_u8(alpha, dark.red(), dark.green(), dark.blue()),
+        slint::Color::from_argb_u8(23, light.red(), light.green(), light.blue()))
 }
 
 fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
@@ -1922,6 +1971,24 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 }
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
+    ui.global::<App>().on_backdrop_tick({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |active| if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().update_backdrop(&ui, active);
+        }
+    });
+    ui.global::<App>().on_choose_quality({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |quality| if let Some(ui) = weak.upgrade() {
+            if !(0..=3).contains(&quality) { return; }
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.fullscreen_visual_quality = quality as u8;
+            ui.global::<App>().set_visual_quality(quality);
+            state.save_playback_preferences(&ui);
+        }
+    });
     let weak = ui.as_weak();
     ui.on_search_display_rows(search_display_rows);
     // Match the visual weight of the reference's search labels on Windows.
@@ -2767,20 +2834,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             } else {
                 cover_key(cover_id, scale, logical_size, logical_radius)
             };
-            if let Some(files) = state.library.covers.get(cover_id) {
-                state.covers.get_or_request(key, || CoverSource::File(files.path(key.size).to_path_buf()))
-            } else if let Some(url) = state.remote_covers.get(cover_id - state.library.covers.len()) {
-                if let Some(id) = url.strip_prefix("local-cover:") {
-                    let Some(root) = local_media::root() else { return slint::Image::default() };
-                    state.covers.get_or_request(key, || CoverSource::Local(root, id.to_owned()))
-                } else if let Some(url) = url.strip_prefix("profile-banner:") {
-                    state.covers.get_or_request(key, || CoverSource::Banner(url.into()))
-                } else {
-                    state.covers.get_or_request(key, || CoverSource::Remote(url.clone()))
-                }
-            } else {
-                slint::Image::default()
-            }
+            state.cover_image(key)
         });
     }
     ui.global::<App>().on_covers_ready(move || {

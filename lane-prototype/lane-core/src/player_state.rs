@@ -114,6 +114,8 @@ pub struct Preferences {
     pub pause_on_device_change: bool,
     pub audio_output_id: String,
     pub audio_quality: AudioQuality,
+    /// Fullscreen artwork: all effects, balanced, lite, or static blur.
+    pub fullscreen_visual_quality: u8,
     /// Native settings: 0 disables caching, u8::MAX explicitly removes the size limit.
     pub audio_cache_limit_gb: u8,
     pub autoplay_similar: bool,
@@ -167,6 +169,7 @@ impl Default for Preferences {
             pause_on_device_change: true,
             audio_output_id: String::new(),
             audio_quality: AudioQuality::High,
+            fullscreen_visual_quality: 0,
             audio_cache_limit_gb: 1,
             autoplay_similar: true,
             playback_rate: 1.0,
