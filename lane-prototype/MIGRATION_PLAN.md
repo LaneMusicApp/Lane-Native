@@ -329,6 +329,10 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Remaining settings screens: interface language, provider accounts and imports (YouTube/Yandex/Spotify), Lane Connect, Discord RPC, profile media customization and signed update flows. The development build does not use the stable update channel. Electron 1.8.19 does not offer Liquid Glass on desktop.
 - The [desktop settings audit](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) inventories all 13 Electron tabs, including integration placeholders, nested states, scroll, settings search and motion. Dialog/backdrop, tab selection, dropdown and control transitions remain open for Native parity.
 
+### Combined branch review (12 Dec 2026)
+
+- `feat/settings-electron-parity` includes the settings performance branch and the Slint integration branch. The integration CI passed Linux, Windows and Windows Snap but failed the macOS global-search smoke: the synthetic Command+A gesture inserted a literal `a` instead of replacing the query. Use Slint's normalized Control modifier, matching the existing playlist keyboard smoke. The assertions for query replacement, clearing stale rows and preserving playback are unchanged. Exact-head Linux/Windows/macOS CI is required before merging the combined branch.
+
 ### Settings: Appearance color picker (12 Dec 2026)
 
 - Appearance follow-up (12 Dec): the Custom theme swatch opens a 410 px picker with the seven Electron suggestions, hue/saturation/brightness controls, HEX input and a draft preview. Save uses the existing account-scoped preference; Escape or Cancel discards the draft. Linux locked workspace tests (176 passed, six ignored), release build and offline settings smoke passed at 1200×780 and 1100×705. The smoke opens the picker, dismisses with Escape, selects a suggestion, checks that the saved color changes only on Save, and reopens the snapshot. Slider interaction, visual comparison and Windows/macOS acceptance have not been verified.
