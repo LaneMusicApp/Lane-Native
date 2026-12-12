@@ -305,6 +305,14 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
     let mut rows = all_library_rows(state);
     let prefs = &state.desktop.player.preferences;
     rows.retain(|row| {
+        if row.kind == OWNED && (prefs.hide_yandex_imports || prefs.hide_spotify_imports) {
+            let description = state.playlists[row.position as usize].description.as_deref().unwrap_or_default();
+            match lane_platform::account::playlist_source(description) {
+                Some("yandex") if prefs.hide_yandex_imports => return false,
+                Some("spotify") if prefs.hide_spotify_imports => return false,
+                _ => {}
+            }
+        }
         (row.kind != 0 || prefs.show_liked_collection)
             && (row.kind != LOCAL || prefs.show_local_collection)
             && (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL))

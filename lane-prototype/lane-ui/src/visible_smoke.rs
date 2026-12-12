@@ -254,6 +254,49 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     group.tabs.iter().any(|tab| tab.page == crate::SettingsPage::Shortcuts)));
                 assert!(settings.get_show_volume_keys());
                 settings.invoke_search("".into());
+                settings.invoke_search("глобальное сочетание".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Overlay);
+                assert_eq!(settings.get_overlay_entries().row_count(), 1);
+            }
+            13 => {
+                click(window, right - 94.0, top + 124.0);
+                assert_eq!(settings.get_recording(), ShortcutAction::ToggleOverlay);
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(shell.get_settings_open());
+                click(window, right - 94.0, top + 124.0);
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::F8.into() });
+                assert!(settings.get_overlay_shortcut_customized());
+                assert_eq!(settings.get_overlay_shortcut(), "F8");
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::System, Key::F8.into(), 0), ShortcutAction::ToggleOverlay);
+                click(window, right - 200.0, top + 124.0);
+                assert!(!settings.get_overlay_shortcut_customized());
+                settings.invoke_search("".into());
+                let mut state = state.borrow_mut();
+                for source in ["spotify", "yandex", "unmarked"] {
+                    state.playlists.push(serde_json::from_value(serde_json::json!({
+                        "id":source, "title":source, "description":format!("\u{2063}lane-source:{source}"),
+                        "revision":1, "isPublic":false, "createdAt":"", "updatedAt":""
+                    })).unwrap());
+                }
+                crate::collections::library_rows(&ui, &state);
+                settings.invoke_select_page(crate::SettingsPage::Spotify);
+            }
+            14 => {
+                click(window, right - 64.0, top + 180.0);
+                assert!(settings.get_hide_spotify_imports());
+                assert!(!app.get_library_rows().iter().any(|r| r.id == "spotify"));
+                assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
+                settings.invoke_select_page(crate::SettingsPage::Yandex);
+            }
+            15 => {
+                click(window, right - 64.0, top + 180.0);
+                assert!(settings.get_hide_yandex_imports());
+                assert!(!app.get_library_rows().iter().any(|r| r.id == "yandex"));
+                assert!(app.get_library_rows().iter().any(|r| r.id == "unmarked"));
+                let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
+                assert!(restored.player.preferences.hide_yandex_imports && restored.player.preferences.hide_spotify_imports);
+                click(window, right - 64.0, top + 180.0);
+                assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
@@ -262,12 +305,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     let _ = slint::quit_event_loop();
                 }
             }
-            13 if global_smoke => {
+            16 if global_smoke => {
                 assert_eq!(settings.get_global_status(), "Shortcuts are registered with your operating system.");
                 println!("GLOBAL_SHORTCUT_READY");
                 global_wait = Some(Instant::now());
             }
-            14 if global_smoke => {
+            17 if global_smoke => {
                 assert!(global_wait.unwrap().elapsed() < Duration::from_secs(8), "global overlay hotkey did not reach the application");
                 if !settings.get_overlay_open() { return; }
                 println!("GLOBAL_SHORTCUT_SMOKE_OK");

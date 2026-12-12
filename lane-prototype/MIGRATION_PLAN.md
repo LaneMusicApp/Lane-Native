@@ -329,6 +329,14 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Remaining settings screens: interface language, provider accounts and imports (YouTube/Yandex/Spotify), Lane Connect, Discord RPC, profile media customization and signed update flows. The development build does not use the stable update channel. Electron 1.8.19 does not offer Liquid Glass on desktop.
 - The [desktop settings audit](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) inventories all 13 Electron tabs, including integration placeholders, nested states, scroll, settings search and motion. Dialog/backdrop, tab selection, dropdown and control transitions remain open for Native parity.
 
+### Settings: Overlay and imported-playlist visibility (12 Dec 2026)
+
+- Reference `e88f753`, native upstream `55ded52`; local base `4f97f5c` contains both PR #8 (`34f235a`) and PR #12 (`20f9a18`). The [tab matrix](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) records remaining work.
+- Implemented inline Overlay global binding capture/reset using the shared shortcut registry. Settings search now indexes the Electron navigation strings for all 13 tabs. Overlay row search includes all 17 locales. Appearance and Overlay changes enqueue scoped snapshot writes on change.
+- Spotify and Yandex Music are **partial**: their independent Library visibility switches recognize the reference `lane-source` marker. Existing snapshots show both providers by default. Filtering leaves playlist IDs, pins, search and server contents intact. Legacy Spotify localStorage import metadata is not migrated. Account sign-in/import is **absent**.
+- **Verified locally**: locked workspace tests (176 passed, six ignored), release build, Linux offline settings smoke including restored preferences at 1200×780, 1100×705 and 125% scale. Signed updates, live integrations and physical-device acceptance remain unverified.
+- Linux `settings-profile`, fast path, 1100×705, synthetic library, one 20 s run each with the pre-change release binary and rebuilt binary: navigation scroll p95 19.96 → 17.78 ms, body scroll 19.87 → 17.86 ms; page-switch interval p95 150.68 → 154.11 ms (includes scheduled gaps). Mean nav frame interval 16.79 → 16.63 ms (~59.6 → 60.1 frames/s during the sample). Process peak RSS 116792 → 116700 KiB, process CPU 9% → 10%. No per-process GPU measurement; a single run does not establish a performance improvement.
+
 ## Post-Codex regression audit (10 Dec 2026)
 
 - Baseline `6cea623` contains all three merged development branches; the

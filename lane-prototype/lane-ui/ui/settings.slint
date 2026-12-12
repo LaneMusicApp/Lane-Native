@@ -4,7 +4,7 @@ import { Auth, AccountButton } from "login.slint";
 import { LaneMenu, MenuItem } from "menu.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
-export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
 export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Theme, CustomColor, Sidebar, Liked, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
@@ -66,6 +66,8 @@ export global Settings {
     in property <bool> pause-on-device-change;
     in property <bool> show-liked;
     in property <bool> show-local;
+    in property <bool> hide-yandex-imports;
+    in property <bool> hide-spotify-imports;
     in property <bool> remember-category;
     in property <bool> remember-layout;
     in property <[string]> themes;
@@ -78,6 +80,8 @@ export global Settings {
     in property <bool> overlay-auto-show;
     in property <int> overlay-position;
     in property <bool> overlay-open;
+    in property <string> overlay-shortcut;
+    in property <bool> overlay-shortcut-customized;
     in property <string> overlay-message;
     in property <bool> cache-available;
     in property <bool> cache-busy;
@@ -619,6 +623,16 @@ export component SettingsDialog inherits Rectangle {
         if was-recording { Settings.refresh-shortcuts(); }
     }
     public function activate() { scope.focus(); }
+    function toggle-recording(target-scope: ShortcutScope, action: ShortcutAction) {
+        let already-recording = Settings.recording == action && Settings.recording-scope == target-scope;
+        root.cancel-recording();
+        if !already-recording {
+            Settings.recording-scope = target-scope;
+            Settings.recording = action;
+            Settings.refresh-shortcuts();
+        }
+        scope.focus();
+    }
     public function outside-click() {
         if root.confirm-shortcut-reset { root.confirm-shortcut-reset = false; scope.focus(); }
         else { root.dismiss(); }
@@ -981,17 +995,7 @@ export component SettingsDialog inherits Rectangle {
                                     alignment: start; spacing: 8px;
                                     for shortcut in row.entries: ShortcutCard {
                                         shortcut: shortcut; icon: root.shortcut-icon(shortcut.action);
-                                        record => {
-                                            if Settings.recording == shortcut.action && Settings.recording-scope == shortcut.scope {
-                                                root.cancel-recording();
-                                            } else {
-                                                root.cancel-recording();
-                                                Settings.recording-scope = shortcut.scope;
-                                                Settings.recording = shortcut.action;
-                                                Settings.refresh-shortcuts();
-                                            }
-                                            scope.focus();
-                                        }
+                                        record => { root.toggle-recording(shortcut.scope, shortcut.action); }
                                         reset => {
                                             root.cancel-recording();
                                             Settings.recording-scope = shortcut.scope;
@@ -1099,6 +1103,8 @@ export component SettingsDialog inherits Rectangle {
                         if Settings.page == SettingsPage.Overlay && Settings.overlay-available: SettingCard {
                             for entry in Settings.overlay-entries: SettingRow {
                                 title: entry.title; description: entry.description;
+                                opacity: Settings.overlay-enabled || entry.id == SettingId.OverlayEnabled ? 1 : 0.4;
+                                animate opacity { duration: 200ms; }
                                 if entry.id == SettingId.OverlayEnabled: HorizontalLayout {
                                     spacing: 8px; alignment: end;
                                     AccountButton {
@@ -1126,12 +1132,24 @@ export component SettingsDialog inherits Rectangle {
                                         }
                                     }
                                 }
-                                if entry.id == SettingId.OverlayGlobal: AccountButton {
-                                    width: 106px; height: 32px; label: "Shortcuts";
-                                    clicked => {
-                                        Settings.shortcut-scope = ShortcutScope.System;
-                                        Settings.select-page(SettingsPage.Shortcuts);
-                                        Settings.refresh-shortcuts();
+                                if entry.id == SettingId.OverlayGlobal: HorizontalLayout {
+                                    spacing: 6px; alignment: end;
+                                    if Settings.overlay-enabled && Settings.overlay-shortcut-customized: SettingButton {
+                                        width: 32px; height: 28px;
+                                        icon: @image-url("icons/reset.svg"); icon-size: 15px;
+                                        description: "Reset overlay shortcut";
+                                        clicked => {
+                                            root.cancel-recording();
+                                            Settings.reset-shortcut(ShortcutScope.System, ShortcutAction.ToggleOverlay);
+                                            scope.focus();
+                                        }
+                                    }
+                                    AccountButton {
+                                        width: 142px; height: 28px;
+                                        enabled: Settings.overlay-enabled;
+                                        label: Settings.recording == ShortcutAction.ToggleOverlay ?
+                                            (Settings.recording-modifiers == "" ? "···" : Settings.recording-hint) : Settings.overlay-shortcut;
+                                        clicked => { root.toggle-recording(ShortcutScope.System, ShortcutAction.ToggleOverlay); }
                                     }
                                 }
                                 if entry.id == SettingId.OverlayAutoShow: SettingSwitch {
@@ -1144,9 +1162,20 @@ export component SettingsDialog inherits Rectangle {
                                 }
                             }
                             if Settings.overlay-message != "": SettingRow { title: Settings.overlay-message; }
+                            if Settings.shortcut-message != "": SettingRow { title: Settings.shortcut-message; }
+                        }
+                        if Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify: SettingCard {
+                            SettingRow { title: Settings.title; description: "Account sign-in and import are not available in Native yet."; }
+                            import-visibility := SettingRow {
+                                title: Settings.page == SettingsPage.Spotify ? "Hide Spotify imports from the library" : "Hide the imported tracks playlist";
+                                SettingSwitch {
+                                    label: import-visibility.title;
+                                    checked: Settings.page == SettingsPage.Spotify ? Settings.hide-spotify-imports : Settings.hide-yandex-imports;
+                                    toggled(value) => { Settings.set-toggle(Settings.page == SettingsPage.Spotify ? SettingsToggle.HideSpotifyImports : SettingsToggle.HideYandexImports, value); }
+                                }
+                            }
                         }
                         if (Settings.page == SettingsPage.Overlay && !Settings.overlay-available) || Settings.page == SettingsPage.Youtube
-                            || Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify
                             || Settings.page == SettingsPage.Connect || Settings.page == SettingsPage.Discord: SettingCard {
                             SettingRow { title: Settings.title; description: "This integration is not available in Native yet."; }
                         }

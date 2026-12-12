@@ -141,31 +141,31 @@ const OVERLAY: &[Entry] = &[
     (
         SettingId::OverlayEnabled,
         "Enable overlay",
-        "Use a floating desktop mini-player.",
+        "Show a floating miniature player above other windows.",
         "показать оверлей",
     ),
     (
         SettingId::OverlayPosition,
         "Position",
-        "Choose where the overlay starts on supported window managers.",
+        "Choose where the overlay appears on your desktop.",
         "позиция left center right",
     ),
     (
         SettingId::OverlayGlobal,
         "Global shortcut",
-        "Configure the overlay shortcut with the other system-wide shortcuts.",
+        "Toggle the desktop overlay from any application across the system.",
         "горячая клавиша",
     ),
     (
         SettingId::OverlayAutoShow,
         "Auto-show on minimize",
-        "Show the overlay when you minimize Lane.",
+        "Automatically show the overlay when Lane is minimized.",
         "свернуть",
     ),
     (
         SettingId::OverlayTopmost,
         "Always on top",
-        "Keep the overlay above other windows where supported.",
+        "Keep the overlay floating above other windows.",
         "поверх окон",
     ),
 ];
@@ -349,15 +349,17 @@ const SHORTCUTS: &[Shortcut] = &[
     ),
 ];
 
+const TOGGLE_OVERLAY: Shortcut = shortcut(
+    Action::ToggleOverlay,
+    "toggleOverlay",
+    "Toggle miniplayer overlay",
+    "Show or hide the floating overlay from anywhere in the OS.",
+    Text('o'),
+    ALT | SHIFT,
+);
+
 const SYSTEM_SHORTCUTS: &[Shortcut] = &[
-    shortcut(
-        Action::ToggleOverlay,
-        "toggleOverlay",
-        "Toggle miniplayer overlay",
-        "Show or hide the floating overlay from anywhere in the OS.",
-        Text('o'),
-        ALT | SHIFT,
-    ),
+    TOGGLE_OVERLAY,
     shortcut(
         Action::QuickLike,
         "quickLikeSong",
@@ -698,12 +700,19 @@ fn matches_settings_translation(
             })
 }
 
+const OVERLAY_SEARCH: &str = include_str!("../assets/overlay-search.tsv");
+
 fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bool {
     match id {
         SettingId::Autoplay => matches_playback_translation(1, query),
         SettingId::TrackClick => matches_playback_translation(2, query),
         SettingId::Resume => matches_playback_translation(3, query),
         SettingId::PauseOnDeviceChange => matches_playback_translation(4, query),
+        SettingId::OverlayEnabled => matches_settings_translation(OVERLAY_SEARCH, 3..5, query),
+        SettingId::OverlayPosition => matches_settings_translation(OVERLAY_SEARCH, 5..7, query),
+        SettingId::OverlayGlobal => matches_settings_translation(OVERLAY_SEARCH, 7..9, query),
+        SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
+        SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
         _ => matches(query, &[title, description, keywords]),
     }
 }
@@ -792,6 +801,15 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
 
 fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
     let query = query.trim().to_lowercase();
+    let translated_tabs: Vec<&str> = if query.is_empty() {
+        Vec::new()
+    } else {
+        include_str!("../assets/settings-nav-search.tsv").lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, texts)| texts.split('\t').any(|text| text.contains(query.as_str())))
+            .map(|(tab, _)| tab)
+            .collect()
+    };
     GROUPS
         .iter()
         .filter_map(|(group, pages)| {
@@ -809,10 +827,11 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                     };
                     let tab_matches = match page {
                         SettingsPage::Playback => matches_playback_translation(0, &query),
+                        SettingsPage::Overlay => matches_settings_translation(OVERLAY_SEARCH, 1..3, &query),
                         SettingsPage::Audio => matches_settings_translation(AUDIO_SEARCH, 1..7, &query),
                         _ => matches(&query, &[title, description, keywords]),
                     };
-                    (tab_matches
+                    (tab_matches || translated_tabs.contains(&title)
                         || entries.iter().any(|entry| entry_matches(entry, &query))
                          || page == SettingsPage::Shortcuts && (has_shortcuts || matches(&query, VOLUME_KEYS)))
                     .then(|| SettingsTab {
@@ -886,6 +905,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
 
 pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     let settings = ui.global::<Settings>();
+    publish_overlay_binding(&settings, prefs);
     settings.set_autoplay(prefs.autoplay_similar);
     settings.set_resume(prefs.default_playback_context == DefaultPlaybackContext::Resume);
     settings.set_pause_on_device_change(prefs.pause_on_device_change);
@@ -897,6 +917,8 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     );
     settings.set_show_liked(prefs.show_liked_collection);
     settings.set_show_local(prefs.show_local_collection);
+    settings.set_hide_yandex_imports(prefs.hide_yandex_imports);
+    settings.set_hide_spotify_imports(prefs.hide_spotify_imports);
     settings.set_remember_category(prefs.remember_library_category);
     settings.set_remember_layout(prefs.remember_library_layout);
     settings.set_volume_step(match prefs.volume_shortcut_step {
@@ -1161,7 +1183,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let state = state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                publish_shortcuts(&ui.global::<Settings>(), &state.borrow().desktop.player.preferences);
+                let settings = ui.global::<Settings>();
+                if settings.get_page() == SettingsPage::Shortcuts {
+                    publish_shortcuts(&settings, &state.borrow().desktop.player.preferences);
+                }
             }
         }
     });
@@ -1385,13 +1410,21 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let app = ui.global::<App>();
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
-            let playback_changed = match setting {
+            let changed = match setting {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar != value,
                 crate::SettingsToggle::PauseOnDeviceChange => prefs.pause_on_device_change != value,
                 crate::SettingsToggle::Resume => (prefs.default_playback_context == DefaultPlaybackContext::Resume) != value,
                 crate::SettingsToggle::VolumeRepeats => prefs.volume_shortcut_repeats != value,
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled != value,
-                _ => false,
+                crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports != value,
+                crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports != value,
+                crate::SettingsToggle::Liked => prefs.show_liked_collection != value,
+                crate::SettingsToggle::Local => prefs.show_local_collection != value,
+                crate::SettingsToggle::RememberCategory => prefs.remember_library_category != value,
+                crate::SettingsToggle::RememberLayout => prefs.remember_library_layout != value,
+                crate::SettingsToggle::OverlayEnabled => prefs.overlay.enabled != value,
+                crate::SettingsToggle::OverlayTopmost => prefs.overlay.topmost != value,
+                crate::SettingsToggle::OverlayAutoShow => prefs.overlay.auto_show != value,
             };
             match setting {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar = value,
@@ -1405,6 +1438,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 }
                 crate::SettingsToggle::Liked => prefs.show_liked_collection = value,
                 crate::SettingsToggle::Local => prefs.show_local_collection = value,
+                crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports = value,
+                crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports = value,
                 crate::SettingsToggle::RememberCategory => {
                     prefs.remember_library_category = value;
                     prefs.library_category = if value { app.get_library_tab() } else { 0 };
@@ -1420,10 +1455,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled = value,
             }
             publish(&ui, prefs);
-            if playback_changed { state.save_playback_preferences(&ui); }
+            if changed { state.save_playback_preferences(&ui); }
             if matches!(
                 setting,
                 crate::SettingsToggle::Liked | crate::SettingsToggle::Local
+                | crate::SettingsToggle::HideYandexImports | crate::SettingsToggle::HideSpotifyImports
             ) {
                 crate::collections::library_rows(&ui, &state);
             }
@@ -1468,8 +1504,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             };
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
+            if prefs.theme_preset == id { return; }
             prefs.theme_preset = id.into();
             publish(&ui, prefs);
+            state.save_playback_preferences(&ui);
         }
     });
     settings.on_set_custom_color({
@@ -1486,6 +1524,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let prefs = &mut state.desktop.player.preferences;
             prefs.custom_color = format!("#{color:06x}");
             publish(&ui, prefs);
+            state.save_playback_preferences(&ui);
             true
         }
     });
@@ -1495,14 +1534,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |position| {
             let Some(ui) = weak.upgrade() else { return };
             if (0..=2).contains(&position) {
-                state
-                    .borrow_mut()
-                    .desktop
-                    .player
-                    .preferences
-                    .overlay
-                    .position = position;
+                let mut state = state.borrow_mut();
+                if state.desktop.player.preferences.overlay.position == position { return; }
+                state.desktop.player.preferences.overlay.position = position;
                 ui.global::<Settings>().set_overlay_position(position);
+                state.save_playback_preferences(&ui);
             }
         }
     });
@@ -1634,6 +1670,12 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
     });
 }
 
+fn publish_overlay_binding(settings: &Settings, prefs: &Preferences) {
+    let binding = TOGGLE_OVERLAY.effective_binding(ShortcutScope::System, prefs);
+    settings.set_overlay_shortcut_customized(binding != TOGGLE_OVERLAY.default_binding());
+    settings.set_overlay_shortcut(shortcut_caps(&binding).join(" + ").into());
+}
+
 fn update_shortcut(
     ui: &MainWindow,
     prefs: &mut Preferences,
@@ -1668,6 +1710,9 @@ fn update_shortcut(
     }
     settings.set_recording(Action::None);
     settings.set_shortcut_message("".into());
+    if scope == ShortcutScope::System && shortcut.action == Action::ToggleOverlay {
+        publish_overlay_binding(&settings, prefs);
+    }
     search(&settings, prefs, &settings.get_query());
     true
 }
@@ -1702,6 +1747,7 @@ mod tests {
             SettingsPage::Audio
         );
         assert!(groups("no matching setting", false).is_empty());
+        assert_eq!(groups("playlist mit importierten titeln ausblenden", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Yandex);
         assert_eq!(groups("Качество стриминга", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Audio);
         assert!(matches_settings_translation(AUDIO_SEARCH, 6..7, "отчёт о соединении"));
         assert!(!matches_settings_translation(AUDIO_SEARCH, 2..4, "эквалайзер"));

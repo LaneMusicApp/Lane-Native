@@ -1018,9 +1018,17 @@ pub fn playlist_description(description: &str) -> String {
     playlist_markers().replace_all(description, "").trim().to_owned()
 }
 
+fn playlist_marker<'a>(description: &'a str, kind: &str) -> Option<&'a str> {
+    playlist_markers().captures_iter(description)
+        .find_map(|marker| (marker.get(1)?.as_str() == kind).then(|| marker.get(2).unwrap().as_str()))
+}
+
+pub fn playlist_source(description: &str) -> Option<&str> {
+    playlist_marker(description, "source")
+}
+
 pub fn playlist_cover(description: &str) -> Option<&str> {
-    let url = playlist_markers().captures_iter(description)
-        .find_map(|marker| (marker.get(1)?.as_str() == "cover").then(|| marker.get(2).unwrap().as_str()))?;
+    let url = playlist_marker(description, "cover")?;
     ["https://", "http://", "data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"]
         .iter().any(|prefix| url.starts_with(prefix)).then_some(url)
 }
