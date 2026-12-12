@@ -7,6 +7,7 @@ import { ChromeButton, LaneSidebar, ResizeEdges, Shell, SidebarPin, SidebarToolt
 import { LaneMenu, MenuItem } from "menu.slint";
 import { Auth, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
+import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
 export { Auth, PrivacyOption }
 export { OverlayWindow } from "overlay.slint";
 import "../assets/fonts/Inter-VariableFont.ttf";
@@ -44,12 +45,7 @@ export struct HistoryDayRow {
     groups: [HistoryGroupRow],
 }
 
-export struct EqPresetRow {
-    id: string,
-    name: string,
-    active: bool,
-    custom: bool,
-}
+export { EqPresetGroup, EqPreset }
 
 export struct LyricRow {
     text: string,
@@ -172,7 +168,7 @@ export global App {
     in property <bool> eq-enabled: false;
     in property <bool> eq-active: false;
     in property <[float]> eq-gains;
-    in property <[EqPresetRow]> eq-presets;
+    in property <[EqPresetGroup]> eq-preset-groups;
     in property <int> eq-custom-count: 0;
     in property <bool> reverb-enabled: false;
     in property <float> reverb-level: 0.35;
@@ -301,7 +297,7 @@ export global App {
     callback set-eq-band(int, float);
     callback set-eq-category(int);
     callback apply-eq-preset(string, bool);
-    callback save-eq-preset(string);
+    callback save-eq-preset(string) -> bool;
     callback delete-eq-preset(string);
     callback reset-eq();
     callback set-reverb-enabled(bool);
@@ -3374,31 +3370,31 @@ component PlaybackRatePanel inherits Rectangle {
 component AudioEffectsPanel inherits Rectangle {
     // Shared controls for mini and fullscreen player.
     in property <[string]> labels: ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
-    in property <bool> show-close: true;
+    private property <[EqPreset]> presets: App.eq-preset-groups[App.eq-category].presets;
     VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
             height: 34px; spacing: 8px;
-            Text { text: "Equalizer"; color: Theme.foreground; font-size: root.show-close ? 19px : 14px; font-weight: 650; vertical-alignment: center; }
+            Text { text: "Equalizer"; color: Theme.foreground; font-size: 19px; font-weight: 650; vertical-alignment: center; }
             SettingSwitch {
                 label: "Equalizer"; checked: App.eq-enabled;
                 toggled(value) => { App.set-eq-enabled(value); }
             }
-            if root.show-close: ChromeButton { width: 30px; height: 30px; label: "Close audio effects"; icon: @image-url("icons/close.svg");
+            ChromeButton { width: 30px; height: 30px; label: "Close audio effects"; icon: @image-url("icons/close.svg");
                 clicked => { App.effects-open = false; }
             }
         }
-        Text { text: root.show-close ? "Adjust frequencies or choose a preset." : "Make the music sound your way"; color: Theme.secondary; font-size: 12px; }
+        Text { text: "Adjust frequencies or choose a preset."; color: Theme.secondary; font-size: 12px; }
         HorizontalLayout {
             height: 28px; spacing: 4px;
-            for title[i] in (root.show-close ? ["Enhance", "Genre", "Accent", "Custom"] : ["Sound", "Genres", "Accents", "My presets"]): AccountButton {
+            for title[i] in ["Enhance", "Genre", "Accent", "Custom"]: AccountButton {
                 label: title; height: 28px; primary: App.eq-category == i;
                 clicked => { App.set-eq-category(i); }
             }
         }
         Rectangle {
             height: 116px;
-            for preset[i] in App.eq-presets: Rectangle {
+            for preset[i] in root.presets: Rectangle {
                 x: Math.mod(i, 3) * (parent.width / 3); y: floor(i / 3) * 29px;
                 width: parent.width / 3 - 4px; height: 26px;
                 AccountButton {
@@ -3412,7 +3408,7 @@ component AudioEffectsPanel inherits Rectangle {
                     clicked => { App.delete-eq-preset(preset.id); }
                 }
             }
-            if App.eq-presets.length == 0: Text {
+            if root.presets.length == 0: Text {
                 text: "No custom presets yet"; color: Theme.secondary; font-size: 12px;
                 horizontal-alignment: center; vertical-alignment: center;
             }
@@ -3420,10 +3416,10 @@ component AudioEffectsPanel inherits Rectangle {
         if App.eq-category == 3: HorizontalLayout {
             height: 30px; spacing: 6px;
             preset-name := LineEdit { placeholder-text: "Preset name"; enabled: App.eq-custom-count < 12;
-                accepted => { if self.text != "" && App.eq-custom-count < 12 { App.save-eq-preset(self.text); self.text = ""; } }
+                accepted => { if App.save-eq-preset(self.text) { self.text = ""; } }
             }
             AccountButton { width: 76px; label: "Save"; primary: true; enabled: App.eq-custom-count < 12 && preset-name.text != "";
-                clicked => { App.save-eq-preset(preset-name.text); preset-name.text = ""; }
+                 clicked => { if App.save-eq-preset(preset-name.text) { preset-name.text = ""; } }
             }
         }
         HorizontalLayout {
@@ -4288,25 +4284,14 @@ export component MainWindow inherits Window {
                 double-click-queues: App.double-click-queues;
                 changed-track-click(value) => { App.set-double-click-queues(value); }
                 open-local-tracks => { root.close-settings(); App.nav(10); }
-                if Settings.page == SettingsPage.Audio: VerticalLayout {
-                    spacing: 16px;
-                    if Settings.show-audio-volume: Rectangle {
-                        height: 66px; border-radius: 14px; background: Theme.ink.transparentize(0.93);
-                        HorizontalLayout {
-                            padding: 16px; spacing: 14px;
-                            Text { text: "Volume"; font-size: 13.5px; font-weight: 500; color: Theme.foreground; vertical-alignment: center; }
-                            PlayerSlider { width: 200px; label: "Volume"; step: 0.05; live: true; value: sqrt(App.volume); change(value) => { App.set-volume(value * value); } }
-                        }
-                    }
-                    if Settings.show-audio-effects: Rectangle {
-                        height: settings-effects.preferred-height + 32px;
-                        border-radius: 14px; background: Theme.ink.transparentize(0.93);
-                        settings-effects := AudioEffectsPanel {
-                            x: (parent.width - self.width) / 2; y: 16px;
-                            width: min(328px, parent.width - 32px); height: parent.height - 32px;
-                            show-close: false;
-                        }
-                    }
+                if Settings.page == SettingsPage.Audio: SettingsEqualizer {
+                    enabled: App.eq-enabled; gains: App.eq-gains; groups: App.eq-preset-groups;
+                    toggle(value) => { App.set-eq-enabled(value); }
+                    edit-band(index, value) => { App.set-eq-band(index, value); }
+                    apply-preset(id, custom) => { App.apply-eq-preset(id, custom); }
+                    save-preset(name) => { return App.save-eq-preset(name); }
+                    delete-preset(id) => { App.delete-eq-preset(id); }
+                    reset => { App.reset-eq(); }
                 }
             }
         }
