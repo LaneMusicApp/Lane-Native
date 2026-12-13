@@ -1,4 +1,4 @@
-//! Lane Connect manual-code protocol. Only ciphertext and a derived topic
+//! Lane Connect manual and account channels. Only ciphertext and a derived topic
 //! reach the relay. The pairing secret lives for the current session only.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::{RngCore, rngs::OsRng};
@@ -13,6 +13,23 @@ use std::{
 };
 
 const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+// Electron MAX_SEALED = 3600 base64 characters, including IV and GCM tag.
+const MAX_PLAINTEXT: usize = 3600 / 4 * 3 - 12 - 16;
+
+/// Fit the complete envelope, including UTF-8 device names and sender metadata.
+/// A state already carries the current track; a takeover must retain it.
+pub fn fit_message(value: &mut Value) -> bool {
+    while !serde_json::to_vec(value).is_ok_and(|body| body.len() <= MAX_PLAINTEXT) {
+        let (queue, minimum) = match value["t"].as_str() {
+            Some("state") => (value["state"]["queue"].as_array_mut(), 0),
+            Some("takeover") if value["index"] == 0 => (value["queue"].as_array_mut(), 1),
+            _ => return false,
+        };
+        let Some(queue) = queue.filter(|q| q.len() > minimum) else { return false };
+        queue.pop();
+    }
+    true
+}
 
 pub fn code(input: &str) -> Option<String> {
     let bytes = if input == "+" {
@@ -45,7 +62,18 @@ struct Keys {
 
 impl Keys {
     fn new(code: &str) -> Self {
-        let digest = |kind| Sha256::digest(format!("lane-connect-{kind}:lane-code:{code}"));
+        Self::derive(&format!("lane-code:{code}"))
+    }
+
+    fn account(owner: &str) -> Option<Self> {
+        let ("hyprr" | "liner", id) = owner.split_once(':')? else { return None };
+        // Electron uses user.id, not the backend-prefixed local storage key.
+        if id.trim().is_empty() { return None; }
+        Some(Self::derive(&format!("lane-account:{id}")))
+    }
+
+    fn derive(channel: &str) -> Self {
+        let digest = |kind| Sha256::digest(format!("lane-connect-{kind}:{channel}"));
         let topic = format!("lane_{:.40}", format!("{:x}", digest("topic")));
         let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &digest("key")).unwrap());
         Self { topic, key }
@@ -55,7 +83,7 @@ impl Keys {
         let mut iv = [0u8; 12];
         OsRng.try_fill_bytes(&mut iv).ok()?;
         let mut body = serde_json::to_vec(value).ok()?;
-        if body.len() > 3000 {
+        if body.len() > MAX_PLAINTEXT {
             return None;
         }
         self.key
@@ -97,14 +125,13 @@ const RELAYS: [&str; 2] = ["https://ntfy.sh", "https://ntfy.envs.net"];
 
 fn relay_worker(
     relay: &str,
-    code: &str,
+    keys: Arc<Keys>,
     index: usize,
     input: mpsc::Receiver<String>,
     output: mpsc::SyncSender<Event>,
     online: Arc<Mutex<[bool; 2]>>,
     seen: Arc<Mutex<VecDeque<String>>>,
 ) {
-    let keys = Keys::new(code);
     let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(6))
         .redirect(reqwest::redirect::Policy::none())
@@ -120,7 +147,7 @@ fn relay_worker(
             statuses[index] = ok;
             let current = statuses.iter().any(|&v| v);
             if previous != current {
-                let _ = output.try_send(Event::Online(current));
+                let _ = output.send(Event::Online(current));
             }
         }
     };
@@ -167,16 +194,26 @@ fn relay_worker(
             if recent.iter().any(|previous| previous == text) { continue; }
             // Both relays carry the exact same ciphertext, as in Electron.
             // Only remember a message after the bounded UI queue accepts it.
-            if output.try_send(Event::Incoming(message)).is_ok() {
-                recent.push_back(text.to_owned());
-                if recent.len() > 300 { recent.pop_front(); }
-            }
+            // Apply backpressure on this worker, never on the UI. Advancing
+            // `since` and dropping a full-queue command loses it permanently.
+            if output.send(Event::Incoming(message)).is_err() { return; }
+            recent.push_back(text.to_owned());
+            if recent.len() > 300 { recent.pop_front(); }
         }
     }
 }
 
 pub fn start(code: &str) -> std::io::Result<Link> {
-    let keys = Keys::new(code);
+    start_link(Keys::new(code))
+}
+
+pub fn start_account(owner: &str) -> std::io::Result<Link> {
+    let keys = Keys::account(owner).ok_or(std::io::ErrorKind::InvalidInput)?;
+    start_link(keys)
+}
+
+fn start_link(keys: Keys) -> std::io::Result<Link> {
+    let keys = Arc::new(keys);
     let (send, input) = mpsc::sync_channel::<Value>(6);
     let (output, events) = mpsc::sync_channel(32);
     let online = Arc::new(Mutex::new([false; 2]));
@@ -184,11 +221,11 @@ pub fn start(code: &str) -> std::io::Result<Link> {
     let mut relays = Vec::new();
     for (index, relay) in RELAYS.into_iter().enumerate() {
         let (tx, rx) = mpsc::sync_channel(6);
-        let (code, output, online, seen) = (
-            code.to_owned(), output.clone(), online.clone(), seen.clone(),
+        let (keys, output, online, seen) = (
+            keys.clone(), output.clone(), online.clone(), seen.clone(),
         );
         std::thread::Builder::new().name(format!("lane-connect-{index}"))
-            .spawn(move || relay_worker(relay, &code, index, rx, output, online, seen))?;
+            .spawn(move || relay_worker(relay, keys, index, rx, output, online, seen))?;
         relays.push(tx);
     }
     std::thread::Builder::new().name("lane-connect".into()).spawn(move || {
@@ -199,6 +236,36 @@ pub fn start(code: &str) -> std::io::Result<Link> {
         }
     })?;
     Ok(Link { send, events })
+}
+
+#[test]
+fn relay_limit_keeps_the_current_track_and_accounts_for_utf8() {
+    let keys = Keys::new("synthetic");
+    let track = serde_json::json!({"id":"first", "title":"🎵".repeat(160)});
+    let mut message = serde_json::json!({"t":"takeover","index":0,
+        "from":{"name":"🎵".repeat(40)}, "queue":vec![track.clone();8]});
+    assert!(keys.seal(&message).is_none());
+    assert!(fit_message(&mut message));
+    assert_eq!(message["queue"][0], track);
+    let sealed = keys.seal(&message).unwrap();
+    assert!(sealed.len() <= 3600);
+    assert_eq!(keys.open(&sealed), Some(message.clone()));
+    message["queue"][0]["title"] = Value::String("x".repeat(3000));
+    assert!(!fit_message(&mut message));
+    assert_eq!(message["queue"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn electron_account_channel_is_separate_from_manual_pairing() {
+    // Generated with deriveKeys + seal from Electron 97a0c0f, synthetic id only.
+    let sealed = "tTDJuy8YUD9iHvqMGBrpNG12DKQVoOG/tOs9YKqYQO4JpyiT9lr8uw6bPwI6UdhCnW0/s4dUVjSYcK61pw==";
+    let keys = Keys::account("hyprr:synthetic-p0").unwrap();
+    assert_eq!(keys.topic, "lane_9b6a6744575c3cf9675f09f2a7d6ddc46cc18c9c");
+    assert_eq!(keys.open(sealed), Some(serde_json::json!({"t":"hello","requestState":true})));
+    assert!(Keys::account("liner:other").unwrap().open(sealed).is_none());
+    assert!(Keys::new("synthetic-p0").open(sealed).is_none());
+    assert!(Keys::account("hyprr:").is_none());
+    assert!(Keys::account("guest").is_none());
 }
 
 // Fixture generated by Node's AES-256-GCM using the original Electron

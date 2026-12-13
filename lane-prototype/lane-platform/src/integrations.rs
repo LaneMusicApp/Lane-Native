@@ -260,11 +260,11 @@ impl Access {
     }
 
     pub fn playlists(&self) -> Result<Vec<(String, String)>, &'static str> {
-        let data = self.youtube("browse", json!({"browseId":"FEmusic_liked_playlists"}))?;
         let mut result = vec![("LM".to_owned(), "Liked Songs · YouTube Music".to_owned())];
-        tiles(&data, &mut |tile| {
+        let mut ids = HashSet::from(["LM".to_owned()]);
+        browse_pages("FEmusic_liked_playlists", 20, |body| self.youtube("browse", body), |tile| {
             if tile["contentType"] != "TILE_CONTENT_TYPE_PLAYLIST" {
-                return;
+                return false;
             }
             if let Some(raw) = tile["onSelectCommand"]["browseEndpoint"]["browseId"]
                 .as_str()
@@ -272,44 +272,119 @@ impl Access {
                 && let Some(title) = tile_title(tile)
             {
                 let id = raw.strip_prefix("VL").unwrap_or(raw);
-                if !result.iter().any(|(existing, _)| existing == id) {
+                if !id.is_empty() && ids.insert(id.to_owned()) {
                     result.push((id.into(), title.into()));
+                    return true;
                 }
             }
-        });
+            false
+        })?;
         Ok(result)
     }
 
     pub fn tracks(&self, id: &str) -> Result<Vec<Track>, &'static str> {
-        let data = self.youtube("browse", json!({"browseId":format!("VL{id}")}))?;
-        let mut result = Vec::new();
-        tiles(&data, &mut |tile| {
-            if tile["contentType"] != "TILE_CONTENT_TYPE_VIDEO" {
-                return;
-            }
-            let (Some(id), Some(title)) = (tile["contentId"].as_str(), tile_title(tile)) else {
-                return;
-            };
-            if crate::catalog::youtube_video_id(id).is_none() {
-                return;
-            }
-            let artists = tile.pointer("/metadata/tileMetadataRenderer/lines/0/lineRenderer/items/0/lineItemRenderer/text")
-                .and_then(tile_text).unwrap_or("YouTube");
-            let cover = tile
-                .pointer("/header/tileHeaderRenderer/thumbnail/thumbnails/0/url")
-                .and_then(Value::as_str)
-                .filter(|s| s.starts_with("https://i.ytimg.com/"))
-                .unwrap_or("");
-            result.push(Track {
-                id: id.into(),
-                title: title.into(),
-                artists: artists.into(),
-                cover_url: cover.into(),
-                ..Default::default()
-            });
-        });
-        Ok(result)
+        self.tracks_until(id, || false)
     }
+
+    pub fn tracks_until(&self, id: &str, cancelled: impl Fn() -> bool) -> Result<Vec<Track>, &'static str> {
+        account_tracks(id, |body| {
+            if cancelled() { return Err("Cancelled"); }
+            self.youtube("browse", body)
+        })
+    }
+}
+
+fn account_tracks(id: &str, fetch: impl FnMut(Value) -> Result<Value, &'static str>) -> Result<Vec<Track>, &'static str> {
+    let browse_id = format!("VL{}", id.strip_prefix("VL").unwrap_or(id));
+    let mut ids = HashSet::new();
+    let mut result = Vec::new();
+    browse_pages(&browse_id, 500, fetch, |tile| {
+        if tile["contentType"] != "TILE_CONTENT_TYPE_VIDEO" { return false; }
+        let (Some(id), Some(title)) = (tile["contentId"].as_str(), tile_title(tile)) else {
+            return false;
+        };
+        if crate::catalog::youtube_video_id(id).is_none() || !ids.insert(id.to_owned()) {
+            return false;
+        }
+        let artist = tile.pointer("/metadata/tileMetadataRenderer/lines/0/lineRenderer/items/0/lineItemRenderer/text")
+            .or_else(|| tile.pointer("/onLongPressCommand/showMenuCommand/subtitle"));
+        let artists = artist.and_then(tile_text).unwrap_or("YouTube");
+        let header = tile.pointer("/header/tileHeaderRenderer")
+            .unwrap_or(&tile["header"]["trackTileHeaderRenderer"]);
+        let cover = header.pointer("/thumbnail/thumbnails/0/url")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("https://i.ytimg.com/"))
+            .unwrap_or("");
+        let duration = find_field(header, "thumbnailOverlayTimeStatusRenderer")
+            .and_then(|overlay| tile_text(&overlay["text"]))
+            .or_else(|| tile_text(&header["duration"]));
+        result.push(Track {
+            id: id.into(),
+            title: title.into(),
+            artists: artists.strip_suffix(" - Topic").unwrap_or(artists).into(),
+            artist_id: artist.and_then(|a| a.pointer("/runs/0/navigationEndpoint/browseEndpoint/browseId"))
+                .and_then(Value::as_str).map(str::to_owned),
+            duration_ms: duration.and_then(duration_ms).unwrap_or_default(),
+            cover_url: cover.into(),
+            ..Default::default()
+        });
+        true
+    })?;
+    Ok(result)
+}
+
+fn duration_ms(text: &str) -> Option<f64> {
+    let parts: Vec<_> = text.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len()) { return None; }
+    let mut seconds = 0u32;
+    for (index, part) in parts.iter().enumerate() {
+        let n = part.parse::<u32>().ok()?;
+        if index > 0 && n >= 60 { return None; }
+        seconds = seconds.checked_mul(60)?.checked_add(n)?;
+    }
+    Some(f64::from(seconds) * 1000.)
+}
+
+fn find_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map.get(key).or_else(|| map.values().find_map(|v| find_field(v, key))),
+        Value::Array(values) => values.iter().find_map(|v| find_field(v, key)),
+        _ => None,
+    }
+}
+
+fn continuation(page: &Value) -> Option<&str> {
+    for key in ["continuationItemViewModel", "continuationItemRenderer", "continuationCommand",
+        "continuationEndpoint", "nextContinuationData", "reloadContinuationData"] {
+        if let Some(item) = find_field(page, key)
+            && let Some(token) = find_field(item, "token").or_else(|| item.get("continuation"))
+                .and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(token);
+        }
+    }
+    None
+}
+
+// Keep only the current response. Electron tvBrowse.ts stops on a continuation
+// page without new IDs; also guard against repeating cursors.
+fn browse_pages(
+    id: &str,
+    limit: usize,
+    mut fetch: impl FnMut(Value) -> Result<Value, &'static str>,
+    mut insert: impl FnMut(&Value) -> bool,
+) -> Result<(), &'static str> {
+    let mut request = json!({"browseId":id});
+    let mut seen = HashSet::new();
+    for page in 0..limit {
+        let data = fetch(request)?;
+        let mut added = false;
+        tiles(&data, &mut |tile| added |= insert(tile));
+        if page > 0 && !added { break; }
+        let Some(token) = continuation(&data) else { break };
+        if !seen.insert(token.to_owned()) { break; }
+        request = json!({"continuation":token});
+    }
+    Ok(())
 }
 
 fn tile_title(tile: &Value) -> Option<&str> {
@@ -346,6 +421,45 @@ fn tiles(value: &Value, visit: &mut impl FnMut(&Value)) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+    #[test]
+    fn account_tracks_follow_appended_pages_in_order_without_replaying_duplicates() {
+        let tile = |id: &str| json!({"tileRenderer":{
+            "contentType":"TILE_CONTENT_TYPE_VIDEO", "contentId":id,
+            "header":{"trackTileHeaderRenderer":{
+                "title":{"simpleText":"Synthetic"}, "duration":{"simpleText":"1:02:03"}}},
+            "onLongPressCommand":{"showMenuCommand":{"subtitle":{"simpleText":"Fixture - Topic"}}}
+        }});
+        let mut requests = Vec::new();
+        let tracks = account_tracks("VLLM", |request| {
+            requests.push(request);
+            Ok(match requests.len() {
+                1 => json!({"contents":[tile("fixture0001"),
+                    {"continuationItemViewModel":{"continuationCommand":{"token":"page2"}}}]}),
+                2 => json!({"onResponseReceivedActions":[{"appendContinuationItemsAction":{
+                    "continuationItems":[tile("fixture0001"),tile("fixture0002"),
+                    {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"page3"}}}}]}}]}),
+                3 => json!({"items":[tile("fixture0002")],"nextContinuationData":{"continuation":"page4"}}),
+                _ => panic!("a duplicate-only page must end the traversal"),
+            })
+        }).unwrap();
+        assert_eq!(requests, [json!({"browseId":"VLLM"}), json!({"continuation":"page2"}), json!({"continuation":"page3"})]);
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["fixture0001","fixture0002"]);
+        assert_eq!(tracks[1].duration_ms, 3_723_000.);
+        assert_eq!(tracks[1].artists, "Fixture");
+    }
+
+    #[test]
+    fn continuation_error_is_not_a_successful_partial_library() {
+        let result = account_tracks("LM", |request| {
+            if request["browseId"] == "VLLM" {
+                Ok(json!({"reloadContinuationData":{"continuation":"next"}}))
+            } else {
+                Err("Cancelled")
+            }
+        });
+        assert_eq!(result.unwrap_err(), "Cancelled");
+    }
+
     #[test]
     fn provider_profiles_keep_only_trusted_avatar_addresses() {
         let y = yandex_profile(&json!({"display_name":"Listener","login":"test","default_avatar_id":"abc/123"})).unwrap();

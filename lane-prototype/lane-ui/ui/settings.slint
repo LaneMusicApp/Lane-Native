@@ -7,7 +7,7 @@ import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
-export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes }
+export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, ConnectAccount }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
 export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Sidebar, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
@@ -109,6 +109,7 @@ export global Settings {
     in property <int> discord-format;
     in property <bool> also-like;
     in property <bool> sync-theme;
+    in property <bool> connect-account;
     in property <string> device-name;
     in property <string> pairing-code;
     in property <string> pairing-status;
@@ -581,6 +582,15 @@ component DiscordSettings inherits VerticalLayout {
 component ConnectSettings inherits VerticalLayout {
     spacing: 16px;
     SettingCard {
+        SettingRow {
+            title: Language.t("Connect account devices automatically");
+            description: Language.t("Sign in to the same account on your devices to switch playback between them.");
+            font-family: Settings.shortcut-font;
+            SettingSwitch {
+                checked: Settings.connect-account; label: Language.t("Connect account devices automatically");
+                toggled(value) => { Settings.change-option(IntegrationOption.ConnectAccount, value); }
+            }
+        }
         SettingRow {
             title: Language.t("Sync theme across all devices"); font-family: Settings.shortcut-font;
             description: Language.t("Theme changes smoothly appear on linked Lane Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");

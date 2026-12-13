@@ -63,6 +63,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_discord_format(i32::from(d.format.min(4)));
     settings.set_also_like(prefs.yandex_also_like);
     settings.set_sync_theme(prefs.sync_theme);
+    settings.set_connect_account(prefs.connect_account);
     settings.set_device_name(if prefs.device_name.is_empty() {
         if cfg!(target_os = "windows") { "PC (Windows)" } else if cfg!(target_os = "macos") { "Mac" } else { "PC (Linux)" }
     } else { &prefs.device_name }.into());
@@ -1476,6 +1477,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     OptionId::SyncLibrary => &mut prefs.youtube_library,
                     OptionId::AlsoLike => &mut prefs.yandex_also_like,
                     OptionId::SyncTheme => &mut prefs.sync_theme,
+                    OptionId::ConnectAccount => &mut prefs.connect_account,
                     OptionId::DownloadLikes => &mut prefs.download_likes,
                     OptionId::Presence => &mut prefs.discord.enabled,
                     OptionId::Timeline => &mut prefs.discord.timeline,
