@@ -5,7 +5,10 @@ component ChoiceIcon inherits Rectangle {
     in property <int> index;
     in property <bool> theme;
     width: 16px; height: 16px;
-    if !root.theme: Image {
+    if !root.theme && root.index == 17: Text {
+        text: "🙃"; font-size: 15px; horizontal-alignment: center; vertical-alignment: center;
+    }
+    if !root.theme && root.index != 17: Image {
         width: 100%; height: 100%;
         source: @image-url("../assets/language-flags.png");
         source-clip-x: root.index * 40; source-clip-width: 40; source-clip-height: 40;
@@ -33,7 +36,7 @@ export component AppearancePicker inherits Rectangle {
     callback chosen(int);
     chosen(index) => { Language.select(index); }
     private property <int> current;
-    width: login ? 136px : max(130px, caption.preferred-width + 68px); height: 36px;
+    width: login ? (root.selected == 17 && !root.theme ? max(136px, caption.preferred-width + 68px) : 136px) : max(130px, caption.preferred-width + 68px); height: 36px;
     border-radius: 10px;
     border-width: 1px;
     border-color: trigger.has-focus ? #888892 : transparent;
@@ -77,7 +80,7 @@ export component AppearancePicker inherits Rectangle {
         clicked => { trigger.focus(); root.open(); }
     }
     choices := PopupWindow {
-        width: max(150px, root.width);
+        width: max(root.theme ? 150px : 220px, root.width);
         height: min(360px, Shell.window-height - 32px);
         x: root.login ? 0px : root.width - self.width;
         y: min(root.height + 6px, Shell.window-height - root.absolute-position.y - self.height - 16px);

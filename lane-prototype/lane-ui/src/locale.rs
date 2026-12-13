@@ -15,6 +15,11 @@ static ROWS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
 });
 
 fn index(code: &str) -> Option<usize> {
+    // A manually selected novelty locale must survive reopening the app.
+    let normalized = code.to_ascii_lowercase();
+    if let Some(i) = COPY.lines().next()?.split('\t').position(|key| key == normalized.as_str()) {
+        return Some(i);
+    }
     let code = code.split(['-', '_', '.']).next()?.to_ascii_lowercase();
     let code = if code == "ua" { "uk" } else { &code };
     COPY.lines().next()?.split('\t').position(|key| key == code)
@@ -42,7 +47,8 @@ fn media_count(language: usize, count: i32, tracks: bool) -> SharedString {
         .nth(language)
         .unwrap_or_else(|| COUNTS.lines().next().unwrap());
     let mut fields = row.split('\t');
-    let locale = fields.next().unwrap().parse::<Locale>().unwrap();
+    let code = fields.next().unwrap();
+    let locale = if code == "ru-x-flip" { "ru" } else { code }.parse::<Locale>().unwrap();
     let category = PluralRules::try_new_cardinal(locale.into())
         .map(|rules| rules.category_for(count))
         .unwrap_or(PluralCategory::Other);
@@ -122,10 +128,13 @@ mod tests {
         assert_eq!(index("ua"), index("uk"));
         assert_eq!(index("unknown"), None);
         assert_eq!(lookup(index("ru").unwrap(), "Language"), "Язык");
+        let flip = index("ru-x-flip").unwrap();
+        assert_eq!(flip, 17);
+        assert_ne!(lookup(flip, "Your music, your way"), lookup(index("ru").unwrap(), "Your music, your way"));
         assert_eq!(lookup(99, "Language"), "Language");
         for row in COPY.lines().skip(1) {
             let source = row.split('\t').next().unwrap();
-            assert_eq!(row.split('\t').count(), 17, "{source}");
+            assert_eq!(row.split('\t').count(), 18, "{source}");
             for value in row.split('\t') {
                 assert!(!value.is_empty());
                 for token in ["{email}", "{step}", "{total}", "{seconds}", "{query}", "{size}"] {
@@ -137,7 +146,7 @@ mod tests {
 
     #[test]
     fn song_counts_use_the_reference_cardinal_forms() {
-        assert_eq!(COUNTS.lines().count(), 17);
+        assert_eq!(COUNTS.lines().count(), 18);
         for (i, row) in COUNTS.lines().enumerate() {
             assert_eq!(index(row.split('\t').next().unwrap()), Some(i));
             assert_eq!(row.split('\t').count(), 9);
@@ -150,5 +159,9 @@ mod tests {
         assert_eq!(media_count(ru, 12, false), "12 песен");
         assert_eq!(media_count(ru, 0, true), "0 треков");
         assert_eq!(media_count(0, 0, false), "0 songs");
+        let flip = index("ru-x-flip").unwrap();
+        assert_eq!(media_count(flip, 21, false), "21 пęсня");
+        assert_eq!(media_count(flip, 22, false), "22 пęснn");
+        assert_eq!(media_count(flip, 12, false), "12 пęсęн");
     }
 }
