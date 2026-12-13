@@ -42,6 +42,29 @@ every ten seconds when changed. Listening history uses actual submitted PCM
 time and an account-scoped durable outbox. My Vibe queues can request more
 tracks from the public Lane radio API when they run out.
 
+### Подключение Яндекса, YouTube и Spotify (desktop)
+
+После входа в Lane откройте **Настройки → Интеграции**, выберите сервис и
+нажмите **Войти**. Подтвердите доступ в системном браузере и вернитесь
+в Lane. На карточке появится имя из профиля или название канала.
+
+| Сервис | Настройка OAuth |
+|---|---|
+| Spotify | По умолчанию используется публичный Client ID Lane Desktop. Для собственного приложения в [Spotify Dashboard](https://developer.spotify.com/dashboard) укажите `http://127.0.0.1:43821/spotify/callback` и задайте `LANE_SPOTIFY_CLIENT_ID` перед запуском. В режиме разработки Spotify должен разрешать доступ вашему аккаунту. |
+| Яндекс Музыка | В [Яндекс OAuth](https://oauth.yandex.ru/client/new/id/) выберите **Для авторизации пользователей → Веб-сервисы**, разрешение «Логин, имя и фамилия, пол» (`login:info`) и Redirect URI `http://127.0.0.1:43822/yandex/callback`. Введите публичный Client ID на вкладке или задайте `LANE_YANDEX_CLIENT_ID`. |
+| YouTube | Для входа по коду приложение должно быть настроено с собственной регистрацией **TVs and Limited Input devices**: `LANE_YOUTUBE_TV_CLIENT_ID` и `LANE_YOUTUBE_TV_CLIENT_SECRET` в окружении процесса. Нажмите **Войти → Активировать**, введите показанный код на `www.google.com/device` и подтвердите доступ. При отсутствии TV Client ID доступен прежний вход **Desktop app** через выбранный JSON или `LANE_YOUTUBE_CLIENT_JSON` (автоматический порт на `127.0.0.1`). Для обоих вариантов в [Google Cloud](https://console.cloud.google.com/auth/clients) включите YouTube Data API v3 и настройте экран согласия и тестовых пользователей. Реквизиты храните вне репозитория. |
+
+Для кода действует срок Google (до 30 минут), для локального перенаправления — три минуты. Сеансы сохраняются в системном
+хранилище паролей отдельно для каждой пары «аккаунт Lane — сервис».
+**Выйти** на вкладке удаляет эту связь на устройстве. Для отзыва разрешения
+у самого сервиса используйте настройки доступа в его аккаунте.
+В группе YouTube можно независимо отключить воспроизведение через подключённый
+аккаунт и предложение войти при `LOGIN_REQUIRED`. По умолчанию оба параметра
+включены. При прямом запросе сначала используется подключённый аккаунт,
+затем публичный доступ. Истёкший код заменяется автоматически до закрытия карточки.
+Поддерживаются только прямые AAC-потоки. Работа с реальным аккаунтом требует проверки.
+Подключение Яндекс ID проверяет профиль. Импорт музыки и синхронизация медиатеки пока не реализованы.
+
 `LANE_UI_OFFLINE=1 bash run.sh` opens the previous fixture-based Home, library
 and local search. The bundled Home catalog is fully synthetic. Private local snapshots must be supplied explicitly via `LANE_UI_HOME_SNAPSHOT` and must never be committed. No account is needed for fixture-based UI and playback
 checks. In online mode, the public charts and search retain the existing Lane

@@ -37,6 +37,8 @@ mod vibe_taste;
 mod vibe_blur;
 mod visible_smoke;
 mod settings;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod provider_accounts;
 mod locale;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod overlay;
@@ -239,6 +241,7 @@ struct State {
     catalog_likes: Vec<std::sync::Arc<Track>>,
     local_likes: Vec<Track>,
     playlists: Vec<lane_core::catalog::UserPlaylist>,
+    playlist_art: std::collections::HashMap<String, (f64, ModelRc<i32>)>,
     saved_playlists: Vec<CollectionRow>,
     saved_albums: Vec<CollectionRow>,
     saved_artists: Vec<CollectionRow>,
@@ -279,6 +282,8 @@ impl State {
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        self.desktop.providers.set_owner(ui, None);
         self.session_restore_error = false;
         ui.global::<App>().set_home_share_open(false);
         ui.global::<App>().set_home_share_link("".into());
@@ -326,6 +331,7 @@ impl State {
         self.playable_likes.clear();
         self.collections = collections::Collections::default();
         self.playlists.clear();
+        self.playlist_art.clear();
         self.saved_playlists.clear();
         self.saved_albums.clear();
         self.saved_artists.clear();
@@ -413,6 +419,16 @@ impl State {
         app.set_pin_busy(false);
         app.set_pin_status("".into());
         app.set_detail_pinned(false);
+        app.set_detail(Default::default());
+        app.set_detail_query("".into());
+        app.set_detail_art(ModelRc::default());
+        app.set_detail_matches(ModelRc::default());
+        app.set_detail_tracks(ModelRc::default());
+        app.set_detail_related(ModelRc::default());
+        app.set_detail_description("".into());
+        app.set_detail_status("".into());
+        app.set_detail_saved(false);
+        app.set_detail_ready(false);
         app.set_mix_model(ModelRc::default());
         app.set_mix_tracks(ModelRc::default());
         app.set_popular_model(ModelRc::default());
@@ -422,8 +438,11 @@ impl State {
         ui.set_sidebar_pins(ModelRc::default());
         ui.set_liked_thumbs(ModelRc::default());
         ui.set_playlists(ModelRc::default());
+        ui.set_owned_rows(ModelRc::default());
         account::clear_playlist_tracks(ui);
         ui.set_playlist_title("".into());
+        ui.set_playlist_source("".into());
+        ui.set_playlist_pin(Default::default());
         ui.set_playlist_identity("".into());
         ui.set_playlist_description("".into());
         ui.set_playlist_cover_slot(0);
@@ -438,14 +457,16 @@ impl State {
     }
 
     fn track_row(&self, index: usize) -> TrackRow {
-        let liked = self.track(index).is_some_and(|track| self.liked_ids.contains(&track.id));
+        let data = self.track(index);
+        let liked = data.is_some_and(|track| self.liked_ids.contains(&track.id));
         match self.library.tracks.get(index) {
             Some(track) => TrackRow {
                 liked,
+                added: Default::default(),
                 index: index as i32,
                 title: track.title.clone(),
                 artists: track.artists.clone(),
-                album: SharedString::default(),
+                album: data.and_then(|t| t.album.as_ref()).map_or("", |a| a.title.as_str()).into(),
                 duration: track.duration.clone(),
                 only_on_device: SharedString::default(),
             },
@@ -453,6 +474,7 @@ impl State {
                 let track = &self.remote_tracks[&index];
                 TrackRow {
                     liked,
+                    added: Default::default(),
                     index: index as i32,
                     title: track.title.as_str().into(),
                     artists: track.artists.as_str().into(),
@@ -463,6 +485,7 @@ impl State {
             }
             None => TrackRow {
                 liked: false,
+                added: Default::default(),
                 index: -1,
                 title: SharedString::default(),
                 artists: SharedString::default(),
@@ -832,6 +855,18 @@ mod liked_projection_tests {
     }
 }
 
+fn refresh_playlist_likes(ui: &MainWindow, state: &State) {
+    for rows in [ui.get_playlist_tracks(), ui.global::<App>().get_detail_tracks()] {
+        for (position, mut row) in rows.iter().enumerate() {
+            let liked = state.track(row.index as usize).is_some_and(|track| state.liked_ids.contains(&track.id));
+            if row.liked != liked {
+                row.liked = liked;
+                rows.set_row_data(position, row);
+            }
+        }
+    }
+}
+
 fn refresh_likes(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<App>();
     let query = app.get_liked_query().trim().to_lowercase();
@@ -863,7 +898,11 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
             || track.album.as_ref().is_some_and(|album| album.title.to_lowercase().contains(&query))),
         |index| state.track(index).is_some_and(|track| track.only_on_device.is_none()),
     );
-    let rows = visible.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
+    let rows = visible.iter().map(|&index| {
+        let mut row = state.track_row(index);
+        row.added = account::display_date(state.track(index).and_then(|track| track.liked_at.as_ref()));
+        row
+    }).collect::<Vec<_>>();
     let rows_changed = state.list_model.row_count() != rows.len()
         || !state.list_model.iter().eq(rows.iter().cloned());
     if rows_changed { state.list_model.set_vec(rows); }
@@ -1251,6 +1290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         catalog_likes: Vec::new(),
         local_likes: Vec::new(),
         playlists: Vec::new(),
+        playlist_art: Default::default(),
         saved_playlists: Vec::new(),
         saved_albums: Vec::new(),
         saved_artists: Vec::new(),
@@ -1369,6 +1409,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.offline_likes = Some(likes);
             local_media::refresh_rows(&ui, &state);
             history::refresh_likes(&ui, &state);
+            refresh_playlist_likes(&ui, &state);
             state.sync_vibe_likes();
             refresh_likes(&ui, &mut state);
             collections::library_rows(&ui, &state);
@@ -1403,7 +1444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
     }
-    if matches!(options.scenario.as_str(), "playlist-search-smoke" | "playlist-search-screenshot") {
+    if matches!(options.scenario.as_str(), "playlist-search-smoke" | "playlist-search-screenshot" | "public-playlist-screenshot") {
         if let Some(timer) = visible_smoke::start_playlist(&ui, state.clone(), options.scenario == "playlist-search-smoke") {
             timers.push(timer);
         }
@@ -1566,6 +1607,13 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_shuffle(queue.is_shuffled());
     app.set_repeat(state.desktop.repeat_index());
     app.set_player_loading(player.status == Status::Loading || seeking);
+    app.set_youtube_retry_session(if player.status == Status::Error
+        && player.preferences.youtube_prompt_sign_in
+        && state.desktop.account_owner().is_some()
+        && player.error.as_deref().is_some_and(|e| e.contains("LOGIN_REQUIRED"))
+        && queue.current().is_some_and(|t| lane_platform::catalog::youtube_video_id(&t.id).is_some()) {
+        queue.session().to_string().into()
+    } else { "".into() });
     app.set_player_error(if seeking {
         "Seeking audio…"
     } else if player.status == Status::Loading {

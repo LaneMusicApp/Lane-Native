@@ -701,6 +701,7 @@ pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) 
 }
 
 pub(super) fn clear_playlist_tracks(ui: &MainWindow) {
+    ui.set_playlist_art(ModelRc::default());
     ui.set_playlist_query("".into());
     ui.set_playlist_filter_active(false);
     ui.set_playlist_matches(ModelRc::default());
@@ -711,7 +712,26 @@ pub(super) fn clear_playlist_tracks(ui: &MainWindow) {
     ui.set_playlist_duration("".into());
 }
 
+pub(super) fn display_date(date: Option<&TrackDate>) -> slint::SharedString {
+    let ms = match date {
+        Some(TrackDate::Text(value)) => lane_platform::account::collection_date_ms(value),
+        Some(TrackDate::Number(value)) if value.is_finite() => *value as i64,
+        _ => return Default::default(),
+    };
+    chrono::DateTime::from_timestamp_millis(ms).filter(|_| ms > 0)
+        .map(|date| date.with_timezone(&chrono::Local).format("%d.%m.%Y").to_string().into())
+        .unwrap_or_default()
+}
+
+pub(super) fn playlist_track(item: lane_core::account::PlaylistItem) -> (String, Track) {
+    let mut track: Track = item.track.into();
+    track.playlist_added_at = Some(TrackDate::Text(item.added_at));
+    (item.id, track)
+}
+
 pub(super) fn publish_playlist_tracks(ui: &MainWindow, state: &mut State, tracks: Vec<(String, Track)>) {
+    // The same song can occur more than once, with a different date on each row.
+    let dates: Vec<_> = tracks.iter().map(|(_, t)| display_date(t.playlist_added_at.as_ref())).collect();
     let duration = (tracks.iter().map(|(_, track)| track.duration_ms).sum::<f64>() / 1000.0) as u64;
     let duration = if duration >= 3600 {
         format!("{} hr {} min", duration / 3600, duration / 60 % 60)
@@ -724,7 +744,14 @@ pub(super) fn publish_playlist_tracks(ui: &MainWindow, state: &mut State, tracks
     }).unzip();
     state.playlist_items = state.register_tracks(tracks).into_iter().zip(metadata)
         .map(|(track_index, (id, search_text))| OwnedPlaylistItem { track_index, id, search_text }).collect();
-    let rows: Vec<_> = state.playlist_items.iter().map(|item| state.track_row(item.track_index)).collect();
+    let rows: Vec<_> = state.playlist_items.iter().zip(dates).map(|(item, added)| {
+        let mut row = state.track_row(item.track_index);
+        row.added = added;
+        row
+    }).collect();
+    let art = collections::art_slots(state, &rows);
+    state.playlist_art.insert(state.playlist_id.clone(), (state.playlist_revision, art.clone()));
+    ui.set_playlist_art(art);
     ui.set_playlist_tracks(model(rows));
     refresh_playlist_availability(ui, state);
 }
@@ -848,6 +875,8 @@ pub fn install(
         move || {
             if let Some(ui) = weak.upgrade() {
                 if ui.global::<Auth>().get_busy() { return; }
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                state.borrow().desktop.providers.cancel_sign_ins(&ui);
                 state.borrow_mut().desktop.checkpoint_history(true, false, false);
                 begin(
                     &ui.global::<Auth>(),
@@ -1221,6 +1250,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     match event {
         Event::Signup(response) => signup::apply(&auth, response),
         Event::User(user, owner) => {
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            state.desktop.providers.set_owner(ui, Some(&owner));
             if state.fetches.is_none() {
                 state.fetches = state.catalog.clone().map(crate::remote::Fetches::new);
                 state.home_pending = if state.fetches.is_some() { crate::remote::HOME_FEED_COUNT } else { 0 };
@@ -1407,7 +1438,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             state.playlist_context = format!("playlist:{}", playlist.id);
             state.playlist_id.clone_from(&playlist.id);
             state.playlist_revision = playlist.revision;
-            let mut tracks: Vec<_> = items.into_iter().map(|item| (item.id, item.track.into())).collect();
+            let mut tracks: Vec<_> = items.into_iter().map(playlist_track).collect();
             let mut local_error = None;
             match read_local_entries(playlist.description.as_deref().unwrap_or_default()) {
                 Ok(entries) => {
@@ -1579,6 +1610,7 @@ fn publish_combined_likes(ui: &MainWindow, state: &mut State) {
     state.liked_indices = Some(indices);
     crate::local_media::refresh_rows(ui, state);
     crate::history::refresh_likes(ui, state);
+    crate::refresh_playlist_likes(ui, state);
     state.tags.invalidate();
     state.sync_vibe_likes();
     app.set_track_count(count as i32);
@@ -1600,6 +1632,7 @@ fn show_playlist_summary(ui: &MainWindow, state: &mut State, playlist: &UserPlay
     let target = collections::owned_playlist(state, playlist, 0);
     ui.set_playlist_identity(playlist.id.as_str().into());
     ui.set_playlist_title(playlist.title.as_str().into());
+    ui.set_playlist_source(collections::source_label(description).into());
     ui.set_playlist_description(playlist_description(description).into());
     ui.set_playlist_public(playlist.is_public);
     ui.set_playlist_cover_slot(target.cover_slot);

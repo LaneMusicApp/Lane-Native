@@ -74,6 +74,8 @@ pub struct Preferences {
     pub global_shortcuts: std::collections::BTreeMap<String, ShortcutBinding>,
     pub global_shortcuts_enabled: bool,
     pub pause_on_device_change: bool,
+    pub youtube_account_playback: bool,
+    pub youtube_prompt_sign_in: bool,
     pub audio_output_id: String,
     pub audio_quality: AudioQuality,
     /// Native settings: 0 disables caching, u8::MAX explicitly removes the size limit.
@@ -124,6 +126,8 @@ impl Default for Preferences {
             global_shortcuts: Default::default(),
             global_shortcuts_enabled: false,
             pause_on_device_change: true,
+            youtube_account_playback: true,
+            youtube_prompt_sign_in: true,
             audio_output_id: String::new(),
             audio_quality: AudioQuality::High,
             audio_cache_limit_gb: 1,

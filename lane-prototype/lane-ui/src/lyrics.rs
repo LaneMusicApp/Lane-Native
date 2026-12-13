@@ -70,6 +70,7 @@ impl View {
         let app = ui.global::<App>();
         app.set_lyrics_open(false);
         app.set_lyrics_tab(false);
+        app.set_hold_lyrics_layout(false);
     }
 
     fn store(&mut self) -> Result<&mut SqliteStorage, &'static str> {
@@ -103,9 +104,13 @@ impl View {
         let queue_open = if app.get_fullscreen_player() { app.get_fullscreen_queue_open() }
             else { ui.global::<Shell>().get_queue_open() };
         if !queue_open { app.set_lyrics_tab(false); }
-        let visible = app.get_lyrics_open() || (queue_open && app.get_lyrics_tab());
+        let visible = app.get_fullscreen_player() || app.get_lyrics_open() || (queue_open && app.get_lyrics_tab());
         let target = visible.then(|| track.map(|track| track.id.clone())).flatten();
         if self.target != target {
+            // Retain only the column geometry while the next track loads.
+            if self.loaded.is_some() && app.get_fullscreen_player() {
+                app.set_hold_lyrics_layout(true);
+            }
             self.clear(ui, target);
         }
 
@@ -141,6 +146,9 @@ impl View {
                 self.needs_provider = false;
                 self.start_provider_request(ui, track);
             }
+        }
+        if !app.get_fullscreen_player() || (!self.needs_provider && self.pending.is_none()) {
+            app.set_hold_lyrics_layout(false);
         }
         let active = self.loaded.as_ref().filter(|lyrics| lyrics.synced).map_or(-1, |lyrics| {
             let time = position - f64::from(self.offset_ms);
@@ -314,10 +322,6 @@ fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool
 
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
-    let font = if cfg!(target_os = "windows") { "Consolas" }
-        else if cfg!(target_os = "macos") { "Menlo" }
-        else { "monospace" };
-    app.set_lyrics_editor_font(font.into());
     let weak = ui.as_weak();
     let with_state = move |action: &dyn Fn(&MainWindow, &mut State)| {
         if let Some(ui) = weak.upgrade() && let Ok(mut state) = state.try_borrow_mut() {

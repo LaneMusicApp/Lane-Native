@@ -701,8 +701,8 @@ fn shortcut_font() -> Option<&'static ShortcutFont> {
     static FONT: OnceLock<Option<ShortcutFont>> = OnceLock::new();
     FONT.get_or_init(|| {
         let mut collection = fontique::Collection::new(Default::default());
-        // The Chromium renderer's Linux sans-serif fallback is Liberation Sans.
-        ["SF Pro", "Inter", "Liberation Sans", "Arial"]
+        // Electron prefers Apple system faces before the bundled Inter fallback.
+        ["SF Pro", ".AppleSystemUIFont"]
             .into_iter()
             .find_map(|name| {
                 let family = collection.family_by_name(name)?;
@@ -899,18 +899,18 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Youtube => (
             "YouTube",
-            "Sign in to your YouTube account to prevent playback errors.",
-            "sign in google import playback видео",
+            "Sign in through your browser.",
+            "sign in google import playback видео ютуб вход аккаунт",
         ),
         SettingsPage::Yandex => (
             "Yandex Music",
-            "Import your liked tracks from Yandex Music.",
-            "яндекс музыка импорт",
+            "Sign in through your browser.",
+            "yandex id liked tracks import яндекс музыка импорт вход аккаунт",
         ),
         SettingsPage::Spotify => (
             "Spotify",
-            "Sign in to import personal playlists.",
-            "спотифай импорт",
+            "Sign in through your browser.",
+            "import personal playlists спотифай импорт вход аккаунт",
         ),
         SettingsPage::Connect => (
             "Lane Connect",
@@ -1048,6 +1048,8 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_autoplay(prefs.autoplay_similar);
     settings.set_resume(prefs.default_playback_context == DefaultPlaybackContext::Resume);
     settings.set_pause_on_device_change(prefs.pause_on_device_change);
+    settings.set_youtube_account_playback(prefs.youtube_account_playback);
+    settings.set_youtube_prompt_sign_in(prefs.youtube_prompt_sign_in);
     settings.set_quality(
         QUALITY_LABELS
             .iter()
@@ -1310,11 +1312,13 @@ pub(super) fn restore_library(ui: &MainWindow, state: &State) {
 
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let settings = ui.global::<Settings>();
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    state.borrow().desktop.providers.install(ui);
     let shortcut_feedback = Rc::new(Timer::default());
     settings.set_legacy_effects(std::env::var("LANE_UI_SETTINGS_RENDER").as_deref() == Ok("legacy"));
     settings.set_macos(cfg!(target_os = "macos"));
     if let Some(font) = shortcut_font() {
-        settings.set_shortcut_font(font.family.as_str().into());
+        settings.set_ui_font(font.family.as_str().into());
     }
     settings.set_shortcut_counts(model(
         ShortcutScope::ALL.map(|scope| visible_shortcuts(scope).count() as i32).to_vec(),
@@ -1404,6 +1408,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_title(title.into());
                 settings.set_description(description.into());
                 settings.set_page(page);
+                settings.invoke_refresh_provider();
                 if page == SettingsPage::Shortcuts {
                     // A hidden page may have skipped a preferences refresh.
                     if let Ok(state) = state.try_borrow() {
@@ -1566,6 +1571,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let changed = match setting {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar != value,
                 crate::SettingsToggle::PauseOnDeviceChange => prefs.pause_on_device_change != value,
+                crate::SettingsToggle::YoutubeAccountPlayback => prefs.youtube_account_playback != value,
+                crate::SettingsToggle::YoutubePromptSignIn => prefs.youtube_prompt_sign_in != value,
                 crate::SettingsToggle::Resume => (prefs.default_playback_context == DefaultPlaybackContext::Resume) != value,
                 crate::SettingsToggle::VolumeRepeats => prefs.volume_shortcut_repeats != value,
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled != value,
@@ -1582,6 +1589,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             match setting {
                 crate::SettingsToggle::Autoplay => prefs.autoplay_similar = value,
                 crate::SettingsToggle::PauseOnDeviceChange => prefs.pause_on_device_change = value,
+                crate::SettingsToggle::YoutubeAccountPlayback => prefs.youtube_account_playback = value,
+                crate::SettingsToggle::YoutubePromptSignIn => prefs.youtube_prompt_sign_in = value,
                 crate::SettingsToggle::Resume => {
                     prefs.default_playback_context = if value {
                         DefaultPlaybackContext::Resume

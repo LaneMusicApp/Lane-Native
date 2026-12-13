@@ -1002,9 +1002,42 @@ impl Catalog {
         session.id.clone()
     }
 
-    /// Desktop parity: use the existing Lane client's anonymous direct player
-    /// profiles. Only already-available AAC URLs are accepted; no authentication,
-    /// signature deciphering, access-gate overrides or token minting.
+    /// Only the foreground account profile receives authorization. Never pass
+    /// its headers to media probes, downloads, relays or guest profiles.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn youtube_account_stream(
+        &self, owner: &str, track: &Track, quality: lane_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Option<AudioFile> {
+        use crate::provider_auth::{Attempt, youtube::{TV_AGENT, TV_VERSION}};
+        let id = youtube_video_id(&track.id)?;
+        if cancelled.load(Ordering::Relaxed) || !matches!(self.lane.as_str().trim_end_matches('/'), LANE_API | "https://lane-app.site") {
+            return None;
+        }
+        let (access, page) = Attempt::youtube_access(owner)?;
+        let mut context = serde_json::json!({"client":{
+            "clientName":"TVHTML5", "clientVersion":TV_VERSION, "userAgent":TV_AGENT,
+            "hl":"ru", "gl":"US"
+        }});
+        if let Some(page) = page {
+            context["user"] = serde_json::json!({"onBehalfOfUser":page});
+        }
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        let request = self.youtube_direct.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", TV_AGENT)
+            .header("X-YouTube-Client-Name", "7")
+            .header("X-YouTube-Client-Version", TV_VERSION)
+            .header("Origin", "https://www.youtube.com")
+            .bearer_auth(access.as_str())
+            .timeout(Duration::from_secs(8))
+            .json(&serde_json::json!({"videoId":id, "context":context}));
+        let body = json::<serde_json::Value>(request, "YouTube account player").ok()?;
+        let (url, _) = direct_aac_format(&body, quality)?;
+        let remote = crate::remote_audio::RemoteAudio::probe(self.youtube_direct.clone(), url,
+            TV_AGENT, None, cancelled).ok()?;
+        AudioFile::streaming(remote, ".m4a").ok()
+    }
+
     fn download_direct_youtube(
         &self, id: &str, quality: lane_core::player_state::AudioQuality,
         cancelled: &AtomicBool, progressive: bool, prefetch: bool, limit: Option<Instant>,
@@ -1013,6 +1046,7 @@ impl Catalog {
         let deadline = Instant::now() + Duration::from_secs(if prefetch { 8 } else if progressive { 18 } else { 40 });
         let deadline = deadline.min(limit.unwrap_or(deadline));
         let mut last_error = "YouTube direct audio unavailable".to_owned();
+        let mut login_required = false;
         for profile in YOUTUBE_AUDIO_PROFILES {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Audio load cancelled".into());
@@ -1072,6 +1106,7 @@ impl Catalog {
                 Err(error) => { last_error = error; continue; }
             };
             let summary = youtube_player_summary(&body);
+            login_required |= summary.status == "LOGIN_REQUIRED";
             playback_debug(format_args!("stage=direct_formats track={id} profile={} status={} audio_itags={:?} aac_direct={} aac_cipher={} opus_direct={}",
                 profile.name, summary.status, summary.itags, summary.aac_direct, summary.aac_cipher, summary.opus_direct));
             let Some((url, actual_quality)) = direct_aac_format(&body, quality) else {
@@ -1111,6 +1146,7 @@ impl Catalog {
                 Err(error) => { last_error = error; }
             }
         }
+        if login_required { return Err("YouTube direct player: LOGIN_REQUIRED (no available AAC URL)".into()); }
         Err(last_error)
     }
 

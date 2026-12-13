@@ -2831,6 +2831,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "cpal",
+ "httparse",
  "keyring",
  "lane-audio",
  "lane-core",
@@ -2866,6 +2867,7 @@ dependencies = [
 name = "lane-ui"
 version = "0.0.0"
 dependencies = [
+ "blocking",
  "chrono",
  "fastrand",
  "fontique",

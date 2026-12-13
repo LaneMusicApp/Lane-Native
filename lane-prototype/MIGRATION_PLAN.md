@@ -7,6 +7,31 @@ Lane, уменьшив потребление ресурсов, не измен�
 
 ## Контрольные точки и правила
 
+Плейлисты (13.12.2026): эталон разделов библиотеки — Lane 1.8.20
+`97a0c0f84a5354fe01e2bb3a4381434742c6eaaa`, `src/features/library`.
+В Native добавлены общие колонки списка, даты отдельных вхождений трека,
+коллажи из доступных обложек, сетка, поиск по публичному плейлисту,
+редактирование в шапке и отображение `lane-source` для Spotify / Яндекс Музыки.
+Коллаж собственной подборки в библиотеке доступен после загрузки её треков,
+пока совпадает ревизия и активен тот же аккаунт. Не считать метку источника
+эквивалентом локальных данных Electron: ссылка, владелец, задания импорта,
+проверка совпадений и синхронизация лайков требуют отдельной реализации.
+Локально на Linux: `cargo test --locked --workspace -j 2` (222 прошли,
+6 пропущены), `cargo build --locked --release -p lane-ui -j 2`, офлайн-сценарии
+`playlist-search-smoke` и `likes-smoke` прошли. Просмотрены снимки Native
+1200×780 на синтетических данных: собственный импорт, публичный плейлист,
+сетка любимых. Это не попиксельное сравнение с Electron.
+До приёмки нужны сверка экранов 1.8.20 с одинаковыми данными и масштабом,
+проверка авторизованных сценариев и CI на трёх ОС для итогового коммита.
+
+Шрифты (13.12.2026): сверены `dist/index.html` установленного Electron и
+`Lane-main/index.html`. Вместо сетевой загрузки Google Fonts в Slint встроены
+Inter (прямой и курсив), Geist и Geist Mono из `google/fonts/ofl` (лицензии в
+`lane-ui/assets/fonts`). Основной шрифт — системный SF Pro при наличии, иначе
+Inter; Geist Mono назначен редактору текстов песен и значениям цвета темы.
+Geist зарегистрирован, но в эталоне не назначен основному интерфейсу.
+Визуальная сверка начертаний и переносов на трёх ОС ещё требуется.
+
 - Original: Lane Electron/React 1.8.19 (reference behavior). Новые функции оригинала после этой
   ревизии сверять отдельно; не считать прежнее поведение неизменным.
 - Native: clean Rust/Slint development snapshot. The previous working client is unchanged.
@@ -204,6 +229,12 @@ Lane, уменьшив потребление ресурсов, не измен�
 - [ ] D2 (75–78): lyrics provider cascade, parsers/cache, synchronized lines,
   words/letters karaoke, custom lyrics/offset, track comments. Native desktop:
   LRCLIB fallback, embedded lyrics, bounded cache, LRC/plain rendering and seek.
+  Fullscreen desktop now requests lyrics on entry and track changes. The
+  Electron-style split layout places playback controls under the cover and
+  wrapped lyrics on the right, with line highlighting, follow scrolling,
+  manual browsing, offset-aware seek and a source/timing popover. Without
+  lyrics it uses the compact player; narrow windows retain the lyrics dialog.
+  Visual comparison and device playback timing remain unverified.
   The plain/LRC editor supports paste, file loading and removal. Custom lyrics
   take priority and persist with timing offsets per backend, account and track.
   LRC supports repeated cues and file offsets, with enhanced cues rendered as
@@ -326,7 +357,7 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Audio follow-up against installed Electron 1.8.19: aligned the 598×66 quality card, 210 px dropdown and 328 px equalizer panel. The quality dropdown supports keyboard navigation, closes on Escape without dismissing settings, and saves the selection in the scoped snapshot on change. Sound, Genres, Accents and My presets reuse the PCM equalizer and its 18 factory curves. Editing a dimmed band enables EQ, double-click resets that band, and Reset flattens the curve while keeping the on/off state. Custom presets can be named, recalled and deleted. Volume and reverb remain in the player. Settings search uses the original Audio strings across 17 locales and keeps the EQ visible when filtering the other rows in Audio. Connection runs checks and offers to save a JSON report in one action; after a successful save it can open the report's folder.
 - Audio verification: locked workspace tests and release build passed on Linux. X11 comparisons used empty, isolated libraries in AMOLED at 1200×780 and 1100×705. The pointer walkthrough verified three EQ categories, drag-to-+7 dB at 500 Hz, double-click and global reset, custom preset creation/reapply/delete, search (including Russian), scrolling, and the saved state in a new Native process. A loopback service and test file chooser verified report writing, the open-folder path, and cancellation without modifying the saved report. The settings smoke passed at both X11 sizes and at 1100×705 on headless Wayland, including Escape, keyboard selection and reopening the scoped snapshot before a periodic checkpoint.
 - Audio is still partial: only the three AAC preferences resolve in Native. The two higher-quality entries are visibly disabled pending 320 kbps and lossless resolution on the original authenticated playback route, and the Standard codec differs. Native probes are not the complete Electron diagnostic suite. Visual differences include text metrics, backdrop and menu motion; real-device audio and cross-platform checks remain open.
-- Remaining settings screens: interface language, provider accounts and imports (YouTube/Yandex/Spotify), Lane Connect, Discord RPC, profile media customization and signed update flows. The development build does not use the stable update channel. Electron 1.8.19 does not offer Liquid Glass on desktop.
+- Remaining settings screens: interface language, provider account acceptance and imports (YouTube/Yandex/Spotify), Lane Connect, Discord RPC, profile media customization and signed update flows. The development build does not use the stable update channel. Electron 1.8.19 does not offer Liquid Glass on desktop.
 - The [desktop settings audit](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) inventories all 13 Electron tabs, including integration placeholders, nested states, scroll, settings search and motion. Dialog/backdrop, tab selection, dropdown and control transitions remain open for Native parity.
 
 ### Settings and memory follow-up (12 Dec 2026)
@@ -373,9 +404,20 @@ The public repository contains a clean source snapshot of the latest stacked des
 
 - Reference `e88f753`, native upstream `55ded52`; local base `4f97f5c` contains both PR #8 (`34f235a`) and PR #12 (`20f9a18`). The [tab matrix](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) records remaining work.
 - Implemented inline Overlay global binding capture/reset using the shared shortcut registry. Settings search now indexes the Electron navigation strings for all 13 tabs. Overlay row search includes all 17 locales. Appearance and Overlay changes enqueue scoped snapshot writes on change.
-- Spotify and Yandex Music are **partial**: their independent Library visibility switches recognize the reference `lane-source` marker. Existing snapshots show both providers by default. Filtering leaves playlist IDs, pins, search and server contents intact. Legacy Spotify localStorage import metadata is not migrated. Account sign-in/import is **absent**.
+- Spotify and Yandex Music are **partial**: their independent Library visibility switches recognize the reference `lane-source` marker. Existing snapshots show both providers by default. Filtering leaves playlist IDs, pins, search and server contents intact. Legacy Spotify localStorage import metadata is not migrated. Imports remain **absent**.
 - **Verified locally**: locked workspace tests (176 passed, six ignored), release build, Linux offline settings smoke including restored preferences at 1200×780, 1100×705 and 125% scale. Signed updates, live integrations and physical-device acceptance remain unverified.
 - Linux `settings-profile`, fast path, 1100×705, synthetic library, one 20 s run each with the pre-change release binary and rebuilt binary: navigation scroll p95 19.96 → 17.78 ms, body scroll 19.87 → 17.86 ms; page-switch interval p95 150.68 → 154.11 ms (includes scheduled gaps). Mean nav frame interval 16.79 → 16.63 ms (~59.6 → 60.1 frames/s during the sample). Process peak RSS 116792 → 116700 KiB, process CPU 9% → 10%. No per-process GPU measurement; a single run does not establish a performance improvement.
+
+### Settings: вход в аккаунты сервисов (13 декабря 2026)
+
+- Desktop: добавлены карточки Яндекс ID, YouTube и Spotify, вход через системный браузер (OAuth code + PKCE, локальный callback, проверка `state`), отмена, проверка профиля при подключении и восстановлении, локальный выход. Сеансы в системном хранилище разделены по сервису и владельцу Lane с учётом backend. Проверка при открытии вкладки, повторная проверка не чаще раза в пять минут; Google/Spotify обновляют истёкший токен при наличии refresh, Яндекс запрашивает повторный вход.
+- [Настройка OAuth](README.md#подключение-яндекса-youtube-и-spotify-desktop): Spotify использует публичную регистрацию Lane Desktop; Яндекс ID и Google требуют регистрации клиента. Доступ к каталогу Яндекс Музыки, импорт, синхронизация и мобильные клиенты остаются открытыми.
+- YouTube desktop — сверено с `YoutubeTab.tsx`, `YoutubeSignInNotice.tsx`, `youtubeSignInStore.ts` и `streamResolver.ts` Electron 1.8.19. Убрано ручное переключение каналов. Добавлены два параметра воспроизведения для каждого владельца Lane, восстановление при подключении владельца, приоритет аккаунта перед публичным прямым запросом, карточка входа при `LOGIN_REQUIRED`, обновление истёкшего кода и повтор только для заблокированной сессии. Ручной вход не запускает плеер.
+- Отличия: Electron получает параметры клиента во время работы (`tvOauthClient.ts`); Native использует собственную регистрацию Google Device Authorization или Desktop PKCE через JSON. Синхронизация библиотеки YouTube, серверный обмен сессиями и параллельная гонка с серверным аудио не перенесены. Реальная активация, права InnerTube, воспроизведение, отзыв и выход не проверены. Результаты ниже относятся к предыдущей версии карточек.
+- Отображаемый канал выбирается по сохранённому `pageId`, затем по `isSelected` YouTube и лишь затем по порядку ответа, как в Electron. Linux: `cargo test --locked --workspace -j 2` — 222 пройдено, 6 пропущено. Синтетически проверены выбор канала, изоляция при выходе, обработка кода и показ карточки после восстановления сессии.
+- Linux, `cargo test --locked --workspace -j 2`: 217 пройдено, 6 пропущено. Синтетические проверки охватывают локальный HTTP-ответ, PKCE и устаревшие редиректы, разделение хранилища, отмену и поздние ответы, ошибки восстановления и нажатия кнопок трёх карточек Slint.
+- На Linux прошли `cargo build --locked --release -p lane-ui -j 2` и офлайн-проверка `settings-smoke` на собранном бинарнике в Weston (1200×780, отдельный тестовый профиль).
+- Проверка реальных аккаунтов: отдельно подтвердить вход, восстановление после перезапуска, отзыв доступа, смену пользователя Lane и выход на Linux, Windows и macOS. До продвижения обязателен CI на всех трёх ОС на точном коммите.
 
 ## Post-Codex regression audit (10 Dec 2026)
 

@@ -160,6 +160,8 @@ mod synthetic_fixture_tests {
 
 
 pub struct Desktop {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) providers: crate::provider_accounts::Controller,
     pub library: LikedLibrary,
     pub player: PlayerState,
     pub audio: Option<StreamingPlayer>,
@@ -340,6 +342,8 @@ impl Desktop {
             return Ok(Self {
                 last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                providers: Default::default(),
                 sidebar_expanded: false, liked_view: 0, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
                 audio_fixture: None, audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
                 catalog, audio_cache: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
@@ -386,6 +390,8 @@ impl Desktop {
             session_storage: if remember_session { Some(SessionWriter::new(storage, saved.map(|entry| entry.version), None)?) } else { None },
             player_owner: None,
             account_commands: None,
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            providers: Default::default(),
             audio_dir: std::env::var_os("LANE_UI_AUDIO_DIR").map(PathBuf::from),
             audio: None,
             output_monitor: Default::default(),
@@ -1111,6 +1117,15 @@ impl Desktop {
         if let Some(prefetch) = self.prefetch.take() { self.audio_downloads.retire(prefetch.download); }
     }
 
+    fn youtube_account_first(&self, id: &str) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        return self.player.preferences.youtube_account_playback
+            && lane_platform::catalog::youtube_video_id(id).is_some()
+            && self.providers.youtube_connected(self.player_owner.as_deref());
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        { let _ = id; false }
+    }
+
     fn maybe_prefetch_audio(&mut self) {
         if self.player.status != Status::Playing || self.catalog.is_none() ||
             self.audio_fixture.is_some() || self.audio_request.is_some() ||
@@ -1121,6 +1136,7 @@ impl Desktop {
             .filter(|track| !track.id.starts_with("local:") && track.only_on_device.is_none())
             .map(|track| (**track).clone());
         let Some(track) = next else { self.cancel_prefetch(); return };
+        if self.youtube_account_first(&track.id) { self.cancel_prefetch(); return; }
         let quality = self.player.preferences.audio_quality;
         if self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == quality) { return; }
         self.cancel_prefetch();
@@ -1134,7 +1150,7 @@ impl Desktop {
     fn start_audio_download(&mut self) {
         if !self.audio_downloads.can_start() { return; }
         let Some((session, track)) = self.audio_request.take() else { return };
-        if self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == self.player.preferences.audio_quality) {
+        if !self.youtube_account_first(&track.id) && self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == self.player.preferences.audio_quality) {
             let mut download = self.prefetch.take().expect("checked prefetch").download;
             download.session = session;
             self.audio_downloads.active = Some(download);
@@ -1152,6 +1168,8 @@ impl Desktop {
         let id = track.id.clone();
         let catalog = self.catalog.clone();
         let account = self.account_commands.clone().zip(self.player_owner.clone());
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        let account_first = self.youtube_account_first(&id);
         let cache = self.audio_cache.clone();
         let quality = self.player.preferences.audio_quality;
         // Capture at scheduling time: a clear/limit change before the worker
@@ -1181,10 +1199,14 @@ impl Desktop {
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    // Try a directly playable public YouTube stream first,
-                    // just as look-ahead does. A healthy stream never waits
-                    // for the account worker's unrelated network queue.
+                    // Private streams never receive a public cache write quality.
                     let direct = if session != 0 && account.is_some() && lane_platform::catalog::youtube_video_id(&id).is_some() {
+                        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                        let private = account.as_ref().filter(|_| account_first).and_then(|(_, owner)|
+                            catalog.youtube_account_stream(owner, &track, quality, &flag));
+                        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+                        let private: Option<AudioFile> = None;
+                        private.or_else(|| {
                         match catalog.prefetch_track_audio_with_quality(&track, quality, &flag) {
                             Ok((audio, retrieved_quality)) => {
                                 store_quality = Some(retrieved_quality);
@@ -1195,6 +1217,7 @@ impl Desktop {
                                 None
                             }
                         }
+                        })
                     } else { None };
                     if let Some(audio) = direct { Ok(audio) } else {
                     let server = account.filter(|_| session != 0 && !flag.load(Ordering::Relaxed)).and_then(|(commands, owner)| {

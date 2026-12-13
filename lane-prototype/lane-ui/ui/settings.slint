@@ -6,7 +6,7 @@ import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
-export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Local, HideYandexImports, HideSpotifyImports, YoutubeAccountPlayback, YoutubePromptSignIn, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
 export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Sidebar, Liked, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
@@ -30,7 +30,8 @@ export global Settings {
     in property <[SettingEntry]> storage-entries;
     in property <[ShortcutRow]> shortcut-rows;
     in property <[int]> shortcut-counts;
-    in property <string> shortcut-font: "Inter";
+    in property <string> ui-font: "Inter";
+    out property <string> shortcut-font: ui-font;
     out property <int> shortcut-language: Language.selected;
     in-out property <length> shortcut-width: 598px;
     in-out property <ShortcutScope> shortcut-scope;
@@ -71,6 +72,24 @@ export global Settings {
     in property <bool> show-local;
     in property <bool> hide-yandex-imports;
     in property <bool> hide-spotify-imports;
+    in property <string> provider-name;
+    in property <string> provider-message: "Desktop only";
+    in property <string> provider-button;
+    in property <bool> provider-can-forget;
+    in property <bool> provider-setup;
+    in property <string> activation-code;
+    in property <bool> youtube-account-playback;
+    in property <bool> youtube-prompt-sign-in;
+    in property <bool> youtube-notice;
+    in property <bool> youtube-busy;
+    in property <bool> youtube-connected;
+    in property <bool> youtube-declined;
+    in property <string> youtube-error;
+    callback youtube-notice-action(bool);
+    callback youtube-prompt();
+    callback refresh-provider();
+    callback open-provider-setup();
+    callback provider-action(string, bool);
     in property <bool> remember-category;
     in property <bool> remember-layout;
     in property <[string]> themes;
@@ -446,16 +465,29 @@ component ThemeColorPicker inherits Rectangle {
                     clicked => { hex.text = self.description; root.sync-sliders(); }
                 }
             }
-            Text { text: Language.t("Hue") + " · " + round(hue.value) + "°"; color: Theme.secondary; }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Hue") + " · "; color: Theme.secondary; }
+                Text { text: round(hue.value) + "°"; font-family: "Geist Mono"; color: Theme.secondary; }
+            }
             hue := Slider { accessible-label: Language.t("Hue"); maximum: 360; step: 1; changed => { root.sync-hex(); } }
-            Text { text: Language.t("Saturation") + " · " + round(saturation.value) + "%"; color: Theme.secondary; }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Saturation") + " · "; color: Theme.secondary; }
+                Text { text: round(saturation.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
+            }
             saturation := Slider { accessible-label: Language.t("Saturation"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
-            Text { text: Language.t("Brightness") + " · " + round(brightness.value) + "%"; color: Theme.secondary; }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Brightness") + " · "; color: Theme.secondary; }
+                Text { text: round(brightness.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
+            }
             brightness := Slider { accessible-label: Language.t("Brightness"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
             HorizontalLayout {
                 spacing: 10px;
                 Text { text: "HEX"; color: Theme.secondary; vertical-alignment: center; }
                 hex := LineEdit {
+                    font-family: "Geist Mono";
                     accessible-label: "Custom color in hexadecimal";
                     edited => { root.sync-sliders(); }
                     accepted => { root.save(); }
@@ -675,7 +707,7 @@ export component SettingsDialog inherits Rectangle {
         Settings.show-recording-modifiers(0);
         if was-recording { Settings.refresh-shortcuts(); }
     }
-    public function activate() { scope.focus(); }
+    public function activate() { scope.focus(); Settings.refresh-provider(); }
     function toggle-recording(target-scope: ShortcutScope, action: ShortcutAction) {
         let already-recording = Settings.recording == action && Settings.recording-scope == target-scope;
         root.cancel-recording();
@@ -910,7 +942,7 @@ export component SettingsDialog inherits Rectangle {
                                 if Settings.show-custom-color && Settings.theme == 10: SettingRow {
                                     title: Language.t("Theme color"); description: Language.t("Pick a color. Lane softens it and adapts the rest of the palette.");
                                     SettingButton {
-                                        width: 112px; label: Settings.custom-color; left-aligned: true;
+                                        width: 112px; label: Settings.custom-color; left-aligned: true; font-family: "Geist Mono";
                                         description: "Custom color: " + self.label; background: Theme.hover;
                                         Rectangle { x: 10px; width: 18px; height: 18px; border-radius: 5px; background: Theme.custom-seed; }
                                         clicked => { color-dialog.show(); }
@@ -1233,9 +1265,59 @@ export component SettingsDialog inherits Rectangle {
                             if Settings.overlay-message != "": SettingRow { title: Settings.overlay-message; }
                             if Settings.shortcut-message != "": SettingRow { title: Settings.shortcut-message; }
                         }
-                        if Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify: SettingCard {
-                            SettingRow { title: Settings.title; description: "Account sign-in and import are not available in Native yet."; }
-                            import-visibility := SettingRow {
+                        if Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify || Settings.page == SettingsPage.Youtube: provider-card := SettingCard {
+                            property <string> client-id;
+                            property <SettingsPage> service: Settings.page;
+                            changed service => { self.client-id = ""; }
+                            SettingRow {
+                                title: Settings.provider-name == "" ? Language.t("Account") : Settings.provider-name;
+                                description: Language.t(Settings.provider-message);
+                                font-family: Settings.ui-font;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    if Settings.provider-can-forget: AccountButton {
+                                        width: 110px; height: 32px; label: Language.t("Sign out");
+                                        enabled: !Auth.locked && !Auth.busy;
+                                        clicked => { Settings.provider-action("", true); }
+                                    }
+                                    if Settings.provider-button != "": AccountButton {
+                                        width: 124px; height: 32px; label: Language.t(Settings.provider-button);
+                                        description: self.label + ": " + Language.t(Settings.title);
+                                        primary: Settings.provider-button == "Sign in";
+                                        enabled: !Auth.locked && (!Auth.busy || Settings.provider-button == "Cancel");
+                                        clicked => { Settings.provider-action(provider-card.client-id, false); }
+                                    }
+                                }
+                            }
+                            if Settings.provider-setup && Settings.page == SettingsPage.Yandex: VerticalLayout {
+                                padding-left: 16px; padding-right: 16px; padding-bottom: 12px; spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Yandex ID · login:info\nRedirect URI: http://127.0.0.1:43822/yandex/callback";
+                                        color: Theme.tertiary; font-size: 12px; wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                    AccountButton {
+                                        width: 124px; height: 32px; label: "Yandex OAuth ↗";
+                                        clicked => { Settings.open-provider-setup(); }
+                                    }
+                                }
+                                LineEdit {
+                                    placeholder-text: "Yandex OAuth Client ID";
+                                    text <=> provider-card.client-id;
+                                    accepted => { Settings.provider-action(self.text, false); }
+                                }
+                            }
+                            if Settings.provider-setup && Settings.page == SettingsPage.Youtube: SettingRow {
+                                title: "Google Cloud · YouTube Data API v3";
+                                description: Language.t("Choose the Desktop app OAuth JSON file when signing in.");
+                                AccountButton {
+                                    width: 124px; height: 32px; label: "Google Cloud ↗";
+                                    clicked => { Settings.open-provider-setup(); }
+                                }
+                            }
+                            if Settings.page != SettingsPage.Youtube: import-visibility := SettingRow {
                                 title: Language.t(Settings.page == SettingsPage.Spotify ? "Hide Spotify imports from the library" : "Hide the imported tracks playlist");
                                 SettingSwitch {
                                     label: import-visibility.title;
@@ -1244,7 +1326,25 @@ export component SettingsDialog inherits Rectangle {
                                 }
                             }
                         }
-                        if (Settings.page == SettingsPage.Overlay && !Settings.overlay-available) || Settings.page == SettingsPage.Youtube
+                        if Settings.page == SettingsPage.Youtube: SettingCard {
+                            playback-account := SettingRow {
+                                title: Language.t("Play through your account");
+                                description: Language.t("Request YouTube audio with your signed-in account so streams are not blocked.");
+                                SettingSwitch {
+                                    label: playback-account.title; checked: Settings.youtube-account-playback;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.YoutubeAccountPlayback, value); }
+                                }
+                            }
+                            prompt-account := SettingRow {
+                                title: Language.t("Ask to sign in");
+                                description: Language.t("Show the sign-in card when YouTube blocks playback instead of skipping the track.");
+                                SettingSwitch {
+                                    label: prompt-account.title; checked: Settings.youtube-prompt-sign-in;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.YoutubePromptSignIn, value); }
+                                }
+                            }
+                        }
+                        if (Settings.page == SettingsPage.Overlay && !Settings.overlay-available)
                             || Settings.page == SettingsPage.Connect || Settings.page == SettingsPage.Discord: SettingCard {
                             SettingRow { title: Settings.title; description: "This integration is not available in Native yet."; }
                         }

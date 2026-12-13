@@ -1311,10 +1311,22 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
         ("fixture-3", Track { id: "playlist-fixture-crossing".into(), title: "Crossing".into(), artists: "Mallow".into(), duration_ms: 245_000.0, ..Track::default() }),
         ("fixture-4", repeated),
     ];
-    let tracks = tracks.into_iter().map(|(id, track)| (id.to_owned(), track)).collect();
+    let tracks: Vec<_> = tracks.into_iter().enumerate().map(|(position, (id, mut track))| {
+        track.cover_url = format!("https://example.invalid/fixture-cover-{}.png", if position == 4 { 2 } else { position });
+        track.playlist_added_at = Some(lane_core::client_track::TrackDate::Number(
+            1_700_000_000_000.0 + position as f64 * 86_400_000.0,
+        ));
+        (id.to_owned(), track)
+    }).collect();
+    let public_tracks: Vec<_> = tracks.iter().map(|(_, track)| track.clone()).collect();
+    if std::env::var("LANE_UI_SCENARIO").as_deref() == Ok("public-playlist-screenshot") {
+        crate::collections::preview_playlist(ui, &mut state.borrow_mut(), public_tracks);
+        return None;
+    }
     crate::account::install_playlist_page(ui, state.clone());
     ui.set_playlist_identity("playlist-fixture".into());
     ui.set_playlist_title("Late Night Routes".into());
+    ui.set_playlist_source(crate::collections::source_label("Demo\n\n\u{2063}lane-source:spotify").into());
     ui.set_playlist_description("A synthetic playlist for desktop testing.".into());
     ui.set_playlist_editable(true);
     {
@@ -1359,6 +1371,12 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
             0 => {
                 assert!(ui.get_playlist_query().is_empty());
                 assert_eq!(ui.get_playlist_tracks().row_count(), 5);
+                let rows = ui.get_playlist_tracks();
+                let first = rows.row_data(2).unwrap();
+                let second = rows.row_data(4).unwrap();
+                assert_eq!(first.index, second.index);
+                assert!(!first.added.is_empty() && first.added != second.added);
+                assert_eq!(ui.get_playlist_source().as_str(), "Spotify");
                 assert_eq!(ui.get_playlist_track_matches().row_count(), 0);
                 key("beacon".into());
                 assert!(ui.get_playlist_query().is_empty(), "a new playlist must leave the search unfocused");
@@ -1411,6 +1429,16 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
                 assert!(!ui.get_playlist_filter_active());
                 key(Key::Escape.into());
                 assert_eq!(ui.global::<App>().get_page(), 8, "Escape in the empty field blurs without leaving the playlist");
+                crate::collections::preview_playlist(&ui, &mut state.borrow_mut(), public_tracks.clone());
+                let app = ui.global::<App>();
+                app.set_detail_query("blue hour".into());
+                app.invoke_filter_detail();
+                assert_eq!(app.get_detail_matches().iter().collect::<Vec<_>>(), [2, 4]);
+                let rows = app.get_detail_tracks();
+                assert_ne!(rows.row_data(2).unwrap().added, rows.row_data(4).unwrap().added);
+            }
+            5 => {
+                assert_eq!(ui.global::<App>().get_page(), 9);
                 println!("PLAYLIST_SEARCH_SMOKE_OK matches=3 queue=4 keyboard=true");
                 let _ = slint::quit_event_loop();
             }
@@ -1798,6 +1826,74 @@ mod menu_tests {
     }
 
     #[test]
+    fn provider_cards_dispatch_account_actions_on_the_selected_tab() {
+        use crate::{Settings, SettingsPage};
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<Shell>().set_settings_open(true);
+        let settings = ui.global::<Settings>();
+        let clicks = Rc::new(Cell::new(0));
+        settings.on_provider_action({
+            let clicks = clicks.clone();
+            move |_, forget| {
+                assert!(!forget);
+                clicks.set(clicks.get() + 1);
+            }
+        });
+        ui.show().unwrap();
+        for (page, label, expected) in [
+            (SettingsPage::Spotify, "Sign in", 1),
+            (SettingsPage::Yandex, "Cancel", 2),
+            (SettingsPage::Youtube, "Sign out", 3),
+        ] {
+            settings.set_page(page);
+            settings.set_provider_message("Account".into());
+            settings.set_provider_button(label.into());
+            slint::platform::update_timers_and_animations();
+            click(ui.window(), 950.0, 164.0);
+            assert_eq!(clicks.get(), expected, "{page:?}");
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn youtube_notice_waits_for_restore_and_does_not_prompt_connected_users() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let settings = ui.global::<crate::Settings>();
+        let app = ui.global::<App>();
+        let prompts = Rc::new(Cell::new(0));
+        settings.on_youtube_prompt({
+            let prompts = prompts.clone();
+            move || prompts.set(prompts.get() + 1)
+        });
+        ui.show().unwrap();
+        settings.set_youtube_busy(true);
+        app.set_youtube_retry_session("1".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(prompts.get(), 0);
+        settings.set_youtube_busy(false);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(prompts.get(), 1);
+        settings.set_youtube_connected(true);
+        app.set_youtube_retry_session("2".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(prompts.get(), 1);
+        settings.set_youtube_declined(true);
+        settings.set_youtube_connected(false);
+        app.set_youtube_retry_session("3".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(prompts.get(), 1);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn daily_mix_menu_selects_and_dismisses_in_window() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -1939,6 +2035,22 @@ mod menu_tests {
         click(ui.window(), 813.0, 28.0);
         assert!(!app.get_fullscreen_queue_open(), "fullscreen queue back");
         assert!(app.get_fullscreen_player());
+        app.set_lyrics_offset(500.0);
+        app.set_lyrics_synced(true);
+        app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(vec![crate::LyricRow {
+            text: "Fixture verse".into(), timestamp_ms: 29_500.0,
+        }])));
+        slint::platform::update_timers_and_animations();
+        let split: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        assert!(split[0] + split[2] <= 600.0, "lyrics need the right half: {split:?}");
+        click(ui.window(), 715.0, 94.0);
+        assert!((seek.get() - 0.25).abs() < 0.001, "inline lyrics seek includes offset");
+        app.set_lyrics_synced(false);
+        seek.set(-1.0);
+        click(ui.window(), 715.0, 94.0);
+        assert_eq!(seek.get(), -1.0, "plain lyrics must not seek");
+        app.set_lyrics_lines(Default::default());
+        assert_eq!(ui.get_fullscreen_cover_bounds().iter().collect::<Vec<_>>(), cover);
         click(ui.window(), 20.0, 18.0);
         assert!(!app.get_fullscreen_player(), "fullscreen back");
         assert!(shell.get_queue_open(), "normal queue state was not lost");
