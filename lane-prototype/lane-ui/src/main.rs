@@ -2020,7 +2020,7 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 
     #[cfg(not(target_os = "android"))]
     {
-        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::{event::WindowEvent, window::ResizeDirection}};
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
         // Do not query zoom state inside macOS window events. Sampling the
         // stalled library smoke showed WindowDelegate::is_zoomed repeatedly
         // calling NSWindow::setStyleMask, which generates more window events
@@ -2031,6 +2031,9 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
             let state = _state.clone();
             ui.window().on_winit_window_event(move |_window, event| {
                 if let Some(ui) = weak.upgrade() {
+                    if matches!(event, WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. }) {
+                        ui.global::<App>().set_volume_open(false);
+                    }
                     if matches!(event, WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled | WindowEvent::DroppedFile(_))
                         && let Ok(mut state) = state.try_borrow_mut()
                         && local_media::drop_event(&ui, &mut state, event) {
@@ -2059,15 +2062,6 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
                 } else {
                     ui.window().with_winit_window(|window| { let _ = window.drag_window(); });
                 }
-            }
-        });
-        let weak = ui.as_weak();
-        shell.on_window_resize(move |direction| {
-            let directions = [ResizeDirection::West, ResizeDirection::East, ResizeDirection::North,
-                ResizeDirection::South, ResizeDirection::NorthWest, ResizeDirection::NorthEast,
-                ResizeDirection::SouthWest, ResizeDirection::SouthEast];
-            if let (Some(ui), Some(&direction)) = (weak.upgrade(), directions.get(direction as usize)) {
-                ui.window().with_winit_window(|window| { let _ = window.drag_resize_window(direction); });
             }
         });
     }

@@ -12,7 +12,6 @@ export global Shell {
     in-out property <bool> edge-to-edge: false;
     in-out property <bool> minimize-disabled: false;
     callback window-action(int);
-    callback window-resize(int);
     callback open-search();
     callback search(string, bool);
 }
@@ -97,6 +96,7 @@ export component ChromeButton inherits Rectangle {
     wheel(step) => { return reject; }
     out property <bool> focused: keys.has-focus;
     callback clicked;
+    callback context-menu();
     width: 30px;
     height: 30px;
     accessible-role: button;
@@ -152,6 +152,11 @@ export component ChromeButton inherits Rectangle {
     pointer := TouchArea {
         enabled: root.enabled;
         mouse-cursor: MouseCursor.pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                root.context-menu();
+            }
+        }
         scroll-event(event) => {
             if event.modifiers.control || event.delta-y == 0px { return reject; }
             return root.wheel(event.delta-y > 0px ? 0.04 : -0.04);
@@ -387,24 +392,4 @@ export component WindowControls inherits Rectangle {
             clicked => { Shell.window-action(2); }
         }
     }
-}
-
-component ResizeHandle inherits TouchArea {
-    in property <int> direction;
-    pointer-event(event) => {
-        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-            Shell.window-resize(root.direction);
-        }
-    }
-}
-
-export component ResizeEdges inherits Rectangle {
-    ResizeHandle { width: 5px; x: 0; y: 8px; height: parent.height - 16px; direction: 0; mouse-cursor: w-resize; }
-    ResizeHandle { width: 5px; x: parent.width - self.width; y: 8px; height: parent.height - 16px; direction: 1; mouse-cursor: e-resize; }
-    ResizeHandle { height: 5px; x: 8px; y: 0; width: parent.width - 16px; direction: 2; mouse-cursor: n-resize; }
-    ResizeHandle { height: 5px; x: 8px; y: parent.height - self.height; width: parent.width - 16px; direction: 3; mouse-cursor: s-resize; }
-    ResizeHandle { width: 8px; height: 8px; x: 0; y: 0; direction: 4; mouse-cursor: nw-resize; }
-    ResizeHandle { width: 8px; height: 8px; x: parent.width - self.width; y: 0; direction: 5; mouse-cursor: ne-resize; }
-    ResizeHandle { width: 8px; height: 8px; x: 0; y: parent.height - self.height; direction: 6; mouse-cursor: sw-resize; }
-    ResizeHandle { width: 8px; height: 8px; x: parent.width - self.width; y: parent.height - self.height; direction: 7; mouse-cursor: se-resize; }
 }

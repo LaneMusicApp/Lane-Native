@@ -432,6 +432,22 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Native playback speed and pitch now use actual streaming PCM DSP; the Electron picker presets, bidirectional linked controls and reverb amount are wired to these preferences. See [playback parity follow-up](../docs/ELECTRON_PLAYBACK_PARITY_2026-12-11.md).
 - Public playback can attempt an alternate provider with conservative recording matching and stops on rate limiting. Full-file staging, actual provider audio, authenticated Liner playback, full quality options and visual acceptance are separate remaining gates.
 
+### Desktop window, menus and Lane Flow (2026-12-13)
+
+- Use Slint's frameless resize border so winit handles the press before a
+  widget can grab it. Manual resize/release acceptance is still required on
+  each desktop window manager.
+- The mini volume slider uses one hover region and a 140 ms leave timer.
+  Headless pointer tests cover crossing to the slider, dragging and leaving
+  without another click.
+- Track menus share actions across right-click and overflow triggers, including
+  the virtualized queue. Removal stays specific to its source. Account actions
+  still require separate live acceptance.
+- Fullscreen Lane Flow estimates a sweep from synced line starts, not from
+  supplied word timestamps. Switching to source mode preserves the original
+  cues, seek and offset. Synthetic tests cover instrumental gaps, plain text
+  and switching between both modes. Exact-commit desktop CI pending.
+
 ### Desktop player interaction follow-up (2026-12-13)
 
 - The mini bar and fullscreen player share artist navigation and transport actions. The mini bar seeks on the exposed surface; controls and artist links have independent hit targets. Volume, equalizer and speed/pitch panels use separate hover, wheel and click handling. The device picker uses the existing Connect peer model and transfer callback, and routes unpaired users to Connect settings.

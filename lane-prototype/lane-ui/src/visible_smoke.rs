@@ -2289,12 +2289,30 @@ mod menu_tests {
         ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(1053.0, player_y) });
         slint::platform::update_timers_and_animations();
         assert!(app.get_volume_open(), "volume opens without clicking");
+        click(ui.window(), 1053.0, player_y);
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: LogicalPosition::new(1053.0, player_y), delta_x: 0.0, delta_y: -120.0,
         });
         assert!((volume.get() - 0.66_f32.powi(2)).abs() < 0.001, "volume wheel changes level, not gain");
+        // Cross the toolbar padding and pause on the slider beyond the leave delay.
+        for offset in [16.0, 13.0, 4.0, -52.0] {
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(1053.0, ui.get_player_top() + offset),
+            });
+            slint::platform::update_timers_and_animations();
+        }
+        std::thread::sleep(Duration::from_millis(170));
+        slint::platform::update_timers_and_animations();
+        assert!(app.get_volume_open(), "crossing to the volume slider must not dismiss it");
         click(ui.window(), 1053.0, ui.get_player_top() - 52.0);
         assert!((volume.get() - 0.25).abs() < 0.12, "mini volume popup: {}", volume.get());
+        drag(ui.window(), 1053.0, ui.get_player_top() - 52.0, ui.get_player_top() - 100.0);
+        assert!(volume.get() > 0.75, "mini volume drag: {}", volume.get());
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(500.0, 360.0) });
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(180));
+        slint::platform::update_timers_and_animations();
+        assert!(!app.get_volume_open(), "volume must close without another click");
         click(ui.window(), 1085.0, player_y);
         assert!(app.get_devices_open() && !app.get_volume_open());
         click(ui.window(), 1050.0, ui.get_player_top() - 24.0);
@@ -2349,8 +2367,15 @@ mod menu_tests {
         assert_eq!(reordered.get(), (0, 1), "queue drag must reorder selected occurrence");
         right_click(ui.window(), 820.0, 135.0);
         assert_eq!(app.get_queue_context_position(), 0, "queue context menu");
-        click(ui.window(), 860.0, 157.0);
+        click(ui.window(), 860.0, 325.0);
         assert_eq!(removed.get(), 0, "queue context remove must target selected row");
+        assert_eq!(app.get_queue_context_position(), -1);
+        let queued = Rc::new(Cell::new(-1));
+        app.on_enqueue_track({ let queued = queued.clone(); move |index, _| queued.set(index) });
+        click(ui.window(), 1156.0, 205.0);
+        assert_eq!(app.get_queue_context_position(), 1, "three dots target the second occurrence");
+        click(ui.window(), 970.0, 300.0);
+        assert_eq!(queued.get(), 1, "queue menu must keep the clicked track after dismissal");
         assert_eq!(app.get_queue_context_position(), -1);
         click(ui.window(), 813.0, 28.0);
         assert!(!app.get_fullscreen_queue_open(), "fullscreen queue back");
@@ -2358,7 +2383,23 @@ mod menu_tests {
         click(ui.window(), controls_x + 10.0, top + 40.0);
         assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
         assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
+        app.set_lyrics_provider("LRCLIB".into());
+        app.set_lyrics_synced(true);
+        app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(vec![crate::LyricRow {
+            text: "Synthetic phrase".into(), timestamp_ms: 0.0, flow_ms: 1800.0,
+        }])));
+        app.set_lyrics_current(0);
         app.invoke_open_fullscreen();
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(350));
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 620.0, 17.0);
+        assert!(app.get_lyrics_picker() && app.get_lyrics_flow());
+        click(ui.window(), 620.0, 105.0);
+        assert!(!app.get_lyrics_picker() && !app.get_lyrics_flow(), "select original synced lyrics");
+        click(ui.window(), 620.0, 17.0);
+        click(ui.window(), 620.0, 65.0);
+        assert!(app.get_lyrics_flow() && !app.get_lyrics_picker(), "switch back to Lane Flow");
         click(ui.window(), 20.0, 18.0);
         assert!(!app.get_fullscreen_player(), "fullscreen back");
         assert!(shell.get_queue_open(), "normal queue state was not lost");
