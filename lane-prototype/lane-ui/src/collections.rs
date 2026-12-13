@@ -33,12 +33,15 @@ pub struct Collections {
 }
 
 impl Collections {
-    pub(super) fn ordered_indices<'a>(&'a self, include: impl Fn(usize) -> bool + 'a) -> impl Iterator<Item = usize> + 'a {
-        self.order.iter().copied().filter(move |&pos| include(pos)).map(|pos| self.indices[pos])
-    }
-
     pub(super) fn retain_track_indices(&self, keep: &mut HashSet<usize>) {
         keep.extend(self.indices.iter().copied());
+    }
+
+    pub(super) fn ordered_indices<'a>(
+        &'a self,
+        include: impl Fn(usize) -> bool + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.order.iter().copied().filter(move |&pos| include(pos)).map(|pos| self.indices[pos])
     }
 }
 
