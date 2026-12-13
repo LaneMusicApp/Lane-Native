@@ -318,10 +318,7 @@ fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool
 
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
-    let font = if cfg!(target_os = "windows") { "Consolas" }
-        else if cfg!(target_os = "macos") { "Menlo" }
-        else { "monospace" };
-    app.set_lyrics_editor_font(font.into());
+    app.set_lyrics_editor_font("Geist Mono".into());
     let weak = ui.as_weak();
     let with_state = move |action: &dyn Fn(&MainWindow, &mut State)| {
         if let Some(ui) = weak.upgrade() && let Ok(mut state) = state.try_borrow_mut() {

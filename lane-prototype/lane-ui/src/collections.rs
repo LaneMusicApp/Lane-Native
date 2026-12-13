@@ -136,6 +136,14 @@ pub fn publish_pins(ui: &MainWindow, state: &mut State, mut pins: Vec<Pin>) {
     library_rows(ui, state);
 }
 
+pub fn source_label(description: &str) -> &'static str {
+    match lane_platform::account::playlist_source(description) {
+        Some("spotify") => "Spotify",
+        Some("yandex") => "Яндекс Музыка",
+        _ => "",
+    }
+}
+
 pub fn owned_playlist(state: &State, playlist: &lane_core::catalog::UserPlaylist, index: usize) -> CollectionRow {
     let cover = playlist_cover(playlist.description.as_deref().unwrap_or_default()).unwrap_or_default();
     let mut tile = row(OWNED, &playlist.id, &playlist.title, if playlist.is_public { "Public playlist" } else { "Your playlist" }, cover);

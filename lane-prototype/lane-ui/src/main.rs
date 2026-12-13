@@ -45,6 +45,8 @@ mod vibe_blur;
 mod visible_smoke;
 mod settings;
 mod startup;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod provider_accounts;
 mod locale;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod overlay;
@@ -335,6 +337,8 @@ impl State {
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        self.desktop.providers.set_owner(ui, None);
         self.session_restore_error = false;
         ui.global::<App>().set_home_share_open(false);
         ui.global::<App>().set_home_share_link("".into());
@@ -514,6 +518,7 @@ impl State {
         ui.set_playlists(ModelRc::default());
         account::clear_playlist_tracks(ui);
         ui.set_playlist_title("".into());
+        ui.set_playlist_source("".into());
         ui.set_playlist_identity("".into());
         ui.set_playlist_description("".into());
         ui.set_playlist_cover_slot(0);
@@ -1688,6 +1693,13 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_shuffle(queue.is_shuffled());
     app.set_repeat(state.desktop.repeat_index());
     app.set_player_loading(player.status == Status::Loading || seeking);
+    app.set_youtube_retry_session(if player.status == Status::Error
+        && player.preferences.youtube_prompt
+        && state.desktop.account_owner().is_some()
+        && player.error.as_deref().is_some_and(|e| e.contains("LOGIN_REQUIRED"))
+        && queue.current().is_some_and(|t| lane_platform::catalog::youtube_video_id(&t.id).is_some()) {
+        queue.session().to_string().into()
+    } else { "".into() });
     app.set_player_error(if seeking {
         "Seeking audio…"
     } else if player.status == Status::Loading {

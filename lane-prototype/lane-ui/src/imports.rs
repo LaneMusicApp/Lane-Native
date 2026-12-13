@@ -562,21 +562,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         {
             settings.invoke_youtube_link();
         }
-        let session = {
-            let state = state.borrow();
-            let player = &state.desktop.player;
-            (player.preferences.youtube_prompt
-                && player
-                    .error
-                    .as_deref()
-                    .is_some_and(|s| s.contains("LOGIN_REQUIRED")))
-            .then(|| player.queue().session())
-        };
-        if session.is_some() && session != prompted && !settings.get_youtube_connected() {
-            settings.invoke_select_page(crate::SettingsPage::Youtube);
-            ui.global::<crate::Shell>().set_settings_open(true);
+        let session = ui.global::<crate::App>().get_youtube_retry_session();
+        if !session.is_empty() && prompted.as_ref() != Some(&session)
+            && !settings.get_youtube_oauth_connected() && !settings.get_youtube_busy()
+            && !settings.get_youtube_declined() && !settings.get_youtube_notice()
+        {
+            settings.invoke_youtube_prompt();
+            prompted = Some(session);
+        } else if session.is_empty() {
+            prompted = None;
         }
-        prompted = session;
         let mut import = current.borrow_mut();
         if import.owner.as_deref() != state.borrow().desktop.account_owner() {
             reset(&settings, &mut import);

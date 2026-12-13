@@ -32,7 +32,8 @@ export global Settings {
     in property <[SettingEntry]> storage-entries;
     in property <[ShortcutRow]> shortcut-rows;
     in property <[int]> shortcut-counts;
-    in property <string> shortcut-font: "Inter";
+    in property <string> ui-font: "Inter";
+    out property <string> shortcut-font: ui-font;
     out property <int> shortcut-language: Language.selected;
     in-out property <length> shortcut-width: 598px;
     in-out property <ShortcutScope> shortcut-scope;
@@ -128,8 +129,19 @@ export global Settings {
     in property <image> yandex-avatar;
     in property <bool> yandex-busy;
     in property <string> yandex-message;
+    in property <string> provider-name;
     in property <string> provider-message;
+    in property <string> provider-button;
     in property <bool> provider-busy;
+    in property <bool> provider-can-forget;
+    in property <bool> provider-setup;
+    in property <string> activation-code;
+    in property <string> oauth-message: "Desktop only";
+    in property <bool> youtube-oauth-connected;
+    in property <bool> youtube-notice;
+    in property <bool> youtube-busy;
+    in property <bool> youtube-declined;
+    in property <string> youtube-error;
     in property <string> total-size;
     in property <string> free-space;
     in property <string> local-size;
@@ -139,6 +151,11 @@ export global Settings {
     in property <int> download-limit;
     in property <float> music-fraction;
     callback change-option(IntegrationOption, bool);
+    callback youtube-notice-action(bool);
+    callback youtube-prompt();
+    callback refresh-provider();
+    callback open-provider-setup();
+    callback provider-action(string, bool);
     callback set-discord-format(int);
     callback rename-device(string);
     callback pair(string);
@@ -467,6 +484,59 @@ component ProviderSettings inherits VerticalLayout {
     private property <bool> yandex: Settings.page == SettingsPage.Yandex;
     private property <bool> youtube: Settings.page == SettingsPage.Youtube;
     spacing: 28px;
+    provider-card := SettingCard {
+        property <string> client-id;
+        property <SettingsPage> service: Settings.page;
+        changed service => { self.client-id = ""; }
+        SettingRow {
+            title: Settings.provider-name == "" ? Language.t("Sign in through your browser.") : Settings.provider-name;
+            description: Language.t(Settings.oauth-message);
+            font-family: Settings.ui-font;
+            HorizontalLayout {
+                spacing: 6px;
+                if Settings.provider-can-forget: AccountButton {
+                    width: 110px; height: 32px; label: Language.t("Sign out");
+                    enabled: !Auth.locked && !Auth.busy;
+                    clicked => { Settings.provider-action("", true); }
+                }
+                if Settings.provider-button != "": AccountButton {
+                    width: 124px; height: 32px; label: Language.t(Settings.provider-button);
+                    description: self.label + ": " + Language.t(Settings.title);
+                    primary: Settings.provider-button == "Sign in";
+                    enabled: !Auth.locked && (!Auth.busy || Settings.provider-button == "Cancel");
+                    clicked => { Settings.provider-action(provider-card.client-id, false); }
+                }
+            }
+        }
+        if Settings.provider-setup && Settings.page == SettingsPage.Yandex: VerticalLayout {
+            padding-left: 16px; padding-right: 16px; padding-bottom: 12px; spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Yandex ID · login:info\nRedirect URI: http://127.0.0.1:43822/yandex/callback";
+                    color: Theme.tertiary; font-size: 12px; wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+                AccountButton {
+                    width: 124px; height: 32px; label: "Yandex OAuth ↗";
+                    clicked => { Settings.open-provider-setup(); }
+                }
+            }
+            LineEdit {
+                placeholder-text: "Yandex OAuth Client ID";
+                text <=> provider-card.client-id;
+                accepted => { Settings.provider-action(self.text, false); }
+            }
+        }
+        if Settings.provider-setup && Settings.page == SettingsPage.Youtube: SettingRow {
+            title: "Google Cloud · YouTube Data API v3";
+            description: Language.t("Choose the Desktop app OAuth JSON file when signing in.");
+            AccountButton {
+                width: 124px; height: 32px; label: "Google Cloud ↗";
+                clicked => { Settings.open-provider-setup(); }
+            }
+        }
+    }
     if !root.spotify: ServiceCard {
         logo: root.yandex ? @image-url("icons/settings-yandex.svg") : @image-url("icons/youtube.svg");
         yandex: root.yandex; tint: root.yandex ? #ffde00 : Theme.secondary;
@@ -475,7 +545,7 @@ component ProviderSettings inherits VerticalLayout {
             : (Settings.youtube-connected ? Settings.youtube-name : Language.t("Not signed in"));
         subtitle: root.yandex ? Language.t(Settings.yandex-connected ? "Connected" : "Not signed in") :
             Settings.youtube-connected ? (Settings.youtube-subtitle != "" ? Settings.youtube-subtitle : Language.t("Connected"))
-            : Language.t("Sign in to keep YouTube playback working");
+            : Language.t("Sync library");
         HorizontalLayout {
             spacing: 8px;
             if root.yandex && Settings.yandex-connected: ActionButton {
@@ -896,11 +966,23 @@ component ThemeColorPicker inherits Rectangle {
                     clicked => { hex.text = self.description; root.sync-sliders(); }
                 }
             }
-            Text { text: Language.t("Hue") + " · " + round(hue.value) + "°"; color: Theme.secondary; }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Hue") + " · "; color: Theme.secondary; }
+                Text { text: round(hue.value) + "°"; font-family: "Geist Mono"; color: Theme.secondary; }
+            }
             hue := Slider { accessible-label: Language.t("Hue"); maximum: 360; step: 1; changed => { root.sync-hex(); } }
-            Text { text: Language.t("Saturation") + " · " + round(saturation.value) + "%"; color: Theme.secondary; }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Saturation") + " · "; color: Theme.secondary; }
+                Text { text: round(saturation.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
+            }
             saturation := Slider { accessible-label: Language.t("Saturation"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
-            Text { text: Language.t("Brightness") + " · " + round(brightness.value) + "%"; color: Theme.secondary; }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Brightness") + " · "; color: Theme.secondary; }
+                Text { text: round(brightness.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
+            }
             brightness := Slider { accessible-label: Language.t("Brightness"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
             HorizontalLayout {
                 spacing: 10px;
@@ -1190,7 +1272,7 @@ export component SettingsDialog inherits Rectangle {
         Settings.show-recording-modifiers(0);
         if was-recording { Settings.refresh-shortcuts(); }
     }
-    public function activate() { scope.focus(); }
+    public function activate() { scope.focus(); Settings.refresh-provider(); }
     function toggle-recording(target-scope: ShortcutScope, action: ShortcutAction) {
         let already-recording = Settings.recording == action && Settings.recording-scope == target-scope;
         root.cancel-recording();

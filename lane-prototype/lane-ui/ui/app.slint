@@ -14,6 +14,9 @@ import { Language } from "language.slint";
 import { TransportButton, PlayerFrame, QualityMenu } from "player.slint";
 export { Language }
 export { OverlayWindow } from "overlay.slint";
+import "../assets/fonts/Inter-Italic-VariableFont.ttf";
+import "../assets/fonts/Geist-VariableFont.ttf";
+import "../assets/fonts/GeistMono-VariableFont.ttf";
 import "../assets/fonts/Inter-VariableFont.ttf";
 export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle }
 
@@ -172,6 +175,7 @@ export struct SearchDisplayRow {
 // ---------------------------------------------------------------------------
 
 export global App {
+    in property <string> youtube-retry-session;
     in-out property <int> page: 0;          // 0 Home, 1 Liked Songs, 3 Library, 5 History
     in-out property <int> view-mode: 0;     // 0 grid, 1 list
     in property <[int]> track-cover-slots;
@@ -5265,7 +5269,7 @@ export component MainWindow inherits Window {
     no-frame: true;
     resize-border-width: 0px;
     background: transparent;
-    default-font-family: "Inter";
+    default-font-family: Settings.ui-font;
     forward-focus: shortcuts;
 
     in property <[GridRow]> grid-model;
@@ -5287,6 +5291,7 @@ export component MainWindow inherits Window {
     in property <int> playlist-first-playable: -1;
     private property <int> playlist-find-request;
     in property <string> playlist-title;
+    in property <string> playlist-source;
     in property <string> playlist-identity;
     in property <string> playlist-description;
     in property <string> playlist-duration;
@@ -5670,6 +5675,9 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         x: detail.hero-text-left; y: 74px; height: 18px;
                         spacing: 6px; cross-axis-alignment: center;
+                        if root.playlist-source != "": Text {
+                            text: root.playlist-source + "  ·"; color: Theme.secondary; font-weight: 600; font-size: 12px;
+                        }
                         Image { width: 12px; height: 12px; source: @image-url("icons/music.svg"); colorize: Theme.tertiary; }
                         Text {
                             text: Language.track-count(Language.selected, root.playlist-tracks.length)
@@ -6537,6 +6545,69 @@ export component MainWindow inherits Window {
                     if Auth.crop.width == 0: ProfileSettings {}
                 }
                 if Settings.page == SettingsPage.Audio: PlayerEqualizer {}
+            }
+        }
+        if Settings.youtube-notice && !Auth.locked: Rectangle {
+            z: 6;
+            width: min(520px, parent.width - 24px); height: 282px;
+            x: (parent.width - self.width) / 2; y: 28px;
+            background: Theme.elevated.transparentize(0.1); border-radius: 22px;
+            backdrop-blur: 24px;
+            drop-shadow-blur: 24px; drop-shadow-color: #00000055;
+            TouchArea {}
+            VerticalLayout {
+                padding: 20px; spacing: 14px;
+                HorizontalLayout {
+                    spacing: 16px;
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Language.t("Sign in to YouTube to keep listening");
+                            color: Theme.ink; font-size: 17px; font-weight: 600; wrap: word-wrap;
+                        }
+                        Text {
+                            text: Settings.youtube-error == "" ? Language.t("YouTube blocks audio streams without sign-in (BotGuard check). Signing in with your Google/YouTube account confirms you are a real listener and lifts the limits.") : Language.t(Settings.youtube-error);
+                            color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                    AccountButton {
+                        width: 30px; height: 30px; label: "×";
+                        clicked => { Settings.youtube-notice-action(true); }
+                    }
+                }
+                Rectangle {
+                    height: 88px; border-radius: 14px; background: #ffffff14;
+                    if Settings.activation-code != "": HorizontalLayout {
+                        padding: 14px; spacing: 12px;
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: Language.t("Open the activation page and enter this code");
+                                color: Theme.secondary; font-size: 12px; wrap: word-wrap;
+                            }
+                            Text { text: Settings.activation-code; font-size: 22px; font-weight: 600; letter-spacing: 2px; color: Theme.ink; }
+                        }
+                        AccountButton {
+                            width: 192px; height: 38px; primary: true; label: Language.t("Open activation page");
+                            clicked => { Settings.open-provider-setup(); }
+                        }
+                    }
+                    if Settings.activation-code == "": Text {
+                        text: Language.t(Settings.youtube-busy ? "Waiting for sign-in…" : "Sign in to keep YouTube playback working");
+                        color: Theme.secondary; horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    height: 34px; spacing: 8px; alignment: end;
+                    if !Settings.youtube-busy: AccountButton {
+                        width: 144px; label: Language.t(Settings.youtube-error == "" ? "Sign in" : "Try again");
+                        clicked => { Settings.youtube-notice-action(false); }
+                    }
+                    AccountButton {
+                        width: 128px; label: Language.t("Not now");
+                        clicked => { Settings.youtube-notice-action(true); }
+                    }
+                }
             }
         }
         if !Shell.maximized: ResizeEdges { z: 5; }

@@ -1145,6 +1145,8 @@ pub fn install(
         move || {
             if let Some(ui) = weak.upgrade() {
                 if ui.global::<Auth>().get_busy() { return; }
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                state.borrow().desktop.providers.cancel_sign_ins(&ui);
                 state.borrow_mut().desktop.checkpoint_history(true, false, false);
                 begin(
                     &ui.global::<Auth>(),
@@ -1543,6 +1545,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     match event {
         Event::Signup(response) => signup::apply(&auth, response),
         Event::User(user, owner, _) => {
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            state.desktop.providers.set_owner(ui, Some(&owner));
             let mut card = app.get_account_profile();
             if card.owner != owner.as_str() {
                 auth.set_privacy(ModelRc::default());
@@ -1989,6 +1993,7 @@ fn show_playlist_summary(ui: &MainWindow, state: &mut State, playlist: &UserPlay
     let target = collections::owned_playlist(state, playlist, 0);
     ui.set_playlist_identity(playlist.id.as_str().into());
     ui.set_playlist_title(playlist.title.as_str().into());
+    ui.set_playlist_source(collections::source_label(description).into());
     ui.set_playlist_description(playlist_description(description).into());
     ui.set_playlist_public(playlist.is_public);
     ui.set_playlist_cover_slot(target.cover_slot);

@@ -774,8 +774,8 @@ fn shortcut_font() -> Option<&'static ShortcutFont> {
     static FONT: OnceLock<Option<ShortcutFont>> = OnceLock::new();
     FONT.get_or_init(|| {
         let mut collection = fontique::Collection::new(Default::default());
-        // The Chromium renderer's Linux sans-serif fallback is Liberation Sans.
-        ["SF Pro", "Inter", "Liberation Sans", "Arial"]
+        // Otherwise use the bundled Inter face.
+        ["SF Pro", ".AppleSystemUIFont"]
             .into_iter()
             .find_map(|name| {
                 let family = collection.family_by_name(name)?;
@@ -1464,6 +1464,8 @@ pub(super) fn restore_library(ui: &MainWindow, state: &State) {
 
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let options = ui.global::<Settings>();
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    state.borrow().desktop.providers.install(ui);
     options.set_presence_available(cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")));
     options.on_change_option({
         let weak = ui.as_weak();
@@ -1521,7 +1523,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.set_legacy_effects(std::env::var("LANE_UI_SETTINGS_RENDER").as_deref() == Ok("legacy"));
     settings.set_macos(cfg!(target_os = "macos"));
     if let Some(font) = shortcut_font() {
-        settings.set_shortcut_font(font.family.as_str().into());
+        settings.set_ui_font(font.family.as_str().into());
     }
     settings.set_shortcut_counts(model(
         ShortcutScope::ALL.map(|scope| visible_shortcuts(scope).count() as i32).to_vec(),
@@ -1618,6 +1620,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_title(title.into());
                 settings.set_description(description.into());
                 settings.set_page(page);
+                settings.invoke_refresh_provider();
                 if page == SettingsPage::Shortcuts {
                     // A hidden page may have skipped a preferences refresh.
                     if let Ok(state) = state.try_borrow() {
