@@ -5,8 +5,10 @@ component ChoiceIcon inherits Rectangle {
     in property <int> index;
     in property <bool> theme;
     width: 16px; height: 16px;
-    if !root.theme && root.index == 17: Text {
-        text: "🙃"; font-size: 15px; horizontal-alignment: center; vertical-alignment: center;
+    if !root.theme && root.index == 17: Image {
+        width: 100%; height: 100%;
+        source: @image-url("../assets/perevertysh-flag.png");
+        image-fit: contain;
     }
     if !root.theme && root.index != 17: Image {
         width: 100%; height: 100%;
