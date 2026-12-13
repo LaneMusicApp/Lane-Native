@@ -457,6 +457,8 @@ impl State {
         settings::publish(ui, &self.desktop.player.preferences);
         app.set_search_collections(ModelRc::default());
         app.set_account_profile(Default::default());
+        app.set_favorite_results(ModelRc::default());
+        app.set_favorite_status("".into());
         app.set_public_profile(Default::default());
         app.set_release_status("".into());
         app.set_release_loading(false);
@@ -1999,17 +2001,24 @@ struct ParityClick {
 
 fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
     let shell = ui.global::<Shell>();
-    shell.set_minimize_disabled(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some());
     let weak = ui.as_weak();
     shell.on_window_action(move |action| {
         let Some(ui) = weak.upgrade() else { return };
         match action {
             0 => {
                 let settings = ui.global::<Settings>();
-                if settings.get_overlay_auto_show() && !settings.get_overlay_open() {
-                    settings.invoke_show_overlay();
+                let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+                overlay::minimize(&ui, hyprland);
+                // Hyprland ignores xdg_toplevel.set_minimized. Only hide
+                // when a visible mini player can bring the main window back.
+                if hyprland && settings.get_overlay_open() {
+                    let _ = ui.hide();
+                } else {
+                    use slint::winit_030::WinitWindowAccessor;
+                    // Wayland may never acknowledge the previous restore to
+                    // Slint. Send every click to the native window.
+                    ui.window().with_winit_window(|window| window.set_minimized(true));
                 }
-                ui.window().set_minimized(true);
             }
             1 => {
                 // On macOS, both Slint and Winit's is_maximized() may

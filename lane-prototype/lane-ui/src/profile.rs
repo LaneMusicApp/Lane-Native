@@ -46,7 +46,7 @@ pub fn load(state: &State, target: &str) -> mpsc::Receiver<Result<Loaded, String
                     send,
                 ))
                 .ok()?;
-            receive.recv().ok().flatten()
+            receive.recv_timeout(std::time::Duration::from_secs(8)).ok().flatten()
         };
         let fetch = || {
             let catalog = catalog.ok_or("Profile unavailable")?;
@@ -76,6 +76,10 @@ pub fn load(state: &State, target: &str) -> mpsc::Receiver<Result<Loaded, String
                 if social.username.is_empty() {
                     social.username = profile.social.username;
                 }
+                social.followers_count = social.followers_count.or(profile.social.followers_count);
+                social.following_count = social.following_count.or(profile.social.following_count);
+                social.liked_tracks_count = social.liked_tracks_count.or(profile.social.liked_tracks_count);
+                social.listened_duration_ms = social.listened_duration_ms.or(profile.social.listened_duration_ms);
                 profile.social = social;
                 enabled = follow_id(&viewer, &owner).is_some();
             }
@@ -122,6 +126,8 @@ pub fn music(state: &mut State, card: &mut ProfileCard, music: ProfileCustomizat
         return;
     };
     let mut tracks = music.tracks();
+    // The share service normalizes legacy selections to one song OR artist.
+    tracks.truncate(1);
     for track in &mut tracks {
         track.cover_url = catalog.profile_media_url(&track.cover_url);
     }
@@ -134,7 +140,7 @@ pub fn music(state: &mut State, card: &mut ProfileCard, music: ProfileCustomizat
     ));
     card.artist = music
         .artist
-        .filter(|a| !a.id.is_empty())
+        .filter(|a| !a.id.is_empty() && card.tracks.row_count() == 0)
         .map(|artist| CollectionRow {
             kind: collections::ARTIST,
             id: artist.id.into(),
@@ -219,7 +225,91 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     });
 }
 
+fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    use lane_core::catalog::SearchResult;
+    use serde_json::json;
+    let app = ui.global::<App>();
+    let generation = Rc::new(std::cell::Cell::new(0u64));
+    let choices = Rc::new(RefCell::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let weak = ui.as_weak();
+    let model = state.clone();
+    let request = generation.clone();
+    let pending = choices.clone();
+    app.on_find_favorite(move |query| {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let id = request.get() + 1;
+        request.set(id);
+        pending.borrow_mut().clear();
+        app.set_favorite_results(ModelRc::default());
+        app.set_favorite_status("".into());
+        let query = query.trim().to_owned();
+        let state = model.borrow();
+        let (Some(owner), Some(catalog)) = (state.desktop.account_owner(), state.catalog.clone()) else { return };
+        if query.is_empty() || ui.global::<Auth>().get_locked() { return; }
+        let (weak, tx, owner) = (weak.clone(), tx.clone(), owner.to_owned());
+        app.set_favorite_status("Searching…".into());
+        std::thread::spawn(move || {
+            let result = catalog.search_music(&query, true);
+            if tx.send((id, owner, result)).is_ok() {
+                let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_favorites_ready());
+            }
+        });
+    });
+    let weak = ui.as_weak();
+    let model = state.clone();
+    let results = choices.clone();
+    app.on_favorites_ready(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let mut state = model.borrow_mut();
+        for (id, owner, result) in rx.try_iter() {
+            if generation.get() != id || ui.global::<Auth>().get_locked()
+                || state.desktop.account_owner() != Some(&owner) { continue; }
+            let Ok((tracks, collections)) = result else {
+                app.set_favorite_status("Search unavailable".into());
+                continue;
+            };
+            let mut rows = Vec::new();
+            let mut values = results.borrow_mut();
+            for artist in collections.into_iter().filter_map(|item| match item {
+                SearchResult::Artist(a) if !a.id.is_empty() => Some(a), _ => None,
+            }).take(3) {
+                let cover = artist.cover.map(|c| c.url).unwrap_or_default();
+                values.push((owner.clone(), json!({"artist":{"id":artist.id,"name":artist.name,"coverUrl":cover},"tracks":[]})));
+                rows.push(CollectionRow { title: artist.name.into(), kind: collections::ARTIST,
+                    cover_slot: state.register_cover(&cover), ..Default::default() });
+            }
+            for t in tracks.into_iter().filter(|t| t.catalog_unavailable != Some(true)
+                && !t.id.starts_with("local:") && t.only_on_device.is_none() && t.duration_ms > 0.0).take(8) {
+                values.push((owner.clone(), json!({"artist":null,"tracks":[t]})));
+                rows.push(CollectionRow { title: t.title.into(), subtitle: t.artists.into(),
+                    cover_slot: state.register_cover(&t.cover_url), ..Default::default() });
+            }
+            app.set_favorite_status(if rows.is_empty() { "No results".into() } else { "".into() });
+            app.set_favorite_results(ModelRc::new(VecModel::from(rows)));
+        }
+    });
+    let weak = ui.as_weak();
+    let state = state.clone();
+    app.on_save_favorite(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let auth = ui.global::<Auth>();
+        let state = state.borrow();
+        let (Some(owner), Some(commands)) = (state.desktop.account_owner(), &state.account_commands) else { return };
+        if auth.get_busy() || auth.get_locked() { return; }
+        let patch = if index == -1 { json!({"artist":null,"tracks":[]}) } else {
+            let Some((viewer, patch)) = choices.borrow().get(index as usize).cloned() else { return };
+            if viewer != owner { return; }
+            patch
+        };
+        account::begin(&auth, commands, account::Command::SaveMusic(owner.into(), patch), "Saving…");
+    });
+}
+
 pub fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    install_picker(ui, state);
     install_bio(ui, state);
     let app = ui.global::<App>();
     let weak = ui.as_weak();

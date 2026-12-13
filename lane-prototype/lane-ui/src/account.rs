@@ -63,6 +63,7 @@ pub(crate) enum Command {
     MovePlaylistItem(String, String, Option<String>, f64),
     Privacy(Privacy),
     UpdateProfile(serde_json::Value),
+    SaveMusic(String, serde_json::Value),
     ReadProfile(String, String, mpsc::SyncSender<Option<Profile>>),
     Follow(String, bool),
     ShareProfile(bool, String, String),
@@ -106,6 +107,7 @@ enum Event {
     PinsSaved(Result<Vec<Pin>, &'static str>),
     Profile(Profile),
     Customization(lane_platform::catalog::ProfileCustomization),
+    MusicSaved(String, lane_platform::catalog::ProfileCustomization),
     Followed(String, bool, Option<u64>),
     ProfileShared(bool, String, String),
     ProfileMedia(String, crate::profile_media::Response),
@@ -452,6 +454,10 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             action => {
                 let result = match action {
+                    Command::SaveMusic(owner, patch) => {
+                        if owner != account_owner || !client.has_session() { continue; }
+                        client.save_profile_music(patch).map(|music| Event::MusicSaved(owner, music))
+                    }
                     Command::Follow(owner, follow) => profile::follow_id(&account_owner, &owner)
                         .ok_or(Error::InvalidResponse)
                         .and_then(|id| client.follow_user(id, follow))
@@ -1870,6 +1876,14 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let mut card = app.get_account_profile();
             profile::stats(&mut card, &profile);
             app.set_account_profile(card);
+        }
+        Event::MusicSaved(owner, music) => {
+            if state.desktop.account_owner() != Some(owner.as_str()) { return; }
+            let mut card = app.get_account_profile();
+            profile::music(state, &mut card, music);
+            app.set_account_profile(card);
+            auth.set_busy(false);
+            auth.set_message("".into());
         }
         Event::Customization(music) => {
             let mut card = app.get_account_profile();

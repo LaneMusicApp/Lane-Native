@@ -17,10 +17,7 @@ pub fn seed_profile(ui: &MainWindow, state: &State, own: bool) {
         can_share: true, can_follow: !own,
         avatar_slot: state.track_cover_slots.row_data(0).unwrap_or_default(),
         banner_slot: state.track_cover_slots.row_data(1).unwrap_or_default(),
-        artist: crate::CollectionRow { kind: crate::collections::ARTIST, id: "fixture".into(),
-            title: "Test artist".into(), cover_slot: state.track_cover_slots.row_data(2).unwrap_or_default(),
-            ..Default::default() },
-        tracks: slint::ModelRc::new(slint::VecModel::from(state.liked_rows().take(3)
+        tracks: slint::ModelRc::new(slint::VecModel::from(state.liked_rows().take(1)
             .map(|index| state.track_row(index)).collect::<Vec<_>>())),
         ..Default::default()
     };
@@ -2287,6 +2284,8 @@ mod menu_tests {
         app.on_set_volume({ let volume = volume.clone(); move |gain| volume.set(gain) });
         let speed = Rc::new(Cell::new(0.0));
         app.on_set_playback_rate({ let speed = speed.clone(); move |rate| speed.set(rate) });
+        let pitch = Rc::new(Cell::new(3.9));
+        app.on_set_pitch({ let pitch = pitch.clone(); move |value| pitch.set(value) });
         let removed = Rc::new(Cell::new(-1));
         app.on_remove_queue_row({ let removed = removed.clone(); move |position| removed.set(position) });
         ui.show().unwrap();
@@ -2320,6 +2319,12 @@ mod menu_tests {
             delta_x: 0.0, delta_y: 120.0,
         });
         assert!((speed.get() - 1.05).abs() < 0.001, "speed wheel step: {}", speed.get());
+        app.set_playback_rate(1.25);
+        app.set_pitch_semitones(3.9);
+        click(ui.window(), 1020.0, picker_top + 182.0);
+        assert_eq!(speed.get(), 1.0, "speed value resets to normal");
+        click(ui.window(), 1020.0, picker_top + 290.0);
+        assert_eq!(pitch.get(), 0.0, "pitch value resets to zero");
         click(ui.window(), 100.0, 100.0);
         assert!(!app.get_speed_open(), "click outside speed panel");
         // Hover the mini volume tool and then click the vertical slider.
@@ -2327,6 +2332,7 @@ mod menu_tests {
         slint::platform::update_timers_and_animations();
         assert!(app.get_volume_open(), "volume opens without clicking");
         click(ui.window(), 1053.0, player_y);
+        assert_eq!(calls.replace(0), 1, "mini speaker click must toggle mute once");
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: LogicalPosition::new(1053.0, player_y), delta_x: 0.0, delta_y: -120.0,
         });

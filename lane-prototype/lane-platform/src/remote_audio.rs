@@ -10,6 +10,8 @@ use symphonia::core::io::MediaSource;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const BLOCK: u64 = 256 * 1024;
+// Playback waits for the entire verified prefix, but subsequent reads stream.
+const STARTUP_BYTES: u64 = 64 * 1024;
 const CACHE_FILL_BLOCK: u64 = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 static CACHE_FILL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -96,7 +98,7 @@ impl RemoteAudio {
         // validation request instead of throwing it away and fetching it
         // again on device open. Unknown lengths retain the 64-byte probe.
         let end = length_hint.map_or(63, |len| {
-            if len > BLOCK { BLOCK - 1 } else { 63.min(len.saturating_sub(1)) }
+            if len > STARTUP_BYTES { STARTUP_BYTES - 1 } else { 63.min(len.saturating_sub(1)) }
         });
         for mode in [RangeMode::Header, RangeMode::Query] {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
@@ -113,7 +115,7 @@ impl RemoteAudio {
                 let mut cached = RangeCache::new();
                 // For short tracks leave the regular reader responsible for
                 // completing the cache, after the account target is attached.
-                if end + 1 == BLOCK && let Some(cache) = cached.as_mut() {
+                if end + 1 == STARTUP_BYTES && let Some(cache) = cached.as_mut() {
                     if cache.record(0, &prefix).is_err() { cached = None; }
                 }
                 crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={}", prefix.len(), cached.as_ref().is_some_and(|cache| !cache.covered.is_empty())));
@@ -624,6 +626,7 @@ mod tests {
                 }
                 drop(reader);
                 let (start, end) = interval.unwrap();
+                if start == 0 { assert_eq!(end + 1, STARTUP_BYTES as usize); }
                 write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nContent-Type: audio/mp4\r\nConnection: close\r\n\r\n", served.len(), end - start + 1).unwrap();
                 assert!(end - start + 1 <= BLOCK as usize);
                 let _ = socket.write_all(&served[start..=end]);

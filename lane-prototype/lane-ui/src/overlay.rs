@@ -2,7 +2,22 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use slint::{ComponentHandle, Model, Timer, TimerMode};
 
-use crate::{App, Auth, MainWindow, OverlayWindow, Settings, ShortcutAction, Theme};
+use crate::{App, Auth, Language, MainWindow, OverlayWindow, Settings, ShortcutAction};
+
+pub(super) fn minimize(ui: &MainWindow, needs_restore: bool) {
+    let settings = ui.global::<Settings>();
+    if (settings.get_overlay_auto_show() || needs_restore) && !settings.get_overlay_open() && unlocked(ui) {
+        settings.invoke_show_overlay();
+        settings.set_overlay_auto_opened(settings.get_overlay_open());
+    }
+}
+
+fn restore(ui: &MainWindow) {
+    let settings = ui.global::<Settings>();
+    if settings.get_overlay_auto_opened() && settings.get_overlay_open() {
+        settings.invoke_show_overlay();
+    }
+}
 
 pub(super) fn install(ui: &MainWindow) -> Timer {
     let active = Rc::new(RefCell::new(None::<OverlayWindow>));
@@ -19,7 +34,7 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
                 .filter(|window| window.window().is_visible())
             {
                 let _ = window.hide();
-                settings.set_overlay_open(false);
+                closed(&ui);
                 return;
             }
             if !settings.get_overlay_enabled() || ui.global::<Auth>().get_locked() {
@@ -47,10 +62,16 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
 
     let weak = ui.as_weak();
     let mut placed = None;
+    let mut minimized = false;
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
+        let now_minimized = ui.window().is_minimized();
+        if now_minimized != minimized {
+            minimized = now_minimized;
+            if minimized { minimize(&ui, false); } else { restore(&ui); }
+        }
         let active = active.borrow();
         let Some(overlay) = active
             .as_ref()
@@ -61,7 +82,7 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
         };
         if !settings.get_overlay_enabled() || ui.global::<Auth>().get_locked() {
             let _ = overlay.hide();
-            settings.set_overlay_open(false);
+            closed(&ui);
             return;
         }
         let position = settings.get_overlay_position();
@@ -76,10 +97,19 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
     timer
 }
 
+fn closed(ui: &MainWindow) {
+    ui.global::<Settings>().set_overlay_auto_opened(false);
+    ui.global::<Settings>().set_overlay_open(false);
+    if !ui.window().is_visible() { let _ = ui.show(); }
+}
+
 pub(super) fn create(ui: &MainWindow) -> Result<OverlayWindow, slint::PlatformError> {
     use slint::winit_030::WinitWindowAccessor;
 
     let overlay = OverlayWindow::new()?;
+    overlay.global::<Language>().on_translate(|i, source, _| {
+        crate::locale::lookup(i as usize, &source).into()
+    });
     let settings = overlay.global::<Settings>();
     settings.set_macos(cfg!(target_os = "macos"));
     let main = ui.as_weak();
@@ -96,13 +126,13 @@ pub(super) fn create(ui: &MainWindow) -> Result<OverlayWindow, slint::PlatformEr
             let _ = overlay.hide();
         }
         if let Some(ui) = main.upgrade() {
-            ui.global::<Settings>().set_overlay_open(false);
+            closed(&ui);
         }
     });
     let main = ui.as_weak();
     overlay.window().on_close_requested(move || {
         if let Some(ui) = main.upgrade() {
-            ui.global::<Settings>().set_overlay_open(false);
+            closed(&ui);
         }
         slint::CloseRequestResponse::HideWindow
     });
@@ -111,8 +141,11 @@ pub(super) fn create(ui: &MainWindow) -> Result<OverlayWindow, slint::PlatformEr
         if let Some(ui) = main.upgrade() {
             ui.window().set_minimized(false);
             let _ = ui.show();
-            ui.window()
-                .with_winit_window(|window| window.focus_window());
+            ui.window().with_winit_window(|window| {
+                window.set_minimized(false);
+                window.focus_window();
+            });
+            restore(&ui);
         }
     });
     let weak = overlay.as_weak();
@@ -175,11 +208,7 @@ fn unlocked(ui: &MainWindow) -> bool {
 fn publish(ui: &MainWindow, overlay: &OverlayWindow) {
     let app = ui.global::<App>();
     let settings = ui.global::<Settings>();
-    let theme = ui.global::<Theme>();
-    overlay.global::<Theme>().set_preset(theme.get_preset());
-    overlay
-        .global::<Theme>()
-        .set_custom_seed(theme.get_custom_seed());
+    overlay.global::<Language>().set_selected(ui.global::<Language>().get_selected());
     overlay.set_topmost(settings.get_overlay_topmost());
     overlay.set_track_title(app.get_now_title());
     overlay.set_artist(app.get_now_artists());
@@ -200,7 +229,7 @@ fn publish(ui: &MainWindow, overlay: &OverlayWindow) {
             .get_cover_epochs()
             .row_data(slot as usize)
             .unwrap_or_default();
-        app.invoke_cover_for(slot, 54.0, 8.0, false, epoch, app.get_cover_retry_epoch())
+        app.invoke_cover_for(slot, 32.0, 6.0, false, epoch, app.get_cover_retry_epoch())
     } else {
         slint::Image::default()
     });
@@ -217,7 +246,7 @@ fn place(ui: &MainWindow, overlay: &OverlayWindow) {
     };
     let scale = monitor.scale_factor();
     let margin = (24.0 * scale).round() as i32;
-    let available = (monitor.size().width as i32 - (380.0 * scale).round() as i32).max(0);
+    let available = (monitor.size().width as i32 - (320.0 * scale).round() as i32).max(0);
     let offset = match ui.global::<Settings>().get_overlay_position() {
         0 => margin.min(available),
         2 => (available - margin).max(0),

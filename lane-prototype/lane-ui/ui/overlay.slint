@@ -1,10 +1,11 @@
-import { ChromeButton, Theme } from "chrome.slint";
+import { ChromeButton } from "chrome.slint";
+import { Language } from "language.slint";
 import { Settings, ShortcutAction, ShortcutScope } from "settings.slint";
 
 export component OverlayWindow inherits Window {
     title: "Lane Overlay";
-    width: 380px;
-    height: 96px;
+    width: 320px;
+    height: 56px;
     no-frame: true;
     background: transparent;
     always-on-top: root.topmost;
@@ -54,10 +55,14 @@ export component OverlayWindow inherits Window {
             return reject;
         }
         Rectangle {
-            border-radius: 16px;
-            border-width: 1px;
-            border-color: Theme.border;
-            background: Theme.elevated;
+            x: 4px; y: 4px; width: parent.width - 8px; height: 48px;
+            border-radius: 10px; clip: true;
+            background: #0d0d10;
+            Rectangle {
+                x: 0px; width: clamp(root.progress, 0, 1) * parent.width;
+                background: #ffffff14;
+                animate width { duration: 200ms; easing: ease-out; }
+            }
             TouchArea {
                 pointer-event(event) => {
                     if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
@@ -67,66 +72,71 @@ export component OverlayWindow inherits Window {
                 }
             }
             HorizontalLayout {
-                x: 12px; y: 8px; width: parent.width - 24px; height: 66px;
-                spacing: 8px;
+                x: 10px; y: 0px; width: parent.width - 20px; height: parent.height;
+                spacing: 2px; cross-axis-alignment: center;
                 Rectangle {
-                    width: 54px; height: 54px; border-radius: 8px;
-                    background: Theme.panel; clip: true;
+                    width: 32px; height: 32px; border-radius: 6px;
+                    background: #16161a; clip: true;
                     if root.artwork.width > 0: Image { source: root.artwork; image-fit: cover; }
                     if root.artwork.width == 0: Image {
-                        width: 20px; height: 20px; source: @image-url("icons/music.svg"); colorize: Theme.secondary;
+                        width: 14px; height: 14px; source: @image-url("icons/music.svg"); colorize: #ffffff60;
+                    }
+                    // Keep the Native window controls accessible without widening the pill.
+                    Rectangle {
+                        opacity: restore.hovered || close.hovered || restore.focused || close.focused ? 1 : 0;
+                        background: #101013ee;
+                        animate opacity { duration: 120ms; }
+                        restore := ChromeButton {
+                            x: 0px; y: 0px; width: 32px; height: 16px; icon-size: 11px;
+                            icon: @image-url("icons/maximize.svg"); tint: white;
+                            label: Language.t("Switch to main window"); clicked => { root.restore-main(); }
+                        }
+                        close := ChromeButton {
+                            x: 0px; y: 16px; width: 32px; height: 16px; icon-size: 11px;
+                            icon: @image-url("icons/close.svg"); tint: white;
+                            label: Language.t("Close"); clicked => { root.close-overlay(); }
+                        }
                     }
                 }
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    alignment: center; spacing: 4px;
+                    padding-left: 6px; padding-right: 10px; alignment: center; spacing: 1px;
                     Text {
-                        text: root.track-title == "" ? "Nothing playing" : root.track-title;
-                        color: Theme.foreground; font-size: 13px; font-weight: 600; overflow: elide;
+                        text: root.track-title == "" ? Language.t("Nothing playing") : root.track-title;
+                        color: white; font-size: 13px; font-weight: 400; overflow: elide;
                     }
-                    Text { text: root.artist; color: Theme.secondary; font-size: 11px; overflow: elide; }
+                    if root.artist != "": Text { text: root.artist; color: #ffffff80; font-size: 11px; overflow: elide; }
                 }
                 ChromeButton {
-                    width: 24px; height: 28px; icon-size: 14px; icon: @image-url("icons/previous.svg");
-                    label: "Previous track"; enabled: root.track-title != ""; clicked => { root.previous(); }
+                    width: 26px; height: 26px; icon-size: 15px;
+                    icon: root.liked ? @image-url("icons/liked.svg") : @image-url("icons/heart.svg");
+                    label: Language.t(root.liked ? "Unlike" : "Like"); enabled: root.can-like;
+                    tint: root.liked ? #ff3b5c : self.hovered ? white : #ffffff66; clicked => { root.like(); }
                 }
                 ChromeButton {
-                    width: 26px; height: 28px; icon-size: 17px;
+                    width: 26px; height: 26px; icon-size: 15px; icon: @image-url("icons/previous.svg");
+                    tint: self.hovered ? white : #ffffff99;
+                    label: Language.t("Previous track"); enabled: root.track-title != ""; clicked => { root.previous(); }
+                }
+                ChromeButton {
+                    width: 28px; height: 28px; radius: 14px; icon-size: 16px;
+                    rest: white; hover-background: white; tint: black; expand-on-hover: true;
                     icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
-                    label: root.playing ? "Pause" : "Play"; enabled: root.track-title != ""; clicked => { root.play-pause(); }
+                    label: Language.t(root.playing ? "Pause" : "Play"); enabled: root.track-title != ""; clicked => { root.play-pause(); }
                 }
                 ChromeButton {
-                    width: 24px; height: 28px; icon-size: 14px; icon: @image-url("icons/next.svg");
-                    label: "Next track"; enabled: root.track-title != ""; clicked => { root.next(); }
-                }
-                ChromeButton {
-                    width: 24px; height: 28px; icon-size: 15px; icon: @image-url("icons/heart.svg");
-                    label: root.liked ? "Unlike track" : "Like track"; enabled: root.can-like;
-                    tint: root.liked ? #ed5c72 : Theme.secondary; clicked => { root.like(); }
-                }
-                VerticalLayout {
-                    alignment: center; spacing: 2px;
-                    ChromeButton {
-                        width: 22px; height: 22px; icon-size: 12px; icon: @image-url("icons/close.svg");
-                        label: "Close overlay"; clicked => { root.close-overlay(); }
-                    }
-                    ChromeButton {
-                        width: 22px; height: 22px; icon-size: 12px; icon: @image-url("icons/maximize.svg");
-                        label: "Show Lane"; clicked => { root.restore-main(); }
-                    }
+                    width: 26px; height: 26px; icon-size: 15px; icon: @image-url("icons/next.svg");
+                    tint: self.hovered ? white : #ffffff99;
+                    label: Language.t("Next track"); enabled: root.track-title != ""; clicked => { root.next(); }
                 }
             }
-            Rectangle {
-                x: 14px; y: parent.height - 16px; width: parent.width - 28px; height: 4px;
-                border-radius: 2px; background: Theme.active;
-                Rectangle {
-                    x: 0px; width: clamp(root.progress, 0, 1) * parent.width;
-                    border-radius: 2px; background: Theme.accent;
-                }
-                TouchArea {
-                    y: -5px; height: parent.height + 10px;
-                    enabled: root.can-seek; mouse-cursor: MouseCursor.pointer;
-                    clicked => { root.seek(clamp(self.mouse-x / self.width, 0, 1)); }
+            seek-bar := TouchArea {
+                y: parent.height - 7px; height: 7px;
+                enabled: root.can-seek; mouse-cursor: MouseCursor.pointer;
+                clicked => { root.seek(clamp(self.mouse-x / self.width, 0, 1)); }
+                if seek-bar.has-hover: Rectangle {
+                    x: 0px; y: parent.height - 2px; height: 2px;
+                    width: clamp(seek-bar.mouse-x, 0px, parent.width); background: white;
                 }
             }
         }

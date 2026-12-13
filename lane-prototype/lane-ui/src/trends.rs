@@ -99,10 +99,10 @@ impl Cache {
             if std::fs::metadata(&path).ok()?.len() > 8 * 1024 * 1024 { return None; }
             serde_json::from_slice(&std::fs::read(path).ok()?).ok()
         }).unwrap_or_default();
-        if cache.matcher_version < 2 {
+        if cache.matcher_version < 3 {
             // Previous exact-only matching cached false negatives for a day.
             cache.matches.retain(|_, entry| entry.track.is_some());
-            cache.matcher_version = 2;
+            cache.matcher_version = 3;
         }
         cache
     }
@@ -117,7 +117,7 @@ impl Cache {
         }
     }
     fn known(&self, id: &str) -> bool {
-        self.matches.get(id).is_some_and(|entry| entry.track.is_some() || now().saturating_sub(entry.at) < 86400)
+        self.matches.get(id).is_some_and(|entry| entry.track.is_some() || now().saturating_sub(entry.at) < TTL.as_secs())
     }
 }
 
@@ -140,7 +140,7 @@ pub(crate) struct Controller {
     regions: [Region; 2],
     cache: Option<Cache>,
     resolved: HashMap<String, usize>,
-    pending: Option<Resolve>,
+    pending: Vec<Resolve>,
     play: Option<(usize, String, u64)>,
     likes: HashSet<usize>,
     failed_at: Option<Instant>,
@@ -197,6 +197,10 @@ pub(crate) fn play(ui: &MainWindow, state: &mut State, world: bool, position: i3
         charts.play = None;
         charts.match_retry.remove(&id);
         if !play_resolved(ui, state, &charts, region, &id) {
+            // A deliberate click retries yesterday's miss immediately.
+            if let Some(cache) = charts.cache.as_mut() {
+                cache.matches.remove(&id);
+            }
             charts.play = Some((region, id, state.desktop.player.queue().session()));
         }
         true
@@ -240,12 +244,11 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
             r.pending = Some(rx);
         }
     }
-    if let Some(pending) = charts.pending.as_ref() {
+    for pending in std::mem::take(&mut charts.pending) {
         let result = match pending.receiver.try_recv() {
             Ok(track) => Some(track), Err(TryRecvError::Disconnected) => Some(Err("Chart lookup stopped".into())), Err(TryRecvError::Empty) => None,
         };
         if let Some(result) = result {
-            let pending = charts.pending.take().unwrap();
             match result {
                 Ok(track) => {
                     charts.match_retry.remove(&pending.id);
@@ -263,7 +266,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
                     }
                 }
             }
-        }
+        } else { charts.pending.push(pending); }
     }
     for i in 0..2 {
         for song in &charts.regions[i].songs {
@@ -286,16 +289,20 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
             charts.failed_at = Some(Instant::now());
         }
     }
-    if (app.get_page() == 0 || charts.play.is_some()) && charts.pending.is_none() {
+    // Reserve a second worker for explicit playback. A background lookup
+    // can take several provider timeouts; never queue clicks behind it.
+    if (app.get_page() == 0 || charts.play.is_some()) && charts.pending.len() < 2 {
         let requested = charts.play.as_ref().and_then(|(region, id, _)| charts.regions[*region].songs.iter().find(|song| &song.id == id));
         let candidate = requested.or_else(|| charts.regions[selected].songs.iter().take(if app.get_trends_expanded() { usize::MAX } else { 10 })
             .find(|song| !charts.cache.as_ref().unwrap().known(&song.id)
                 && charts.match_retry.get(&song.id).is_none_or(|last| last.elapsed() >= RETRY))).cloned();
-        if let Some(song) = candidate {
+        if let Some(song) = candidate
+            && (requested.is_some() || charts.pending.is_empty())
+            && !charts.pending.iter().any(|job| job.id == song.id) {
             let id = song.id.clone();
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || { let _ = tx.send(match_song(&catalog, &song)); });
-            charts.pending = Some(Resolve { id, receiver: rx });
+            charts.pending.push(Resolve { id, receiver: rx });
         }
     }
     let likes: HashSet<_> = charts.resolved.values().copied().filter(|&index|

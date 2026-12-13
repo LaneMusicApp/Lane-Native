@@ -7,6 +7,9 @@ use lane_core::catalog::{
 use reqwest::{Url, blocking::Client};
 use serde_json::{Value, json};
 
+#[path = "release_metadata.rs"]
+mod releases;
+
 const PROXY_PATH: &str = "/v1/public/youtube/innertube/search";
 const ARTIST: &str = "MUSIC_PAGE_TYPE_ARTIST";
 const ALBUM: &str = "MUSIC_PAGE_TYPE_ALBUM";

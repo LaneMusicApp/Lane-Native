@@ -415,7 +415,7 @@ impl Catalog {
     /// Resolve name-only artist credits without selecting an unrelated artist.
     pub fn artist_id_by_name(&self, name: &str) -> Result<Option<String>, String> {
         let expected = name.trim().to_lowercase();
-        Ok(self.search_lane(name, "artist")?.into_iter().find_map(|item| match item {
+        Ok(self.search_catalog(name, "artist")?.into_iter().find_map(|item| match item {
             catalog::SearchResult::Artist(artist) if artist.name.trim().to_lowercase() == expected => Some(artist.id),
             _ => None,
         }))
@@ -596,7 +596,11 @@ impl Catalog {
     pub fn details(&self, kind: catalog::DetailKind, id: &str) -> Result<catalog::Details, String> {
         let mut url = self.lane.clone();
         url.path_segments_mut().expect("HTTP base URL").clear().extend(["v1", kind.endpoint(), id]);
-        json(self.client.get(url), "Lane collection")
+        json(self.client.get(url), "Lane collection").or_else(|error| {
+            if kind == catalog::DetailKind::Album && !is_rate_limited(&error)
+                && let Some(album) = self.music_album(id) { return Ok(album); }
+            Err(error)
+        })
     }
 
     pub fn public_playlist(&self, id: &str) -> Result<lane_core::account::UserPlaylistDetails, String> {
@@ -644,7 +648,7 @@ impl Catalog {
         for (text, kind) in [(query.as_str(), "track"), (query.as_str(), "all"), (title, "track")] {
             if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
             if !attempted.insert((text, kind)) { continue; }
-            match self.search_lane(text, kind) {
+            match self.search_catalog(text, kind) {
                 Ok(items) => {
                     successful = true;
                     let candidates = items.into_iter().filter_map(|item| match item {

@@ -624,6 +624,12 @@ impl AccountClient {
         self.get(endpoint(LEGACY_API, &["v1", "me", "profile-customization", backend]))
     }
 
+    pub fn save_profile_music(&mut self, patch: Value) -> Result<crate::catalog::ProfileCustomization, Error> {
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let url = endpoint(LEGACY_API, &["v1", "me", "profile-customization", backend]);
+        self.request(Method::PATCH, url, Some(patch))
+    }
+
     pub fn follow_user(&mut self, id: &str, follow: bool) -> Result<(bool, Option<u64>), Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]

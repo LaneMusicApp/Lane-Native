@@ -10,7 +10,6 @@ export global Shell {
     in-out property <bool> queue-open: false;
     in-out property <bool> maximized: false;
     in-out property <bool> edge-to-edge: false;
-    in-out property <bool> minimize-disabled: false;
     callback window-action(int);
     callback open-search();
     callback search(string, bool);
@@ -375,7 +374,6 @@ export component WindowControls inherits Rectangle {
         ChromeButton {
             label: "Minimize"; width: 26px; height: 26px; radius: 6px; icon-size: 14px;
             icon: @image-url("icons/minimize.svg"); selected: !root.fullscreen; nav: !root.fullscreen;
-            enabled: !Shell.minimize-disabled;
             clicked => { Shell.window-action(0); }
         }
         ChromeButton {

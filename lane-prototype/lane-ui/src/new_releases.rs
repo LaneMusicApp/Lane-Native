@@ -93,7 +93,7 @@ struct Stored { owner: String, cache: Cache }
 fn cache_path(owner: &str) -> Option<std::path::PathBuf> {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     owner.hash(&mut hash);
-    Some(crate::desktop::profile_dir().ok()?.join(format!("release-cache-{:016x}.json", hash.finish())))
+    Some(crate::desktop::profile_dir().ok()?.join(format!("release-cache-v2-{:016x}.json", hash.finish())))
 }
 fn read_cache(owner: &str) -> Cache {
     cache_path(owner).and_then(|path| {
@@ -119,11 +119,12 @@ fn load_artist(catalog: &Catalog, artist: &Artist, today: u64, cancelled: &Atomi
         None => match catalog.artist_id_by_name(&artist.name)? { Some(id) => id, None => return Ok(Vec::new()) },
     };
     if cancelled.load(Ordering::Relaxed) { return Ok(Vec::new()); }
-    let Details::Artist(artist) = catalog.details(DetailKind::Artist, &id)? else { return Err("Unexpected artist catalog response".into()) };
+    let (artist_name, shelves) = catalog.release_shelves(&id, &artist.name)?;
+    let mut incomplete = false;
     let mut output = Vec::new();
     let mut seen = HashSet::new();
     let year = oldest_year(today) as f64;
-    for shelf in [artist.albums, artist.singles] {
+    for shelf in shelves {
         let mut lookups = 0;
         for mut item in shelf {
             if cancelled.load(Ordering::Relaxed) { return Ok(output); }
@@ -133,15 +134,24 @@ fn load_artist(catalog: &Catalog, artist: &Artist, today: u64, cancelled: &Atomi
                 lookups += 1;
                 if let Ok(Details::Album(detail)) = catalog.details(DetailKind::Album, &item.id) {
                     date = detail.release_date.filter(|date| exact_day(date).is_some());
+                    if date.is_none() && !cancelled.load(Ordering::Relaxed)
+                        && let Some(first) = detail.tracks.iter().find(|t| !matches!(
+                            t.track.music_video_type.as_deref(), Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC"))) {
+                        match catalog.track_release_date(&first.track.id) {
+                            Ok(day) => date = day,
+                            Err(_) => incomplete = true,
+                        }
+                    }
                     if item.cover.is_none() { item.cover = detail.album.cover; }
-                }
+                } else { incomplete = true; }
             }
             if let Some(date) = date.filter(|date| in_week(date, today)) {
                 let cover = item.cover.as_ref().map_or_else(String::new, |cover| catalog.media_url(&cover.url));
-                output.push(Release { item, artist: artist.artist.name.clone(), date: date[..10].into(), cover });
+                output.push(Release { item, artist: artist_name.clone(), date: date[..10].into(), cover });
             }
         }
     }
+    if incomplete && output.is_empty() { return Err("Release dates unavailable".into()); }
     Ok(output)
 }
 
@@ -345,22 +355,20 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
 fn start(catalog: Catalog, queue: Vec<Artist>, today: u64) -> Work {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let cancelled = cancel.clone();
     let total = queue.len();
-    std::thread::spawn(move || {
-        for batch in queue.chunks(CONCURRENT) {
-            if cancelled.load(Ordering::Relaxed) { break; }
-            let results = std::thread::scope(|scope| {
-                let tasks: Vec<_> = batch.iter().map(|artist| {
-                    let catalog = &catalog;
-                    let cancelled = &cancelled;
-                    (artist.key(), scope.spawn(move || load_artist(catalog, artist, today, cancelled)))
-                }).collect();
-                tasks.into_iter().map(|(key, task)| (key, task.join().unwrap_or_else(|_| Err("Release worker stopped".into())))).collect()
-            });
-            if tx.send(results).is_err() { break; }
-        }
-    });
+    // Publish each artist as soon as it finishes. One slow date lookup
+    // must not hold back the entire shelf or idle the other five workers.
+    let queue = Arc::new(std::sync::Mutex::new(queue.into_iter()));
+    for _ in 0..CONCURRENT.min(total) {
+        let (queue, cancelled, tx, catalog) = (queue.clone(), cancel.clone(), tx.clone(), catalog.clone());
+        std::thread::spawn(move || {
+            while !cancelled.load(Ordering::Relaxed) {
+                let Some(artist) = queue.lock().unwrap().next() else { break };
+                let result = load_artist(&catalog, &artist, today, &cancelled);
+                if tx.send(vec![(artist.key(), result)]).is_err() { break; }
+            }
+        });
+    }
     Work { receiver: rx, cancel, total, done: 0, errors: 0 }
 }
 
@@ -461,9 +469,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
                             }
                             Err(_) => {
                                 work.errors += 1;
-                                // A temporary outage must not erase known releases; retry after 30 minutes.
-                                controller.cache.entry(key).and_modify(|entry| entry.checked = at)
-                                    .or_insert(Entry { checked: at, releases: Vec::new() });
+                                // Don't persist an outage as a successful empty scan.
                             }
                         }
                     }
@@ -478,7 +484,8 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
         }
     }
     if controller.work.as_ref().is_some_and(|work| work.done >= work.total || controller.had_error) {
-        controller.had_error |= controller.work.as_ref().is_some_and(|work| work.errors == work.total);
+        controller.had_error |= controller.work.as_ref().is_some_and(|work| work.errors > 0);
+        if controller.had_error { controller.next_refresh = Some(Instant::now() + Duration::from_secs(90)); }
         controller.work = None;
         if let Some(owner) = controller.owner.as_deref() { save_cache(owner, &controller.cache); }
         dirty = true;
