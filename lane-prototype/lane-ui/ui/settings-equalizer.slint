@@ -89,6 +89,7 @@ component FrequencyBand inherits VerticalLayout {
 }
 
 export component SettingsEqualizer inherits Rectangle {
+    in property <bool> popup;
     in property <bool> enabled;
     in property <[float]> gains;
     in property <[EqPresetGroup]> groups;
@@ -104,12 +105,13 @@ export component SettingsEqualizer inherits Rectangle {
     private property <[EqPreset]> presets: groups[category].presets;
     private property <[string]> labels: ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
     private property <[string]> frequencies: ["32", "64", "125", "250", "500", "1000", "2000", "4000", "8000", "16000"];
-    height: panel.preferred-height + 40px;
+    height: panel.preferred-height + (popup ? 0px : 40px);
     border-radius: 14px;
-    background: Theme.ink.transparentize(Theme.light ? 0.95 : 0.93);
+    background: popup ? transparent : Theme.ink.transparentize(Theme.light ? 0.95 : 0.93);
 
     panel := VerticalLayout {
-        width: min(328px, parent.width - 32px); y: 20px;
+        width: root.popup ? parent.width : min(328px, parent.width - 32px);
+        y: root.popup ? 0px : 20px; height: self.preferred-height;
         spacing: 16px;
         Rectangle {
             height: 40px;

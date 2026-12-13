@@ -171,7 +171,6 @@ pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCach
         groups.push(group(custom.iter().map(|p| EqPreset {
             id: p.id.as_str().into(), name: p.name.as_str().into(), active: prefs.is_eq_enabled && gains == p.gains, custom: true,
         }).collect()));
-        app.set_eq_custom_count(custom.len() as i32);
         app.set_eq_preset_groups(ModelRc::new(VecModel::from(groups)));
         cache.custom.clone_from(&prefs.eq_custom_presets);
     }
@@ -266,14 +265,6 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     callback!(on_set_keep_speed, |value| |prefs: &mut Preferences| prefs.keep_speed_across_tracks = value);
     callback!(on_reset_speed, | | |prefs: &mut Preferences| {
         prefs.playback_rate = 1.0; prefs.pitch_semitones = 0.0;
-    });
-    app.on_set_eq_category({
-        let weak = ui.as_weak();
-        move |category| {
-            if let Some(ui) = weak.upgrade() {
-                ui.global::<App>().set_eq_category(category.clamp(0, 3));
-            }
-        }
     });
 }
 

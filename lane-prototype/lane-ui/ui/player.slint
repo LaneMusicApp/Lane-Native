@@ -99,17 +99,17 @@ export component QualityMenu inherits Rectangle {
     in property <int> selected;
     callback choose(int);
     width: 268px; height: options.preferred-height + 22px;
-    background: #12171e80; backdrop-blur: 32px;
+    background: #12171e4d; backdrop-blur: 32px;
     border-radius: 16px; drop-shadow-blur: 38px; drop-shadow-offset-y: 14px; drop-shadow-color: #00000038;
     TouchArea {}
     options := VerticalLayout {
-        x: 11px; y: 11px; width: parent.width - 22px; spacing: 4px;
-        Text { text: Language.t("Visual quality"); font-size: 13px; font-weight: 600; color: white; }
+        x: 11px; y: 11px; width: parent.width - 22px; height: self.preferred-height; spacing: 4px;
+        Text { text: Language.t("Visual quality"); height: 19.5px; font-size: 13px; font-weight: 600; color: white; }
         Text {
             text: Language.t("Choose fullscreen effects. Lighter modes use less power and run more smoothly.");
-            font-size: 11px; color: #ffffffa6; wrap: word-wrap;
+            font-size: 11px; line-height-factor: 1.15; letter-spacing: -0.2px; color: #ffffffa6; wrap: word-wrap;
+            min-height: 34px; vertical-alignment: top;
         }
-        Rectangle { height: 4px; }
         for option[i] in [
             {title: "All effects", hint: "Live background and blurred lyric edges"},
             {title: "Balanced", hint: "Gentler background motion, no lyric blur"},
@@ -124,8 +124,9 @@ export component QualityMenu inherits Rectangle {
             border-radius: 10px;
             Text { x: 10px; y: 8px; text: Language.t(option.title); color: parent.ink; font-size: 12px; font-weight: 600; }
             hint := Text {
-                x: 10px; y: 27px; width: parent.width - (parent.active ? 47px : 20px);
-                text: Language.t(option.hint); wrap: word-wrap; font-size: 11px; color: parent.ink; opacity: 0.7;
+                x: 10px; y: 27px; width: parent.width - (parent.active ? 41px : 20px);
+                text: Language.t(option.hint); wrap: word-wrap; font-size: 11px;
+                line-height-factor: 1.1; letter-spacing: -0.22px; color: parent.ink; opacity: 0.7;
             }
             if active: Image {
                 x: parent.width - 27px; width: 17px; height: 17px;

@@ -428,6 +428,13 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Native playback speed and pitch now use actual streaming PCM DSP; the Electron picker presets, bidirectional linked controls and reverb amount are wired to these preferences. See [playback parity follow-up](../docs/ELECTRON_PLAYBACK_PARITY_2026-12-11.md).
 - Public playback can attempt an alternate provider with conservative recording matching and stops on rate limiting. Full-file staging, actual provider audio, authenticated Liner playback, full quality options and visual acceptance are separate remaining gates.
 
+### Desktop player interaction follow-up (2026-12-13)
+
+- The mini bar and fullscreen player share artist navigation and transport actions. The mini bar seeks on the exposed surface; controls and artist links have independent hit targets. Volume, equalizer and speed/pitch panels use separate hover, wheel and click handling. The device picker uses the existing Connect peer model and transfer callback, and routes unpaired users to Connect settings.
+- Fullscreen uses the cover-driven warp with a tiled dither in full quality, a static fallback and a separate visual quality menu. Transport glyphs are centered in the play/pause row. The grain is static rather than regenerated every WebGL frame.
+- Comparison method: run the Electron desktop player components in an isolated renderer with synthetic state; use `LANE_UI_PARITY=1`, `LANE_UI_WINDOW_SIZE=1280x800`, `LANE_UI_DURATION_MS=2300`, `LANE_UI_SCREENSHOT_DELAY_MS=1850` and `LANE_UI_SCREENSHOT` with the native release binary. `LANE_UI_SCENARIO` supports `mini-cover`, `mini-volume`, `mini-eq`, `mini-speed`, `mini-devices`, `fullscreen`, `fullscreen-hover`, `fullscreen-seek`, `fullscreen-quality` and `fullscreen-blur`. Compare geometry separately from the animated background. The isolated renderer excludes host window buttons and uses mocked playback.
+- Full authenticated sessions, remote takeover, real audio devices, comment and karaoke parity, and exact-commit Linux/Windows/macOS CI remain separate acceptance gates.
+
 ### Native responsiveness and transport regressions (11 Dec 2026)
 
 - Prepare audio devices silently on a dedicated lifecycle worker; only accept
