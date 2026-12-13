@@ -105,6 +105,7 @@ export global Settings {
     in property <bool> presence;
     in property <bool> presence-available;
     in property <string> discord-user;
+    in property <image> discord-avatar;
     in property <int> discord-format;
     in property <bool> also-like;
     in property <bool> sync-theme;
@@ -118,6 +119,14 @@ export global Settings {
     in property <bool> import-saving;
     in property <bool> import-yandex;
     in property <bool> youtube-connected;
+    in property <string> youtube-name;
+    in property <string> youtube-subtitle;
+    in property <image> youtube-avatar;
+    in property <bool> yandex-connected;
+    in property <string> yandex-name;
+    in property <image> yandex-avatar;
+    in property <bool> yandex-busy;
+    in property <string> yandex-message;
     in property <string> provider-message;
     in property <bool> provider-busy;
     in property <string> total-size;
@@ -135,6 +144,7 @@ export global Settings {
     callback transfer(int);
     callback import-tracks(bool);
     callback youtube-link();
+    callback yandex-link();
     callback cancel-import();
     callback confirm-import();
     callback set-download-limit(int);
@@ -397,6 +407,7 @@ component ActionButton inherits SettingButton {
 
 component ServiceCard inherits Rectangle {
     in property <image> logo;
+    in property <image> avatar;
     in property <color> tint: Theme.secondary;
     in property <string> title;
     in property <string> subtitle;
@@ -408,7 +419,10 @@ component ServiceCard inherits Rectangle {
         Rectangle {
             width: 64px; height: 64px; border-radius: 14px;
             background: root.yandex ? #171717 : Theme.ink.transparentize(0.92);
-            Image { width: 30px; height: 30px; source: root.logo; colorize: root.tint; }
+            if root.avatar.width > 0: Image {
+                width: parent.width; height: parent.height; source: root.avatar; image-fit: cover;
+            }
+            if root.avatar.width == 0: Image { width: 30px; height: 30px; source: root.logo; colorize: root.tint; }
         }
         VerticalLayout {
             alignment: center; spacing: 3px; horizontal-stretch: 1;
@@ -457,13 +471,29 @@ component ProviderSettings inherits VerticalLayout {
     if !root.spotify: ServiceCard {
         logo: root.yandex ? @image-url("icons/settings-yandex.svg") : @image-url("icons/youtube.svg");
         yandex: root.yandex; tint: root.yandex ? #ffde00 : Theme.secondary;
-        title: root.yandex ? Language.t("Yandex Music") : Settings.youtube-connected ? "YouTube" : Language.t("Not signed in");
-        subtitle: Language.t(root.yandex ? "Not signed in" : Settings.youtube-connected ? "Connected" : "Sign in to keep YouTube playback working");
-        ActionButton {
-            width: 100px; label: Language.t(!root.yandex && Settings.youtube-connected ? "Sign out" : "Sign in");
-            enabled: root.yandex ? !Settings.import-busy && !Settings.import-ready : !Settings.provider-busy;
-            clicked => { if root.yandex { Settings.import-tracks(true); } else { Settings.youtube-link(); } }
+        avatar: root.yandex ? Settings.yandex-avatar : Settings.youtube-avatar;
+        title: root.yandex ? (Settings.yandex-connected && Settings.yandex-name != "" ? Settings.yandex-name : Language.t("Yandex Music"))
+            : (Settings.youtube-connected ? Settings.youtube-name : Language.t("Not signed in"));
+        subtitle: root.yandex ? Language.t(Settings.yandex-connected ? "Connected" : "Not signed in") :
+            Settings.youtube-connected ? (Settings.youtube-subtitle != "" ? Settings.youtube-subtitle : Language.t("Connected"))
+            : Language.t("Sign in to keep YouTube playback working");
+        HorizontalLayout {
+            spacing: 8px;
+            if root.yandex && Settings.yandex-connected: ActionButton {
+                width: 88px; label: Language.t("Import");
+                enabled: !Settings.import-busy && !Settings.import-ready;
+                clicked => { Settings.import-tracks(true); }
+            }
+            ActionButton {
+                width: 100px; label: Language.t(root.yandex ? (Settings.yandex-connected ? "Disconnect" : "Link account")
+                    : (Settings.youtube-connected ? "Sign out" : "Link account"));
+                enabled: root.yandex ? !Settings.yandex-busy && !Settings.import-busy && !Settings.import-ready : !Settings.provider-busy;
+                clicked => { if root.yandex { Settings.yandex-link(); } else { Settings.youtube-link(); } }
+            }
         }
+    }
+    if root.yandex && (Settings.yandex-message != "" || Settings.yandex-busy): Text {
+        text: Settings.yandex-busy ? "…" : Language.t(Settings.yandex-message); color: Theme.secondary; font-size: 13px; wrap: word-wrap;
     }
     if root.youtube && (Settings.provider-message != "" || Settings.provider-busy): Text {
         text: Settings.provider-busy ? "…" : Language.t(Settings.provider-message); color: Theme.secondary; font-size: 13px; wrap: word-wrap;
@@ -525,7 +555,7 @@ component ProviderSettings inherits VerticalLayout {
 component DiscordSettings inherits VerticalLayout {
     spacing: 18px;
     ServiceCard {
-        logo: @image-url("icons/discord.svg");
+        logo: @image-url("icons/discord.svg"); avatar: Settings.discord-avatar;
         title: Settings.discord-user != "" ? Settings.discord-user : Language.t("Discord not connected");
         subtitle: Language.t(!Settings.presence ? "Disabled" : Settings.discord-user != "" ? "Ready" : "Waiting for Discord");
     }
@@ -888,8 +918,9 @@ export component ProfileField inherits VerticalLayout {
             Text {
                 text: root.value == "" ? root.label : (root.field == "username" ? "@" : "") + root.value;
                 color: root.field == "displayName" ? Theme.foreground : Theme.secondary;
-                font-size: root.field == "displayName" ? 22px : 14px;
-                font-weight: root.field == "displayName" ? 650 : 400;
+                font-size: root.field == "displayName" ? 36px : 14px;
+                font-weight: root.field == "displayName" ? 800 : 400;
+                horizontal-alignment: center;
                 wrap: root.field == "bio" ? word-wrap : no-wrap;
                 overflow: elide;
             }

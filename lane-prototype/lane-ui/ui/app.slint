@@ -2327,31 +2327,22 @@ component FullscreenPlayer inherits Rectangle {
                     hover-background: transparent; clicked => { App.cycle-repeat(); }
                 }
             }
-            // Native shortcuts appear on hover/focus without displacing volume.
+            // Keep the existing speed/queue shortcuts accessible without
+            // duplicating the audio effects and lyrics controls.
             for tool[i] in [
                 { label: "Speed and pitch", icon: @image-url("icons/speed.svg") },
-                { label: "Audio effects", icon: @image-url("icons/eq.svg") },
-                { label: "Queue", icon: @image-url("icons/queue.svg") },
-                { label: "Lyrics", icon: @image-url("icons/music.svg") }
+                { label: "Queue", icon: @image-url("icons/queue.svg") }
             ]: ChromeButton {
                 width: min(35px, parent.width * 0.095); height: 32px;
-                x: i < 2 ? i * self.width : parent.width - (4 - i) * self.width;
+                x: i == 0 ? 0px : parent.width - 2 * self.width;
                 y: parent.height - 28px;
                 label: Language.t(tool.label); icon: tool.icon; tint: white;
-                opacity: self.hovered || self.focused || controls.reveal-tools ? 1 : 0;
+                opacity: self.hovered || self.focused ? 1 : 0;
                 animate opacity { duration: 150ms; }
-                changed hovered => { if self.hovered { controls.reveal-tools = true; tool-timeout.restart(); } }
                 clicked => {
                     if i == 0 { App.effects-open = false; App.speed-open = true; }
-                    if i == 1 { App.speed-open = false; App.effects-open = true; }
-                    if i == 2 { App.fullscreen-queue-open = !App.fullscreen-queue-open; }
-                    if i == 3 { App.lyrics-open = true; App.request-lyrics(); }
+                    if i == 1 { App.fullscreen-queue-open = !App.fullscreen-queue-open; }
                 }
-            }
-            property <bool> reveal-tools;
-            tool-timeout := Timer {
-                interval: 1800ms;
-                triggered => { controls.reveal-tools = false; self.stop(); }
             }
             Rectangle {
                 width: root.vertical ? min(parent.width * 0.6, 204px) : parent.width * 0.6;
@@ -4416,28 +4407,36 @@ component ProfileView inherits VerticalLayout {
     private property <ProfileCard> card: root.own ? App.account-profile : App.public-profile;
     spacing: 12px;
     Rectangle {
-        background: Theme.ink.transparentize(0.94); border-radius: 16px; clip: true;
+        background: Theme.ink.transparentize(0.95); border-radius: 16px; clip: true;
         VerticalLayout {
             Rectangle {
-                height: 166px;
+                height: 228px;
                 Rectangle {
-                    y: 0px; height: 112px;
-                    background: @linear-gradient(125deg, Theme.accent.darker(0.36), Theme.surface);
+                    y: 0px; height: 150px;
+                    background: Theme.ink.transparentize(0.92);
                     if root.card.banner-slot > 0: Image {
                         source: App.cover-for(root.card.banner-slot, self.width, 0px, false,
                             App.cover-epochs[root.card.banner-slot], App.cover-retry-epoch);
                         width: parent.width; height: parent.height; image-fit: cover;
                     }
-                    if root.own: ChromeButton {
-                        x: parent.width - 44px; y: 8px; width: 36px; height: 36px;
-                        label: Language.t("Upload banner"); icon: @image-url("icons/add.svg");
-                        enabled: !Auth.media-busy && !Auth.locked;
-                        clicked => { Auth.pick-media(true); }
+                    if root.own: Rectangle {
+                        background: #00000099;
+                        opacity: banner-hit.has-hover && banner-hit.enabled ? 1 : 0;
+                        animate opacity { duration: 180ms; }
+                        VerticalLayout {
+                            alignment: center; cross-axis-alignment: center; spacing: 6px;
+                            Image { width: 22px; height: 22px; source: @image-url("icons/add.svg"); colorize: white; }
+                            Text { text: Language.t("Upload banner"); color: white; font-size: 12px; }
+                        }
+                        banner-hit := TouchArea {
+                            mouse-cursor: pointer; enabled: !Auth.media-busy && !Auth.locked;
+                            clicked => { Auth.pick-media(true); }
+                        }
                     }
                 }
                 Rectangle {
-                    x: 18px; y: 60px; width: 104px; height: 104px;
-                    background: Theme.surface; border-radius: 52px;
+                    x: (parent.width - self.width) / 2; y: 110px; width: 106px; height: 106px;
+                    background: Theme.surface; border-radius: 53px;
                     CoverArt {
                         width: 96px; height: 96px; radius: 48px;
                         cover-slot: root.card.avatar-slot;
@@ -4446,31 +4445,31 @@ component ProfileView inherits VerticalLayout {
                             width: 42px; height: 42px;
                         }
                     }
-                    if root.own: ChromeButton {
-                        x: 70px; y: 70px; width: 32px; height: 32px;
-                        label: Language.t("Upload avatar"); icon: @image-url("icons/add.svg");
-                        enabled: !Auth.media-busy && !Auth.locked;
-                        clicked => { Auth.pick-media(false); }
+                    if root.own: Rectangle {
+                        width: 96px; height: 96px; border-radius: 48px;
+                        background: #00000099; opacity: avatar-hit.has-hover && avatar-hit.enabled ? 1 : 0;
+                        animate opacity { duration: 180ms; }
+                        VerticalLayout {
+                            alignment: center; cross-axis-alignment: center; spacing: 3px;
+                            Image { width: 22px; height: 22px; source: @image-url("icons/add.svg"); colorize: white; }
+                            Text { width: 86px; text: Language.t("Upload avatar"); color: white; font-size: 10px; wrap: word-wrap; horizontal-alignment: center; }
+                        }
+                        avatar-hit := TouchArea {
+                            mouse-cursor: pointer; enabled: !Auth.media-busy && !Auth.locked;
+                            clicked => { Auth.pick-media(false); }
+                        }
                     }
-                }
-                HorizontalLayout {
-                    x: 130px; y: 122px; width: parent.width - 146px; height: 34px;
-                    alignment: end; spacing: 8px;
                     if root.card.can-share: ChromeButton {
-                        width: 34px; height: 34px; icon: @image-url("icons/share.svg");
+                        x: 70px; y: 70px; width: 34px; height: 34px; radius: 17px;
+                        rest: Theme.hover; icon: @image-url("icons/share.svg");
                         label: Language.t("Share"); enabled: !Auth.busy;
                         clicked => { App.profile-action(root.own, true); }
                     }
-                    if root.card.can-follow: AccountButton {
-                        width: 115px; height: 34px; primary: !root.card.following;
-                        label: Language.t(root.card.following ? "Unfollow" : "Follow");
-                        enabled: !Auth.busy;
-                        clicked => { App.profile-action(false, false); }
-                    }
                 }
+
             }
             VerticalLayout {
-                padding-left: 18px; padding-right: 18px; padding-bottom: 20px; spacing: 3px;
+                padding-left: 22px; padding-right: 22px; padding-bottom: 24px; spacing: 4px;
                 ProfileField {
                     label: root.own ? Language.t("Display Name") : root.card.username;
                     value: root.card.display-name; field: "displayName"; editable: root.own;
@@ -4486,12 +4485,19 @@ component ProfileView inherits VerticalLayout {
                     read-only: true; text: root.card.link;
                     init => { self.focus(); self.select-all(); }
                 }
+                Rectangle { height: 1px; background: Theme.ink.transparentize(0.93); }
                 HorizontalLayout {
-                    padding-top: 15px; spacing: 4px;
+                    padding-top: 18px; spacing: 8px;
                     ProfileStat { label: Language.t("Listening time"); value: root.card.listened; }
                     ProfileStat { label: Language.t("Liked Songs"); value: root.card.likes; }
                     ProfileStat { label: Language.t("Followers"); value: root.card.followers; }
-                    ProfileStat { label: Language.t("Following"); value: root.card.following-count; }
+                    if root.own: ProfileStat { label: Language.t("Following"); value: root.card.following-count; }
+                }
+                if root.card.can-follow: AccountButton {
+                    height: 42px; primary: !root.card.following;
+                    label: Language.t(root.card.following ? "Unfollow" : "Follow");
+                    enabled: !Auth.busy;
+                    clicked => { App.profile-action(false, false); }
                 }
             }
         }

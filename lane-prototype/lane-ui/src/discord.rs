@@ -23,6 +23,40 @@ fn text(value: &str) -> String {
         .collect()
 }
 
+// Discord may omit a custom avatar; derive its public default avatar locally.
+#[derive(Debug, PartialEq, Eq)]
+struct ReadyUser {
+    name: String,
+    avatar: Option<String>,
+}
+
+fn ready_user(user: &Value) -> ReadyUser {
+    let name = text(user["username"].as_str().unwrap_or("Discord"));
+    let avatar = user["id"].as_str().filter(|id| id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|id| {
+            let snowflake = id.parse::<u64>().ok()?;
+            if let Some(hash) = user["avatar"].as_str().filter(|h| {
+                let hex = h.strip_prefix("a_").unwrap_or(h);
+                hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit())
+            }) {
+                // A static PNG also works for animated avatars.
+                Some(format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=128"))
+            } else {
+                let index = user["discriminator"].as_str().and_then(|n| n.parse::<u64>().ok())
+                    .filter(|&n| n != 0).map_or((snowflake >> 22) % 6, |n| n % 5);
+                Some(format!("https://cdn.discordapp.com/embed/avatars/{index}.png"))
+            }
+        });
+    ReadyUser { name, avatar }
+}
+
+fn paused_text(value: &str) -> String {
+    // Don't truncate away the paused marker for long artist/title combinations.
+    let mut value: String = text(value).chars().take(119).collect();
+    value.push_str(" (Paused)");
+    value
+}
+
 fn activity(
     track: &Track,
     p: &DiscordPreferences,
@@ -35,7 +69,7 @@ fn activity(
         return Value::Null;
     }
     let (artist, title) = (text(&track.artists), text(&track.title));
-    let (name, mode) = match p.format {
+    let (mut name, mode) = match p.format {
         1 => (artist.clone(), 1),
         2 => (title.clone(), 2),
         3 => (format!("{artist} - {title}"), 1),
@@ -53,7 +87,9 @@ fn activity(
         artist.clone()
     };
     if paused {
-        (if mode == 2 { &mut details } else { &mut state }).push_str(" (Paused)");
+        let field = if mode == 2 { &mut details } else { &mut state };
+        *field = paused_text(field);
+        if mode == 0 { name = paused_text(&name); }
     }
     let mut a = json!({"type":2, "name":text(&name), "details":text(&details),
         "state":text(&state), "status_display_type":mode});
@@ -164,33 +200,35 @@ fn receive(pipe: &mut dyn Pipe) -> io::Result<Value> {
 fn session(
     pipe: &mut dyn Pipe,
     input: Receiver<Value>,
-    ready: SyncSender<String>,
+    ready: SyncSender<ReadyUser>,
 ) -> io::Result<()> {
     send(pipe, 0, &json!({"v":1,"client_id":"1561339119617974362"}))?;
     let hello = receive(pipe)?;
     if hello["evt"] != "READY" {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let _ = ready.send(text(
-        hello["data"]["user"]["username"]
-            .as_str()
-            .unwrap_or("Discord"),
-    ));
-    let mut previous = Value::Null;
+    let _ = ready.send(ready_user(&hello["data"]["user"]));
+    let mut previous: Option<Value> = None;
     let mut updated = Instant::now();
     for nonce in 1u64.. {
         let next = input.recv();
         let stopping = next.is_err();
         let value = next.unwrap_or(Value::Null);
-        if value != previous || updated.elapsed() >= Duration::from_secs(30) {
+        if previous.as_ref() != Some(&value) || updated.elapsed() >= Duration::from_secs(30) {
             send(
                 pipe,
                 1,
                 &json!({"cmd":"SET_ACTIVITY","nonce":nonce.to_string(),
                 "args":{"pid":std::process::id(),"activity":value}}),
             )?;
-            receive(pipe)?;
-            previous = value;
+            // IPC may include unrelated dispatch events. Wait for the
+            // actual SET_ACTIVITY acknowledgment before marking it updated.
+            let expected = nonce.to_string();
+            loop {
+                let reply = receive(pipe)?;
+                if reply["nonce"].as_str() == Some(expected.as_str()) { break; }
+            }
+            previous = Some(value);
             updated = Instant::now();
         }
         if stopping {
@@ -207,17 +245,21 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let mut owner = None;
     let mut retry = Instant::now();
     let mut start = 0u64;
+    let mut avatar_slot = 0;
+    let mut avatar_loaded = false;
     timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
-        let state = state.borrow();
-        let player = &state.desktop.player;
-        let prefs = &player.preferences.discord;
-        if !prefs.enabled || owner.as_deref() != state.desktop.account_owner() {
+        let mut borrowed = state.borrow_mut();
+        let state = &mut *borrowed;
+        if !state.desktop.player.preferences.discord.enabled || owner.as_deref() != state.desktop.account_owner() {
             worker = None;
             owner = state.desktop.account_owner().map(str::to_owned);
             settings.set_discord_user("".into());
-            if !prefs.enabled {
+            settings.set_discord_avatar(slint::Image::default());
+            avatar_slot = 0;
+            avatar_loaded = false;
+            if !state.desktop.player.preferences.discord.enabled {
                 return;
             }
         }
@@ -236,9 +278,25 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         let Some((send, status)) = &worker else {
             return;
         };
-        if let Ok(name) = status.try_recv() {
-            settings.set_discord_user(name.into());
+        if let Ok(user) = status.try_recv() {
+            settings.set_discord_user(user.name.into());
+            avatar_slot = user.avatar.as_deref().map_or(0, |url| state.register_cover(url));
+            avatar_loaded = false;
+            settings.set_discord_avatar(slint::Image::default());
         }
+        if avatar_slot > 0 && !avatar_loaded
+            && ui.global::<crate::Shell>().get_settings_open()
+            && settings.get_page() == crate::SettingsPage::Discord
+        {
+            let key = crate::cover_key(avatar_slot as usize - 1, ui.window().scale_factor(), 64.0, 14.0);
+            let image = state.cover_image(key);
+            if image.size().width > 0 {
+                settings.set_discord_avatar(image);
+                avatar_loaded = true;
+            }
+        }
+        let player = &state.desktop.player;
+        let prefs = &player.preferences.discord;
         let value = match player.queue().current() {
             Some(track) if matches!(player.status, Status::Playing | Status::Paused) => {
                 let now = SystemTime::now()
@@ -268,6 +326,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         if let Err(mpsc::TrySendError::Disconnected(_)) = send.try_send(value) {
             worker = None;
             settings.set_discord_user("".into());
+            settings.set_discord_avatar(slint::Image::default());
+            avatar_slot = 0;
+            avatar_loaded = false;
             retry = Instant::now() + Duration::from_secs(4);
         }
     });
@@ -277,6 +338,28 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ready_user_uses_only_valid_discord_cdn_paths() {
+        let valid = ready_user(&json!({"id":"123456789012345678","username":"Test","avatar":"0123456789abcdef0123456789abcdef"}));
+        assert_eq!(valid.name, "Test");
+        assert_eq!(valid.avatar.as_deref(), Some("https://cdn.discordapp.com/avatars/123456789012345678/0123456789abcdef0123456789abcdef.png?size=128"));
+        assert!(ready_user(&json!({"id":"../private","avatar":"https://bad.invalid"})).avatar.is_none());
+        assert_eq!(ready_user(&json!({"id":"123","discriminator":"0004"})).avatar.as_deref(),
+            Some("https://cdn.discordapp.com/embed/avatars/4.png"));
+    }
+
+    #[test]
+    fn pause_marker_is_preserved_in_all_formats() {
+        let track = Track { title: "x".repeat(160), artists: "y".repeat(160), ..Default::default() };
+        for format in 0..5 {
+            let prefs = DiscordPreferences { format, ..Default::default() };
+            let a = activity(&track, &prefs, true, 10, 90, "");
+            assert!(a["details"].as_str().unwrap().ends_with(" (Paused)") ||
+                a["state"].as_str().unwrap().ends_with(" (Paused)"));
+            assert!(a.get("timestamps").is_none());
+        }
+    }
+
     #[test]
     fn paused_format_and_private_artwork() {
         let mut track = Track {
