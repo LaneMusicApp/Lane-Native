@@ -1,4 +1,5 @@
 use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::mpsc::{self, Receiver, TryRecvError}};
+use std::sync::Arc;
 
 use lane_core::{
     account::{Pin, PinKind},
@@ -29,10 +30,18 @@ pub struct Collections {
     order: Vec<usize>,
     dates: Vec<Option<i64>>,
     pending: Option<Receiver<Result<Collection, String>>>,
+    youtube_request: Option<Arc<()>>,
     pending_profile: Option<Receiver<Result<crate::profile::Loaded, String>>>,
 }
 
 impl Collections {
+    pub(super) fn cancel_youtube(&mut self, ui: &MainWindow) {
+        if self.youtube_request.take().is_some() {
+            self.pending = None;
+            ui.global::<App>().set_detail_status("Not signed in".into());
+        }
+    }
+
     pub(super) fn retain_track_indices(&self, keep: &mut HashSet<usize>) {
         keep.extend(self.indices.iter().copied());
     }
@@ -370,6 +379,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let app = ui.global::<App>();
     let collections = &mut state.collections;
     collections.pending = None;
+    collections.youtube_request = None;
     collections.pending_profile = None;
     app.set_public_profile(Default::default());
     collections.indices.clear();
@@ -428,9 +438,13 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let account = state.account_commands.clone();
     let youtube = state.desktop.youtube.clone().filter(|_| target_kind == PLAYLIST &&
         state.youtube_playlists.iter().any(|tile| tile.id == target.id));
+    let youtube = youtube.map(|access| {
+        let guard = state.collections.youtube_request.insert(Arc::new(()));
+        (access, Arc::downgrade(guard))
+    });
     std::thread::spawn(move || {
-        let result = if let Some(access) = youtube {
-            access.tracks(&target_id).map_err(str::to_owned)
+        let result = if let Some((access, request)) = youtube {
+            access.tracks_until(&target_id, || request.upgrade().is_none()).map_err(str::to_owned)
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
         } else if target_kind == COUNTRY {
             catalog.country_mix(&target_id, title.split_once(" · ").map_or(title.as_str(), |(_, name)| name))
@@ -532,6 +546,7 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
         Err(TryRecvError::Empty) => return,
     };
     state.collections.pending = None;
+    state.collections.youtube_request = None;
     finish(ui, state, result);
 }
 
@@ -833,6 +848,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 load(&ui, &mut state, target);
             } else {
                 state.collections.pending = None;
+                state.collections.youtube_request = None;
                 state.collections.pending_profile = None;
                 ui.global::<App>().invoke_nav(state.collections.origin);
             }

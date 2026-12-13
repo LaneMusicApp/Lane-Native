@@ -365,6 +365,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 return;
             }
             if settings.get_youtube_connected() {
+                state.collections.cancel_youtube(&ui);
                 state.desktop.youtube = None;
                 state.youtube_playlists.clear();
                 settings.set_youtube_connected(false);

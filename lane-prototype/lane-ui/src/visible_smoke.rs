@@ -403,6 +403,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_change_option(crate::IntegrationOption::Timeline, false);
                 settings.invoke_set_discord_format(4);
                 settings.invoke_rename_device("  Fixture  ".into());
+                assert!(!settings.get_connect_account());
+                settings.invoke_change_option(crate::IntegrationOption::ConnectAccount, true);
+                assert!(settings.get_connect_account());
                 settings.invoke_pair("invalid".into());
                 assert!(settings.get_pairing_code().is_empty());
                 assert!(!settings.get_pairing_status().is_empty());
@@ -419,6 +422,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, 0);
                 let prefs = &restored.player.preferences;
                 assert!(!prefs.discord.timeline && prefs.discord.artwork);
+                assert!(prefs.connect_account);
                 assert_eq!(prefs.discord.format, 4);
                 assert_eq!(prefs.device_name, "Fixture");
                 assert_eq!(prefs.download_limit_gb, 20);
@@ -543,6 +547,10 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
             7 if opened_at.elapsed() > Duration::from_millis(350) && playing => {
                 click(window, 20.0, 18.0);
                 assert!(!app.get_fullscreen_player());
+                crate::connect::exercise_transport(&ui, &mut state.borrow_mut());
+            }
+            8 if !playing && position.abs_diff(3000) < 120 => {
+                println!("CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true");
                 println!("AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true");
                 let _ = slint::quit_event_loop();
             }
@@ -1973,15 +1981,20 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
     if std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {
         return Err("home-account-smoke requires an isolated data directory".into());
     }
-    let email = std::env::var("LANE_NATIVE_TEST_EMAIL")?;
-    let password = zeroize::Zeroizing::new(std::env::var("LANE_NATIVE_TEST_PASSWORD")?);
-    if email.is_empty() || password.is_empty() {
-        return Err("home-account-smoke requires test credentials".into());
-    }
+    let restore = std::env::var("LANE_TEST_RESTORE").as_deref() == Ok("1");
+    let mut credentials = if restore {
+        None
+    } else {
+        let email = std::env::var("LANE_NATIVE_TEST_EMAIL")?;
+        let password = zeroize::Zeroizing::new(std::env::var("LANE_NATIVE_TEST_PASSWORD")?);
+        if email.is_empty() || password.is_empty() {
+            return Err("home-account-smoke requires test credentials".into());
+        }
+        Some((email, password))
+    };
     let weak = ui.as_weak();
     let started = Instant::now();
     let timer = Timer::default();
-    let mut submitted = false;
     let mut logged_in = false;
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -1993,20 +2006,20 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
                 !app.get_history_loading(), !app.get_home_loading());
             std::process::exit(1);
         }
-        if !submitted {
+        if credentials.is_some() {
             if auth.get_busy() { return; }
             if !auth.get_locked() {
                 eprintln!("HOME_ACCOUNT_SMOKE_FAIL isolated login state");
                 std::process::exit(1);
             }
-            println!("HOME_ACCOUNT_STAGE restore_complete=true vault_warning={}", auth.get_recoverable());
+            println!("HOME_ACCOUNT_STAGE empty_session=true vault_warning={}", auth.get_recoverable());
+            let (email, password) = credentials.take().unwrap();
             auth.invoke_login(email.as_str().into(), password.as_str().into());
-            submitted = true;
             return;
         }
         if auth.get_locked() {
             if !auth.get_busy() {
-                eprintln!("HOME_ACCOUNT_SMOKE_FAIL sign-in");
+                eprintln!("HOME_ACCOUNT_SMOKE_FAIL sign-in restore={restore}");
                 std::process::exit(1);
             }
             return;
@@ -2044,7 +2057,24 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
         assert_eq!(app.get_page(), 5);
         app.invoke_nav(0);
         assert_eq!(app.get_page(), 0);
-        println!("HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true");
+        let owner = app.get_account_profile().owner;
+        if owner.is_empty() || auth.get_name().is_empty() {
+            eprintln!("HOME_ACCOUNT_SMOKE_FAIL account sync profile");
+            std::process::exit(1);
+        }
+        // A private runner-only marker, never included in the logs or artifacts.
+        let marker = std::path::PathBuf::from(std::env::var_os("LANE_SLINT_DATA_DIR").unwrap())
+            .join("smoke-owner");
+        if restore {
+            if std::fs::read_to_string(&marker).as_deref().ok() != Some(owner.as_str()) {
+                eprintln!("HOME_ACCOUNT_SMOKE_FAIL account sync owner mismatch");
+                std::process::exit(1);
+            }
+            println!("HOME_ACCOUNT_SMOKE_OK restore=true same_owner=true sync=true profile=true");
+        } else {
+            std::fs::write(marker, owner.as_bytes()).expect("write isolated smoke marker");
+            println!("HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true");
+        }
         let _ = slint::quit_event_loop();
     });
     Ok(timer)

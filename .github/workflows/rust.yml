@@ -101,10 +101,17 @@ jobs:
             exit 1
           fi
           status=0
-          dbus-run-session -- bash -c 'printf "%s" "ephemeral-ci-keyring" | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true; exec xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/lane-ui' >"$private_log" 2>&1 || status=$?
-          grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|restore_complete=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
+          dbus-run-session -- bash -ec '
+            printf "%s" "ephemeral-ci-keyring" | gnome-keyring-daemon --unlock >/dev/null 2>&1
+            xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/lane-ui
+            unset LANE_NATIVE_TEST_EMAIL LANE_NATIVE_TEST_PASSWORD
+            export LANE_TEST_RESTORE=1
+            exec xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/lane-ui
+          ' >"$private_log" 2>&1 || status=$?
+          grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|empty_session=true|restore=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
           test "$status" -eq 0
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true' "$private_log"
+          grep -Fq 'HOME_ACCOUNT_SMOKE_OK restore=true same_owner=true sync=true profile=true' "$private_log"
       - name: Compile native client
         working-directory: lane-prototype
         run: cargo build --locked --release -p lane-ui -j 2
@@ -125,6 +132,7 @@ jobs:
           trap 'rm -rf -- "$LANE_SLINT_DATA_DIR"' EXIT
           xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee audio-transport.log
           grep -F 'AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true' audio-transport.log
+          grep -F 'CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true' audio-transport.log
       - name: Launch native library window (offline smoke)
         working-directory: lane-prototype
         timeout-minutes: 2

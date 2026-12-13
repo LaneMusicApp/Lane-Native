@@ -72,7 +72,7 @@ export component AccountButton inherits Rectangle {
     border-color: keys.has-focus ? (root.themed-link ? Theme.secondary : #ffffff60) : transparent;
     opacity: root.enabled ? 1 : 0.6;
     background: root.link ? transparent : Shell.settings-open ? (primary ? #d9d9dd : #29292b) : root.verification ? (primary ? (hit.has-hover ? white : #f4f4f5) : (hit.has-hover ? #3a3a40 : #303035)) :
-        primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : root.tab ? (hit.has-hover ? #28282a : #19191b) : (hit.has-hover ? #333335 : #29292b);
+        primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : root.tab ? (hit.has-hover ? #242426 : #19191a) : (hit.has-hover ? #333335 : #29292b);
     animate background, border-color { duration: 150ms; }
     accessible-role: button;
     accessible-label: root.description;
@@ -84,7 +84,8 @@ export component AccountButton inherits Rectangle {
         width: parent.width - (root.themed-link ? 8px : 0px);
         text: root.label;
         color: root.themed-link ? (hit.has-hover ? Theme.foreground : Theme.tertiary)
-            : root.primary ? #111111 : root.resend ? white : root.link ? (hit.has-hover ? white : #ffffffbf) : #ffffffd9;
+            : root.primary ? #111111 : root.resend ? white : root.link ? (hit.has-hover ? white : #ffffffbf)
+            : root.tab ? (hit.has-hover ? white : #ffffffb3) : #ffffffd9;
         font-size: root.resend ? 14px : root.link ? 12px : root.verification ? (root.primary ? 15px : 21px) : root.form-button ? 14px : 13px;
         font-weight: root.link ? 400 : root.form-button || root.tab ? 500 : 600;
         horizontal-alignment: root.resend ? left : root.link ? right : center;
@@ -126,7 +127,7 @@ component LoginField inherits Rectangle {
     background: verification ? #151517 : #111112;
     border-radius: verification ? 10px : 8px;
     border-width: (verification ? editor.has-focus : root.invalid) ? 2px : 1px;
-    border-color: verification ? (editor.has-focus ? white : #71717a) : root.invalid ? #ff2020 : editor.has-focus ? #ffffff29 : #00000036;
+    border-color: verification ? (editor.has-focus ? white : #71717a) : root.invalid ? #ff2020 : editor.has-focus ? #ffffff36 : #ffffff26;
     animate border-color { duration: 150ms; }
     Text {
         x: 0px; y: root.verification ? -29px : -24px; height: root.verification ? 21px : 18px; text: root.label;

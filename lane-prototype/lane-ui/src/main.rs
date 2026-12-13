@@ -1429,7 +1429,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     timers.push(settings::install_storage(&ui, state.clone()));
     timers.push(discord::install(&ui, state.clone()));
-    timers.push(connect::install(&ui, state.clone()));
+    timers.push(connect::install(&ui, state.clone(), account_enabled && options.scenario == "idle"));
     timers.push(downloads::install(&ui, state.clone()));
     timers.push(imports::install(&ui, state.clone()));
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
