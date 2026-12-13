@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 CODE = "ru-x-flip"
-LABEL = "Перевёртышский"
+LABEL = "Пęр'ьęвęр'ьŧышскnи"
 NATIVE_ONLY = {
     ("Audio cache", "Аудиокэш"): "audio_cache",
     ("Open folder", "Открыть папку"): "open_folder",
