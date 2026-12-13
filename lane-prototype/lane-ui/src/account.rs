@@ -912,16 +912,30 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let mut state = state.borrow_mut();
         let selected = app.get_selected_rows();
         let chosen = |i| selected.row_data(i) == Some(true);
-        let mut indices: Vec<_> = match app.get_page() {
-            1 => state.liked_rows().filter(|&i| chosen(i)).collect(),
-            8 => state.playlist_items.iter().enumerate().filter(|(i, _)| chosen(*i)).map(|(_, item)| item.track_index).collect(),
-            9 => app.get_detail_tracks().iter().enumerate().filter(|(i, _)| chosen(*i)).map(|(_, row)| row.index as usize).collect(),
+        // Search can hide selected rows. Project the selection over the full
+        // sorted snapshot, keeping occurrence metadata for queue entries.
+        let tracks: Vec<Track> = match app.get_page() {
+            1 => {
+                let mut indices: Vec<_> = state.liked_rows().filter(|&i| chosen(i)).collect();
+                track_search::sort(&mut indices, app.get_liked_sort(), |i| state.track(i),
+                    |i| track_search::timestamp(state.track(i)?.liked_at.as_ref()));
+                indices.into_iter().filter_map(|i| state.track(i))
+                    .filter(|t| t.only_on_device.is_none()).cloned().collect()
+            }
+            8 => {
+                let mut order = playlist_order(&ui, &state);
+                order.retain(|&pos| chosen(pos));
+                playable_playlist(&state.playlist_items, order, |i| state.track(i))
+                    .map(|(_, track)| track).collect()
+            }
+            9 => state.collections.ordered_indices(|pos| chosen(pos))
+                .filter_map(|i| state.track(i)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
             _ => return,
         };
-        indices.retain(|&i| state.track(i).is_some_and(|t| t.only_on_device.is_none()));
-        if indices.is_empty() { return; }
+        if tracks.is_empty() { return; }
         if action == 0 {
-            state.enqueue(&indices, false);
+            state.desktop.enqueue_tracks(tracks, false);
+            state.shown_queue_session = None;
             publish_player(&ui, &mut state);
         } else {
             let auth = ui.global::<Auth>();
@@ -930,12 +944,15 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let (id, mut remaining): (_, Vec<_>) = if action == 1 {
                 let Some(target) = state.playlists.get(destination as usize) else { return };
                 let mut seen = std::collections::HashSet::new();
-                (target.id.clone(), indices.into_iter().filter_map(|i| state.track(i))
-                    .filter(|t| seen.insert(&t.id)).cloned().map(PlaylistChange::Add).collect())
+                (target.id.clone(), tracks.into_iter().filter(|t| seen.insert(t.id.clone()))
+                    .map(|mut track| {
+                        track.playlist_item_id = None;
+                        track.playlist_added_at = None;
+                        PlaylistChange::Add(track)
+                    }).collect())
             } else if action == 2 && app.get_page() == 8 && ui.get_playlist_editable() {
-                (state.playlist_id.clone(), state.playlist_items.iter().enumerate()
-                    .filter(|(i, item)| chosen(*i) && state.track(item.track_index).is_some_and(|t| t.only_on_device.is_none()))
-                    .map(|(_, item)| PlaylistChange::Remove(item.id.clone())).collect())
+                (state.playlist_id.clone(), tracks.into_iter().filter_map(|t| t.playlist_item_id)
+                    .map(PlaylistChange::Remove).collect())
             } else { return };
             remaining.reverse();
             begin(&auth, commands, Command::Selection { owner: owner.into(), id, remaining }, "Updating playlist…");
