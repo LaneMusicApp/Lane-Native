@@ -594,13 +594,16 @@ impl Catalog {
     }
 
     pub fn details(&self, kind: catalog::DetailKind, id: &str) -> Result<catalog::Details, String> {
+        if kind == catalog::DetailKind::Album && self.lane.as_str().trim_end_matches('/') == LANE_API
+            && let Some(raw) = id.strip_prefix("sc_playlist_").and_then(|s| s.parse::<u64>().ok()) {
+            return self.soundcloud_album(raw);
+        }
+        if kind == catalog::DetailKind::Album && let Some(album) = self.music_album(id) {
+            return Ok(album);
+        }
         let mut url = self.lane.clone();
         url.path_segments_mut().expect("HTTP base URL").clear().extend(["v1", kind.endpoint(), id]);
-        json(self.client.get(url), "Lane collection").or_else(|error| {
-            if kind == catalog::DetailKind::Album && !is_rate_limited(&error)
-                && let Some(album) = self.music_album(id) { return Ok(album); }
-            Err(error)
-        })
+        json(self.client.get(url), "Lane collection")
     }
 
     pub fn public_playlist(&self, id: &str) -> Result<lane_core::account::UserPlaylistDetails, String> {

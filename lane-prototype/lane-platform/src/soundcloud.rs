@@ -348,6 +348,17 @@ impl SoundCloud {
         remaining(deadline, cancelled)?;
         let mut url = api_url(&format!("{API}/search/tracks")).ok_or("Invalid SoundCloud search URL")?;
         url.query_pairs_mut().append_pair("q", query).append_pair("limit", "20");
+        #[derive(Deserialize)]
+        struct Results { collection: Vec<serde_json::Value> }
+        let results: Results = self.catalog_json(url, deadline, cancelled)?;
+        Ok(results.collection.into_iter().filter_map(|raw| serde_json::from_value::<SearchTrack>(raw).ok())
+            .filter_map(SearchTrack::into_client).take(20).collect())
+    }
+
+    fn catalog_json<T: serde::de::DeserializeOwned>(&self, url: Url, deadline: Instant, cancelled: &AtomicBool) -> Result<T, String> {
+        if self.cache.lock().map_err(|_| "SoundCloud cache unavailable")?.blocked_until.is_some_and(|at| Instant::now() < at) {
+            return Err("SoundCloud rate limited; try again later".into());
+        }
         let mut client_id = self.discover(deadline, cancelled)?;
         let mut response = self.get(url.clone(), &client_id, None, deadline, cancelled)?;
         if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -361,13 +372,21 @@ impl SoundCloud {
             self.observe_rate_limit(&response);
             return Err("SoundCloud rate limited; try again later".into());
         }
-        if !response.status().is_success() { return Err(format!("SoundCloud search HTTP {}", response.status())); }
+        if !response.status().is_success() { return Err(format!("SoundCloud catalog HTTP {}", response.status())); }
+        serde_json::from_str(&bounded_text(response, MAX_JSON)?).map_err(|_| "Invalid SoundCloud catalog response".into())
+    }
+
+    pub(crate) fn releases(&self, user: u64) -> Result<Vec<serde_json::Value>, String> {
         #[derive(Deserialize)]
         struct Results { collection: Vec<serde_json::Value> }
-        let results: Results = serde_json::from_str(&bounded_text(response, MAX_JSON)?)
-            .map_err(|_| "Invalid SoundCloud search response")?;
-        Ok(results.collection.into_iter().filter_map(|raw| serde_json::from_value::<SearchTrack>(raw).ok())
-            .filter_map(SearchTrack::into_client).take(20).collect())
+        let url = api_url(&format!("/users/{user}/albums?limit=50")).ok_or("Invalid artist")?;
+        let result: Results = self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false))?;
+        Ok(result.collection)
+    }
+
+    pub(crate) fn album(&self, id: u64) -> Result<serde_json::Value, String> {
+        let url = api_url(&format!("/playlists/{id}?representation=full")).ok_or("Invalid album")?;
+        self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false))
     }
 
     pub(crate) fn download<R>(&self, raw: &str, cancelled: &AtomicBool, limit: Option<Instant>,

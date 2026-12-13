@@ -9,6 +9,103 @@ use std::time::Duration;
 
 type Shelves = [Vec<ArtistRelease>; 2];
 
+fn sc_release(raw: &Value) -> Option<ArtistRelease> {
+    let id = raw["id"].as_u64()?;
+    let title = raw["title"].as_str()?.trim();
+    if title.is_empty() || raw["sharing"] == "private" {
+        return None;
+    }
+    let date = ["release_date", "display_date", "created_at"]
+        .into_iter()
+        .find_map(|key| raw[key].as_str().filter(|s| !s.is_empty()))
+        .and_then(|s| s.get(..10))
+        .map(|s| s.replace('/', "-"));
+    let kind = match raw["set_type"].as_str() {
+        Some("single") => "single",
+        Some("ep") => "ep",
+        _ => "album",
+    };
+    let artwork = [
+        &raw["artwork_url"],
+        &raw["tracks"][0]["artwork_url"],
+        &raw["user"]["avatar_url"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|url| {
+        url.starts_with("https://i1.sndcdn.com/") || url.starts_with("https://i2.sndcdn.com/")
+    });
+    Some(ArtistRelease {
+        id: format!("sc_playlist_{id}"),
+        title: title.into(),
+        year: date.as_ref().and_then(|s| s.get(..4)?.parse().ok()),
+        release_date: date,
+        release_type: Some(kind.into()),
+        track_count: raw["track_count"].as_f64(),
+        total_tracks: None,
+        explicit: None,
+        cover: artwork.map(|url| lane_core::catalog::Cover {
+            url: url.into(),
+            width: 100.,
+            height: 100.,
+            fallback_url: None,
+        }),
+    })
+}
+
+fn sc_album(id: u64, raw: &Value) -> Option<AlbumDetails> {
+    if raw["id"].as_u64()? != id {
+        return None;
+    }
+    let item = sc_release(raw)?;
+    let artist = lane_core::catalog::ArtistCredit {
+        id: format!("sc_user_{}", raw["user"]["id"].as_u64()?),
+        name: raw["user"]["username"].as_str()?.into(),
+    };
+    let tracks = values(&raw["tracks"])
+        .iter()
+        .filter_map(|row| {
+            if row["streamable"] == false || row["sharing"] == "private" || row["policy"] == "BLOCK"
+            {
+                return None;
+            }
+            let duration_ms = row["duration"].as_f64().filter(|ms| *ms > 0.)?;
+            Some(ApiTrack {
+                track: lane_core::catalog::Track {
+                    id: format!("sc:{}", row["id"].as_u64()?),
+                    title: row["title"].as_str()?.into(),
+                    artists: vec![artist.clone()],
+                    duration_ms,
+                    album: Some(AlbumCredit {
+                        id: item.id.clone(),
+                        title: item.title.clone(),
+                    }),
+                    cover: item.cover.clone(),
+                    plays: row["playback_count"].as_f64(),
+                    explicit: None,
+                    music_video_type: None,
+                    catalog_unavailable: None,
+                },
+                viewer: None,
+                kind: None,
+            })
+        })
+        .collect();
+    Some(AlbumDetails {
+        album: Album {
+            id: item.id,
+            title: item.title,
+            artists: vec![artist],
+            cover: item.cover,
+            year: item.year,
+        },
+        release_date: item.release_date,
+        track_count: item.track_count,
+        duration_ms: raw["duration"].as_f64(),
+        tracks,
+    })
+}
+
 fn walk(value: &Value, visit: &mut impl FnMut(&Value)) {
     match value {
         Value::Object(map) => {
@@ -214,6 +311,12 @@ fn distributor_date(body: &Value) -> Option<String> {
 }
 
 impl Catalog {
+    pub(in crate::catalog) fn soundcloud_album(&self, id: u64) -> Result<Details, String> {
+        sc_album(id, &self.soundcloud.album(id)?)
+            .map(Details::Album)
+            .ok_or_else(|| "Invalid SoundCloud album".into())
+    }
+
     fn release_request(&self, endpoint: &str, body: Value) -> Result<Value, String> {
         let url = self
             .lane
@@ -252,6 +355,26 @@ impl Catalog {
 
     pub fn release_shelves(&self, id: &str, name: &str) -> Result<(String, Shelves), String> {
         if self.lane.as_str().trim_end_matches('/') == LANE_API
+            && let Some(user) = id
+                .strip_prefix("sc_user_")
+                .and_then(|s| s.parse::<u64>().ok())
+        {
+            let mut shelves = Shelves::default();
+            let mut artist = name.to_owned();
+            for raw in self.soundcloud.releases(user)? {
+                if raw["user"]["id"].as_u64() != Some(user) {
+                    continue;
+                }
+                if let Some(item) = sc_release(&raw) {
+                    if let Some(username) = raw["user"]["username"].as_str() {
+                        artist = username.into();
+                    }
+                    shelves[usize::from(item.release_type.as_deref() != Some("album"))].push(item);
+                }
+            }
+            return Ok((artist, shelves));
+        }
+        if self.lane.as_str().trim_end_matches('/') == LANE_API
             && id.starts_with("UC")
             && valid_id(id)
             && let Ok(body) = self.browse_release(id)
@@ -284,6 +407,19 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundcloud_single_preserves_provider_identity_and_release_day() {
+        let data = json!({"id":23,"title":"Fixture","user":{"id":8,"username":"Example"},
+            "release_date":"2026/12/14 00:00:00","created_at":"2020-01-01","set_type":"single",
+            "tracks":[{"id":99,"title":"Fixture","duration":123000},{"id":42,"streamable":false}]});
+        let album = sc_album(23, &data).unwrap();
+        assert_eq!(album.album.id, "sc_playlist_23");
+        assert_eq!(album.release_date.as_deref(), Some("2026-12-14"));
+        assert_eq!(album.tracks.len(), 1);
+        assert_eq!(album.tracks[0].track.id, "sc:99");
+        assert!(sc_album(24, &data).is_none());
+    }
 
     #[test]
     fn uses_distributor_day_not_upload_or_description_mentions() {

@@ -2423,6 +2423,15 @@ mod menu_tests {
         click(ui.window(), 813.0, 28.0);
         assert!(!app.get_fullscreen_queue_open(), "fullscreen queue back");
         assert!(app.get_fullscreen_player());
+        // Closing the queue animates the cover and credits back for 550 ms.
+        // Measure the settled row instead of clicking its pre-queue position mid-slide.
+        slint::platform::update_timers_and_animations();
+        let _: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        std::thread::sleep(Duration::from_millis(600));
+        slint::platform::update_timers_and_animations();
+        let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        let controls_x = bounds[0] + cover[0] + cover[2] + 48.0;
+        let top = bounds[1] + cover[1] + (cover[3] - 197.0) / 2.0;
         click(ui.window(), controls_x + 10.0, top + 40.0);
         assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
         assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
