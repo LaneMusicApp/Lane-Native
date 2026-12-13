@@ -21,6 +21,38 @@ struct EditorTarget {
     track_id: String,
 }
 
+// LRC supplies line starts, not word timings. Keep the estimates local to the
+// fullscreen renderer: seeking and source mode must retain the original cues.
+fn flow_spans(lyrics: &Lyrics) -> Vec<f32> {
+    let gaps: Vec<_> = lyrics.lines.iter().enumerate().map(|(i, line)| {
+        let next = lyrics.lines.get(i + 1)?;
+        if !line.text.contains(char::is_alphanumeric) || !next.text.contains(char::is_alphanumeric) {
+            return None;
+        }
+        let gap = next.at_ms?.checked_sub(line.at_ms?)?;
+        (250..=9000).contains(&gap).then_some(gap)
+    }).collect();
+    let mut phrases: Vec<_> = gaps.iter().flatten().copied().collect();
+    phrases.sort_unstable();
+    let typical = phrases.get(phrases.len() / 2).copied().unwrap_or(3000) as f32;
+    let limit = (typical * 1.85).clamp(6000., 9000.);
+    lyrics.lines.iter().enumerate().map(|(i, line)| {
+        if !lyrics.synced || !line.text.contains(char::is_alphanumeric) { return 0.; }
+        let words = line.text.split_whitespace().count().max(1) as f32;
+        let estimate = (words * 450.).max(650.);
+        let Some(gap) = gaps[i] else { return estimate };
+        let similar = gaps[..i].iter().rev().take(3).map_while(|x| *x)
+            .chain(gaps[i + 1..].iter().take(3).map_while(|x| *x))
+            .any(|other| other.abs_diff(gap) <= 1000);
+        let gap = gap as f32;
+        if gap > limit && !similar { return estimate.min(gap * 0.82); }
+        let tail = if gap >= 7000. && gap / words >= 1500. {
+            (gap * 0.18).min(1500.)
+        } else { (gap * 0.1).min(350.) };
+        gap - tail
+    }).collect()
+}
+
 #[derive(Default)]
 pub(crate) struct View {
     client: Option<LyricsClient>,
@@ -50,6 +82,7 @@ impl View {
         app.set_lyrics_lines(ModelRc::new(VecModel::<LyricRow>::default()));
         app.set_lyrics_current(-1);
         app.set_lyrics_synced(false);
+        app.set_lyrics_picker(false);
         app.set_lyrics_source("".into());
         app.set_lyrics_provider("".into());
         app.set_lyrics_timing_error("".into());
@@ -87,9 +120,10 @@ impl View {
 
     fn show(&mut self, ui: &MainWindow, lyrics: Lyrics, source: &str) {
         let app = ui.global::<App>();
-        let rows = lyrics.lines.iter().map(|line| LyricRow {
+        let rows = lyrics.lines.iter().zip(flow_spans(&lyrics)).map(|(line, flow_ms)| LyricRow {
             text: line.text.as_str().into(),
             timestamp_ms: line.at_ms.map_or(-1.0, |time| time as f32),
+            flow_ms,
         }).collect::<Vec<_>>();
         let timing = if lyrics.synced { "Synced lyrics" } else { "Plain lyrics" };
         app.set_lyrics_source(format!("{source} · {timing}").into());
@@ -405,6 +439,17 @@ mod tests {
     use super::*;
     use lane_core::storage::{SnapshotKey, SnapshotStorage};
     use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+
+    #[test]
+    fn flow_respects_cue_spacing_without_singing_through_breaks() {
+        let lyrics = Lyrics::from_text("[00:00]One two\n[00:04]Three four\n[00:25]Five\n[00:32]Six");
+        let spans = flow_spans(&lyrics);
+        assert!(spans[0] > 3500. && spans[0] < 4000.);
+        assert!(spans[1] < 1000., "long instrumental gap");
+        assert!(spans[2] > 5000. && spans[2] < 6500., "sparse phrase");
+        assert!(spans[3] < 1000., "unanchored ending");
+        assert_eq!(flow_spans(&Lyrics::from_text("No timestamps")), [0.]);
+    }
 
     struct Headless(Rc<MinimalSoftwareWindow>);
     impl Platform for Headless {
