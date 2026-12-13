@@ -6416,7 +6416,7 @@ export component MainWindow inherits Window {
             TouchArea { clicked => { App.devices-open = false; } }
             DevicePicker {
                 x: min(parent.width - self.width - 10px, surface.x + surface.width - 109px - self.width / 2);
-                y: root.player-top + 7px - self.height;
+                y: root.player-top - self.height - 10px;
             }
         }
         if (App.speed-open || App.effects-open) && !Auth.locked: Rectangle {
@@ -6619,9 +6619,19 @@ export component MainWindow inherits Window {
         }
         if Shell.settings-open && !Auth.locked: Rectangle {
             z: 5;
+            property <bool> entered: false;
+            Timer {
+                interval: 16ms; running: true;
+                triggered => { parent.entered = true; self.stop(); }
+            }
             border-radius: Shell.edge-to-edge ? 0px : 24px;
-            backdrop-blur: 10px;
-            background: Settings.legacy-effects ? #00000038 : #00000069;
+            Rectangle {
+                border-radius: parent.border-radius;
+                backdrop-blur: 10px;
+                background: Settings.legacy-effects ? #00000038 : #00000069;
+                opacity: parent.entered ? 1 : 0;
+                animate opacity { duration: 250ms; easing: ease-in-out; }
+            }
             TouchArea {
                 // Catch wheel events left unhandled by the dialog's scroll views.
                 scroll-event => { return accept; }
@@ -6634,6 +6644,14 @@ export component MainWindow inherits Window {
             settings-dialog := SettingsDialog {
                 width: min(900px, parent.width - 32px);
                 height: min(700px, parent.height * 0.92);
+                property <float> progress: parent.entered ? 1 : 0;
+                y: (parent.height - self.height) / 2 - 24px * (1 - self.progress);
+                transform-scale-x: 0.93 + 0.07 * self.progress;
+                // Approximate the original 24° X tilt with vertical foreshortening.
+                transform-scale-y: self.transform-scale-x * cos((1 - self.progress) * 24deg);
+                opacity: parent.entered ? 1 : 0;
+                animate progress { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                animate opacity { duration: 220ms; easing: cubic-bezier(0.28, 0, 0.3, 1); }
                 init => { self.activate(); }
                 dismiss => { root.close-settings(); }
                 double-click-queues: App.double-click-queues;

@@ -21,6 +21,8 @@ mod discord;
 mod connect;
 mod downloads;
 mod imports;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod provider_window;
 mod profile_media;
 mod effects;
 mod lyrics;
@@ -1159,6 +1161,10 @@ fn audio_smoke(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>>
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    if matches!(args.as_slice(), [flag] if flag == "--provider-window") {
+        return provider_window::run().map_err(|_| "Provider window unavailable".into());
+    }
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
         println!("Lane Native {} ({})", option_env!("LANE_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),
             std::env::current_exe()?.display());

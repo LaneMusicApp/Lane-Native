@@ -40,10 +40,10 @@ pub(crate) enum Command {
     Preview(String, String, String),
     SetLiked(Box<Track>, bool),
     CreatePlaylist(String),
-    ReadProvider {
+    ProviderSession {
         owner: String,
-        provider: lane_platform::integrations::Provider,
-        result: mpsc::SyncSender<Result<Option<lane_platform::integrations::Access>, &'static str>>,
+        request: lane_platform::integrations::ProviderRequest,
+        result: mpsc::SyncSender<Result<lane_platform::integrations::ProviderSession, &'static str>>,
     },
     ImportStep {
         owner: String,
@@ -355,12 +355,12 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 }
                 continue;
             }
-            Command::ReadProvider { owner, provider, result } => {
+            Command::ProviderSession { owner, request, result } => {
                 if owner != account_owner || !client.has_session() {
                     let _ = result.send(Err("Account changed"));
                     continue;
                 }
-                let _ = result.send(client.linked_provider(provider).map_err(|error| error.message()));
+                let _ = result.send(client.provider_session(request).map_err(|error| error.message()));
                 if !client.has_session() {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));

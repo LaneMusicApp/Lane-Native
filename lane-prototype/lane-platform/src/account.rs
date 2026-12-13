@@ -769,12 +769,34 @@ impl AccountClient {
     }
 
     pub fn linked_provider(&mut self, provider: crate::integrations::Provider) -> Result<Option<crate::integrations::Access>, Error> {
-        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
-        let url = endpoint(LEGACY_API, &["v1", "me", "integration-sessions", backend, provider.name()]);
-        #[derive(Deserialize)]
-        struct Reply { session: Option<crate::integrations::Access> }
-        let reply: Reply = self.get(url)?;
+        let reply = self.provider_session(crate::integrations::ProviderRequest::Read(provider, 0))?;
         Ok(reply.session.filter(|access| access.active()))
+    }
+
+    pub fn provider_session(&mut self, request: crate::integrations::ProviderRequest) -> Result<crate::integrations::ProviderSession, Error> {
+        use crate::integrations::{Provider, ProviderRequest, ProviderSession, yandex_update};
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let url = |provider: Provider| endpoint(LEGACY_API, &["v1", "me", "integration-sessions", backend, provider.name()]);
+        match request {
+            ProviderRequest::Read(provider, known) => {
+                let mut url = url(provider);
+                if known > 0 {
+                    url.query_pairs_mut().append_pair("revision", &known.to_string());
+                }
+                self.get(url)
+            }
+            ProviderRequest::SetYandex { revision, session } => {
+                #[derive(Deserialize)]
+                struct Reply { revision: u64 }
+                let reply: Reply = self.request(Method::PUT, url(Provider::Yandex),
+                    Some(yandex_update(revision, &session)))?;
+                Ok(ProviderSession { revision: reply.revision, session })
+            }
+            ProviderRequest::DisconnectYoutube(revision) => {
+                self.request(Method::PUT, url(Provider::Youtube),
+                    Some(json!({"revision": revision, "session": null})))
+            }
+        }
     }
 
     pub fn update_playlist(&mut self, id: &str, patch: Value) -> Result<UserPlaylist, Error> {

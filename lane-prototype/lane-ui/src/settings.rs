@@ -181,12 +181,6 @@ const APPEARANCE: &[Entry] = &[
         "custom color hex цвет",
     ),
     (
-        SettingId::Sidebar,
-        "Expanded sidebar",
-        "Show labels next to the sidebar icons.",
-        "боковая панель",
-    ),
-    (
         SettingId::Liked,
         "Liked Songs",
         "",
@@ -928,7 +922,6 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
                 || crate::locale::matches(title, query)
                 || crate::locale::matches(description, query)
         }
-        _ => matches(query, &[title, description, keywords]),
     }
 }
 
@@ -983,7 +976,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Spotify => (
             "Spotify",
-            "Sign in to import personal playlists.",
+            "Export your Liked Songs or a playlist in Exportify, then import the CSV here.",
             "спотифай импорт",
         ),
         SettingsPage::Connect => (
@@ -1082,7 +1075,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
     settings.set_theme_entries(model(
         appearance
             .iter()
-            .filter(|row| matches!(row.id, SettingId::Language | SettingId::Theme | SettingId::Sidebar))
+            .filter(|row| matches!(row.id, SettingId::Language | SettingId::Theme))
             .cloned()
             .collect(),
     ));
@@ -1097,7 +1090,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
             .filter(|row| {
                 !matches!(
                     row.id,
-                    SettingId::Language | SettingId::Theme | SettingId::Sidebar | SettingId::CustomColor
+                    SettingId::Language | SettingId::Theme | SettingId::CustomColor
                 )
             })
             .collect(),

@@ -6,10 +6,11 @@ import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
+export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, avatar: image, message: string }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, ConnectAccount }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
-export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Sidebar, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
+export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
@@ -124,11 +125,9 @@ export global Settings {
     in property <string> youtube-name;
     in property <string> youtube-subtitle;
     in property <image> youtube-avatar;
-    in property <bool> yandex-connected;
-    in property <string> yandex-name;
-    in property <image> yandex-avatar;
-    in property <bool> yandex-busy;
-    in property <string> yandex-message;
+    in property <bool> provider-ready;
+    in property <ProviderAccount> yandex-account;
+    in property <ProviderAccount> spotify-account;
     in property <string> provider-name;
     in property <string> provider-message;
     in property <string> provider-button;
@@ -163,6 +162,7 @@ export global Settings {
     callback import-tracks(bool);
     callback youtube-link();
     callback yandex-link();
+    callback spotify-link();
     callback cancel-import();
     callback confirm-import();
     callback set-download-limit(int);
@@ -360,7 +360,7 @@ component SettingRow inherits HorizontalLayout {
     padding-top: 10px; padding-bottom: 10px;
     spacing: 14px;
     if root.glyph.width > 0: VerticalLayout {
-        alignment: start; padding-top: 1px;
+        alignment: root.description == "" ? center : start; padding-top: root.description == "" ? 0px : 1px;
         Image { width: 18px; height: 18px; source: root.glyph; colorize: Theme.tertiary; }
     }
     copy := VerticalLayout {
@@ -424,6 +424,7 @@ component ActionButton inherits SettingButton {
 
 component ServiceCard inherits Rectangle {
     in property <image> logo;
+    in property <length> logo-size: 30px;
     in property <image> avatar;
     in property <color> tint: Theme.secondary;
     in property <string> title;
@@ -439,7 +440,7 @@ component ServiceCard inherits Rectangle {
             if root.avatar.width > 0: Image {
                 width: parent.width; height: parent.height; source: root.avatar; image-fit: cover;
             }
-            if root.avatar.width == 0: Image { width: 30px; height: 30px; source: root.logo; colorize: root.tint; }
+            if root.avatar.width == 0: Image { width: root.logo-size; height: root.logo-size; source: root.logo; colorize: root.tint; }
         }
         VerticalLayout {
             alignment: center; spacing: 3px; horizontal-stretch: 1;
@@ -462,8 +463,8 @@ component IntegrationRows inherits SettingCard {
         title: Language.t(row.title); description: Language.t(row.description);
         font-family: Settings.shortcut-font;
         glyph: !root.youtube ? @image-url("") :
-            row.option == IntegrationOption.AccountPlayback ? @image-url("icons/radio.svg") :
-            row.option == IntegrationOption.Prompt ? @image-url("icons/artists.svg") : @image-url("icons/playlists.svg");
+            row.option == IntegrationOption.AccountPlayback ? @image-url("icons/play-circle.svg") :
+            row.option == IntegrationOption.Prompt ? @image-url("icons/user-question.svg") : @image-url("icons/playlists.svg");
         if row.option == IntegrationOption.Format: SettingSelect {
             width: 210px; label: Language.t(row.title);
             enabled: Settings.presence;
@@ -479,100 +480,104 @@ component IntegrationRows inherits SettingCard {
     }
 }
 
+component YoutubeAccount inherits VerticalLayout {
+    private property <bool> shared: Settings.youtube-connected && !Settings.youtube-oauth-connected;
+    private property <bool> connected: Settings.youtube-oauth-connected || root.shared;
+    private property <bool> cancelling: Settings.provider-button == "Cancel";
+    private property <string> action: root.shared ? "Sign out" :
+        Settings.provider-button == "" ? (root.connected ? "Sign out" : "Sign in") : Settings.provider-button;
+    private property <string> error: Settings.youtube-error != "" ? Settings.youtube-error : Settings.provider-message;
+    spacing: 8px;
+    ServiceCard {
+        logo: @image-url("icons/youtube.svg"); logo-size: 26px;
+        avatar: root.connected ? Settings.youtube-avatar : @image-url("");
+        title: !root.connected ? Language.t("Not signed in") :
+            Settings.youtube-name != "" ? Settings.youtube-name :
+            Settings.provider-name != "" ? Settings.provider-name : "YouTube";
+        subtitle: root.cancelling ? Language.t("Finish signing in through your browser.") :
+            !root.connected ? Language.t("Sign in to keep YouTube playback working") :
+            Settings.youtube-subtitle != "" ? Settings.youtube-subtitle : Language.t("Connected");
+        HorizontalLayout {
+            spacing: 8px;
+            if Settings.provider-can-forget && !root.shared: AccountButton {
+                height: 42px; width: 150px; label: Language.t("Sign out");
+                enabled: !Auth.locked && !Auth.busy;
+                clicked => { Settings.provider-action("", true); }
+            }
+            ActionButton {
+                label: Language.t(root.action); font-weight: 500;
+                width: measure.preferred-width + 40px;
+                measure := Text {
+                    visible: false; text: Language.t(root.action);
+                    font-family: Settings.shortcut-font; font-size: 14px; font-weight: 500;
+                }
+                enabled: root.shared ? !Settings.provider-busy :
+                    !Auth.locked && (root.cancelling || (!Auth.busy && !Settings.youtube-busy));
+                opacity: self.enabled ? 1 : 0.6;
+                clicked => {
+                    if root.shared { Settings.youtube-link(); }
+                    else { Settings.provider-action("", false); }
+                }
+            }
+        }
+    }
+    if root.error != "" && !Settings.youtube-busy && !Settings.youtube-notice: Text {
+        text: Language.t(root.error); color: Theme.secondary; font-family: Settings.shortcut-font;
+        font-size: 13px; wrap: word-wrap;
+    }
+    if Settings.provider-setup && !root.shared: SettingRow {
+        title: "Google Cloud · YouTube Data API v3";
+        description: Language.t("Choose the Desktop app OAuth JSON file when signing in.");
+        AccountButton {
+            width: 124px; height: 32px; label: "Google Cloud ↗";
+            clicked => { Settings.open-provider-setup(); }
+        }
+    }
+}
+
 component ProviderSettings inherits VerticalLayout {
     private property <bool> spotify: Settings.page == SettingsPage.Spotify;
     private property <bool> yandex: Settings.page == SettingsPage.Yandex;
     private property <bool> youtube: Settings.page == SettingsPage.Youtube;
     spacing: 28px;
-    provider-card := SettingCard {
-        property <string> client-id;
-        property <SettingsPage> service: Settings.page;
-        changed service => { self.client-id = ""; }
-        SettingRow {
-            title: Settings.provider-name == "" ? Language.t("Sign in through your browser.") : Settings.provider-name;
-            description: Language.t(Settings.oauth-message);
-            font-family: Settings.ui-font;
-            HorizontalLayout {
-                spacing: 6px;
-                if Settings.provider-can-forget: AccountButton {
-                    width: 110px; height: 32px; label: Language.t("Sign out");
-                    enabled: !Auth.locked && !Auth.busy;
-                    clicked => { Settings.provider-action("", true); }
-                }
-                if Settings.provider-button != "": AccountButton {
-                    width: 124px; height: 32px; label: Language.t(Settings.provider-button);
-                    description: self.label + ": " + Language.t(Settings.title);
-                    primary: Settings.provider-button == "Sign in";
-                    enabled: !Auth.locked && (!Auth.busy || Settings.provider-button == "Cancel");
-                    clicked => { Settings.provider-action(provider-card.client-id, false); }
-                }
-            }
-        }
-        if Settings.provider-setup && Settings.page == SettingsPage.Yandex: VerticalLayout {
-            padding-left: 16px; padding-right: 16px; padding-bottom: 12px; spacing: 6px;
-            HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    text: "Yandex ID · login:info\nRedirect URI: http://127.0.0.1:43822/yandex/callback";
-                    color: Theme.tertiary; font-size: 12px; wrap: word-wrap;
-                    horizontal-stretch: 1;
-                }
-                AccountButton {
-                    width: 124px; height: 32px; label: "Yandex OAuth ↗";
-                    clicked => { Settings.open-provider-setup(); }
-                }
-            }
-            LineEdit {
-                placeholder-text: "Yandex OAuth Client ID";
-                text <=> provider-card.client-id;
-                accepted => { Settings.provider-action(self.text, false); }
-            }
-        }
-        if Settings.provider-setup && Settings.page == SettingsPage.Youtube: SettingRow {
-            title: "Google Cloud · YouTube Data API v3";
-            description: Language.t("Choose the Desktop app OAuth JSON file when signing in.");
-            AccountButton {
-                width: 124px; height: 32px; label: "Google Cloud ↗";
-                clicked => { Settings.open-provider-setup(); }
-            }
-        }
-    }
-    if !root.spotify: ServiceCard {
-        logo: root.yandex ? @image-url("icons/settings-yandex.svg") : @image-url("icons/youtube.svg");
-        yandex: root.yandex; tint: root.yandex ? #ffde00 : Theme.secondary;
-        avatar: root.yandex ? Settings.yandex-avatar : Settings.youtube-avatar;
-        title: root.yandex ? (Settings.yandex-connected && Settings.yandex-name != "" ? Settings.yandex-name : Language.t("Yandex Music"))
-            : (Settings.youtube-connected ? Settings.youtube-name : Language.t("Not signed in"));
-        subtitle: root.yandex ? Language.t(Settings.yandex-connected ? "Connected" : "Not signed in") :
-            Settings.youtube-connected ? (Settings.youtube-subtitle != "" ? Settings.youtube-subtitle : Language.t("Connected"))
-            : Language.t("Sync library");
+    if root.youtube && Settings.query == "": YoutubeAccount {}
+    private property <ProviderAccount> account: root.spotify ? Settings.spotify-account : Settings.yandex-account;
+    if !root.youtube: ServiceCard {
+        logo: root.yandex ? @image-url("icons/settings-yandex.svg") : @image-url("icons/spotify.svg");
+        yandex: root.yandex; tint: root.yandex ? #ffde00 : #1ed760;
+        avatar: root.account.avatar;
+        title: root.account.name != "" ? root.account.name : root.yandex ? Language.t("Yandex Music")
+            : root.account.connected ? "Spotify" : Language.t("Not signed in");
+        subtitle: Language.t(root.spotify && root.account.busy ? "Checking Spotify sign-in…" : root.account.connecting ? "Waiting for Yandex sign-in…"
+            : root.account.connected ? "Connected" : root.yandex ? "Not signed in" : "Sign in to import personal playlists.");
         HorizontalLayout {
             spacing: 8px;
-            if root.yandex && Settings.yandex-connected: ActionButton {
+            if root.yandex && root.account.connected: ActionButton {
                 width: 88px; label: Language.t("Import");
-                enabled: !Settings.import-busy && !Settings.import-ready;
+                enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
                 clicked => { Settings.import-tracks(true); }
             }
             ActionButton {
-                width: 100px; label: Language.t(root.yandex ? (Settings.yandex-connected ? "Disconnect" : "Link account")
-                    : (Settings.youtube-connected ? "Sign out" : "Link account"));
-                enabled: root.yandex ? !Settings.yandex-busy && !Settings.import-busy && !Settings.import-ready : !Settings.provider-busy;
-                clicked => { if root.yandex { Settings.yandex-link(); } else { Settings.youtube-link(); } }
+                private property <bool> outline: root.yandex && root.account.connected;
+                background: self.outline ? (self.hovered ? Theme.hover : transparent) : Theme.foreground.with-alpha(self.hovered ? 0.88 : 1);
+                text-color: self.outline ? Theme.foreground : Theme.surface;
+                border-width: self.outline || self.focused ? 1px : 0px;
+                width: root.spotify && !root.account.connected ? 176px : 100px;
+                label: Language.t(root.account.connected ? "Sign out" : root.spotify ? "Sign in to Spotify" : "Sign in");
+                enabled: Settings.provider-ready && !Auth.locked && !Auth.busy && !root.account.busy && !Settings.import-busy && !Settings.import-ready;
+                clicked => { if root.yandex { Settings.yandex-link(); } else { Settings.spotify-link(); } }
             }
         }
     }
-    if root.yandex && (Settings.yandex-message != "" || Settings.yandex-busy): Text {
-        text: Settings.yandex-busy ? "…" : Language.t(Settings.yandex-message); color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-    }
-    if root.youtube && (Settings.provider-message != "" || Settings.provider-busy): Text {
-        text: Settings.provider-busy ? "…" : Language.t(Settings.provider-message); color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+    if !root.youtube && root.account.message != "": Text {
+        text: Language.t(root.account.message); color: #ef4444; font-size: 13px; wrap: word-wrap;
     }
     if root.spotify: ServiceCard {
         logo: @image-url("icons/spotify.svg"); tint: #1ed760;
         title: "Exportify CSV"; subtitle: "exportify.app ↗"; link: true;
         ActionButton {
             width: 132px; label: Language.t("Import") + " CSV";
-            enabled: !Settings.import-busy && !Settings.import-ready;
+            enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
             clicked => { Settings.import-tracks(false); }
         }
     }
@@ -1119,29 +1124,16 @@ export component ProfilePrivacy inherits Rectangle {
 }
 
 export component ProfileSettings inherits VerticalLayout {
-    private property <bool> other-privacy: Auth.privacy.length > 1 || (Auth.privacy.length == 1 && Auth.privacy[0].key != 0);
     spacing: 16px;
     if !Auth.enabled: SettingCard {
         SettingRow { title: "Offline session"; description: "Sign in to Lane to manage your profile and account settings."; }
     }
-    if Auth.enabled && root.other-privacy: Text {
-        text: Language.t("Privacy"); color: Theme.foreground; font-size: 15px; font-weight: 600;
-    }
-    if Auth.enabled && root.other-privacy: VerticalLayout {
-        spacing: 8px;
-        for option in Auth.privacy: VerticalLayout {
-            if option.key != 0: ProfilePrivacy { option: option; }
-        }
-    }
-    if Auth.enabled: SettingCard {
-        SettingRow { title: Auth.email; }
-        SettingRow {
-            title: "Account synchronization";
-            AccountButton { width: 100px; height: 32px; label: "Sync now"; enabled: !Auth.busy; clicked => { Auth.retry(); } }
-        }
-        SettingRow {
-            title: Language.t("Account"); description: Auth.email;
-            AccountButton { width: 100px; height: 32px; label: Language.t("Sign out"); enabled: !Auth.busy; clicked => { Auth.logout(); } }
+    if Auth.enabled: HorizontalLayout {
+        alignment: center; padding-top: 8px;
+        SettingButton {
+            width: 208px; label: Language.t("Sign out"); enabled: !Auth.busy;
+            text-color: self.hovered ? Theme.foreground : Theme.tertiary;
+            clicked => { Auth.logout(); }
         }
     }
 }
@@ -1431,11 +1423,10 @@ export component SettingsDialog inherits Rectangle {
                     property <bool> has-files: Settings.cache-has-files;
                     changed has-files => { if !self.has-files { self.confirm-cache-clear = false; } }
                     states [
-                        // Keep the old group opacity only for opt-in A/B.
-                        entering when Settings.legacy-effects && root.entering-page: { opacity: 0; }
-                        settled when Settings.legacy-effects && !root.entering-page: {
-                            opacity: 1;
-                            in { animate opacity { duration: 120ms; easing: ease-out; } }
+                        entering when root.entering-page: { opacity: 0; y: 7px; }
+                        settled when !root.entering-page: {
+                            opacity: 1; y: 0px;
+                            in { animate opacity, y { duration: 120ms; easing: ease-out; } }
                         }
                     ]
                     entry-animation := Timer {
@@ -1497,10 +1488,6 @@ export component SettingsDialog inherits Rectangle {
                                         names: Settings.themes; selected: Settings.theme-row;
                                         theme-order: Settings.theme-order;
                                         chosen(index) => { Settings.set-theme(index); }
-                                    }
-                                    if entry.id == SettingId.Sidebar: SettingSwitch {
-                                        label: entry.title; checked: Shell.expanded;
-                                        toggled(value) => { Shell.expanded = value; }
                                     }
                                 }
                                 if Settings.show-custom-color && Settings.theme == 10: SettingRow {
@@ -1781,25 +1768,20 @@ export component SettingsDialog inherits Rectangle {
                                 title: Language.t(entry.title); description: Language.t(entry.description);
                                 opacity: Settings.overlay-enabled || entry.id == SettingId.OverlayEnabled ? 1 : 0.4;
                                 animate opacity { duration: 200ms; }
-                                if entry.id == SettingId.OverlayEnabled: HorizontalLayout {
-                                    spacing: 8px; alignment: end;
-                                    AccountButton {
-                                        width: 106px; height: 32px;
-                                        label: Settings.overlay-open ? "Close overlay" : "Show overlay";
-                                        enabled: Settings.overlay-enabled;
-                                        clicked => { Settings.show-overlay(); }
-                                    }
-                                    SettingSwitch {
-                                        label: entry.title; checked: Settings.overlay-enabled;
-                                        toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayEnabled, value); }
-                                    }
+                                if entry.id == SettingId.OverlayEnabled: SettingSwitch {
+                                    label: entry.title; checked: Settings.overlay-enabled;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayEnabled, value); }
                                 }
-                                if entry.id == SettingId.OverlayPosition: Rectangle {
-                                    width: 254px; height: 34px; border-radius: 11px;
+                                if entry.id == SettingId.OverlayPosition: positions := Rectangle {
+                                    property <length> segment: max(81px, left-label.preferred-width + 16px, middle-label.preferred-width + 16px, right-label.preferred-width + 16px);
+                                    width: self.segment * 3 + 10px; height: 34px; border-radius: 11px;
+                                    left-label := Text { visible: false; font-size: 13px; font-weight: 500; text: Language.t("Top Left"); }
+                                    middle-label := Text { visible: false; font-size: 13px; font-weight: 500; text: Language.t("Top Middle"); }
+                                    right-label := Text { visible: false; font-size: 13px; font-weight: 500; text: Language.t("Top Right"); }
                                     background: Theme.ink.transparentize(0.93);
                                     Rectangle {
-                                        x: 3px + 83px * Settings.overlay-position;
-                                        width: 81px; height: 28px; border-radius: 8px;
+                                        x: 3px + (parent.segment + 2px) * Settings.overlay-position;
+                                        width: parent.segment; height: 28px; border-radius: 8px;
                                         background: Theme.ink.transparentize(0.88);
                                         opacity: Settings.overlay-enabled ? 1 : 0.4;
                                         animate x { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
@@ -1807,7 +1789,7 @@ export component SettingsDialog inherits Rectangle {
                                     HorizontalLayout {
                                         padding: 3px; spacing: 2px;
                                         for label[index] in ["Top Left", "Top Middle", "Top Right"]: SettingButton {
-                                            width: 81px; height: 28px;
+                                            width: positions.segment; height: 28px;
                                             label: Language.t(label); description: Language.t(entry.title) + ": " + self.label;
                                             enabled: Settings.overlay-enabled;
                                             selected: Settings.overlay-position == index;

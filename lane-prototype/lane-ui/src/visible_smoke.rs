@@ -51,7 +51,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let global_smoke = std::env::var_os("LANE_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
     let mut global_wait = None;
     let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_millis(220), move || {
+    // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
+    timer.start(TimerMode::Repeated, Duration::from_millis(340), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<crate::Settings>();
         let app = ui.global::<App>();
@@ -154,12 +155,14 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
                 assert!((app.get_volume() - 0.81).abs() < 0.0001, "unmute did not restore volume");
                 click(window, 35.0, height - 40.0);
+            }
+            9 => {
                 click(window, left + 106.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Streaming Quality".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
                 assert!(settings.get_show_quality() && !settings.get_show_diagnostics());
             }
-            9 => {
+            10 => {
                 click(window, right - 110.0, top + 124.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(shell.get_settings_open(), "Escape should close only the quality menu");
@@ -174,7 +177,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, right - 64.0, top + 124.0);
                 assert!(!settings.get_pause_on_device_change());
             }
-            10 => {
+            11 => {
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true)
                     .expect("reopen fixture before a playback checkpoint");
                 let prefs = &restored.player.preferences;
@@ -217,9 +220,11 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
                 scroll_backdrop();
             }
-            11 => {
+            12 => {
                 assert!(app.get_scroll_offset() < 0.0, "Home should scroll again after closing settings");
                 click(window, 35.0, height - 40.0);
+            }
+            13 => {
                 click(window, left + 106.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Switch to main window".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
@@ -235,7 +240,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "q".into(), 0), ShortcutAction::Queue);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
             }
-            12 => {
+            14 => {
                 settings.invoke_set_theme(8);
                 assert!(ui.global::<crate::Theme>().get_light());
                 settings.invoke_set_theme(10);
@@ -282,6 +287,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(!prefs.volume_shortcut_repeats);
                 drop(state);
                 click(window, 35.0, height - 40.0);
+            }
+            15 => {
                 click(window, right - 44.0, top + 162.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(shell.get_settings_open());
@@ -307,7 +314,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_page(), crate::SettingsPage::Overlay);
                 assert_eq!(settings.get_overlay_entries().row_count(), 1);
             }
-            13 => {
+            16 => {
                 click(window, right - 94.0, top + 124.0);
                 assert_eq!(settings.get_recording(), ShortcutAction::ToggleOverlay);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
@@ -330,14 +337,14 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 crate::collections::library_rows(&ui, &state);
                 settings.invoke_select_page(crate::SettingsPage::Spotify);
             }
-            14 => {
-                click(window, right - 64.0, top + 271.0);
+            17 => {
+                click(window, right - 64.0, top + 391.0);
                 assert!(settings.get_hide_spotify_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "spotify"));
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 settings.invoke_select_page(crate::SettingsPage::Yandex);
             }
-            15 => {
+            18 => {
                 click(window, right - 64.0, top + 329.0);
                 assert!(settings.get_hide_yandex_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "yandex"));
@@ -350,7 +357,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_search("Custom color".into());
                 assert!(settings.get_show_custom_color());
             }
-            16 => {
+            19 => {
                 click(window, right - 94.0, top + 124.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(shell.get_settings_open());
@@ -363,7 +370,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_custom_color(), "#567DA4");
                 settings.invoke_search("язык".into());
             }
-            17 => {
+            20 => {
                 let language = ui.global::<crate::Language>();
                 assert_eq!(settings.get_theme_entries().row_count(), 1);
                 click(window, right - 110.0, top + 124.0);
@@ -392,7 +399,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_set_cache_limit(255);
                 assert_eq!(settings.get_cache_limit(), 255);
             }
-            18 => {
+            21 => {
                 if settings.get_cache_busy() { return; }
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, crate::desktop::UNLIMITED_CACHE);
@@ -416,7 +423,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_set_cache_limit(0);
                 assert_eq!(settings.get_cache_limit(), 0);
             }
-            19 => {
+            22 => {
                 if settings.get_cache_busy() { return; }
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, 0);
@@ -435,12 +442,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     let _ = slint::quit_event_loop();
                 }
             }
-            20 if global_smoke => {
+            23 if global_smoke => {
                 assert_eq!(settings.get_global_status(), "Shortcuts are registered with your operating system.");
                 println!("GLOBAL_SHORTCUT_READY");
                 global_wait = Some(Instant::now());
             }
-            21 if global_smoke => {
+            24 if global_smoke => {
                 assert!(global_wait.unwrap().elapsed() < Duration::from_secs(8), "global overlay hotkey did not reach the application");
                 if !settings.get_overlay_open() { return; }
                 println!("GLOBAL_SHORTCUT_SMOKE_OK");

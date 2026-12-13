@@ -95,6 +95,35 @@ fn channels(value: &Value, out: &mut Vec<Channel>) {
     }
 }
 
+fn youtube_granted(scope: &str) -> bool {
+    scope.split_ascii_whitespace().any(|item| matches!(item,
+        "https://www.googleapis.com/auth/youtube.readonly" |
+        "https://www.googleapis.com/auth/youtube" |
+        "https://www.googleapis.com/auth/youtube.force-ssl"))
+}
+
+pub(super) fn profile_name(
+    scope: Option<&str>,
+    get: impl Fn(&str) -> Result<Value, Error>,
+) -> Result<String, Error> {
+    let channels = get(
+        "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true&fields=items(snippet(title))",
+    );
+    match channels {
+        Ok(body) => {
+            if let Some(name) = display_name(&body["items"][0]["snippet"], &["title"]) {
+                return Ok(name);
+            }
+        }
+        // A disabled or quota-limited Data API does not invalidate OAuth.
+        // Require an explicit YouTube grant before accepting Google identity alone.
+        Err(Error::Forbidden) if scope.is_some_and(youtube_granted) => {}
+        Err(error) => return Err(error),
+    }
+    let user = get("https://www.googleapis.com/oauth2/v2/userinfo")?;
+    display_name(&user, &["name", "id"]).ok_or(Error::Failed)
+}
+
 impl Attempt {
     pub fn youtube_device_configured() -> bool {
         std::env::var_os("LANE_YOUTUBE_TV_CLIENT_ID").is_some()
@@ -212,6 +241,9 @@ impl Attempt {
 
     pub(super) fn account_name(&self, http: &Client, session: &Session) -> Result<String, Error> {
         if self.provider == Provider::Youtube {
+            if session.tokens.scope.as_deref().is_some_and(|s| !youtube_granted(s)) {
+                return Err(Error::YoutubePermission);
+            }
             let accounts = http.post(ACCOUNTS)
                 .header("User-Agent", TV_AGENT)
                 .header("X-YouTube-Client-Name", "7")
@@ -231,10 +263,10 @@ impl Attempt {
                 }
             }
         }
-        profile(http, self.provider, &session.tokens.access_token)
+        profile(http, self.provider, &session.tokens)
     }
 
-    pub(crate) fn youtube_access(owner: &str) -> Option<(Zeroizing<String>, Option<String>)> {
+    pub(crate) fn youtube_access(owner: &str) -> Option<(Zeroizing<String>, Option<String>, u64)> {
         let job = Self::new(Provider::Youtube, owner);
         let mut session = job.load().ok()??;
         if session.issued.saturating_add(session.tokens.expires_in) <= now() + 30 {
@@ -250,10 +282,12 @@ impl Attempt {
                 &session.tokens.refresh_token,
             )
             .ok()?;
+            session.issued = now();
         }
         Some((
             Zeroizing::new(std::mem::take(&mut session.tokens.access_token)),
             session.page_id.take(),
+            session.issued.saturating_add(session.tokens.expires_in).saturating_mul(1000),
         ))
     }
 }
@@ -261,6 +295,23 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forbidden_channel_lookup_needs_youtube_grant_and_verified_google_identity() {
+        let get = |url: &str| {
+            if url.ends_with("/userinfo") {
+                Ok(serde_json::json!({"name":"Fixture"}))
+            } else {
+                Err(Error::Forbidden)
+            }
+        };
+        let scope = Some("profile https://www.googleapis.com/auth/youtube.readonly");
+        assert_eq!(profile_name(scope, get).as_deref(), Ok("Fixture"));
+        assert_eq!(profile_name(Some("profile"), get), Err(Error::Forbidden));
+        assert_eq!(profile_name(None, get), Err(Error::Forbidden));
+        assert_eq!(profile_name(scope, |_| Err(Error::Expired)), Err(Error::Expired));
+        assert_eq!(profile_name(scope, |_| Err(Error::Forbidden)), Err(Error::Forbidden));
+    }
 
     #[test]
     fn pending_backoff_and_terminal_errors() {

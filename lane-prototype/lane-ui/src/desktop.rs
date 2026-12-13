@@ -1192,7 +1192,9 @@ impl Desktop {
         let account_first = self.youtube_account_first(&id);
         let cache = self.audio_cache.as_ref().map(|cache| cache.for_track(&track));
         let downloads = self.downloads.clone();
-        let youtube = self.youtube.clone().filter(|_| self.player.preferences.youtube_account_playback);
+        // Native playback reads the current vault grant in youtube_account_stream.
+        let youtube = self.youtube.clone().filter(|access|
+            self.player.preferences.youtube_account_playback && !access.is_native_youtube());
         let quality = self.player.preferences.audio_quality;
         // Capture at scheduling time: a clear/limit change before the worker
         // starts must invalidate this request too.

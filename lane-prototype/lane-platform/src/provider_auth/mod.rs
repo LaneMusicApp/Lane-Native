@@ -38,6 +38,7 @@ pub enum Error {
     Vault,
     Expired,
     Forbidden,
+    YoutubePermission,
     Failed,
 }
 
@@ -90,6 +91,8 @@ impl Registration {
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct Tokens {
+    #[serde(default)]
+    scope: Option<String>,
     access_token: String,
     #[serde(default)]
     refresh_token: String,
@@ -193,7 +196,8 @@ fn exchange(
     Ok(tokens)
 }
 
-fn profile(http: &Client, provider: Provider, access: &str) -> Result<String, Error> {
+fn profile(http: &Client, provider: Provider, tokens: &Tokens) -> Result<String, Error> {
+    let access = &tokens.access_token;
     let get = |url: &str| -> Result<Value, Error> {
         let request = http.get(url);
         let request = if provider == Provider::Yandex {
@@ -218,18 +222,7 @@ fn profile(http: &Client, provider: Provider, access: &str) -> Result<String, Er
             let user = get("https://login.yandex.ru/info?format=json")?;
             display_name(&user, &["display_name", "login", "id"])
         }
-        Provider::Youtube => {
-            let channels = get(
-                "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true&fields=items(snippet(title))",
-            )?;
-            // Google accounts can watch YouTube without creating a channel.
-            if let Some(channel) = channels["items"].as_array().and_then(|items| items.first()) {
-                display_name(&channel["snippet"], &["title"])
-            } else {
-                let user = get("https://www.googleapis.com/oauth2/v2/userinfo")?;
-                display_name(&user, &["name", "id"])
-            }
-        }
+        Provider::Youtube => return youtube::profile_name(tokens.scope.as_deref(), get),
     };
     name.ok_or(Error::Failed)
 }
@@ -415,6 +408,7 @@ mod tests {
                 client_secret: String::new(),
             },
             tokens: Tokens {
+                scope: None,
                 access_token: "fixture".into(),
                 refresh_token: String::new(),
                 expires_in: 60,
@@ -445,6 +439,7 @@ mod tests {
         let session = Session {
             registration: Registration::yandex("0123456789abcdef0123456789abcdef").unwrap(),
             tokens: Tokens {
+                scope: None,
                 access_token: "fixture".into(),
                 refresh_token: String::new(),
                 expires_in: 1,

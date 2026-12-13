@@ -1,5 +1,5 @@
-//! Read the existing Lane integration grants without copying provider sessions
-//! into preferences, library snapshots, URLs or diagnostic output.
+//! Account-scoped Lane integration grants. Never log or snapshot provider sessions.
+pub mod yandex;
 use lane_core::client_track::Track;
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::Deserialize;
@@ -29,9 +29,30 @@ impl Provider {
 #[derive(Deserialize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct Access {
+    #[serde(skip)]
+    native: bool,
     access_token: String,
     expires_at: Option<u64>,
     page_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ProviderSession {
+    pub revision: u64,
+    pub session: Option<Access>,
+}
+
+pub enum ProviderRequest {
+    Read(Provider, u64),
+    SetYandex { revision: u64, session: Option<Access> },
+    DisconnectYoutube(u64),
+}
+
+pub(crate) fn yandex_update(revision: u64, session: &Option<Access>) -> Value {
+    json!({
+        "revision": revision,
+        "session": session.as_ref().map(|access| json!({"accessToken": access.access_token}))
+    })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -125,6 +146,22 @@ fn numeric(value: &Value) -> Option<String> {
 }
 
 impl Access {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn native_youtube(owner: &str) -> Result<Self, &'static str> {
+        let (mut token, page_id, expires) = crate::provider_auth::Attempt::youtube_access(owner)
+            .ok_or("Session expired. Sign in again.")?;
+        Ok(Self {
+            native: true,
+            access_token: std::mem::take(&mut *token),
+            expires_at: Some(expires),
+            page_id,
+        })
+    }
+
+    pub fn is_native_youtube(&self) -> bool {
+        self.native
+    }
+
     pub fn profile(&self, provider: Provider) -> Result<ProviderProfile, &'static str> {
         if !self.active() { return Err("Not signed in"); }
         let profile = match provider {
@@ -132,6 +169,29 @@ impl Access {
                 let data = read(client()?.get("https://login.yandex.ru/info?format=json")
                     .header("Authorization", format!("OAuth {}", self.access_token.trim().trim_start_matches("OAuth "))))?;
                 yandex_profile(&data)
+            }
+            Provider::Youtube if self.native => {
+                let http = client()?;
+                let channel = read(http.get("https://www.googleapis.com/youtube/v3/channels")
+                    .query(&[("part", "snippet"), ("mine", "true"),
+                        ("fields", "items(snippet(title,customUrl,thumbnails))")])
+                    .bearer_auth(&self.access_token)).ok();
+                if let Some(snippet) = channel.as_ref().and_then(|v| v.pointer("/items/0/snippet")) {
+                    Some(ProviderProfile {
+                        name: profile_text(&snippet["title"]).unwrap_or_default(),
+                        subtitle: profile_text(&snippet["customUrl"]).unwrap_or_default(),
+                        avatar: ["medium", "default", "high"].into_iter()
+                            .find_map(|size| youtube_avatar(&snippet["thumbnails"][size]["url"])),
+                    })
+                } else {
+                    let user = read(http.get("https://www.googleapis.com/oauth2/v2/userinfo")
+                        .bearer_auth(&self.access_token))?;
+                    Some(ProviderProfile {
+                        name: profile_text(&user["name"]).unwrap_or_default(),
+                        avatar: youtube_avatar(&user["picture"]),
+                        ..Default::default()
+                    })
+                }
             }
             Provider::Youtube => {
                 let data = self.youtube("account/accounts_list", json!({
@@ -260,6 +320,20 @@ impl Access {
     }
 
     pub fn playlists(&self) -> Result<Vec<(String, String)>, &'static str> {
+        if self.native {
+            let mut rows = self.native_playlists();
+            // Data API lists owned playlists, not saved YouTube Music lists.
+            if let Ok(music) = self.music_playlists() {
+                let Ok(ref mut items) = rows else { return Ok(music) };
+                let mut seen: HashSet<_> = items.iter().map(|(id, _)| id.clone()).collect();
+                items.extend(music.into_iter().filter(|(id, _)| seen.insert(id.clone())));
+            }
+            return rows;
+        }
+        self.music_playlists()
+    }
+
+    fn music_playlists(&self) -> Result<Vec<(String, String)>, &'static str> {
         let mut result = vec![("LM".to_owned(), "Liked Songs · YouTube Music".to_owned())];
         let mut ids = HashSet::from(["LM".to_owned()]);
         browse_pages("FEmusic_liked_playlists", 20, |body| self.youtube("browse", body), |tile| {
@@ -287,12 +361,21 @@ impl Access {
     }
 
     pub fn tracks_until(&self, id: &str, cancelled: impl Fn() -> bool) -> Result<Vec<Track>, &'static str> {
+        if self.native && id != "LM" {
+            match self.native_tracks(id, &cancelled) {
+                Ok(tracks) => return Ok(tracks),
+                Err(error) if id == "LL" || cancelled() => return Err(error),
+                Err(_) => {}
+            }
+        }
         account_tracks(id, |body| {
             if cancelled() { return Err("Cancelled"); }
             self.youtube("browse", body)
         })
     }
 }
+
+mod youtube_library;
 
 fn account_tracks(id: &str, fetch: impl FnMut(Value) -> Result<Value, &'static str>) -> Result<Vec<Track>, &'static str> {
     let browse_id = format!("VL{}", id.strip_prefix("VL").unwrap_or(id));

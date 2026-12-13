@@ -1,8 +1,8 @@
-use crate::{MainWindow, Settings, State, account::Command};
+use crate::{MainWindow, ProviderAccount, Settings, SettingsPage, State, account::Command};
 use lane_core::client_track::Track;
-use lane_platform::integrations::{Access, Provider, ProviderProfile};
+use lane_platform::integrations::{Access, Provider, ProviderProfile, ProviderRequest, ProviderSession};
 use slint::{ComponentHandle, Timer, TimerMode};
-use std::{cell::RefCell, io::Read, rc::Rc, sync::mpsc, time::Duration};
+use std::{cell::RefCell, io::Read, rc::Rc, sync::{Arc, Weak, mpsc}, time::{Duration, Instant}};
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const INVALID: &str = "Expected a track CSV from Exportify";
@@ -18,17 +18,155 @@ fn linked(
     owner: String,
     provider: Provider,
 ) -> Result<Access, &'static str> {
+    session(commands, &owner, ProviderRequest::Read(provider, 0))?
+        .session.filter(Access::active)
+        .ok_or(match provider {
+            Provider::Yandex => "Not signed in",
+            Provider::Youtube => "",
+        })
+}
+
+fn session(
+    commands: &mpsc::Sender<Command>,
+    owner: &str,
+    request: ProviderRequest,
+) -> Result<ProviderSession, &'static str> {
     let (result, rx) = mpsc::sync_channel(1);
     commands
-        .send(Command::ReadProvider {
-            owner,
-            provider,
+        .send(Command::ProviderSession {
+            owner: owner.to_owned(),
+            request,
             result,
         })
         .map_err(|_| "Account unavailable")?;
-    rx.recv()
-        .map_err(|_| "Account unavailable")??
-        .ok_or("Link this account in Lane Desktop first, then try again.")
+    rx.recv().map_err(|_| "Account unavailable")?
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) enum Action { Check, Connect, Disconnect }
+
+enum Update {
+    Unchanged,
+    Account(u64, Option<ProviderProfile>),
+}
+
+fn yandex_account(
+    commands: &mpsc::Sender<Command>, owner: &str, action: Action, known: u64,
+    alive: &Weak<()>,
+) -> Result<Update, &'static str> {
+    const SYNC: &str = "Could not sync the Yandex connection.";
+    let remote = session(commands, owner, ProviderRequest::Read(Provider::Yandex, known))
+        .map_err(|_| SYNC)?;
+    if action == Action::Check && known > 0 && remote.revision == known {
+        return Ok(Update::Unchanged);
+    }
+    let write = |access| {
+        if alive.upgrade().is_none() { return Err("Account changed"); }
+        session(commands, owner, ProviderRequest::SetYandex {
+            revision: remote.revision, session: access,
+        }).map_err(|_| SYNC)
+    };
+    let result = match action {
+        Action::Disconnect => write(None)?,
+        Action::Connect if remote.session.is_none() => {
+            if alive.upgrade().is_none() { return Err("Account changed"); }
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            {
+                let Some(access) = crate::provider_window::yandex_login(alive)? else {
+                    return Ok(Update::Unchanged);
+                };
+                write(Some(access))?
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+            return Err("Link this account in Lane Desktop first, then try again.");
+        }
+        _ => remote,
+    };
+    // The grant is authoritative even when the optional identity API is down.
+    let profile = result.session.filter(Access::active)
+        .map(|access| access.profile(Provider::Yandex).unwrap_or_default());
+    Ok(Update::Account(result.revision, profile))
+}
+
+#[derive(Default)]
+struct Link {
+    owner: Option<String>,
+    alive: Arc<()>,
+    job: Option<mpsc::Receiver<Result<Update, &'static str>>>,
+    checked: Option<Instant>,
+    revision: u64,
+    avatar_slot: usize,
+}
+
+impl Link {
+    fn start(&mut self, state: &State, account: &mut ProviderAccount, spotify: bool, action: Action) {
+        // A click can arrive between account replacement and the next UI tick.
+        if self.job.is_some() || self.owner.as_deref() != state.desktop.account_owner() { return; }
+        let Some((commands, owner)) = state.account_commands.clone()
+            .zip(self.owner.clone()) else { return };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let alive = Arc::downgrade(&self.alive);
+        let known = if action == Action::Check { self.revision } else { 0 };
+        self.checked = Some(Instant::now());
+        account.message = "".into();
+        let worker = std::thread::Builder::new().name("lane-provider".into()).spawn(move || {
+            let result = if spotify {
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                { crate::provider_window::spotify(&owner, action, &alive).map(|p| Update::Account(0, p)) }
+                #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+                { Err("Spotify sign-in is not available on this platform.") }
+            } else {
+                yandex_account(&commands, &owner, action, known, &alive)
+            };
+            let _ = tx.send(result);
+        });
+        if worker.is_ok() {
+            self.job = Some(rx);
+            account.busy = true;
+            account.connecting = action == Action::Connect;
+        } else {
+            account.message = "Account unavailable".into();
+        }
+    }
+
+    fn tick(&mut self, ui: &MainWindow, state: &mut State, page: SettingsPage) {
+        let settings = ui.global::<Settings>();
+        let spotify = page == SettingsPage::Spotify;
+        let mut account = if spotify { settings.get_spotify_account() } else { settings.get_yandex_account() };
+        let visible = ui.global::<crate::Shell>().get_settings_open() && settings.get_page() == page;
+        if let Some(rx) = &self.job {
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err("Account unavailable"),
+                Ok(result) => result,
+            };
+            self.job = None;
+            account.busy = false;
+            account.connecting = false;
+            self.checked = Some(Instant::now());
+            match result {
+                Ok(Update::Account(revision, profile)) => {
+                    self.revision = revision;
+                    account.connected = profile.is_some();
+                    let profile = profile.unwrap_or_default();
+                    account.name = profile.name.into();
+                    account.avatar = slint::Image::default();
+                    self.avatar_slot = profile.avatar.as_deref().map_or(0, |url| state.register_cover(url) as usize);
+                }
+                Ok(Update::Unchanged) => {}
+                Err(error) => account.message = error.into(),
+            }
+        } else if visible && self.checked.is_none_or(|t| !spotify && t.elapsed() >= Duration::from_secs(30))
+            && !settings.get_import_busy() && !settings.get_import_ready() {
+            self.start(state, &mut account, spotify, Action::Check);
+        } else if visible && self.avatar_slot > 0 {
+            let image = state.cover_image(crate::cover_key(self.avatar_slot - 1, ui.window().scale_factor(), 64.0, 14.0));
+            if image.size().width == 0 { return; }
+            self.avatar_slot = 0;
+            account.avatar = image;
+        } else { return; }
+        if spotify { settings.set_spotify_account(account); } else { settings.set_yandex_account(account); }
+    }
 }
 
 // Keep just the current CSV row. Exportify supports escaped quotes, quoted
@@ -354,7 +492,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         }
     });
     let (linked_tx, linked_rx) = mpsc::sync_channel(1);
+    let generation = Rc::new(std::cell::Cell::new(0u64));
     settings.on_youtube_link({
+        let generation = generation.clone();
         let weak = ui.as_weak();
         let state = state.clone();
         move || {
@@ -385,21 +525,34 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 return;
             };
             let sync = state.desktop.player.preferences.youtube_library;
+            let native = settings.get_youtube_oauth_connected();
+            let request = generation.get();
             settings.set_provider_busy(true);
             settings.set_provider_message("".into());
             let send = linked_tx.clone();
             if std::thread::Builder::new()
                 .name("lane-youtube-link".into())
                 .spawn(move || {
-                    let result =
-                        linked(&commands, owner.clone(), Provider::Youtube).and_then(|access| {
+                    let result = if native {
+                        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                        { Access::native_youtube(&owner) }
+                        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+                        { Err("Account unavailable") }
+                    } else {
+                        linked(&commands, owner.clone(), Provider::Youtube)
+                    }.and_then(|access| {
                             // A token in the shared session is not proof of a
                             // working provider login. Check the real identity.
-                            let profile = access.profile(Provider::Youtube)?;
+                            let profile = if native {
+                                // Optional avatar and handle must not block a verified login.
+                                access.profile(Provider::Youtube).unwrap_or_default()
+                            } else {
+                                access.profile(Provider::Youtube)?
+                            };
                             let playlists = if sync { access.playlists() } else { Ok(vec![]) };
                             Ok((access, profile, playlists))
                         });
-                    let _ = send.send((owner, result));
+                    let _ = send.send((owner, request, result));
                 })
                 .is_err()
             {
@@ -408,75 +561,71 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             }
         }
     });
-    let (yandex_tx, yandex_rx) = mpsc::sync_channel::<(String, Result<ProviderProfile, &'static str>)>(1);
-    settings.on_yandex_link({
+    let yandex = Rc::new(RefCell::new(Link::default()));
+    let spotify = Rc::new(RefCell::new(Link::default()));
+    let link = |service: Rc<RefCell<Link>>, is_spotify: bool| {
         let weak = ui.as_weak();
         let state = state.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let settings = ui.global::<Settings>();
-            if settings.get_yandex_busy() { return; }
-            if settings.get_yandex_connected() {
-                settings.set_yandex_connected(false);
-                settings.set_yandex_name("".into());
-                settings.set_yandex_avatar(slint::Image::default());
-                settings.set_yandex_message("".into());
-                return;
-            }
-            let state = state.borrow();
-            let Some((commands, owner)) = state.account_commands.clone()
-                .zip(state.desktop.account_owner().map(str::to_owned)) else {
-                settings.set_yandex_message("Sign in to Lane first.".into());
-                return;
-            };
-            settings.set_yandex_busy(true);
-            settings.set_yandex_message("".into());
-            let tx = yandex_tx.clone();
-            if std::thread::Builder::new().name("lane-yandex-identity".into()).spawn(move || {
-                let profile = linked(&commands, owner.clone(), Provider::Yandex)
-                    .and_then(|access| access.profile(Provider::Yandex));
-                let _ = tx.send((owner, profile));
-            }).is_err() {
-                settings.set_yandex_busy(false);
-                settings.set_yandex_message("Account unavailable".into());
-            }
+            if settings.get_import_busy() || settings.get_import_ready() { return; }
+            let mut account = if is_spotify { settings.get_spotify_account() } else { settings.get_yandex_account() };
+            let action = if account.connected { Action::Disconnect } else { Action::Connect };
+            service.borrow_mut().start(&state.borrow(), &mut account, is_spotify, action);
+            if is_spotify { settings.set_spotify_account(account); } else { settings.set_yandex_account(account); }
         }
-    });
+    };
+    settings.on_yandex_link(link(yandex.clone(), false));
+    settings.on_spotify_link(link(spotify.clone(), true));
     let weak = ui.as_weak();
     let timer = Timer::default();
     let mut prompted = None;
     let mut owner = None::<String>;
     let mut checked_youtube = false;
-    let mut checked_yandex = false;
+    let mut native_youtube = false;
     let mut youtube_avatar_slot = 0;
-    let mut yandex_avatar_slot = 0;
     let mut youtube_avatar_loaded = false;
-    let mut yandex_avatar_loaded = false;
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
         let current_owner = state.borrow().desktop.account_owner().map(str::to_owned);
         if owner != current_owner {
+            generation.set(generation.get().wrapping_add(1));
+            native_youtube = false;
             owner = current_owner;
             checked_youtube = false;
-            checked_yandex = false;
             youtube_avatar_slot = 0;
-            yandex_avatar_slot = 0;
             youtube_avatar_loaded = false;
-            yandex_avatar_loaded = false;
             settings.set_youtube_connected(false);
             settings.set_provider_message("".into());
             settings.set_youtube_name("".into());
             settings.set_youtube_subtitle("".into());
             settings.set_youtube_avatar(slint::Image::default());
-            settings.set_yandex_name("".into());
-            settings.set_yandex_avatar(slint::Image::default());
-            settings.set_yandex_connected(false);
-            settings.set_yandex_busy(false);
+            *yandex.borrow_mut() = Link { owner: owner.clone(), ..Link::default() };
+            *spotify.borrow_mut() = Link { owner: owner.clone(), ..Link::default() };
+            settings.set_yandex_account(ProviderAccount::default());
+            settings.set_spotify_account(ProviderAccount::default());
+            settings.set_provider_ready(owner.is_some() && state.borrow().account_commands.is_some());
             settings.set_provider_busy(false);
-            settings.set_yandex_message("".into());
         }
-        if let Ok((owner, result)) = linked_rx.try_recv() {
+        let native = settings.get_youtube_oauth_connected() && owner.is_some();
+        if native != native_youtube {
+            native_youtube = native;
+            generation.set(generation.get().wrapping_add(1));
+            settings.set_provider_busy(false);
+            settings.set_provider_message("".into());
+            checked_youtube = true;
+            if settings.get_youtube_connected() {
+                settings.invoke_youtube_link();
+            }
+            if native {
+                settings.invoke_youtube_link();
+            }
+        }
+        if let Ok((owner, request, result)) = linked_rx.try_recv()
+            && request == generation.get()
+        {
             let mut state = state.borrow_mut();
             if state.desktop.account_owner() == Some(&owner) {
                 settings.set_provider_busy(false);
@@ -508,36 +657,22 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         }
                         crate::collections::library_rows(&ui, &state);
                     }
+                    Err("Not signed in") if !native => settings.set_provider_message("".into()),
                     Err(error) => settings.set_provider_message(error.into()),
                 }
             }
         }
-        if let Ok((owner, result)) = yandex_rx.try_recv() {
+        if settings.get_provider_ready() {
             let mut state = state.borrow_mut();
-            if state.desktop.account_owner() == Some(&owner) {
-                settings.set_yandex_busy(false);
-                match result {
-                    Ok(profile) => {
-                        settings.set_yandex_connected(true);
-                        settings.set_yandex_name(profile.name.into());
-                        yandex_avatar_slot = profile.avatar.as_deref().map_or(0, |url| state.register_cover(url));
-                        yandex_avatar_loaded = false;
-                        settings.set_yandex_avatar(slint::Image::default());
-                    }
-                    Err(error) => settings.set_yandex_message(error.into()),
-                }
-            }
+            yandex.borrow_mut().tick(&ui, &mut state, SettingsPage::Yandex);
+            spotify.borrow_mut().tick(&ui, &mut state, SettingsPage::Spotify);
         }
         // Verify existing synced grants on first visit, only while signed in.
         // Never start a browser sign-in without the user's interaction.
         if owner.is_some() && ui.global::<crate::Shell>().get_settings_open() {
-            if settings.get_page() == crate::SettingsPage::Youtube && !checked_youtube {
+            if settings.get_page() == crate::SettingsPage::Youtube && !checked_youtube && !settings.get_youtube_busy() {
                 checked_youtube = true;
                 if !settings.get_youtube_connected() && !settings.get_provider_busy() { settings.invoke_youtube_link(); }
-            }
-            if settings.get_page() == crate::SettingsPage::Yandex && !checked_yandex {
-                checked_yandex = true;
-                if !settings.get_yandex_connected() && !settings.get_yandex_busy() { settings.invoke_yandex_link(); }
             }
             let mut state = state.borrow_mut();
             let scale = ui.window().scale_factor();
@@ -545,11 +680,6 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 && youtube_avatar_slot > 0 && !youtube_avatar_loaded {
                 let image = state.cover_image(crate::cover_key(youtube_avatar_slot as usize - 1, scale, 64.0, 14.0));
                 if image.size().width > 0 { settings.set_youtube_avatar(image); youtube_avatar_loaded = true; }
-            }
-            if settings.get_page() == crate::SettingsPage::Yandex && settings.get_yandex_connected()
-                && yandex_avatar_slot > 0 && !yandex_avatar_loaded {
-                let image = state.cover_image(crate::cover_key(yandex_avatar_slot as usize - 1, scale, 64.0, 14.0));
-                if image.size().width > 0 { settings.set_yandex_avatar(image); yandex_avatar_loaded = true; }
             }
         }
         if settings.get_youtube_connected()
@@ -561,10 +691,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 .is_none_or(|a| !a.active())
         {
             settings.invoke_youtube_link();
+            if native {
+                settings.invoke_youtube_link();
+            }
         }
         let session = ui.global::<crate::App>().get_youtube_retry_session();
         if !session.is_empty() && prompted.as_ref() != Some(&session)
             && !settings.get_youtube_oauth_connected() && !settings.get_youtube_busy()
+            && !settings.get_youtube_connected()
             && !settings.get_youtube_declined() && !settings.get_youtube_notice()
         {
             settings.invoke_youtube_prompt();
@@ -616,4 +750,30 @@ fn exportify_quotes_ids_and_artist_separators() {
     );
     assert!(parse(&format!("{text}\n\"unterminated")).is_err());
     assert!(parse("artist,title\nx,y").is_err());
+}
+
+#[test]
+fn yandex_check_never_launches_login_and_disconnect_uses_current_revision() {
+    let (tx, rx) = mpsc::channel();
+    let live = Arc::new(());
+    let alive = Arc::downgrade(&live);
+    let account = std::thread::spawn(move || {
+        for expected in [0, 7, 0] {
+            let Command::ProviderSession { owner, request: ProviderRequest::Read(Provider::Yandex, known), result }
+                = rx.recv().unwrap() else { panic!("expected read") };
+            assert_eq!(owner, "liner:fixture");
+            assert_eq!(known, expected);
+            result.send(Ok(ProviderSession { revision: 7, session: None })).unwrap();
+        }
+        let Command::ProviderSession { owner, request: ProviderRequest::SetYandex { revision, session: None }, result }
+            = rx.recv().unwrap() else { panic!("expected unlink") };
+        assert_eq!(owner, "liner:fixture");
+        assert_eq!(revision, 7);
+        result.send(Ok(ProviderSession { revision: 8, session: None })).unwrap();
+    });
+    let run = |action, known| yandex_account(&tx, "liner:fixture", action, known, &alive).unwrap();
+    assert!(matches!(run(Action::Check, 0), Update::Account(7, None)));
+    assert!(matches!(run(Action::Check, 7), Update::Unchanged));
+    assert!(matches!(run(Action::Disconnect, 0), Update::Account(8, None)));
+    account.join().unwrap();
 }

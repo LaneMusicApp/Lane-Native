@@ -14,8 +14,6 @@ use std::{
 fn selected(ui: &MainWindow) -> Option<Provider> {
     match ui.global::<Settings>().get_page() {
         SettingsPage::Youtube => Some(Provider::Youtube),
-        SettingsPage::Yandex => Some(Provider::Yandex),
-        SettingsPage::Spotify => Some(Provider::Spotify),
         _ => None,
     }
 }
@@ -421,8 +419,7 @@ impl Controller {
             button == "Sign in"
                 && match provider {
                     Some(Provider::Youtube) => {
-                        !Attempt::youtube_device_configured()
-                            && std::env::var_os("LANE_YOUTUBE_CLIENT_JSON").is_none()
+                        !Attempt::youtube_device_configured() && youtube_client_path().is_none()
                     }
                     Some(Provider::Yandex) => std::env::var_os("LANE_YANDEX_CLIENT_ID").is_none(),
                     _ => false,
@@ -440,6 +437,16 @@ fn resume_blocked(ui: &MainWindow, retry: Option<String>) {
     }
 }
 
+fn youtube_client_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LANE_YOUTUBE_CLIENT_JSON")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" })?;
+            let path = std::path::PathBuf::from(home).join(".lane-native/youtube-client.json");
+            path.is_file().then_some(path)
+        })
+}
+
 fn registration(provider: Provider, id: &str) -> Result<Registration, Error> {
     match provider {
         Provider::Spotify => Ok(Registration::spotify()),
@@ -447,8 +454,7 @@ fn registration(provider: Provider, id: &str) -> Result<Registration, Error> {
             &std::env::var("LANE_YANDEX_CLIENT_ID").unwrap_or_else(|_| id.to_owned()),
         ),
         Provider::Youtube => {
-            let path = std::env::var_os("LANE_YOUTUBE_CLIENT_JSON")
-                .map(std::path::PathBuf::from)
+            let path = youtube_client_path()
                 .or_else(|| {
                     rfd::FileDialog::new()
                         .add_filter("Google OAuth Desktop", &["json"])
@@ -469,6 +475,7 @@ fn error_text(error: Error) -> &'static str {
         Error::Network => "Unable to reach the server. Please check your connection.",
         Error::Vault => "Check your system keyring.",
         Error::Forbidden => "Access denied. Check app permissions.",
+        Error::YoutubePermission => "Sign in again and allow access to YouTube.",
         Error::Cancelled | Error::Failed => "Couldn’t complete this step. Try again.",
     }
 }

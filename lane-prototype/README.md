@@ -57,9 +57,8 @@ elsewhere.
 On a normal desktop launch, sign in with an existing Lane account. On Linux,
 session restoration uses the desktop's Secret Service; Windows and macOS use
 their native credential stores. Liked Songs, playlists, history, statistics,
-pins and Daily Mixes are read from Lane. Settings shows the account, its
-privacy controls and synchronization status, and provides Sync now and Sign
-out. Playback state is local and scoped to the account, and is checkpointed
+pins and Daily Mixes are read from Lane. The profile settings include sign-out.
+Playback state is local and scoped to the account, and is checkpointed
 every ten seconds when changed. Listening history uses actual submitted PCM
 time and an account-scoped durable outbox. My Vibe queues can request more
 tracks from the public Lane radio API when they run out.
@@ -67,16 +66,18 @@ tracks from the public Lane radio API when they run out.
 ### Подключение Яндекса, YouTube и Spotify (desktop)
 
 После входа в Lane откройте **Настройки → Интеграции**, выберите сервис и
-нажмите **Войти**. Подтвердите доступ в системном браузере и вернитесь
-в Lane. На карточке появится имя из профиля или название канала.
+нажмите **Войти**. На Linux для сборки требуется WebKitGTK 4.1
+(`libwebkit2gtk-4.1-dev` в Ubuntu, `webkit2gtk4.1-devel` в Fedora).
 
-| Сервис | Настройка OAuth |
+| Сервис | Вход |
 |---|---|
-| Spotify | По умолчанию используется публичный Client ID Lane Desktop. Для собственного приложения в [Spotify Dashboard](https://developer.spotify.com/dashboard) укажите `http://127.0.0.1:43821/spotify/callback` и задайте `LANE_SPOTIFY_CLIENT_ID` перед запуском. В режиме разработки Spotify должен разрешать доступ вашему аккаунту. |
-| Яндекс Музыка | В [Яндекс OAuth](https://oauth.yandex.ru/client/new/id/) выберите **Для авторизации пользователей → Веб-сервисы**, разрешение «Логин, имя и фамилия, пол» (`login:info`) и Redirect URI `http://127.0.0.1:43822/yandex/callback`. Введите публичный Client ID на вкладке или задайте `LANE_YANDEX_CLIENT_ID`. |
-| YouTube | Для входа по коду приложение должно быть настроено с собственной регистрацией **TVs and Limited Input devices**: `LANE_YOUTUBE_TV_CLIENT_ID` и `LANE_YOUTUBE_TV_CLIENT_SECRET` в окружении процесса. Нажмите **Войти → Активировать**, введите показанный код на `www.google.com/device` и подтвердите доступ. При отсутствии TV Client ID доступен прежний вход **Desktop app** через выбранный JSON или `LANE_YOUTUBE_CLIENT_JSON` (автоматический порт на `127.0.0.1`). Для обоих вариантов в [Google Cloud](https://console.cloud.google.com/auth/clients) включите YouTube Data API v3 и настройте экран согласия и тестовых пользователей. Реквизиты храните вне репозитория. |
+| Spotify | Войдите в отдельном окне Spotify. WebView хранит сессию отдельно для каждого владельца Lane. Импорт через Exportify CSV остаётся отдельной операцией. |
+| Яндекс Музыка | Подтвердите доступ в окне Яндекс ID. Привязка синхронизируется с Lane, после подключения можно импортировать понравившиеся треки. |
+| YouTube | Зарегистрируйте **Desktop app** в [Google Cloud](https://console.cloud.google.com/auth/clients), включите YouTube Data API v3 и настройте экран согласия и тестовых пользователей. Положите JSON клиента в `~/.lane-native/youtube-client.json` (Windows: `%LOCALAPPDATA%\.lane-native\youtube-client.json`) или задайте `LANE_YOUTUBE_CLIENT_JSON` с путём к нему. Иначе при входе откроется выбор файла. Нажмите **Войти** и подтвердите доступ в системном браузере (PKCE, автоматический порт на `127.0.0.1`). Для настроенного входа по коду приоритет имеет регистрация **TVs and Limited Input devices**: `LANE_YOUTUBE_TV_CLIENT_ID` и `LANE_YOUTUBE_TV_CLIENT_SECRET` в окружении процесса. Реквизиты храните вне репозитория. |
 
-Для кода действует срок Google (до 30 минут), для локального перенаправления — три минуты. Сеансы сохраняются в системном
+Lane Native использует локальную сессию Google для воспроизведения от имени аккаунта и чтения библиотеки без Electron. При включённой синхронизации загружаются собственные плейлисты и понравившиеся видео, а при доступности YouTube Music — также сохранённые списки. Изменения в YouTube не отправляются.
+
+Для кода действует срок Google (до 30 минут), для локального перенаправления — три минуты. Сеансы Google сохраняются в системном
 хранилище паролей отдельно для каждой пары «аккаунт Lane — сервис».
 **Выйти** на вкладке удаляет эту связь на устройстве. Для отзыва разрешения
 у самого сервиса используйте настройки доступа в его аккаунте.
@@ -85,7 +86,6 @@ tracks from the public Lane radio API when they run out.
 включены. При прямом запросе сначала используется подключённый аккаунт,
 затем публичный доступ. Истёкший код заменяется автоматически до закрытия карточки.
 Поддерживаются только прямые AAC-потоки. Работа с реальным аккаунтом требует проверки.
-Подключение Яндекс ID проверяет профиль. Импорт музыки и синхронизация медиатеки пока не реализованы.
 
 `LANE_UI_OFFLINE=1 bash run.sh` opens the previous fixture-based Home, library
 and local search. The bundled Home catalog is fully synthetic. Private local snapshots must be supplied explicitly via `LANE_UI_HOME_SNAPSHOT` and must never be committed. No account is needed for fixture-based UI and playback

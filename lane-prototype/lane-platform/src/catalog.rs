@@ -1067,7 +1067,7 @@ impl Catalog {
         if cancelled.load(Ordering::Relaxed) || !matches!(self.lane.as_str().trim_end_matches('/'), LANE_API | "https://lane-app.site") {
             return None;
         }
-        let (access, page) = Attempt::youtube_access(owner)?;
+        let (access, page, _) = Attempt::youtube_access(owner)?;
         let mut context = serde_json::json!({"client":{
             "clientName":"TVHTML5", "clientVersion":TV_VERSION, "userAgent":TV_AGENT,
             "hl":"ru", "gl":"US"
