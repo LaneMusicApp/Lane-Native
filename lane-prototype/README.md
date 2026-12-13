@@ -33,13 +33,14 @@ install -m 755 scripts/launch ~/.local/opt/lane-native/launch
 ln -sfn "$(git rev-parse --path-format=absolute --git-common-dir)" ~/.local/opt/lane-native/repository
 ln -sfn ../opt/lane-native/launch ~/.local/bin/lane-native
 lane-native --which
-lane-native --version
+lane-native --build
 ```
 
 `lane-native` finds the **local `main` worktree** even outside Git and runs
-`lane-prototype/target/release/lane-native` (or `lane-ui` if absent).
-It forwards arguments and preserves the caller's directory. It never builds.
-Rebuild manually after changing the source; until then the previous binary runs.
+`lane-prototype/target/release/lane-native` for that revision.
+Run `lane-native --build` to build and launch explicitly from any directory.
+Plain `lane-native` forwards arguments, preserves the caller's directory and
+refuses missing or outdated releases instead of opening a legacy binary.
 `lane-native --version` prints the revision and `lane-native --which` the path.
 For an explicit rollback or development build use
 `LANE_NATIVE_CHECKOUT=/path/to/checkout lane-native`.

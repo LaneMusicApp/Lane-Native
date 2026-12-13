@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Select a prebuilt executable without changing the caller's directory.
+# Resolve main independently of the caller's directory.
 base=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
 if [[ -n ${LANE_NATIVE_CHECKOUT:-} ]]; then
     repo=$(realpath "$LANE_NATIVE_CHECKOUT")
 else
-    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
     git_dir=$(realpath -e "$base/repository")
     repo=
     while IFS= read -r -d '' field; do
@@ -22,15 +22,28 @@ else
 fi
 if [[ -d "$repo/lane-prototype" ]]; then repo="$repo/lane-prototype"; fi
 binary="$repo/target/release/lane-native"
-if [[ ! -x "$binary" && -x "$repo/target/release/lane-ui" ]]; then
-    binary="$repo/target/release/lane-ui"
-fi
-if [[ ! -x "$binary" ]]; then
-    echo "Lane Native: run cargo build --locked --release -p lane-ui -j 2 in $repo" >&2
-    exit 1
+if [[ ${1:-} == --build ]]; then
+    shift
+    (
+        cd "$repo"
+        unset LANE_BUILD_REVISION
+        cargo build --locked --release -p lane-ui -j 2 --target-dir "$repo/target" >&2
+    )
 fi
 if [[ ${1:-} == --which ]]; then
     echo "$binary"
     exit 0
+fi
+if [[ ! -x "$binary" ]]; then
+    echo "Lane Native: сборка отсутствует. Выполни: lane-native --build" >&2
+    exit 1
+fi
+if [[ -z ${LANE_NATIVE_CHECKOUT:-} ]]; then
+    revision=$(git -C "$repo" describe --always --abbrev=12)
+    version=$("$binary" --version)
+    if [[ "$version" != "Lane Native $revision ("* && "$version" != "Lane Native $revision-dirty ("* ]]; then
+        echo "Lane Native: нужна сборка main ($revision). Выполни: lane-native --build" >&2
+        exit 1
+    fi
 fi
 exec "$binary" "$@"
