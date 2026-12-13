@@ -667,6 +667,45 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
     }
 }
 
+// A joined catalog credit carries the ID of the first artist only.
+pub(super) fn player_credits(track: &Track) -> Vec<CollectionRow> {
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |name: &str, id: Option<&str>| {
+        let id = id.filter(|id| !id.is_empty() && *id != "unknown");
+        let mut push = |part: &str, first: bool| {
+            let part = part.trim();
+            if part.is_empty() || !seen.insert(part.to_lowercase()) { return; }
+            let fallback = if rows.is_empty() { track.artist_id.as_deref().filter(|id| *id != "unknown") } else { None };
+            let target = if first { id.or(fallback) } else { None };
+            rows.push(row(ARTIST, target.unwrap_or_default(), part, "", ""));
+        };
+        if name.contains(',') {
+            for (i, part) in name.split(',').enumerate() { push(part, i == 0); }
+        } else if id.is_some() {
+            push(name, true);
+        } else {
+            let words: Vec<_> = name.split_whitespace().collect();
+            let mut start = 0;
+            for (i, word) in words.iter().enumerate() {
+                if i > start && i + 1 < words.len()
+                    && matches!(word.to_ascii_lowercase().as_str(), "×" | "x" | "feat" | "feat." | "ft" | "ft." | "featuring")
+                {
+                    push(&words[start..i].join(" "), start == 0);
+                    start = i + 1;
+                }
+            }
+            push(&words[start..].join(" "), start == 0);
+        }
+    };
+    if let Some(credits) = track.artist_list.as_ref().filter(|list| !list.is_empty()) {
+        for credit in credits { add(&credit.name, credit.id.as_deref()); }
+    } else {
+        add(&track.artists, track.artist_id.as_deref());
+    }
+    rows
+}
+
 fn artist_target(state: &State, index: usize) -> Option<CollectionRow> {
     let track = state.track(index)?;
     let name = track.artist_list.as_ref().and_then(|credits| credits.first())

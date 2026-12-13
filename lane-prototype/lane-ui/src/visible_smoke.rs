@@ -844,6 +844,34 @@ fn require(condition: bool, message: &'static str) -> Result<(), &'static str> {
     if condition { Ok(()) } else { Err(message) }
 }
 
+pub(super) fn player_pointer(ui: &MainWindow, scenario: &str) {
+    let window = ui.window();
+    let width = window.size().to_logical(window.scale_factor()).width;
+    let right = width - if ui.global::<Shell>().get_edge_to_edge() { 0.0 } else { 6.0 };
+    let y = ui.get_player_top() + 32.0;
+    match scenario {
+        "mini-cover" | "mini-volume" => {
+            let x = if scenario == "mini-cover" { right - ui.get_content_width() + 37.0 } else { right - 141.0 };
+            window.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+        }
+        "mini-speed" => click(window, right - 173.0, y),
+        "mini-eq" => click(window, right - 205.0, y),
+        "mini-devices" => click(window, right - 109.0, y),
+        "fullscreen-quality" => click(window, width / 2.0, 17.0),
+        "fullscreen-hover" | "fullscreen-seek" => {
+            let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+            let x = width - bounds[0] - (width * 0.46).min(544.0) / 2.0;
+            let y = bounds[1] + bounds[3] / 2.0;
+            if scenario == "fullscreen-hover" {
+                window.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y + 27.0) });
+            } else {
+                click(window, x, y - 33.0);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn click(window: &Window, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
     let button = PointerEventButton::Left;
@@ -2180,7 +2208,18 @@ mod menu_tests {
         ui.global::<Auth>().set_locked(false);
         app.set_now_index(0);
         app.set_now_title("Fixture track".into());
-        app.set_now_artists("Fixture artist".into());
+        use lane_core::client_track::{ArtistCredit, Track};
+        let credits = crate::collections::player_credits(&Track {
+            artist_list: Some(vec![
+                ArtistCredit { id: Some("first".into()), name: "First".into() },
+                ArtistCredit { id: Some("second".into()), name: "Second, Guest".into() },
+                ArtistCredit { id: None, name: "guest".into() },
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(credits.len(), 3);
+        assert!(credits[2].id.is_empty(), "joined artist must not inherit another artist's ID");
+        app.set_now_credits(slint::ModelRc::new(slint::VecModel::from(credits)));
         app.set_duration_seconds(120.0);
         app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![0, 0, 0])));
         app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0])));
@@ -2189,8 +2228,8 @@ mod menu_tests {
         ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..3).map(|index| crate::QueueRow {
             index, title: format!("Fixture track {index}").into(), artists: "Fixture artist".into(), current: index == 0,
         }).collect::<Vec<_>>())));
-        let artist = Rc::new(Cell::new(-1));
-        app.on_open_player_artist({ let artist = artist.clone(); move |index| artist.set(index) });
+        let artist = Rc::new(RefCell::new(String::new()));
+        app.on_open_collection({ let artist = artist.clone(); move |row| *artist.borrow_mut() = row.id.to_string() });
         let transport = Rc::new(Cell::new(0));
         app.on_play_pause({ let transport = transport.clone(); move || transport.set(1) });
         app.on_next_track({ let transport = transport.clone(); move || transport.set(2) });
@@ -2225,19 +2264,52 @@ mod menu_tests {
         click(ui.window(), center - 40.0, player_y);
         assert_eq!(transport.get(), 3, "mini previous button");
         click(ui.window(), main_left + 80.0, player_y + 12.0);
-        assert_eq!(artist.get(), 0, "mini artist link");
-        artist.set(-1);
+        assert_eq!(&*artist.borrow(), "first", "mini artist link");
+        click(ui.window(), main_left + 120.0, player_y + 12.0);
+        assert_eq!(&*artist.borrow(), "second", "second artist link");
+        assert_eq!(seek.get(), -1.0, "mini controls must not scrub the track");
+        click(ui.window(), center - 132.0, player_y);
+        assert!((seek.get() - (0.5 - 132.0 / ui.get_content_width())).abs() < 0.001);
         click(ui.window(), 1020.0, player_y);
         assert!(app.get_speed_open(), "mini speed button");
-        click(ui.window(), 1089.0, ui.get_player_top() - 398.0 - 10.0 + 29.0);
+        slint::platform::update_timers_and_animations();
+        let picker_top = ui.get_picker_top();
+        assert!(picker_top > 0.0 && picker_top < ui.get_player_top() - 330.0);
+        click(ui.window(), 1089.0, picker_top + 29.0);
         assert!((speed.get() - 1.25).abs() < 0.001, "speed preset click");
+        app.set_playback_rate(1.0);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(1020.0, picker_top + 140.0),
+            delta_x: 0.0, delta_y: 120.0,
+        });
+        assert!((speed.get() - 1.05).abs() < 0.001, "speed wheel step: {}", speed.get());
         click(ui.window(), 100.0, 100.0);
         assert!(!app.get_speed_open(), "click outside speed panel");
         // Hover the mini volume tool and then click the vertical slider.
         ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(1053.0, player_y) });
         slint::platform::update_timers_and_animations();
+        assert!(app.get_volume_open(), "volume opens without clicking");
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(1053.0, player_y), delta_x: 0.0, delta_y: -120.0,
+        });
+        assert!((volume.get() - 0.66_f32.powi(2)).abs() < 0.001, "volume wheel changes level, not gain");
         click(ui.window(), 1053.0, ui.get_player_top() - 52.0);
         assert!((volume.get() - 0.25).abs() < 0.12, "mini volume popup: {}", volume.get());
+        click(ui.window(), 1085.0, player_y);
+        assert!(app.get_devices_open() && !app.get_volume_open());
+        click(ui.window(), 1050.0, ui.get_player_top() - 24.0);
+        assert!(shell.get_settings_open() && !app.get_devices_open(), "unpaired Connect opens settings");
+        click(ui.window(), 40.0, 40.0);
+        assert!(!shell.get_settings_open(), "dismiss settings and restore player shortcuts");
+        let settings = ui.global::<crate::Settings>();
+        settings.set_pairing_code("fixture".into());
+        settings.set_peers(slint::ModelRc::new(slint::VecModel::from(vec!["Fixture speaker".into()])));
+        let transfer = Rc::new(Cell::new(-1));
+        settings.on_transfer({ let transfer = transfer.clone(); move |index| transfer.set(index) });
+        click(ui.window(), 1085.0, player_y);
+        click(ui.window(), 1050.0, ui.get_player_top() - 30.0);
+        assert_eq!(transfer.get(), 0, "linked device uses the existing transfer callback");
+        assert!(!app.get_devices_open());
         click(ui.window(), 1158.0, player_y);
         assert!(shell.get_queue_open(), "mini queue button");
         click(ui.window(), 1117.0, player_y);
@@ -2249,11 +2321,16 @@ mod menu_tests {
         let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
         let bounds: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
         assert!(bounds[1].abs() < 1.0, "fullscreen animation did not settle: {bounds:?}");
+        click(ui.window(), 600.0, 17.0);
+        assert!(app.get_quality_open());
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert!(!app.get_quality_open() && app.get_fullscreen_player(), "Escape dismisses quality first");
         let controls_x = bounds[0] + cover[0] + cover[2] + 48.0;
         let top = bounds[1] + cover[1] + (cover[3] - 198.0) / 2.0;
-        eprintln!("fullscreen bounds={bounds:?} cover={cover:?} controls={controls_x} top={top}");
-        click(ui.window(), controls_x + 10.0, top + 40.0);
-        assert_eq!(artist.get(), 0, "fullscreen artist link");
+        for (offset, action) in [(0.0, 1), (-60.0, 3), (60.0, 2)] {
+            click(ui.window(), controls_x + 272.0 + offset, top + 125.0);
+            assert_eq!(transport.get(), action, "fullscreen transport at offset {offset}");
+        }
         click(ui.window(), controls_x + 122.0, top + 186.0);
         assert_eq!(calls.get(), 1, "fullscreen mute must be interactive");
         click(ui.window(), controls_x + 272.0, top + 66.0);
@@ -2278,6 +2355,10 @@ mod menu_tests {
         click(ui.window(), 813.0, 28.0);
         assert!(!app.get_fullscreen_queue_open(), "fullscreen queue back");
         assert!(app.get_fullscreen_player());
+        click(ui.window(), controls_x + 10.0, top + 40.0);
+        assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
+        assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
+        app.invoke_open_fullscreen();
         click(ui.window(), 20.0, 18.0);
         assert!(!app.get_fullscreen_player(), "fullscreen back");
         assert!(shell.get_queue_open(), "normal queue state was not lost");

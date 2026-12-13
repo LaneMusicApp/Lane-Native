@@ -372,6 +372,8 @@ impl State {
         ui.global::<App>().set_search_active_filter(0);
         ui.global::<App>().set_effects_open(false);
         ui.global::<App>().set_speed_open(false);
+        ui.global::<App>().set_devices_open(false);
+        ui.global::<App>().set_volume_open(false);
         if let Err(error) = self.desktop.detach_account_player(ui.global::<Shell>().get_expanded()) {
             eprintln!("Save account playback state: {error}");
         }
@@ -476,6 +478,7 @@ impl State {
         app.set_now_index(-1);
         app.set_now_title("".into());
         app.set_now_artists("".into());
+        app.set_now_credits(Default::default());
         app.set_now_liked(false);
         app.set_now_local(false);
         app.set_likes_ready(false);
@@ -1207,6 +1210,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui = MainWindow::new()?;
     locale::install(&ui);
+    ui.global::<App>().set_backdrop_grain(backdrop::grain());
     if let Some((width, height)) = std::env::var("LANE_UI_WINDOW_SIZE").ok()
         .and_then(|value| {
             let (width, height) = value.split_once('x')?;
@@ -1611,6 +1615,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_now_index(index.map_or(-1, |index| index as i32));
         app.set_now_title(current.map_or("", |track| track.title.as_str()).into());
         app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
+        app.set_now_credits(ModelRc::new(VecModel::from(current.map(collections::player_credits).unwrap_or_default())));
         app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
         app.set_now_local(current.is_some_and(|track| track.id.starts_with("local:")));
         app.set_now_liked(current.is_some_and(|track| if state.liked_indices.is_some() {
@@ -1620,6 +1625,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         }));
         if index.is_none() {
             ui.global::<Shell>().set_queue_open(false);
+            app.set_devices_open(false);
+            app.set_volume_open(false);
         }
         app.set_progress_tint(slint::Color::from_argb_u8(31, 255, 255, 255));
         app.set_light_progress_tint(slint::Color::from_argb_u8(15, 0, 0, 0));
@@ -3302,14 +3309,21 @@ fn install_timers(
                         phase = 1;
                     }
                 }
-                "fullscreen" => {
+                "mini-cover" | "mini-volume" | "mini-speed" | "mini-eq" | "mini-devices"
+                | "fullscreen" | "fullscreen-blur" | "fullscreen-quality" | "fullscreen-hover" | "fullscreen-seek" => {
                     if phase == 0 {
                         app.set_page(1);
                         let mut state = state.borrow_mut();
                         state.desktop.select(0, false, false);
-                        state.desktop.player.fullscreen = true;
+                        state.desktop.player.fullscreen = scenario.starts_with("fullscreen");
+                        if scenario == "fullscreen-blur" {
+                            state.desktop.player.preferences.fullscreen_visual_quality = 3;
+                        }
                         publish_player(&ui, &mut state);
                         phase = 1;
+                    } else if phase == 1 && start.elapsed() >= Duration::from_millis(850) {
+                        visible_smoke::player_pointer(&ui, &scenario);
+                        phase = 2;
                     }
                 }
                 "playback" => {

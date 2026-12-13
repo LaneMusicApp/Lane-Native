@@ -13,6 +13,23 @@ type Frame = SharedPixelBuffer<Rgb8Pixel>;
 type Color = [f32; 3];
 type Job = (usize, Option<Cover>, i32);
 
+// Keep the final dither at screen resolution instead of enlarging it
+// with the low-frequency warp. Reuse one tile across frames and tracks.
+pub fn grain() -> Image {
+    let mut tile = Cover::new(128, 128);
+    let mut seed = 0x7c31_a245_u32;
+    for pixel in tile.make_mut_slice() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let white = seed & 1 == 1;
+        let value = if white { 255 } else { 0 };
+        let alpha = (seed >> 30) as u8 * if white { 1 } else { 2 };
+        *pixel = Rgba8Pixel { r: value, g: value, b: value, a: alpha };
+    }
+    Image::from_rgba8(tile)
+}
+
 pub struct Renderer {
     send: SyncSender<Job>,
     output: Receiver<(usize, Frame)>,

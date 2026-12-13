@@ -51,6 +51,7 @@ impl View {
         app.set_lyrics_current(-1);
         app.set_lyrics_synced(false);
         app.set_lyrics_source("".into());
+        app.set_lyrics_provider("".into());
         app.set_lyrics_timing_error("".into());
     }
 
@@ -92,6 +93,7 @@ impl View {
         }).collect::<Vec<_>>();
         let timing = if lyrics.synced { "Synced lyrics" } else { "Plain lyrics" };
         app.set_lyrics_source(format!("{source} · {timing}").into());
+        app.set_lyrics_provider(source.into());
         app.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
         app.set_lyrics_synced(lyrics.synced);
         self.loaded = Some(lyrics);
