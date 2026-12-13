@@ -379,6 +379,16 @@ The public repository contains a clean source snapshot of the latest stacked des
 
 - Appearance follow-up (12 Dec): the Custom theme swatch opens a 410 px picker with the seven Electron suggestions, hue/saturation/brightness controls, HEX input and a draft preview. Save uses the existing account-scoped preference; Escape or Cancel discards the draft. Linux locked workspace tests (176 passed, six ignored), release build and offline settings smoke passed at 1200×780 and 1100×705. The smoke opens the picker, dismisses with Escape, selects a suggestion, checks that the saved color changes only on Save, and reopens the snapshot. Slider interaction, visual comparison and Windows/macOS acceptance have not been verified.
 
+### Playlist selection (13 Dec 2026)
+
+- Bulk queue and playlist additions follow the current sort across owned playlists,
+  catalog collections and likes. A text filter can hide selected rows without
+  dropping them. Queue entries retain owned playlist occurrence IDs and dates;
+  copying to another playlist discards source metadata.
+- Extended `playlist-search-smoke` with reverse sorting, a changed query,
+  duplicate occurrences and an unavailable local row. Live account writes and
+  exact-commit Linux/Windows/macOS CI require separate verification.
+
 ### Settings: Overlay and imported-playlist visibility (12 Dec 2026)
 
 - Reference `e88f753`, native upstream `55ded52`; local base `4f97f5c` contains both PR #8 (`34f235a`) and PR #12 (`20f9a18`). The [tab matrix](../docs/PAGE_PARITY_AUDIT.md#desktop-settings-follow-up) records remaining work.

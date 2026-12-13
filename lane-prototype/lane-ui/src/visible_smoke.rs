@@ -1638,11 +1638,28 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
                 assert_eq!(queue.current().unwrap().playlist_item_id.as_deref(), Some("fixture-2"));
                 let items: Vec<_> = queue.entries().iter().map(|track| track.playlist_item_id.as_deref().unwrap()).collect();
                 assert_eq!(items, ["fixture-0", "fixture-2", "fixture-3", "fixture-4"]);
+                drop(state);
+                let app = ui.global::<App>();
+                app.invoke_start_selection();
+                app.invoke_select_range(0, 2, true);
+                assert_eq!(app.get_selected_count(), 2, "skip the unavailable match");
+                ui.set_playlist_sort(6);
+                ui.invoke_filter_playlist();
+                assert_eq!(ui.get_playlist_matches().iter().collect::<Vec<_>>(), [4, 2, 1]);
             }
             3 => {
                 control("a");
                 key("daybreak".into());
                 assert_eq!(ui.get_playlist_query().as_str(), "daybreak", "the normal select-all shortcut must still work");
+                let app = ui.global::<App>();
+                app.invoke_apply_selection(0, -1);
+                assert!(!app.get_selecting());
+                let queued: Vec<_> = state.borrow().desktop.player.queue().entries().iter()
+                    .filter(|t| t.queued_by_user == Some(true))
+                    .map(|t| t.playlist_item_id.clone().unwrap()).collect();
+                assert_eq!(queued, ["fixture-4", "fixture-2"]);
+                ui.set_playlist_sort(0);
+                ui.invoke_filter_playlist();
                 assert_eq!(ui.get_playlist_first_match(), 0);
                 assert_eq!(ui.get_playlist_first_playable(), 0);
                 let mut state = state.borrow_mut();
