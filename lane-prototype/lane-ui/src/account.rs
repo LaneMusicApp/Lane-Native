@@ -328,10 +328,15 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             Command::Privacy(patch) => {
                 match client.update_privacy(patch) {
                     Ok(user) => {
+                        let public = user.privacy.is_public;
                         let confirmed = client
                             .profile(&user.id)
                             .ok()
-                            .and_then(|profile| profile.privacy)
+                            .and_then(|profile| {
+                                let mut privacy = profile.privacy?;
+                                privacy.is_public = privacy.is_public.or(profile.is_public).or(public);
+                                Some(privacy)
+                            })
                             .unwrap_or(user.privacy);
                         if client.has_session() {
                             let _ = events.send(Event::Privacy(confirmed));
@@ -1540,6 +1545,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         Event::User(user, owner, _) => {
             let mut card = app.get_account_profile();
             if card.owner != owner.as_str() {
+                auth.set_privacy(ModelRc::default());
                 card = Default::default();
                 card.owner = owner.as_str().into();
                 app.set_account_profile(card);
@@ -1587,7 +1593,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_email(user.email.as_deref().unwrap_or("").into());
             let options = privacy_options(&user.privacy);
             if !options.is_empty() {
-                auth.set_privacy(model(options));
+                publish_privacy(&auth, options);
             }
             auth.set_locked(false);
             auth.set_recoverable(false);
@@ -1833,9 +1839,11 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 crate::profile_media::apply(ui, state, response);
             }
         }
-        Event::Profile(profile) => {
-            if let Some(privacy) = &profile.privacy {
-                auth.set_privacy(model(privacy_options(privacy)));
+        Event::Profile(mut profile) => {
+            if let Some(privacy) = &mut profile.privacy {
+                privacy.is_public = privacy.is_public.or(profile.is_public)
+                    .or_else(|| auth.get_privacy().iter().find(|row| row.key == 0).map(|row| row.checked));
+                publish_privacy(&auth, privacy_options(privacy));
                 profile::privacy(&app, privacy);
             }
             let mut card = app.get_account_profile();
@@ -1868,7 +1876,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         }
         Event::Privacy(privacy) => {
             profile::privacy(&app, &privacy);
-            auth.set_privacy(model(privacy_options(&privacy)));
+            publish_privacy(&auth, privacy_options(&privacy));
             auth.set_busy(false);
             auth.set_message("".into());
         }
@@ -1920,7 +1928,10 @@ fn show_profile_identity(ui: &MainWindow, state: &mut State, user: &User) {
     let mut card = app.get_account_profile();
     card.display_name = auth.get_display_name();
     card.username = auth.get_username();
-    card.bio = auth.get_bio();
+    if card.bio != auth.get_bio() {
+        card.bio = auth.get_bio();
+        card.bio_lines = ModelRc::default();
+    }
     let avatar = state.catalog.as_ref().map(|catalog|
         catalog.profile_media_url(user.avatar_url.as_deref().unwrap_or_default())).unwrap_or_default();
     card.avatar_slot = state.register_cover(&avatar);
@@ -2058,23 +2069,45 @@ mod playlist_tests {
 
 fn privacy_options(privacy: &Privacy) -> Vec<PrivacyOption> {
     [
-        ("Public profile", privacy.is_public),
-        ("Show activity", privacy.show_activity),
-        ("Show history", privacy.show_history),
-        ("Show liked tracks", privacy.show_liked_tracks),
         (
-            "Participate in leaderboards",
+            "Public profile",
+            "Allow others to search for your profile and view your public information.",
+            privacy.is_public,
+        ),
+        (
+            "Share playback activity",
+            "Show what track you are currently listening to on your profile.",
+            privacy.show_activity,
+        ),
+        (
+            "Share listening history",
+            "Allow others to see your recently played songs on your profile.",
+            privacy.show_history,
+        ),
+        (
+            "Share liked songs",
+            "Make your liked songs visible on your public profile.",
+            privacy.show_liked_tracks,
+        ),
+        (
+            "Leaderboards participation",
+            "Appear in top listener leaderboards for artists and global rankings.",
             privacy.participate_leaderboards,
         ),
     ]
     .into_iter()
     .enumerate()
-    .filter_map(|(key, (name, value))| {
+    .filter_map(|(key, (name, description, value))| {
         value.map(|checked| PrivacyOption {
             key: key as i32,
             title: name.into(),
+            description: description.into(),
             checked,
         })
     })
     .collect()
+}
+
+fn publish_privacy(auth: &Auth, options: Vec<PrivacyOption>) {
+    auth.set_privacy(crate::settings::sync_switches(auth.get_privacy(), options, |row| row.key));
 }

@@ -8,7 +8,7 @@ import { LaneMenu, MenuItem } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
-import { ProfileField, ProfileSettings, ProfileCrop } from "settings.slint";
+import { ProfileField, ProfilePrivacy, ProfileSettings, ProfileCrop } from "settings.slint";
 export { Auth, AuthStep, PrivacyOption }
 import { Language } from "language.slint";
 import { TransportButton, PlayerFrame, QualityMenu } from "player.slint";
@@ -137,6 +137,7 @@ export struct ProfileCard {
     username: string,
     display-name: string,
     bio: string,
+    bio-lines: [CollectionRow],
     avatar-slot: int,
     banner-slot: int,
     listened: string,
@@ -402,6 +403,8 @@ export global App {
     in property <ProfileCard> account-profile;
     in property <ProfileCard> public-profile;
     callback profile-action(bool, bool);
+    callback resolve-bio(bool, string, string);
+    callback bio-ready();
     callback play-profile-track(bool, int);
     in-out property <bool> pin-busy;
     in-out property <string> pin-status;
@@ -4390,24 +4393,31 @@ component LocalTracksPage inherits Rectangle {
 component ProfileStat inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
-    horizontal-stretch: 1;
+    in property <bool> duration;
+    horizontal-stretch: 1; preferred-width: 0px;
     spacing: 4px;
     Text {
-        text: root.value == "" ? "—" : root.value; color: Theme.foreground;
-        horizontal-alignment: center; font-size: 18px; font-weight: 650; overflow: elide;
+        text: Language.profile-stat(Language.selected, root.value, root.duration); color: Theme.foreground;
+        horizontal-alignment: center; font-size: 16px; font-weight: 650; wrap: word-wrap;
     }
     Text {
         text: root.label; color: Theme.tertiary; horizontal-alignment: center;
-        font-size: 12px; overflow: elide;
+        font-size: 11px; wrap: word-wrap;
     }
 }
 
 component ProfileView inherits VerticalLayout {
     in property <bool> own;
     private property <ProfileCard> card: root.own ? App.account-profile : App.public-profile;
-    spacing: 12px;
+    private property <string> bio: root.card.bio;
+    function preview-bio() {
+        if root.card.bio-lines.length == 0 { App.resolve-bio(root.own, root.card.owner, root.bio); }
+    }
+    init => { root.preview-bio(); }
+    changed bio => { root.preview-bio(); }
+    spacing: root.own ? 28px : 12px;
     Rectangle {
-        background: Theme.ink.transparentize(0.95); border-radius: 16px; clip: true;
+        background: Theme.ink.transparentize(0.93); border-radius: 16px; clip: true;
         VerticalLayout {
             Rectangle {
                 height: 228px;
@@ -4436,7 +4446,7 @@ component ProfileView inherits VerticalLayout {
                 }
                 Rectangle {
                     x: (parent.width - self.width) / 2; y: 110px; width: 106px; height: 106px;
-                    background: Theme.surface; border-radius: 53px;
+                    background: Theme.panel; border-radius: 53px;
                     CoverArt {
                         width: 96px; height: 96px; radius: 48px;
                         cover-slot: root.card.avatar-slot;
@@ -4460,8 +4470,8 @@ component ProfileView inherits VerticalLayout {
                         }
                     }
                     if root.card.can-share: ChromeButton {
-                        x: 70px; y: 70px; width: 34px; height: 34px; radius: 17px;
-                        rest: Theme.hover; icon: @image-url("icons/share.svg");
+                        x: 72px; y: 72px; width: 30px; height: 30px; radius: 15px;
+                        rest: Theme.panel; icon: @image-url("icons/profile-share.svg"); icon-size: 16px;
                         label: Language.t("Share"); enabled: !Auth.busy;
                         clicked => { App.profile-action(root.own, true); }
                     }
@@ -4480,15 +4490,38 @@ component ProfileView inherits VerticalLayout {
                 }
                 if root.own || root.card.bio != "": ProfileField {
                     label: Language.t("Bio"); value: root.card.bio; field: "bio"; editable: root.own;
+                    preview: root.card.bio-lines.length > 0;
+                    for part in root.card.bio-lines: VerticalLayout {
+                        if part.id == "": Text {
+                            text: part.title; color: Theme.secondary; font-size: 14px;
+                            horizontal-alignment: center; wrap: word-wrap;
+                        }
+                        if part.id != "": HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 26px; border-radius: 13px; background: Theme.ink.transparentize(0.94);
+                                HorizontalLayout {
+                                    padding-left: 3px; padding-right: 9px; spacing: 6px; cross-axis-alignment: center;
+                                    CoverArt { width: 22px; height: 22px; radius: 11px; cover-slot: part.cover-slot; }
+                                    Text { text: part.title; color: Theme.foreground; font-size: 13px; font-weight: 600; overflow: elide; max-width: 290px; }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { Shell.settings-open = false; App.open-collection(part); }
+                                }
+                            }
+                        }
+                    }
                 }
                 if root.card.link != "": LineEdit {
                     read-only: true; text: root.card.link;
                     init => { self.focus(); self.select-all(); }
                 }
+                Rectangle { height: 16px; }
                 Rectangle { height: 1px; background: Theme.ink.transparentize(0.93); }
                 HorizontalLayout {
                     padding-top: 18px; spacing: 8px;
-                    ProfileStat { label: Language.t("Listening time"); value: root.card.listened; }
+                    ProfileStat { label: Language.t("Listening time"); value: root.card.listened; duration: true; }
                     ProfileStat { label: Language.t("Liked Songs"); value: root.card.likes; }
                     ProfileStat { label: Language.t("Followers"); value: root.card.followers; }
                     if root.own: ProfileStat { label: Language.t("Following"); value: root.card.following-count; }
@@ -4505,8 +4538,11 @@ component ProfileView inherits VerticalLayout {
     if Auth.message != "": Text {
         text: Language.t(Auth.message); color: Theme.secondary; font-size: 13px; wrap: word-wrap;
     }
-    if root.card.artist.id != "" || root.card.tracks.length > 0: Text {
-        text: Language.t("Favorite music"); color: Theme.foreground; font-size: 15px; font-weight: 600;
+    if root.own && Auth.privacy.length > 0 && Auth.privacy[0].key == 0: ProfilePrivacy {
+        option: Auth.privacy[0];
+    }
+    if root.card.artist.id != "": Text {
+        text: Language.t("Favorite artist"); color: Theme.foreground; font-size: 24px; font-weight: 700;
     }
     if root.card.artist.id != "": HorizontalLayout {
         height: 48px; spacing: 12px;
@@ -4519,6 +4555,10 @@ component ProfileView inherits VerticalLayout {
                 clicked => { Shell.settings-open = false; App.open-collection(root.card.artist); }
             }
         }
+    }
+    if root.card.tracks.length > 0: Text {
+        text: Language.t(root.card.tracks.length == 1 ? "Favorite song" : "Favorites");
+        color: Theme.foreground; font-size: 24px; font-weight: 700;
     }
     for track[i] in root.card.tracks: TrackListRow {
         track: track; number: i + 1; current: track.index == App.now-index;

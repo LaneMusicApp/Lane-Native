@@ -42,7 +42,7 @@ export component AppearancePicker inherits Rectangle {
     border-radius: 10px;
     border-width: 1px;
     border-color: trigger.has-focus ? #888892 : transparent;
-    background: login ? (hit.has-hover ? #28282a : #202022) : Theme.ink.transparentize(hit.has-hover ? 0.90 : 0.94);
+    background: login ? (hit.has-hover ? #28282a : #202022) : Theme.ink.transparentize(0.94);
     accessible-role: button;
     accessible-label: Language.t(root.theme ? "Theme" : "Select language") + ": " + caption.text;
     accessible-enabled: root.enabled;
@@ -112,7 +112,7 @@ export component AppearancePicker inherits Rectangle {
                     for name[index] in root.names: Rectangle {
                         y: index * 43px; height: 40px; width: menu-list.width;
                         border-radius: 8px;
-                        background: option.has-hover || root.current == index ? Theme.hover : transparent;
+                        background: (root.login && option.has-hover) || root.current == index ? Theme.hover : transparent;
                         accessible-role: list-item; accessible-label: option-text.text;
                         accessible-item-selected: root.selected == index;
                         accessible-action-default => { root.choose(index); }

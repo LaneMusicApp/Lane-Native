@@ -64,7 +64,7 @@ pub struct PublicProfile {
     pub avatar_url: Option<String>,
     #[serde(flatten)]
     pub customization: ProfileCustomization,
-    #[serde(skip)]
+    #[serde(default, rename = "authBackend")]
     pub backend: String,
 }
 
@@ -419,6 +419,30 @@ impl Catalog {
             catalog::SearchResult::Artist(artist) if artist.name.trim().to_lowercase() == expected => Some(artist.id),
             _ => None,
         }))
+    }
+
+    /// Resolve only canonical public Lane shares, never a URL supplied by a bio.
+    pub fn shared_profile(&self, token: &str) -> Option<PublicProfile> {
+        if token.len() != 22 || !valid_id(token) { return None; }
+        #[derive(Deserialize)]
+        struct Share {
+            id: String,
+            #[serde(rename = "type")]
+            kind: String,
+            profile: PublicProfile,
+        }
+        let response = self.client.get(format!("https://lane-app.site/v1/public/shares/{token}"))
+            .send().ok()?.error_for_status().ok()?;
+        let share: Share = serde_json::from_reader(response.take(2 * 1024 * 1024)).ok()?;
+        let mut profile = share.profile;
+        if share.id != token || share.kind != "profile" || !matches!(profile.backend.as_str(), "liner" | "hyprr")
+            || profile.social.id.is_empty() || !valid_profile_query(&profile.social.username, true)
+            || profile.social.is_public == Some(false)
+            || profile.social.privacy.as_ref().and_then(|p| p.is_public) == Some(false) {
+            return None;
+        }
+        profile.avatar_url = profile.avatar_url.map(|url| self.profile_media_url(&url));
+        Some(profile)
     }
 
     /// Use the same public username lookup as the original Lane SearchPage.

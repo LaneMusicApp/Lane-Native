@@ -110,7 +110,7 @@ export component ChromeButton inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: root.radius;
-        background: root.primary ? (Theme.light ? Theme.foreground : #f4f4f4) : root.enabled && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? (Theme.light ? Theme.panel : #292929) : root.rest;
+        background: root.primary ? (Theme.light ? Theme.foreground : #f4f4f4) : root.enabled && !Shell.settings-open && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? (Theme.light ? Theme.panel : #292929) : root.rest;
         border-width: keys.has-focus && root.enabled ? 1px : 0px;
         border-color: Theme.secondary;
         animate width, height { duration: 100ms; easing: ease-out; }

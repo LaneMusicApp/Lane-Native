@@ -32,7 +32,7 @@ pub fn seed_profile(ui: &MainWindow, state: &State, own: bool) {
         let auth = ui.global::<Auth>();
         auth.set_enabled(true);
         auth.set_privacy(slint::ModelRc::new(slint::VecModel::from(vec![crate::PrivacyOption {
-            key: 0, checked: true, title: "Public profile".into(),
+            key: 0, title: "Public profile".into(), description: "Allow others to search for your profile and view your public information.".into(), checked: true,
         }])));
         app.set_account_profile(card);
         app.invoke_nav(4);

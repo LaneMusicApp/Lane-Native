@@ -132,13 +132,18 @@ export component SettingsEqualizer inherits Rectangle {
         Rectangle {
             height: 36.5px; border-radius: 9px;
             background: Theme.ink.transparentize(0.95);
+            Rectangle {
+                x: 4px + root.category * (self.width + 4px);
+                width: (parent.width - 20px) / 4; height: 28.5px;
+                border-radius: 6px; background: Theme.ink.transparentize(0.90);
+                animate x { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+            }
             HorizontalLayout {
                 padding: 4px; spacing: 4px;
                 for title[index] in ["Sound", "Genres", "Accents", "My presets"]: SettingButton {
                     height: 28.5px; horizontal-stretch: 1; corner-radius: 6px;
                     label: Language.t(title); font-family: Settings.shortcut-font; font-size: 11px; font-weight: 400;
-                    selected: root.category == index; draw-hover: false;
-                    background: self.selected ? Theme.ink.transparentize(0.90) : transparent;
+                    selected: root.category == index; draw-selection: false;
                     text-color: self.selected ? Theme.foreground : Theme.tertiary;
                     accessible-role: tab; accessible-item-selected: self.selected;
                     clicked => { root.category = index; }
@@ -159,7 +164,7 @@ export component SettingsEqualizer inherits Rectangle {
                         selected: preset.active;
                         accessible-checkable: true;
                         accessible-checked: self.selected;
-                        background: self.selected ? Theme.foreground : Theme.ink.transparentize(self.hovered ? 0.90 : 0.93);
+                        background: self.selected ? Theme.foreground : Theme.ink.transparentize(0.93);
                         text-color: self.selected ? Theme.surface : Theme.secondary;
                         clicked => { root.apply-preset(preset.id, preset.custom); }
                     }
@@ -185,7 +190,6 @@ export component SettingsEqualizer inherits Rectangle {
                     enabled: root.presets.length < 12;
                     font-family: Settings.shortcut-font; font-size: 11px;
                     icon: @image-url("icons/add.svg"); icon-size: 12px; centered-icon: true;
-                    draw-hover: false;
                     clicked => { root.naming = true; }
                 }
             }
@@ -246,7 +250,7 @@ export component SettingsEqualizer inherits Rectangle {
         HorizontalLayout {
             alignment: end;
             SettingButton {
-                width: Language.selected == 0 ? 45px : 90px; height: 16.5px; label: Language.t("Reset"); draw-hover: false;
+                width: Language.selected == 0 ? 45px : 90px; height: 16.5px; label: Language.t("Reset");
                 font-family: Settings.shortcut-font; font-size: 11px;
                 icon: @image-url("icons/reset.svg"); icon-size: 12px; centered-icon: true;
                 text-color: self.hovered ? Theme.foreground : Theme.tertiary;

@@ -16,30 +16,48 @@ use crate::{
     ShortcutAction, ShortcutEntry, ShortcutRow, ShortcutScope, State, Theme,
 };
 
+// Keep Slint repeaters alive during toggles, but rebuild after filtering or reordering.
+pub(super) fn sync_switches<T: Clone + PartialEq + 'static, K: PartialEq>(
+    current: ModelRc<T>, rows: Vec<T>, key: impl Fn(&T) -> K,
+) -> ModelRc<T> {
+    if current.row_count() != rows.len() || rows.iter().enumerate().any(|(i, row)| {
+        current.row_data(i).is_none_or(|old| key(&old) != key(row))
+    }) {
+        return model(rows);
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        if current.row_data(i).as_ref() != Some(&row) {
+            current.set_row_data(i, row);
+        }
+    }
+    current
+}
+
 fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     let d = &prefs.discord;
-    let rows = |entries: &[(OptionId, &str, &str, bool)]| model(entries.iter()
+    let sync_rows = |current, rows| sync_switches(current, rows, |row: &IntegrationRow| row.option);
+    let rows = |entries: &[(OptionId, &str, &str, bool)]| entries.iter()
         .filter(|(_, title, description, _)| query.is_empty() || matches(query, &[title, description])
             || crate::locale::matches(title, query) || crate::locale::matches(description, query))
         .map(|&(option, title, description, checked)| IntegrationRow {
             option, title: title.into(), description: description.into(), checked,
-        }).collect());
-    settings.set_youtube_rows(rows(&[
+        }).collect::<Vec<_>>();
+    settings.set_youtube_rows(sync_rows(settings.get_youtube_rows(), rows(&[
         (OptionId::AccountPlayback, "Play through your account", "Request YouTube audio with your signed-in account so streams are not blocked.", prefs.youtube_account_playback),
         (OptionId::Prompt, "Ask to sign in", "Show the sign-in card when YouTube blocks playback instead of skipping the track.", prefs.youtube_prompt),
         (OptionId::SyncLibrary, "Sync library", "Show playlists from your YouTube account in the library next to Liner playlists.", prefs.youtube_library),
-    ]));
-    settings.set_discord_display(rows(&[
+    ])));
+    settings.set_discord_display(sync_rows(settings.get_discord_display(), rows(&[
         (OptionId::Format, "Status Format", "Choose what appears in Discord's 'Listening to...' status header.", false),
         (OptionId::Timeline, "Playback Timeline", "Display interactive progress bar with elapsed and remaining track time.", d.timeline),
         (OptionId::Artwork, "Track Artwork", "Show track or album cover in the Discord activity card.", d.artwork),
         (OptionId::ArtistBadge, "Artist Photo Badge", "Display the artist photo in a small circular badge on the bottom corner.", d.artist_badge),
         (OptionId::Paused, "Show when Paused", "Keep status visible on Discord with a paused indicator when music is paused.", d.paused),
-    ]));
-    settings.set_discord_buttons(rows(&[
+    ])));
+    settings.set_discord_buttons(sync_rows(settings.get_discord_buttons(), rows(&[
         (OptionId::ListenButton, "'Listen on Lane' Button", "Add an interactive button linking to the song on Lane.", d.listen_button),
         (OptionId::DownloadButton, "'Get Lane' Button", "Add a button inviting people to the Lane Discord server.", d.download_button),
-    ]));
+    ])));
     settings.set_show_presence(query.is_empty() || crate::locale::matches("Discord Rich Presence", query));
     settings.set_presence(d.enabled && settings.get_presence_available());
     settings.set_discord_format(i32::from(d.format.min(4)));

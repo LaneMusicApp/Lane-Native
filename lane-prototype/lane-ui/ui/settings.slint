@@ -1,6 +1,6 @@
 import { LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import { ChromeButton, Shell, Theme } from "chrome.slint";
-import { Auth, AccountButton } from "login.slint";
+import { Auth, AccountButton, PrivacyOption } from "login.slint";
 import { LaneMenu, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
@@ -198,7 +198,6 @@ export component SettingButton inherits Rectangle {
     in property <int> font-weight: root.selected ? 500 : 400;
     in property <length> corner-radius: 8px;
     in property <bool> draw-selection: true;
-    in property <bool> draw-hover: true;
     in property <color> text-color: root.selected || hit.has-hover ? Theme.foreground : Theme.secondary;
     private property <bool> mouse-focused;
     out property <bool> focused: keys.has-focus;
@@ -209,7 +208,8 @@ export component SettingButton inherits Rectangle {
     border-radius: root.corner-radius;
     border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
     border-color: Theme.tertiary;
-    background: root.selected && root.draw-selection ? Theme.ink.transparentize(0.88) : hit.has-hover && root.draw-hover ? Theme.hover : transparent;
+    background: root.selected && root.draw-selection ? Theme.ink.transparentize(0.88) : transparent;
+    animate background { duration: 200ms; easing: ease-out; }
     opacity: root.enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: root.description;
@@ -262,7 +262,7 @@ export component SettingSwitch inherits Rectangle {
     border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
     border-color: Theme.foreground;
     background: root.checked ? Theme.foreground
-        : Theme.ink.transparentize(Theme.light ? (hit.has-hover ? 0.84 : 0.88) : (hit.has-hover ? 0.89 : 0.93));
+        : Theme.ink.transparentize(Theme.light ? 0.88 : 0.93);
     opacity: root.enabled ? 1 : 0.4;
     animate background { duration: 200ms; }
     accessible-role: checkbox;
@@ -318,8 +318,8 @@ component SettingSegments inherits Rectangle {
     HorizontalLayout {
         padding: root.compact ? 4px : 3px;
         spacing: root.compact ? 4px : 0px;
-        SettingButton { width: root.left-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.left; description: root.label + ": " + self.label; selected: !root.checked; draw-selection: false; draw-hover: root.compact; clicked => { root.selected(false); } }
-        SettingButton { width: root.right-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.right; description: root.label + ": " + self.label; selected: root.checked; draw-selection: false; draw-hover: root.compact; clicked => { root.selected(true); } }
+        SettingButton { width: root.left-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.left; description: root.label + ": " + self.label; selected: !root.checked; draw-selection: false; clicked => { root.selected(false); } }
+        SettingButton { width: root.right-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.right; description: root.label + ": " + self.label; selected: root.checked; draw-selection: false; clicked => { root.selected(true); } }
     }
 }
 
@@ -336,10 +336,8 @@ component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
     in property <string> font-family;
-    in property <length> control-bottom-padding;
     in property <image> glyph;
-    in property <length> description-width: 1000px;
-    min-height: root.description == "" ? 52px : 58px;
+    min-height: max(root.description == "" ? 52px : 58px, copy.preferred-height + 20px);
     padding-left: 16px; padding-right: 16px;
     padding-top: 10px; padding-bottom: 10px;
     spacing: 14px;
@@ -347,16 +345,17 @@ component SettingRow inherits HorizontalLayout {
         alignment: start; padding-top: 1px;
         Image { width: 18px; height: 18px; source: root.glyph; colorize: Theme.tertiary; }
     }
-    VerticalLayout {
+    copy := VerticalLayout {
         spacing: 3px;
         horizontal-stretch: 1;
         alignment: center;
-        Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-family: root.font-family; letter-spacing: root.font-family == "" ? 0px : -0.0675px; font-weight: 500; wrap: word-wrap; min-height: 18px; }
-        if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; font-family: root.font-family; wrap: word-wrap; min-height: 17px; max-width: root.description-width; }
+        Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-family: root.font-family; letter-spacing: root.font-family == "" ? 0px : -0.0675px; font-weight: 500; wrap: word-wrap; }
+        if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; font-family: root.font-family; wrap: word-wrap; }
     }
     VerticalLayout {
         alignment: center;
-        padding-bottom: root.control-bottom-padding;
+        horizontal-stretch: 0;
+        cross-axis-alignment: end;
         @children
     }
 }
@@ -401,7 +400,7 @@ component SectionHeading inherits Text {
 component ActionButton inherits SettingButton {
     height: 42px; corner-radius: 12px; font-size: 14px;
     font-family: Settings.shortcut-font;
-    background: Theme.foreground.with-alpha(self.hovered ? 0.88 : 1);
+    background: Theme.foreground;
     text-color: Theme.surface;
 }
 
@@ -443,7 +442,6 @@ component IntegrationRows inherits SettingCard {
     in property <bool> youtube;
     for row in root.entries: SettingRow {
         title: Language.t(row.title); description: Language.t(row.description);
-        description-width: 414px;
         font-family: Settings.shortcut-font;
         glyph: !root.youtube ? @image-url("") :
             row.option == IntegrationOption.AccountPlayback ? @image-url("icons/radio.svg") :
@@ -585,7 +583,6 @@ component ConnectSettings inherits VerticalLayout {
     SettingCard {
         SettingRow {
             title: Language.t("Sync theme across all devices"); font-family: Settings.shortcut-font;
-            description-width: 400px;
             description: Language.t("Theme changes smoothly appear on linked Lane Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");
             SettingSwitch {
                 checked: Settings.sync-theme; label: Language.t("Sync theme across all devices");
@@ -675,17 +672,28 @@ component ConnectSettings inherits VerticalLayout {
     }
 }
 
-component Quota inherits HorizontalLayout {
+component Quota inherits Rectangle {
     in property <bool> downloads;
-    spacing: 4px;
-    for gb in root.downloads ? [2, 5, 20, 255] : [0, 1, 3, 10, 255]: SettingButton {
+    private property <int> limit: root.downloads ? Settings.download-limit : Settings.cache-limit;
+    private property <[int]> choices: root.downloads ? [2, 5, 20, 255] : [0, 1, 3, 10, 255];
+    width: (root.choices.length - 1) * 50px + 84px; height: 27px;
+    for gb[i] in root.choices: Rectangle {
+        x: i * 50px; width: gb == 255 ? 84px : 46px; border-radius: 9px; background: Theme.hover;
+    }
+    Rectangle {
+        x: root.limit == 255 ? parent.width - self.width : root.limit == root.choices[0] ? 0px
+            : root.limit == root.choices[1] ? 50px : root.limit == root.choices[2] ? 100px : 150px;
+        width: root.limit == 255 ? 84px : 46px; border-radius: 9px; background: Theme.foreground;
+        opacity: Settings.cache-available && !Settings.cache-busy ? 1 : 0.4;
+        animate x, width { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    }
+    for gb[i] in root.choices: SettingButton {
+        x: i * 50px;
         width: gb == 255 ? 84px : 46px; height: 27px; corner-radius: 9px;
         label: gb == 255 ? Language.t("No limit") : gb == 0 ? Language.t("Off") : gb + " GB";
-        selected: gb == (root.downloads ? Settings.download-limit : Settings.cache-limit);
-        background: self.selected ? Theme.foreground : Theme.hover;
+        selected: gb == root.limit; draw-selection: false;
         text-color: self.selected ? Theme.surface : Theme.secondary;
         font-size: 11px; enabled: Settings.cache-available && !Settings.cache-busy;
-        animate background { duration: 200ms; }
         clicked => {
             if root.downloads { Settings.set-download-limit(gb); }
             else { Settings.set-cache-limit(gb); }
@@ -771,13 +779,13 @@ component AudioQualitySelect inherits Rectangle {
     }
     width: 210px; height: 36px;
     border-radius: 10px; border-width: 1px; border-color: Theme.ink.transparentize(0.96);
-    background: Theme.ink.transparentize(trigger.hovered ? 0.90 : 0.94);
+    background: Theme.ink.transparentize(0.94);
     trigger := SettingButton {
         height: parent.height;
         label: Language.t(Settings.quality-modes[Settings.quality]);
         description: Language.t("Streaming Quality") + ": " + self.label;
         font-family: Settings.shortcut-font; font-size: 13px;
-        text-color: Theme.foreground; draw-hover: false;
+        text-color: Theme.foreground;
         icon: choices.is-open ? @image-url("icons/up.svg") : @image-url("icons/down.svg"); icon-size: 12px;
         trailing-icon: true; left-aligned: true;
         clicked => { root.keyboard-option = -1; choices.show(); }
@@ -823,7 +831,7 @@ component AudioQualitySelect inherits Rectangle {
                         enabled: index < Settings.supported-quality-count;
                         font-family: Settings.shortcut-font; font-size: 13px;
                         text-color: self.selected || self.hovered || index == root.keyboard-option ? Theme.foreground : Theme.secondary;
-                        background: self.selected || index == root.keyboard-option || self.hovered ? Theme.hover : transparent;
+                        background: self.selected || index == root.keyboard-option ? Theme.hover : transparent;
                         trailing-icon: true; icon-size: 12px;
                         icon: self.selected ? @image-url("icons/check.svg") : @image-url("");
                         accessible-role: list-item; accessible-item-selected: self.selected;
@@ -903,6 +911,8 @@ component ThemeColorPicker inherits Rectangle {
 }
 
 export component ProfileField inherits VerticalLayout {
+    in property <bool> preview;
+    padding-top: root.field == "bio" ? 10px : 0px;
     in property <string> label;
     in property <string> field;
     in property <string> value;
@@ -910,25 +920,25 @@ export component ProfileField inherits VerticalLayout {
     property <bool> editing;
     property <string> draft;
     changed value => { self.editing = false; self.draft = ""; }
-    if !root.editing: Rectangle {
-        background: hit.has-hover && hit.enabled ? Theme.ink.transparentize(0.94) : transparent;
-        border-radius: 6px;
+    Rectangle {
+        visible: !root.editing;
+        hit := TouchArea {
+            enabled: root.editable && !Auth.busy;
+            mouse-cursor: text;
+            clicked => { root.draft = root.value; root.editing = true; }
+        }
         VerticalLayout {
-            padding: 4px;
-            Text {
+            padding: 4px; spacing: 5px;
+            if !root.preview: Text {
                 text: root.value == "" ? root.label : (root.field == "username" ? "@" : "") + root.value;
-                color: root.field == "displayName" ? Theme.foreground : Theme.secondary;
+                color: root.field == "displayName" ? Theme.foreground : root.field == "username" ? Theme.tertiary : Theme.secondary;
                 font-size: root.field == "displayName" ? 36px : 14px;
                 font-weight: root.field == "displayName" ? 800 : 400;
                 horizontal-alignment: center;
                 wrap: root.field == "bio" ? word-wrap : no-wrap;
                 overflow: elide;
             }
-        }
-        hit := TouchArea {
-            enabled: root.editable && !Auth.busy;
-            mouse-cursor: text;
-            clicked => { root.draft = root.value; root.editing = true; }
+            @children
         }
     }
     if root.editing: VerticalLayout {
@@ -1000,21 +1010,35 @@ export component ProfileCrop inherits VerticalLayout {
     }
 }
 
+export component ProfilePrivacy inherits Rectangle {
+    in property <PrivacyOption> option;
+    background: Theme.ink.transparentize(0.93); border-radius: 16px;
+    VerticalLayout {
+        padding: 4px; padding-top: 10px; padding-bottom: 10px;
+        SettingRow {
+            title: Language.t(root.option.title);
+            description: Language.t(root.option.description);
+            SettingSwitch {
+                label: Language.t(root.option.title); enabled: !Auth.busy; checked: root.option.checked;
+                toggled(value) => { Auth.set-privacy(root.option.key, value); }
+            }
+        }
+    }
+}
+
 export component ProfileSettings inherits VerticalLayout {
+    private property <bool> other-privacy: Auth.privacy.length > 1 || (Auth.privacy.length == 1 && Auth.privacy[0].key != 0);
     spacing: 16px;
     if !Auth.enabled: SettingCard {
         SettingRow { title: "Offline session"; description: "Sign in to Lane to manage your profile and account settings."; }
     }
-    if Auth.enabled && Auth.privacy.length > 0: Text {
+    if Auth.enabled && root.other-privacy: Text {
         text: Language.t("Privacy"); color: Theme.foreground; font-size: 15px; font-weight: 600;
     }
-    if Auth.enabled && Auth.privacy.length > 0: SettingCard {
-        for option in Auth.privacy: SettingRow {
-            title: Language.t(option.title);
-            SettingSwitch {
-                label: Language.t(option.title); enabled: !Auth.busy; checked: option.checked;
-                toggled(value) => { Auth.set-privacy(option.key, value); }
-            }
+    if Auth.enabled && root.other-privacy: VerticalLayout {
+        spacing: 8px;
+        for option in Auth.privacy: VerticalLayout {
+            if option.key != 0: ProfilePrivacy { option: option; }
         }
     }
     if Auth.enabled: SettingCard {
@@ -1078,7 +1102,7 @@ component ShortcutCard inherits Rectangle {
         spacing: 4px;
         for chip in root.recording ? [] : root.shortcut.keys: Rectangle {
             width: max(22px, cap.preferred-width + 16px); height: 24px;
-            border-radius: 6px; background: Theme.ink.transparentize(hit.has-hover ? 0.88 : 0.92);
+            border-radius: 6px; background: Theme.ink.transparentize(0.92);
             cap := Text {
                 text: chip; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; letter-spacing: -0.3px; color: Theme.foreground;
                 horizontal-alignment: center; vertical-alignment: center;
@@ -1121,7 +1145,7 @@ component ShortcutScopeButton inherits Rectangle {
     in property <bool> selected;
     callback clicked();
     height: 32px; border-radius: 12px;
-    background: root.selected ? transparent : Theme.ink.transparentize(hit.has-hover ? 0.86 : 0.92);
+    background: root.selected ? transparent : Theme.ink.transparentize(0.92);
     border-width: keys.has-focus ? 1px : 0px; border-color: Theme.tertiary;
     accessible-role: tab;
     accessible-label: root.label + " " + root.count;
@@ -1265,7 +1289,6 @@ export component SettingsDialog inherits Rectangle {
                                     corner-radius: 10px; font-family: Settings.shortcut-font;
                                     height: self.icon-size + 16px;
                                     icon-size: tab.page == SettingsPage.Yandex ? 16px : 18px;
-                                    draw-hover: false;
                                     text-color: self.selected ? Theme.foreground : Theme.secondary;
                                     accessible-role: AccessibleRole.tab;
                                     accessible-item-selected: self.selected;
@@ -1351,7 +1374,6 @@ export component SettingsDialog inherits Rectangle {
                             for entry in Settings.playback-entries: SettingRow {
                                 title: Language.t(entry.title); description: Language.t(entry.description);
                                 font-family: Settings.shortcut-font;
-                                control-bottom-padding: entry.id == SettingId.Autoplay || entry.id == SettingId.PauseOnDeviceChange ? 4px : 0px;
                                 if entry.id == SettingId.Autoplay: SettingSwitch {
                                     label: entry.title; checked: Settings.autoplay;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.Autoplay, value); }
@@ -1494,7 +1516,7 @@ export component SettingsDialog inherits Rectangle {
                                     width: scope-bar.third + (scope-bar.active == 0 ? 13px : scope-bar.active == 1 ? -3px : -10px);
                                     height: 32px; border-radius: 12px;
                                     background: Theme.foreground; visible: !Settings.searching-shortcuts;
-                                    animate x, width { duration: 180ms; easing: ease-out; }
+                                    animate x, width { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
                                 }
                                 HorizontalLayout {
                                     x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -1588,7 +1610,7 @@ export component SettingsDialog inherits Rectangle {
                                                     x: Settings.volume-step == 1 ? 4px : Settings.volume-step == 2 ? 42px : Settings.volume-step == 5 ? 81px : 120px;
                                                     width: Settings.volume-step == 1 ? 34px : Settings.volume-step == 10 ? 42px : 35px;
                                                     height: 26px; border-radius: 6px; background: Theme.ink.transparentize(0.88);
-                                                    animate x, width { duration: 180ms; easing: ease-out; }
+                                                    animate x, width { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
                                                 }
                                                 HorizontalLayout {
                                                     padding: 4px; spacing: 4px;
@@ -1683,6 +1705,13 @@ export component SettingsDialog inherits Rectangle {
                                 if entry.id == SettingId.OverlayPosition: Rectangle {
                                     width: 254px; height: 34px; border-radius: 11px;
                                     background: Theme.ink.transparentize(0.93);
+                                    Rectangle {
+                                        x: 3px + 83px * Settings.overlay-position;
+                                        width: 81px; height: 28px; border-radius: 8px;
+                                        background: Theme.ink.transparentize(0.88);
+                                        opacity: Settings.overlay-enabled ? 1 : 0.4;
+                                        animate x { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                                    }
                                     HorizontalLayout {
                                         padding: 3px; spacing: 2px;
                                         for label[index] in ["Top Left", "Top Middle", "Top Right"]: SettingButton {
@@ -1690,6 +1719,7 @@ export component SettingsDialog inherits Rectangle {
                                             label: Language.t(label); description: Language.t(entry.title) + ": " + self.label;
                                             enabled: Settings.overlay-enabled;
                                             selected: Settings.overlay-position == index;
+                                            draw-selection: false;
                                             clicked => { Settings.set-overlay-position(index); }
                                         }
                                     }
@@ -1759,7 +1789,7 @@ export component SettingsDialog inherits Rectangle {
                                             label: Language.t(Settings.diagnostics-busy ? "Checking…" : "Run checks and save");
                                             font-family: Settings.shortcut-font; font-size: 14px; font-weight: 500;
                                             text-color: Theme.foreground;
-                                            background: self.hovered ? Theme.elevated : Theme.panel;
+                                            background: Theme.panel;
                                             enabled: !Settings.diagnostics-busy;
                                             clicked => { Settings.run-diagnostics(); }
                                         }
@@ -1820,13 +1850,13 @@ export component SettingsDialog inherits Rectangle {
                             reset-cancel := SettingButton {
                                 label: Language.t("Cancel"); height: 34px; horizontal-stretch: 1; corner-radius: 10px;
                                 font-family: Settings.shortcut-font; font-size: 14px; text-color: Theme.foreground;
-                                background: Theme.ink.transparentize(self.hovered ? 0.90 : 0.95);
+                                background: Theme.ink.transparentize(0.95);
                                 clicked => { root.outside-click(); }
                             }
                             reset-apply := SettingButton {
                                 label: Language.t("Reset defaults"); height: 34px; horizontal-stretch: 1; corner-radius: 10px;
                                 font-family: Settings.shortcut-font; font-size: 14px; text-color: #000;
-                                background: self.hovered ? #e67b7c : #ff898a;
+                                background: #ff898a;
                                 clicked => { Settings.reset-all-shortcuts(); root.outside-click(); }
                             }
                         }

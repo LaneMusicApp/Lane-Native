@@ -1,10 +1,11 @@
-import { Theme } from "chrome.slint";
+import { Shell, Theme } from "chrome.slint";
 import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
 export struct PrivacyOption {
     key: int,
     title: string,
+    description: string,
     checked: bool,
 }
 
@@ -70,7 +71,7 @@ export component AccountButton inherits Rectangle {
     border-width: 1px;
     border-color: keys.has-focus ? (root.themed-link ? Theme.secondary : #ffffff60) : transparent;
     opacity: root.enabled ? 1 : 0.6;
-    background: root.link ? transparent : root.verification ? (primary ? (hit.has-hover ? white : #f4f4f5) : (hit.has-hover ? #3a3a40 : #303035)) :
+    background: root.link ? transparent : Shell.settings-open ? (primary ? #d9d9dd : #29292b) : root.verification ? (primary ? (hit.has-hover ? white : #f4f4f5) : (hit.has-hover ? #3a3a40 : #303035)) :
         primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : root.tab ? (hit.has-hover ? #28282a : #19191b) : (hit.has-hover ? #333335 : #29292b);
     animate background, border-color { duration: 150ms; }
     accessible-role: button;

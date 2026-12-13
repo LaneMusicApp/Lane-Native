@@ -50,7 +50,7 @@ export component MenuItem inherits Rectangle {
     Rectangle {
         y: parent.height - self.height; height: root.row-height;
         border-radius: 7px;
-        background: root.enabled && (hit.has-hover || keys.has-focus) ? Theme.hover : transparent;
+        background: root.enabled && ((hit.has-hover && !Shell.settings-open) || keys.has-focus) ? Theme.hover : transparent;
         opacity: root.enabled ? 1 : 0.4;
         Image {
             x: 8px; width: 16px; height: 16px;

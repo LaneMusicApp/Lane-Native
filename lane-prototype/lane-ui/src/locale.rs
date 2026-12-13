@@ -65,6 +65,44 @@ fn media_count(language: usize, count: i32, tracks: bool) -> SharedString {
         .into()
 }
 
+fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
+    let Ok(value) = raw.parse::<u64>() else { return "—".into() };
+    let code = COPY.lines().next().unwrap().split('\t').nth(language).unwrap_or("en");
+    let code = if code == "ru-x-flip" { "ru" } else { code };
+    let number = |n: u64| {
+        let separator = match code {
+            "de" | "es" | "it" | "tr" | "pt" | "nl" | "sr" | "hr" | "ro" => '.',
+            "fr" => '\u{202f}',
+            "en" => ',',
+            _ => '\u{a0}',
+        };
+        let mut digits = n.to_string();
+        if n >= 10_000 || !matches!(code, "es" | "pl" | "et" | "bg") {
+            for i in (1..digits.len()).rev().skip(2).step_by(3) {
+                digits.insert(i, separator);
+            }
+        }
+        digits
+    };
+    if !duration { return number(value).into(); }
+    let rules = PluralRules::try_new_cardinal(code.parse::<Locale>().unwrap().into()).ok();
+    let unit = |n: u64, name: &str| {
+        let form = match rules.as_ref().map(|r| r.category_for(n)) {
+            Some(PluralCategory::One) => "one",
+            Some(PluralCategory::Few) => "few",
+            Some(PluralCategory::Many) => "many",
+            _ => "other",
+        };
+        let key = format!("{name} {form}");
+        let suffix = if language == 0 {
+            if name == "hour" { "hr" } else { "min" }
+        } else { lookup(language, &key) };
+        format!("{} {suffix}", number(n))
+    };
+    let minutes = unit(value % 60, "minute");
+    if value < 60 { minutes.into() } else { format!("{} {minutes}", unit(value / 60, "hour")).into() }
+}
+
 pub(super) fn install(ui: &MainWindow) {
     let path = profile_dir().ok().map(|dir| dir.join("locale"));
     let selected = path
@@ -74,6 +112,7 @@ pub(super) fn install(ui: &MainWindow) {
         .or_else(|| sys_locale::get_locales().find_map(|code| index(&code)))
         .unwrap_or(0);
     let language = ui.global::<Language>();
+    language.on_profile_stat(|i, raw, duration| profile_stat(i as usize, &raw, duration));
     language.on_song_count(|i, count| media_count(i as usize, count, false));
     language.on_track_count(|i, count| media_count(i as usize, count, true));
     language.on_translate(|i, source, argument| {
@@ -142,6 +181,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn profile_statistics_follow_the_selected_locale() {
+        let sr = index("sr").unwrap();
+        assert_eq!(profile_stat(sr, "6824", true), "113 сати 44 мин");
+        assert_eq!(profile_stat(sr, "1835", false), "1.835");
+        assert_eq!(profile_stat(index("ru").unwrap(), "42", true), "42 мин");
+        assert_eq!(profile_stat(0, "—", true), "—");
     }
 
     #[test]

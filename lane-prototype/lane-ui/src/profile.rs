@@ -102,10 +102,7 @@ pub fn stats(card: &mut ProfileCard, profile: &Profile) {
         .filter(|ms| ms.is_finite() && *ms >= 0.0)
         .map_or_else(
             || "—".into(),
-            |ms| {
-                let minutes = (ms / 60_000.0) as u64;
-                format!("{}:{:02}", minutes / 60, minutes % 60).into()
-            },
+            |ms| ((ms / 60_000.0) as u64).to_string().into(),
         );
 }
 
@@ -174,7 +171,56 @@ impl Loaded {
     }
 }
 
+fn bio_token(line: &str) -> Option<&str> {
+    let token = line.trim().strip_prefix("https://lane-app.site/s/")?;
+    (token.len() == 22 && token.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+        .then_some(token)
+}
+
+fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    let app = ui.global::<App>();
+    let weak = ui.as_weak();
+    let catalog = state.borrow().catalog.clone();
+    let (send, receive) = mpsc::channel();
+    app.on_resolve_bio(move |own, owner, bio| {
+        let Some(catalog) = catalog.clone() else { return };
+        if bio.len() > 2000 || !bio.lines().any(|line| bio_token(line).is_some()) { return; }
+        let weak = weak.clone();
+        let send = send.clone();
+        let owner = owner.to_string();
+        let bio = bio.to_string();
+        std::thread::spawn(move || {
+            let mut profiles = std::collections::HashMap::new();
+            for token in bio.lines().filter_map(bio_token).take(12) {
+                profiles.entry(token.to_owned()).or_insert_with(|| catalog.shared_profile(token));
+            }
+            if send.send((own, owner, bio, profiles)).is_ok() {
+                let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_bio_ready());
+            }
+        });
+    });
+    let state = state.clone();
+    let weak = ui.as_weak();
+    app.on_bio_ready(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        while let Ok((own, owner, bio, profiles)) = receive.try_recv() {
+            let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
+            if card.owner != owner.as_str() || card.bio != bio.as_str() { continue; }
+            let lines = bio.lines().map(|line| {
+                if let Some(Some(profile)) = bio_token(line).and_then(|id| profiles.get(id)) {
+                    return collections::profile_rows(&mut state.borrow_mut(), vec![profile.clone()]).remove(0);
+                }
+                CollectionRow { title: line.into(), ..Default::default() }
+            }).collect::<Vec<_>>();
+            card.bio_lines = ModelRc::new(VecModel::from(lines));
+            if own { app.set_account_profile(card); } else { app.set_public_profile(card); }
+        }
+    });
+}
+
 pub fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    install_bio(ui, state);
     let app = ui.global::<App>();
     let weak = ui.as_weak();
     let playback = state.clone();
@@ -242,6 +288,16 @@ pub fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_standalone_lane_share_links_are_previewed() {
+        let token = "abcdefghijklmnopqrst-_";
+        let link = format!("https://lane-app.site/s/{token}");
+        assert_eq!(bio_token(&link), Some(token));
+        assert_eq!(bio_token(&format!("{link}/extra")), None);
+        assert_eq!(bio_token(&link.replace("lane-app.site", "example.invalid")), None);
+        assert_eq!(bio_token("https://lane-app.site/s/short"), None);
+    }
 
     #[test]
     fn relationships_are_scoped_to_the_viewers_service() {

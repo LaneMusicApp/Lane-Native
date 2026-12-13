@@ -4,6 +4,7 @@ export global Language {
     callback select(int);
     pure callback translate(int, string, string) -> string;
     pure callback song-count(int, int) -> string;
+    pure callback profile-stat(int, string, bool) -> string;
     pure callback track-count(int, int) -> string;
     public pure function t(source: string) -> string {
         return root.selected == 0 ? source : root.translate(root.selected, source, "");
