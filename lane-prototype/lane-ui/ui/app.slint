@@ -5030,6 +5030,7 @@ component MiniButton inherits ChromeButton {
 }
 
 component DeviceRow inherits Rectangle {
+    in property <bool> phone;
     in property <string> name;
     in property <bool> local;
     in property <bool> playing;
@@ -5040,7 +5041,7 @@ component DeviceRow inherits Rectangle {
     accessible-action-default => { root.clicked(); }
     Image {
         x: 12px; width: 20px; height: 20px;
-        source: @image-url("icons/monitor.svg"); colorize: root.playing ? Theme.accent : Theme.foreground;
+        source: root.phone ? @image-url("icons/phone.svg") : @image-url("icons/monitor.svg"); colorize: root.playing ? Theme.accent : Theme.foreground;
     }
     Text {
         x: 44px; y: 10px; height: 20px; width: parent.width - 56px;
@@ -5049,7 +5050,7 @@ component DeviceRow inherits Rectangle {
     }
     Text {
         x: 44px; y: 30px; height: 17px; width: parent.width - 56px;
-        text: Language.t(root.local ? "This device" : root.playing ? "Playing" : "Tap to play here");
+        text: Language.t(root.playing ? "Playing" : root.local ? "This device" : "Tap to play here");
         color: Theme.tertiary; font-size: 12px; overflow: elide;
     }
     keys := FocusScope {
@@ -5076,7 +5077,7 @@ component DevicePicker inherits Rectangle {
         content-width: self.width; content-height: rows.preferred-height;
         rows := VerticalLayout {
             width: parent.width;
-            if Settings.pairing-code == "" && Settings.peers.length == 0: Rectangle {
+            if !Settings.connect-linked: Rectangle {
                 height: max(59px, hint.preferred-height + 20px); border-radius: 12px; background: Theme.hover;
                 hint := Text {
                     x: 12px; width: parent.width - 24px; wrap: word-wrap;
@@ -5093,17 +5094,21 @@ component DevicePicker inherits Rectangle {
                     }
                 }
             }
-            DeviceRow {
-                local: true; name: Settings.device-name; playing: App.playing;
-                clicked => { App.devices-open = false; }
+            if Settings.connect-linked: DeviceRow {
+                local: true; name: Settings.device-name; playing: Settings.playing-peer < 0;
+                clicked => { if !self.playing { Settings.transfer(-1); } App.devices-open = false; }
             }
             for peer[i] in Settings.peers: DeviceRow {
-                name: peer; playing: !App.playing && i == Settings.playing-peer;
+                name: peer; phone: Settings.peer-phones[i]; playing: i == Settings.playing-peer;
                 clicked => { if !self.playing { Settings.transfer(i); } App.devices-open = false; }
             }
-            if Settings.pairing-code != "" && Settings.peers.length == 0: Text {
-                text: Language.t(Settings.pairing-status); wrap: word-wrap;
-                color: Theme.tertiary; font-size: 12.5px;
+            if Settings.connect-linked && Settings.pairing-status != "": Rectangle {
+                height: message.preferred-height + 16px;
+                message := Text {
+                    x: 12px; width: parent.width - 24px;
+                    text: Language.t(Settings.pairing-status); wrap: word-wrap;
+                    color: Theme.tertiary; font-size: 12.5px;
+                }
             }
         }
     }
@@ -5239,6 +5244,7 @@ component LaneMiniPlayer inherits Rectangle {
                 clicked => { App.toggle-mute(); root.volume-open = true; }
             }
             MiniButton { label: Language.t("Devices"); icon: @image-url("icons/connect.svg"); selected: App.devices-open;
+                tint: Settings.playing-peer >= 0 ? Theme.accent : Theme.foreground;
                 clicked => { App.volume-open = false; App.effects-open = false; App.speed-open = false; App.devices-open = !App.devices-open; }
             }
             MiniButton { label: Language.t("Open player"); icon: @image-url("icons/fullscreen.svg"); clicked => { App.open-fullscreen(); } }
@@ -6543,7 +6549,7 @@ export component MainWindow inherits Window {
             TouchArea { clicked => { App.devices-open = false; } }
             DevicePicker {
                 x: min(parent.width - self.width - 10px, surface.x + surface.width - 109px - self.width / 2);
-                y: root.player-top - self.height - 10px;
+                y: root.player-top - self.height - 27px;
             }
         }
         if (App.speed-open || App.effects-open) && !Auth.locked: Rectangle {

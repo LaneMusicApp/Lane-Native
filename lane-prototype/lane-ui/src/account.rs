@@ -1004,7 +1004,7 @@ pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) 
             return;
         };
         let context = state.playlist_context.clone();
-        state.desktop.play_tracks(tracks, start, &context);
+        state.play_selection(tracks, start, &context);
         publish_player(&ui, &mut state);
     });
 }

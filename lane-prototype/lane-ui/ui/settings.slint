@@ -117,6 +117,8 @@ export global Settings {
     in property <string> pairing-code;
     in property <string> pairing-status;
     in property <[string]> peers;
+    in property <[bool]> peer-phones;
+    in property <bool> connect-linked;
     in property <int> playing-peer: -1;
     in property <string> import-message;
     in property <bool> import-busy;
@@ -702,15 +704,19 @@ component ConnectSettings inherits VerticalLayout {
                 Rectangle {
                     height: 48px; background: Theme.hover; border-radius: 12px;
                     Image { x: 14px; width: 18px; height: 18px; source: @image-url("icons/monitor.svg"); colorize: Theme.foreground; }
-                    Text { x: 46px; width: parent.width - 190px; text: Settings.device-name; color: Theme.foreground; font-size: 13px; overflow: elide; }
-                    Text { x: parent.width - 138px; width: 126px; horizontal-alignment: right; text: Language.t("This device"); color: Theme.secondary; font-size: 12px; }
+                    Text { x: 46px; width: parent.width - 190px; text: Settings.device-name; color: Settings.connect-linked && Settings.playing-peer < 0 ? Theme.accent : Theme.foreground; font-size: 13px; overflow: elide; }
+                    Text { x: parent.width - 138px; width: 126px; horizontal-alignment: right; text: Language.t(Settings.playing-peer >= 0 ? "Tap to play here" : "This device"); color: Theme.secondary; font-size: 12px; overflow: elide; }
+                    if Settings.playing-peer >= 0: ChromeButton {
+                        width: parent.width; height: parent.height; label: Language.t("This device");
+                        clicked => { Settings.transfer(-1); }
+                    }
                 }
                 for peer[index] in Settings.peers: SettingButton {
                     label: peer; description: Language.t(index == Settings.playing-peer ? "Playing" : "Tap to play here");
-                    height: 42px; left-aligned: true; icon: @image-url("icons/monitor.svg");
-                    clicked => { Settings.transfer(index); }
+                    height: 42px; left-aligned: true; icon: Settings.peer-phones[index] ? @image-url("icons/phone.svg") : @image-url("icons/monitor.svg");
+                    clicked => { if index != Settings.playing-peer { Settings.transfer(index); } }
                 }
-                Text {
+                if Settings.peers.length == 0 || Settings.pairing-status != "": Text {
                     text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status : "Sign in to the same account on your devices to switch playback between them.");
                     wrap: word-wrap; color: Theme.tertiary; font-size: 12px; min-height: 28px;
                 }

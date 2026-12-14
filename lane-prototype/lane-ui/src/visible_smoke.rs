@@ -2381,19 +2381,25 @@ mod menu_tests {
         assert!(!app.get_volume_open(), "volume must close without another click");
         click(ui.window(), 1085.0, player_y);
         assert!(app.get_devices_open() && !app.get_volume_open());
-        click(ui.window(), 1050.0, ui.get_player_top() - 98.0);
+        click(ui.window(), 1050.0, ui.get_player_top() - 62.0);
         assert!(shell.get_settings_open() && !app.get_devices_open(), "unpaired Connect opens settings");
         click(ui.window(), 40.0, 40.0);
         assert!(!shell.get_settings_open(), "dismiss settings and restore player shortcuts");
         let settings = ui.global::<crate::Settings>();
         // Account discovery does not issue a manual pairing code.
         settings.set_pairing_code("".into());
+        settings.set_connect_linked(true);
+        settings.set_peer_phones(slint::ModelRc::new(slint::VecModel::from(vec![true])));
         settings.set_peers(slint::ModelRc::new(slint::VecModel::from(vec!["Fixture speaker".into()])));
         let transfer = Rc::new(Cell::new(-1));
         settings.on_transfer({ let transfer = transfer.clone(); move |index| transfer.set(index) });
         click(ui.window(), 1085.0, player_y);
-        click(ui.window(), 1050.0, ui.get_player_top() - 30.0);
+        click(ui.window(), 1050.0, ui.get_player_top() - 62.0);
         assert_eq!(transfer.get(), 0, "linked device uses the existing transfer callback");
+        settings.set_playing_peer(0);
+        click(ui.window(), 1085.0, player_y);
+        click(ui.window(), 1050.0, ui.get_player_top() - 118.0);
+        assert_eq!(transfer.get(), -1, "local row requests playback back from the peer");
         assert!(!app.get_devices_open());
         click(ui.window(), 1158.0, player_y);
         assert!(shell.get_queue_open(), "mini queue button");
