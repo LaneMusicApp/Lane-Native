@@ -160,13 +160,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
                 assert!((app.get_volume() - 0.81).abs() < 0.0001, "unmute did not restore volume");
                 click(window, 35.0, height - 40.0);
-                entrance_frame = false;
             }
             9 => {
-                if !entrance_frame {
-                    entrance_frame = true;
-                    return;
-                }
                 click(window, left + 106.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Streaming Quality".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
@@ -971,25 +966,17 @@ fn double_click(window: &Window, x: f32, y: f32) {
 
 // Winit's simulated WindowEvent is delivered to the main component. Real
 // X11 pointer events also reach its independently rendered PopupWindow.
-fn native_x11_window_id(ui: &MainWindow) -> Option<String> {
-    use slint::winit_030::{
-        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
-        WinitWindowAccessor,
-    };
-    ui.window()
-        .with_winit_window(|window| {
-            let handle = window.window_handle().ok()?;
-            Some(match handle.as_raw() {
-                RawWindowHandle::Xlib(handle) => handle.window.to_string(),
-                RawWindowHandle::Xcb(handle) => handle.window.get().to_string(),
-                _ => panic!("native pointer smoke requires X11"),
-            })
-        })
-        .flatten()
-}
-
-fn native_pointer_move(ui: &MainWindow, id: &str, x: i32, y: i32, focus_main: bool) {
-    // Scale fixture coordinates to match X11's physical client coordinates.
+fn native_pointer_move(ui: &MainWindow, x: i32, y: i32, focus_main: bool) {
+    use slint::winit_030::{WinitWindowAccessor, winit::raw_window_handle::{HasWindowHandle, RawWindowHandle}};
+    // Target this window directly, even when Xvfb reports a different
+    // physical fixture size or the popup is another client of the same PID.
+    let id = ui.window().with_winit_window(|window| {
+        match window.window_handle().expect("native smoke handle").as_raw() {
+            RawWindowHandle::Xlib(handle) => handle.window.to_string(),
+            RawWindowHandle::Xcb(handle) => handle.window.get().to_string(),
+            _ => panic!("native pointer smoke requires X11"),
+        }
+    }).expect("native smoke window");
     let scale = ui.window().scale_factor();
     let x = (x as f32 * scale).round() as i32;
     let y = (y as f32 * scale).round() as i32;
@@ -1043,8 +1030,6 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
     let played = Rc::new(Cell::new(0));
     let opened = Rc::new(Cell::new(0));
     let mut step = 0;
-    let mut window_id: Option<String> = None;
-    let window_wait_started = Instant::now();
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -1059,27 +1044,10 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
             0 => {
                 assert_eq!(app.get_page(), 0);
                 assert!(app.get_mix_model().row_count() > 0);
-                let Some(id) = window_id.clone().or_else(|| native_x11_window_id(&ui)) else {
-                    assert!(
-                        window_wait_started.elapsed() < Duration::from_secs(30),
-                        "native smoke window was not created within 30 seconds",
-                    );
-                    return;
-                };
-                window_id = Some(id.clone());
-                app.on_enqueue_mix({
-                    let queued = queued.clone();
-                    move |mix| queued.set(mix)
-                });
-                app.on_play_mix({
-                    let played = played.clone();
-                    move |mix, _| played.set(mix)
-                });
-                app.on_open_mix({
-                    let opened = opened.clone();
-                    move |mix| opened.set(mix)
-                });
-                native_pointer_move(&ui, &id, 165, 620, true);
+                app.on_enqueue_mix({ let queued = queued.clone(); move |mix| queued.set(mix) });
+                app.on_play_mix({ let played = played.clone(); move |mix, _| played.set(mix) });
+                app.on_open_mix({ let opened = opened.clone(); move |mix| opened.set(mix) });
+                native_pointer_move(&ui, 165, 620, true);
             }
             1 => native_pointer_button(3, true),
             2 => native_pointer_button(3, false),
@@ -1088,10 +1056,7 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
                 assert_eq!(queued.get(), 0);
                 assert_eq!(played.get(), 0);
                 assert_eq!(opened.get(), 0);
-                let id = window_id
-                    .as_deref()
-                    .expect("native pointer window initialized");
-                native_pointer_move(&ui, id, 205, 673, false);
+                native_pointer_move(&ui, 205, 673, false);
             }
             4 => native_pointer_button(1, true),
             5 => native_pointer_button(1, false),
@@ -2512,10 +2477,12 @@ mod menu_tests {
         assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
         assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
         app.set_lyrics_provider("LRCLIB".into());
+        app.on_flow_frame(crate::lyrics::flow_frame);
+        app.set_progress(0.005);
         app.set_lyrics_synced(true);
-        app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(vec![crate::LyricRow {
-            text: "Synthetic phrase".into(), timestamp_ms: 0.0, flow_ms: 1800.0,
-        }])));
+        app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(crate::lyrics::flow_rows(
+            &lane_platform::lyrics::Lyrics::from_text("[00:00]Synthetic phrase with a long line that wraps twice in this test\n[00:02]Next"), 0.,
+        ))));
         app.set_lyrics_current(0);
         app.invoke_open_fullscreen();
         slint::platform::update_timers_and_animations();

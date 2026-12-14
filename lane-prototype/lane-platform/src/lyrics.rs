@@ -13,7 +13,13 @@ const MAX_LINES: usize = 600;
 const MAX_LINE_CHARS: usize = 300;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct LyricLine { pub at_ms: Option<u64>, pub text: String }
+pub struct LyricLine {
+    pub at_ms: Option<u64>,
+    pub text: String,
+    /// Enhanced LRC: UTF-8 byte in the displayed text and milliseconds
+    /// relative to the line. A trailing cue can mark the last word's end.
+    pub word_cues: Vec<(usize, u64)>,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lyrics { pub lines: Vec<LyricLine>, pub synced: bool }
 
@@ -103,13 +109,15 @@ fn parse_lrc_cues(content: &str) -> LrcCues {
             rest = tail;
         }
         let Some(&first) = times.first() else { continue };
-        let (text, last_word) = strip_word_cues(rest);
+        let (text, last_word, word_cues) = strip_word_cues(rest, first);
         if text.chars().any(char::is_alphanumeric) { result.vocal_lines += 1; }
         for time in times {
             let end = last_word.map_or(time, |word| time + word.saturating_sub(first));
             result.last_cue_ms = result.last_cue_ms.max(end);
             if !text.is_empty() && result.lines.len() < MAX_LINES {
-                result.lines.push(LyricLine { at_ms: Some(apply_offset(time)), text: text.clone() });
+                result.lines.push(LyricLine {
+                    at_ms: Some(apply_offset(time)), text: text.clone(), word_cues: word_cues.clone(),
+                });
             }
         }
     }
@@ -118,25 +126,35 @@ fn parse_lrc_cues(content: &str) -> LrcCues {
     result
 }
 
-fn strip_word_cues(text: &str) -> (String, Option<u64>) {
+fn strip_word_cues(text: &str, first: u64) -> (String, Option<u64>, Vec<(usize, u64)>) {
     let mut display = String::new();
     let mut last = None;
+    let mut cues = Vec::new();
     for segment in text.split_inclusive('>') {
         if let Some((before, tag)) = segment.strip_suffix('>').and_then(|part| part.rsplit_once('<'))
             && let Some(time) = cue_ms(tag)
         {
             display.push_str(before);
+            if cues.len() <= MAX_LINE_CHARS {
+                cues.push((display.len(), time.saturating_sub(first)));
+            }
             last = Some(last.map_or(time, |previous: u64| previous.max(time)));
         } else {
             display.push_str(segment);
         }
     }
-    (clip(&display), last)
+    let clipped = clip(&display);
+    let leading = display.len() - display.trim_start().len();
+    for (byte, _) in &mut cues {
+        *byte = byte.saturating_sub(leading).min(clipped.len());
+    }
+    if cues.first().is_some_and(|&(byte, _)| byte > 0) { cues.insert(0, (0, 0)); }
+    (clipped, last, cues)
 }
 
 fn plain(content: &str) -> Vec<LyricLine> {
     content.trim_start_matches('\u{feff}').lines().map(clip).filter(|text| !text.is_empty()).take(MAX_LINES)
-        .map(|text| LyricLine { at_ms: None, text }).collect()
+        .map(|text| LyricLine { at_ms: None, text, word_cues: Vec::new() }).collect()
 }
 
 fn words(text: &str) -> HashSet<String> {

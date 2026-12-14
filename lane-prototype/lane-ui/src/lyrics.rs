@@ -6,8 +6,9 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc,
 use lane_core::client_track::Track;
 use lane_platform::lyrics::{Lyrics, LyricsClient};
 use lane_storage::SqliteStorage;
-use slint::{ComponentHandle, ModelRc, VecModel};
-use crate::{App, Auth, LyricRow, MainWindow, Shell, State};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use unicode_segmentation::UnicodeSegmentation;
+use crate::{App, Auth, FlowFrame, FlowWord, LyricRow, MainWindow, Shell, State};
 use custom::{MAX_OFFSET_MS, SavedLyrics};
 
 struct Pending {
@@ -21,9 +22,30 @@ struct EditorTarget {
     track_id: String,
 }
 
-// LRC supplies line starts, not word timings. Keep the estimates local to the
-// fullscreen renderer: seeking and source mode must retain the original cues.
-fn flow_spans(lyrics: &Lyrics) -> Vec<f32> {
+fn timed_words(line: &lane_platform::lyrics::LyricLine, window: f64) -> Option<Vec<FlowWord>> {
+    let mut words = Vec::new();
+    for (i, &(byte, start)) in line.word_cues.iter().enumerate() {
+        let next = line.word_cues.get(i + 1);
+        let end_byte = next.map_or(line.text.len(), |&(b, _)| b);
+        let part = &line.text[byte..end_byte];
+        let token = part.trim();
+        if token.is_empty() { continue; }
+        let end = next.map_or(if window.is_finite() { window } else { start as f64 + 650. },
+            |&(_, time)| time as f64).min(window);
+        if end <= start as f64 || next.is_some_and(|&(_, time)| time as f64 > window) {
+            return None;
+        }
+        words.push(FlowWord {
+            byte: (byte + part.len() - part.trim_start().len()) as i32,
+            length: token.len() as i32, start: start as f32, end: end as f32,
+        });
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+// Keep estimates local to the fullscreen renderer: seeking and source mode
+// must retain the original cues.
+pub(crate) fn flow_rows(lyrics: &Lyrics, track_ms: f64) -> Vec<LyricRow> {
     let gaps: Vec<_> = lyrics.lines.iter().enumerate().map(|(i, line)| {
         let next = lyrics.lines.get(i + 1)?;
         if !line.text.contains(char::is_alphanumeric) || !next.text.contains(char::is_alphanumeric) {
@@ -34,23 +56,71 @@ fn flow_spans(lyrics: &Lyrics) -> Vec<f32> {
     }).collect();
     let mut phrases: Vec<_> = gaps.iter().flatten().copied().collect();
     phrases.sort_unstable();
-    let typical = phrases.get(phrases.len() / 2).copied().unwrap_or(3000) as f32;
+    let typical = phrases.get(phrases.len() / 2).copied().unwrap_or(3000) as f64;
     let limit = (typical * 1.85).clamp(6000., 9000.);
     lyrics.lines.iter().enumerate().map(|(i, line)| {
-        if !lyrics.synced || !line.text.contains(char::is_alphanumeric) { return 0.; }
-        let words = line.text.split_whitespace().count().max(1) as f32;
-        let estimate = (words * 450.).max(650.);
-        let Some(gap) = gaps[i] else { return estimate };
-        let similar = gaps[..i].iter().rev().take(3).map_while(|x| *x)
-            .chain(gaps[i + 1..].iter().take(3).map_while(|x| *x))
-            .any(|other| other.abs_diff(gap) <= 1000);
-        let gap = gap as f32;
-        if gap > limit && !similar { return estimate.min(gap * 0.82); }
-        let tail = if gap >= 7000. && gap / words >= 1500. {
-            (gap * 0.18).min(1500.)
-        } else { (gap * 0.1).min(350.) };
-        gap - tail
+        let mut row = LyricRow {
+            text: line.text.as_str().into(),
+            timestamp_ms: line.at_ms.map_or(-1., |time| time as f32),
+            ..Default::default()
+        };
+        if !lyrics.synced || !line.text.contains(char::is_alphanumeric) { return row; }
+        let start = row.timestamp_ms as f64;
+        let next = lyrics.lines.get(i + 1).and_then(|l| l.at_ms).map_or(f64::INFINITY, |t| t as f64);
+        let window = next.min(if track_ms > 0. { track_ms } else { f64::INFINITY }) - start;
+        if window <= 0. { return row; }
+        if let Some(words) = timed_words(line, window) {
+            row.words = ModelRc::new(VecModel::from(words));
+            return row;
+        }
+        let anchored = gaps[i].is_some_and(|gap| window <= limit ||
+            gaps[..i].iter().rev().take(3).map_while(|x| *x)
+                .chain(gaps[i + 1..].iter().take(3).map_while(|x| *x))
+                .any(|other| other.abs_diff(gap) <= 1000));
+        let tokens: Vec<_> = line.text.split_whitespace().collect();
+        let count = tokens.len() as f64;
+        let tail = if window >= 7000. && window / count >= 1500. {
+            (window * 0.18).min(1500.)
+        } else { (window * 0.1).min(350.) };
+        let duration = if anchored { window - tail }
+            else { (window * 0.82).min((count * 450.).max(650.)) }.round();
+        if duration < count { return row; }
+        // fullscreenKaraoke.ts weights Unicode code points, but letterAnimation.ts
+        // lights whole graphemes. Round cumulative boundaries to avoid drift.
+        let mut weights: Vec<_> = tokens.iter().map(|t| 2. + (t.chars().count() as f64).sqrt()).collect();
+        if anchored && window / count >= 750. { *weights.last_mut().unwrap() *= 1.18; }
+        let total: f64 = weights.iter().sum();
+        let mut elapsed = 0.;
+        let words = tokens.into_iter().zip(weights).map(|(token, weight)| {
+            let start = (duration * elapsed / total).round() as f32;
+            elapsed += weight;
+            FlowWord {
+                start, end: (duration * elapsed / total).round() as f32,
+                byte: (token.as_ptr() as usize - line.text.as_ptr() as usize) as i32,
+                length: token.len() as i32,
+            }
+        }).collect::<Vec<_>>();
+        row.words = ModelRc::new(VecModel::from(words));
+        row
     }).collect()
+}
+
+pub(crate) fn flow_frame(row: LyricRow, elapsed: f32) -> FlowFrame {
+    let text = row.text.as_str();
+    let Some(word) = row.words.iter().find(|word| elapsed < word.end) else {
+        return FlowFrame { before: row.text, ..Default::default() };
+    };
+    let from = word.byte as usize;
+    let token = &text[from..from + word.length as usize];
+    let step = (word.end - word.start) / token.graphemes(true).count() as f32;
+    let progress = (elapsed - word.start).max(0.) / step;
+    let index = (progress.ceil() as usize).saturating_sub(1);
+    let (offset, letter) = token.grapheme_indices(true).nth(index).unwrap_or((token.len(), ""));
+    let fade = ((progress - index as f32) * step / step.clamp(60., 260.)).clamp(0., 1.);
+    FlowFrame {
+        before: text[..from].into(), sung: token[..offset].into(), letter: letter.into(),
+        rest: text[from + offset + letter.len()..].into(), alpha: fade * (2. - fade),
+    }
 }
 
 #[derive(Default)]
@@ -120,11 +190,7 @@ impl View {
 
     fn show(&mut self, ui: &MainWindow, lyrics: Lyrics, source: &str) {
         let app = ui.global::<App>();
-        let rows = lyrics.lines.iter().zip(flow_spans(&lyrics)).map(|(line, flow_ms)| LyricRow {
-            text: line.text.as_str().into(),
-            timestamp_ms: line.at_ms.map_or(-1.0, |time| time as f32),
-            flow_ms,
-        }).collect::<Vec<_>>();
+        let rows = flow_rows(&lyrics, f64::from(app.get_duration_seconds()) * 1000.);
         let timing = if lyrics.synced { "Synced lyrics" } else { "Plain lyrics" };
         app.set_lyrics_source(format!("{source} · {timing}").into());
         app.set_lyrics_provider(source.into());
@@ -354,6 +420,7 @@ fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool
 
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
+    app.on_flow_frame(flow_frame);
     app.set_lyrics_editor_font("Geist Mono".into());
     let weak = ui.as_weak();
     let with_state = move |action: &dyn Fn(&MainWindow, &mut State)| {
@@ -445,12 +512,43 @@ mod tests {
     #[test]
     fn flow_respects_cue_spacing_without_singing_through_breaks() {
         let lyrics = Lyrics::from_text("[00:00]One two\n[00:04]Three four\n[00:25]Five\n[00:32]Six");
-        let spans = flow_spans(&lyrics);
+        let rows = flow_rows(&lyrics, 0.);
+        let spans: Vec<_> = rows.iter().map(|r| r.words.iter().last().unwrap().end).collect();
         assert!(spans[0] > 3500. && spans[0] < 4000.);
         assert!(spans[1] < 1000., "long instrumental gap");
         assert!(spans[2] > 5000. && spans[2] < 6500., "sparse phrase");
         assert!(spans[3] < 1000., "unanchored ending");
-        assert_eq!(flow_spans(&Lyrics::from_text("No timestamps")), [0.]);
+        assert_eq!(flow_rows(&Lyrics::from_text("No timestamps"), 0.)[0].words.row_count(), 0);
+    }
+
+    #[test]
+    fn enhanced_lrc_keeps_word_times_across_repeated_lines_and_offsets() {
+        let lyrics = Lyrics::from_text("[offset:100]\n[00:02][00:12]Да <00:02.30>нет<00:03.50>");
+        let rows = flow_rows(&lyrics, 20000.);
+        assert_eq!(rows[1].timestamp_ms, 12100.);
+        for row in rows {
+            assert_eq!(row.text.as_str(), "Да нет");
+            let last = row.words.row_data(1).unwrap();
+            assert_eq!((last.start, last.end), (300., 1500.));
+            let frame = flow_frame(row, 350.);
+            assert_eq!(frame.before.as_str(), "Да ");
+            assert_eq!(frame.letter.as_str(), "н");
+        }
+    }
+
+    #[test]
+    fn flow_weights_words_and_rewinds_without_splitting_graphemes() {
+        let lyrics = Lyrics::from_text("[00:00]Я  ма\u{301}ма\n[00:04]Конец");
+        let rows = flow_rows(&lyrics, 4500.);
+        let first = rows[0].words.row_data(0).unwrap();
+        assert_eq!(first.end, (3650_f64 * 3. / (3. + (2. + 5_f64.sqrt()) * 1.18)).round() as f32);
+        let frame = flow_frame(rows[0].clone(), first.end + 600.);
+        assert_eq!(frame.before.as_str(), "Я  ");
+        assert_eq!(frame.sung.as_str(), "м");
+        assert_eq!(frame.letter.as_str(), "а\u{301}");
+        assert_eq!(frame.rest.as_str(), "ма");
+        assert_eq!(flow_frame(rows[0].clone(), 100.).letter.as_str(), "Я");
+        assert_eq!(rows[1].words.row_data(0).unwrap().end, 410.);
     }
 
     struct Headless(Rc<MinimalSoftwareWindow>);

@@ -67,8 +67,16 @@ export struct HistoryDayRow {
 
 export { EqPresetGroup, EqPreset }
 
+export struct FlowWord {
+    start: float, end: float, byte: int, length: int,
+}
+
+export struct FlowFrame {
+    before: string, sung: string, letter: string, rest: string, alpha: float,
+}
+
 export struct LyricRow {
-    flow-ms: float,
+    words: [FlowWord],
     text: string,
     timestamp-ms: float,
 }
@@ -263,6 +271,7 @@ export global App {
     in property <string> lyrics-source;
     in property <string> lyrics-provider;
     in-out property <bool> lyrics-flow: true;
+    pure callback flow-frame(LyricRow, float) -> FlowFrame;
     in-out property <bool> lyrics-picker;
     in property <float> lyrics-offset: 0;
     in property <string> lyrics-timing-error;
@@ -2236,6 +2245,11 @@ component PlayerSlider inherits Rectangle {
     }
 }
 
+component FlowText inherits StyledText {
+    default-color: white;
+    vertical-alignment: center;
+}
+
 component FullscreenLyrics inherits Rectangle {
     property <int> active: App.lyrics-current;
     property <length> target;
@@ -2259,44 +2273,46 @@ component FullscreenLyrics inherits Rectangle {
                 property <bool> current: i == root.active;
                 property <length> destination: current ? self.y + self.height/2 + 32px - root.height * 0.42 : -1px;
                 changed destination => { if current { root.target = destination; } }
-                height: lyric.preferred-height + 42px;
+                height: (flow ? base.preferred-height : lyric.preferred-height) + 42px;
                 border-radius: 12px;
                 property <length> edge: min(self.y + 32px + lines.content-y, root.height - (self.y + 32px + self.height + lines.content-y));
                 opacity: clamp((edge + self.height/2) / min(110px, root.height * 0.15), 0, 1);
-                property <bool> sweeping: current && App.lyrics-flow && line.flow-ms > 0 && !jump.has-hover;
-                property <float> fraction: sweeping
-                    ? clamp((App.paint-progress * App.duration-seconds * 1000 - App.lyrics-offset - line.timestamp-ms) / line.flow-ms, 0, 1)
-                    : 0;
+                property <bool> flow: App.lyrics-flow && line.words.length > 0;
+                property <float> elapsed: flow && !App.player-loading && (current || i == root.active + 1)
+                    ? App.paint-progress * App.duration-seconds * 1000 + 150 - App.lyrics-offset - line.timestamp-ms : -1;
+                property <bool> sweeping: elapsed >= 0 && elapsed < line.words[line.words.length - 1].end;
+                property <FlowFrame> frame: sweeping ? App.flow-frame(line, elapsed)
+                    : { before: "", sung: "", letter: "", rest: "", alpha: 0 };
+                property <color> ink: white.with-alpha(frame.alpha);
+                // Each layer lays out the complete string, including transparent
+                // runs. A wrapped word therefore stays on the same visual row.
                 if sweeping && App.visual-quality <= 1: Rectangle {
-                    // Blur a duplicate, leaving the foreground glyphs crisp.
-                    Rectangle {
-                        x: lyric.x; y: lyric.y; height: lyric.height; clip: true;
-                        width: min(lyric.preferred-width, lyric.width) * fraction;
-                        Text {
-                            x: 0px; y: 0px; width: lyric.width; height: lyric.height;
-                            text: lyric.text; font-size: lyric.font-size; font-weight: lyric.font-weight;
-                            letter-spacing: lyric.letter-spacing; wrap: word-wrap; vertical-alignment: center;
-                            color: #e4ecffbf;
-                        }
+                    FlowText {
+                        x: lyric.x; width: lyric.width; height: parent.height;
+                        default-font-size: lyric.font-size; default-color: #e4ecffbf;
+                        text: @markdown("**<font color='#00000000'>\{frame.before}</font>\{frame.sung}<font color='\{ink}'>\{frame.letter}</font><font color='#00000000'>\{frame.rest}</font>**");
                     }
                     Rectangle { backdrop-blur: lyric.font-size * 0.3; }
                 }
+                base := FlowText {
+                    visible: flow;
+                    x: lyric.x; width: lyric.width; height: parent.height;
+                    default-font-size: lyric.font-size;
+                    default-color: sweeping ? #ffffff80 : jump.has-hover ? white : #ffffff4d;
+                    text: flow ? @markdown("**\{line.text}**") : @markdown("");
+                }
                 lyric := Text {
+                    visible: !flow;
                     x: 10px; width: parent.width - 20px; vertical-alignment: center;
                     text: line.text; font-size: clamp(root.width * 0.055, 22px, 38px);
                     font-weight: 600; letter-spacing: -0.95px; wrap: word-wrap;
-                    color: (parent.current && !parent.sweeping) || jump.has-hover ? white : parent.sweeping ? #ffffff80 : App.lyrics-synced ? #ffffff4d : #ffffffc7;
+                    color: parent.current || jump.has-hover ? white : App.lyrics-synced ? #ffffff4d : #ffffffc7;
                     animate color { duration: 450ms; easing: ease-out; }
                 }
-                if sweeping: Rectangle {
-                    x: lyric.x; y: lyric.y - lyric.font-size * 0.035; clip: true;
-                    width: min(lyric.preferred-width, lyric.width) * parent.fraction;
-                    height: lyric.height;
-                    Text {
-                        x: 0px; y: 0px; width: lyric.width; height: lyric.height;
-                        text: lyric.text; font-size: lyric.font-size; font-weight: lyric.font-weight;
-                        letter-spacing: lyric.letter-spacing; wrap: word-wrap; vertical-alignment: center; color: white;
-                    }
+                if sweeping: FlowText {
+                    x: lyric.x; y: -lyric.font-size * 0.035; width: lyric.width; height: parent.height;
+                    default-font-size: lyric.font-size;
+                    text: @markdown("**\{frame.before}\{frame.sung}<font color='\{ink}'>\{frame.letter}</font><font color='#00000000'>\{frame.rest}</font>**");
                 }
                 if App.visual-quality == 0 && !current && !jump.has-hover && App.lyrics-synced: Rectangle {
                     backdrop-blur: clamp((abs(i - root.active) - 1) * 0.6px, 0px, 3px);
