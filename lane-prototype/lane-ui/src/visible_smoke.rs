@@ -2460,10 +2460,12 @@ mod menu_tests {
         assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
         assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
         app.set_lyrics_provider("LRCLIB".into());
+        app.on_flow_frame(crate::lyrics::flow_frame);
+        app.set_progress(0.005);
         app.set_lyrics_synced(true);
-        app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(vec![crate::LyricRow {
-            text: "Synthetic phrase".into(), timestamp_ms: 0.0, flow_ms: 1800.0,
-        }])));
+        app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(crate::lyrics::flow_rows(
+            &lane_platform::lyrics::Lyrics::from_text("[00:00]Synthetic phrase with a long line that wraps twice in this test\n[00:02]Next"), 0.,
+        ))));
         app.set_lyrics_current(0);
         app.invoke_open_fullscreen();
         slint::platform::update_timers_and_animations();
