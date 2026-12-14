@@ -5062,30 +5062,29 @@ component DeviceRow inherits Rectangle {
 }
 
 component DevicePicker inherits Rectangle {
-    width: 260px; height: min(320px, rows.preferred-height + 46px);
+    width: 260px; height: min(320px, rows.preferred-height + 44px);
     border-radius: 16px; border-width: 1px; border-color: #ffffff14;
     background: Theme.elevated.transparentize(0.3); backdrop-blur: 28px;
     drop-shadow-color: #0008; drop-shadow-offset-y: 16px; drop-shadow-blur: 48px;
     TouchArea {}
     Text {
-        x: 21px; y: 13px; height: 18px; text: "LANE CONNECT";
+        x: 20px; y: 11px; height: 18px; text: "LANE CONNECT";
         font-size: 12px; font-weight: 600; letter-spacing: 0.48px; color: Theme.tertiary;
     }
     Flickable {
-        x: 9px; y: 37px; width: parent.width - 18px; height: parent.height - 46px;
+        x: 8px; y: 35px; width: parent.width - 16px; height: parent.height - 43px;
         content-width: self.width; content-height: rows.preferred-height;
         rows := VerticalLayout {
             width: parent.width;
-            if Settings.pairing-code == "" && Settings.peers.length == 0: Rectangle {
-                height: max(59px, hint.preferred-height + 20px); border-radius: 12px; background: Theme.hover;
-                hint := Text {
-                    x: 12px; width: parent.width - 24px; wrap: word-wrap;
+            if !Settings.connect-linked: Rectangle {
+                height: setup.preferred-height + 20px; border-radius: 12px;
+                background: Theme.light ? #0000000f : #ffffff14;
+                setup := Text {
+                    x: 12px; y: 10px; width: parent.width - 24px; wrap: word-wrap;
                     text: Language.t("Sign in to the same account on your other devices");
                     color: Theme.foreground; font-size: 13px;
                 }
-                ChromeButton {
-                    width: parent.width; height: parent.height; radius: 12px;
-                    label: hint.text;
+                TouchArea {
                     clicked => {
                         App.devices-open = false;
                         Settings.search(""); Settings.select-page(SettingsPage.Connect);
@@ -5093,17 +5092,27 @@ component DevicePicker inherits Rectangle {
                     }
                 }
             }
-            DeviceRow {
+            if Settings.connect-linked: DeviceRow {
                 local: true; name: Settings.device-name; playing: App.playing;
                 clicked => { App.devices-open = false; }
             }
-            for peer[i] in Settings.peers: DeviceRow {
-                name: peer; playing: !App.playing && i == Settings.playing-peer;
-                clicked => { if !self.playing { Settings.transfer(i); } App.devices-open = false; }
+            if Settings.connect-linked: VerticalLayout {
+                for peer[i] in Settings.peers: DeviceRow {
+                    name: peer; playing: !App.playing && i == Settings.playing-peer;
+                    clicked => { if !self.playing { Settings.transfer(i); } }
+                }
             }
-            if Settings.pairing-code != "" && Settings.peers.length == 0: Text {
+            if Settings.peers.length > 0 && Settings.pairing-status != "" && Settings.pairing-status != "Tap to play here": Text {
                 text: Language.t(Settings.pairing-status); wrap: word-wrap;
-                color: Theme.tertiary; font-size: 12.5px;
+                color: Theme.tertiary; font-size: 12px;
+            }
+            if Settings.connect-linked && Settings.peers.length == 0: VerticalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 8px;
+                Text {
+                    text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status
+                        : "No other devices online. Open Lane on another device signed in to this account.");
+                    wrap: word-wrap; color: Theme.tertiary; font-size: 12.5px;
+                }
             }
         }
     }
@@ -5112,6 +5121,24 @@ component DevicePicker inherits Rectangle {
 component LaneMiniPlayer inherits Rectangle {
     function close-popovers() {
         App.volume-open = false; App.speed-open = false; App.effects-open = false;
+    }
+    property <length> track-shift: 0px;
+    property <float> track-fade: 1;
+    property <int> track-steps: 0;
+    Timer {
+        interval: 16ms;
+        running: root.track-steps > 0;
+        triggered => {
+            root.track-steps -= 1;
+            root.track-shift = 18px * (root.track-steps / 12.0) * (root.track-steps / 12.0);
+            root.track-fade = 1 - 0.55 * (root.track-steps / 12.0);
+        }
+    }
+    property <int> track-version: App.now-index;
+    changed track-version => {
+        root.track-steps = 12;
+        root.track-shift = 18px;
+        root.track-fade = 0.45;
     }
     property <float> scrub-ratio: clamp(scrub.mouse-x / root.width, 0, 1);
     property <bool> volume-open <=> App.volume-open;
@@ -5137,7 +5164,7 @@ component LaneMiniPlayer inherits Rectangle {
         clip: true;
         border-radius: 4px; border-bottom-right-radius: Shell.edge-to-edge ? 0px : 12px;
         Rectangle {
-            x: 0; y: 0; width: parent.width * (scrub.pressed ? root.scrub-ratio : App.progress);
+            x: 0; y: 0; width: parent.width * (scrub.pressed ? root.scrub-ratio : App.paint-progress);
             background: Theme.light ? App.light-progress-tint : App.progress-tint;
         }
     }
@@ -5153,7 +5180,7 @@ component LaneMiniPlayer inherits Rectangle {
     }
     CoverArt {
         x: 18px; y: 13.5px; width: 38px; height: 38px;
-        radius: 8px; track-index: App.now-index;
+        radius: 8px; track-index: App.now-index; opacity: root.track-fade;
         MiniButton {
             width: 38px; height: 38px; label: Language.t("Open fullscreen player");
             hover-background: transparent;
@@ -5167,8 +5194,10 @@ component LaneMiniPlayer inherits Rectangle {
         }
     }
     track-info := VerticalLayout {
-        x: 72px; y: 0.5px; height: parent.height;
+        x: 72px + root.track-shift; y: 0.5px; height: parent.height;
         width: min(144px, max(0px, title.preferred-width, artist.natural-width + badges));
+        opacity: root.track-fade;
+        animate width { duration: 180ms; easing: ease-out; }
         property <length> badges: (App.now-local ? 20px : 0px) + (App.now-explicit ? 19px : 0px);
         spacing: 4px; alignment: center;
         title := Text {
@@ -5195,7 +5224,7 @@ component LaneMiniPlayer inherits Rectangle {
         }
     }
     MiniButton {
-        x: track-info.x + track-info.width + 16px; y: 17px;
+        x: 72px + track-info.width + 16px; y: 17px;
         icon: App.now-liked ? @image-url("icons/liked.svg") : @image-url("icons/heart.svg");
         label: Language.t(App.now-liked ? "Unlike" : "Like");
         icon-size: 20px; selected: App.now-liked; nav: true;
