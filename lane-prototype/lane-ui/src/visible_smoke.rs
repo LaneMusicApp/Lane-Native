@@ -47,7 +47,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let mut step = 0;
     let global_smoke = std::env::var_os("LANE_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
     let mut global_wait = None;
-    let mut entrance_frame = false;
+    let mut entrance_frame = None;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
     timer.start(TimerMode::Repeated, Duration::from_millis(340), move || {
@@ -68,6 +68,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             position: LogicalPosition::new(right + 20.0, top + 110.0),
             delta_x: 0.0, delta_y: -120.0,
         });
+        // Every opening (including re-opening after Escape) starts the
+        // entrance animation on its first frame, not at click dispatch.
+        if matches!(step, 1 | 9 | 13 | 15) && entrance_frame != Some(step) {
+            assert!(shell.get_settings_open(), "settings did not open at step {step}");
+            entrance_frame = Some(step);
+            return;
+        }
         match step {
             0 => {
                 ui.global::<crate::Language>().invoke_select(0);
@@ -76,12 +83,6 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             1 => {
                 assert!(shell.get_settings_open());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
-                // The entrance timer starts on the first rendered frame, not
-                // when the opening click is dispatched on a busy runner.
-                if !entrance_frame {
-                    entrance_frame = true;
-                    return;
-                }
                 drag(window, right + 20.0, top + 110.0, top + 140.0);
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
                 scroll_backdrop();
@@ -1035,6 +1036,8 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
 /// WindowEvents in the same event stream. This keeps the actual X11 context
 /// menu acceptance separate from the cross-platform synthetic Home tests.
 pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
+    use slint::winit_030::WinitWindowAccessor;
+    let started = Instant::now();
     let weak = ui.as_weak();
     let queued = Rc::new(Cell::new(0));
     let played = Rc::new(Cell::new(0));
@@ -1046,6 +1049,12 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
     timer.start(TimerMode::Repeated, Duration::from_millis(350), move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
+        // The timer is installed before run(), so the first tick can
+        // precede Winit's Resumed event and creation of the X11 client.
+        if step == 0 && !ui.window().has_winit_window() {
+            assert!(started.elapsed() < Duration::from_secs(10), "native smoke window was not created");
+            return;
+        }
         match step {
             0 => {
                 assert_eq!(app.get_page(), 0);
@@ -2416,7 +2425,7 @@ mod menu_tests {
         assert!(!app.get_volume_open(), "volume must close without another click");
         click(ui.window(), 1085.0, player_y);
         assert!(app.get_devices_open() && !app.get_volume_open());
-        click(ui.window(), 1050.0, ui.get_player_top() - 50.0);
+        click(ui.window(), 1050.0, ui.get_player_top() - 62.0);
         assert!(shell.get_settings_open() && !app.get_devices_open(), "unpaired Connect opens settings");
         click(ui.window(), 40.0, 40.0);
         assert!(!shell.get_settings_open(), "dismiss settings and restore player shortcuts");
@@ -2424,14 +2433,19 @@ mod menu_tests {
         // Account discovery does not issue a manual pairing code.
         settings.set_pairing_code("".into());
         settings.set_connect_linked(true);
+        settings.set_peer_phones(slint::ModelRc::new(slint::VecModel::from(vec![true])));
         settings.set_peers(slint::ModelRc::new(slint::VecModel::from(vec!["Fixture speaker".into()])));
         let transfer = Rc::new(Cell::new(-1));
         settings.on_transfer({ let transfer = transfer.clone(); move |index| transfer.set(index) });
         click(ui.window(), 1085.0, player_y);
-        click(ui.window(), 1050.0, ui.get_player_top() - 60.0);
+        click(ui.window(), 1050.0, ui.get_player_top() - 62.0);
         assert_eq!(transfer.get(), 0, "linked device uses the existing transfer callback");
         assert!(app.get_devices_open(), "device picker stays open until the target confirms playback");
+        settings.set_playing_peer(0);
+        app.set_devices_open(false);
         click(ui.window(), 1085.0, player_y);
+        click(ui.window(), 1050.0, ui.get_player_top() - 118.0);
+        assert_eq!(transfer.get(), -1, "local row requests playback back from the peer");
         assert!(!app.get_devices_open());
         click(ui.window(), 1158.0, player_y);
         assert!(shell.get_queue_open(), "mini queue button");

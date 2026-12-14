@@ -337,12 +337,14 @@ pub(crate) fn clear_local_track(owner: &str, track_id: &str) -> Result<(), &'sta
 
 pub(crate) fn publish(ui: &MainWindow, state: &mut State) {
     let player = &state.desktop.player;
-    state.lyrics_view.update(ui, player.queue().current(), player.position_ms, state.catalog.is_some(), state.desktop.account_owner());
+    let (track, position) = state.mirror.as_ref().map(|r| (Some(&r.queue[0]), r.position()))
+        .unwrap_or_else(|| (player.queue().current(), player.position_ms));
+    state.lyrics_view.update(ui, track, position, state.catalog.is_some(), state.desktop.account_owner());
 }
 
 fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool) {
     let owner = state.desktop.account_owner();
-    let current = state.desktop.player.queue().current().map(|track| track.id.as_str());
+    let current = state.mirror.as_ref().map(|r| &r.queue[0]).or_else(|| state.desktop.player.queue().current()).map(|track| track.id.as_str());
     let view = &mut state.lyrics_view;
     if current == view.target.as_deref() && owner == view.owner.as_deref() {
         view.adjust(ui, offset, relative);
@@ -376,7 +378,7 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |index| with_state(&|ui, state| {
             if ui.global::<Auth>().get_locked() { return; }
             let Some(owner) = state.desktop.account_owner() else { return; };
-            let track = if index == -1 { state.desktop.player.queue().current() }
+            let track = if index == -1 { state.mirror.as_ref().map(|r| &r.queue[0]).or_else(|| state.desktop.player.queue().current()) }
                 else { usize::try_from(index).ok().and_then(|index| state.track(index)) };
             if let Some((id, title)) = track.map(|track| (track.id.clone(), track.title.clone())) {
                 state.lyrics_view.open_editor(ui, owner, id, title);

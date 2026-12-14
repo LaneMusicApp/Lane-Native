@@ -181,13 +181,18 @@ pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCach
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
     macro_rules! callback {
-        ($name:ident, |$($arg:ident),*| $body:expr $(, $save:ident)?) => {{
+        ($name:ident, |$($arg:ident),*| $body:expr $(, $save:ident)? $(; $remote:expr)?) => {{
             let weak = ui.as_weak();
             let state = state.clone();
             app.$name(move |$($arg),*| {
                 let Some(ui) = weak.upgrade() else { return };
                 let mut state = state.borrow_mut();
                 let state = &mut *state;
+                $(if let Some(remote) = &mut state.mirror {
+                    ($remote)(remote);
+                    remote.publish(&ui.global::<App>());
+                    return;
+                })?
                 let prefs = &mut state.desktop.player.preferences;
                 ($body)(prefs);
                 state.desktop.sync_effects();
@@ -257,15 +262,15 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     });
     callback!(on_set_playback_rate, |value| |prefs: &mut Preferences| {
         prefs.set_playback_rate(f64::from(value));
-    });
+    }; |remote: &mut crate::connect::Mirror| remote.rate(value));
     callback!(on_set_pitch, |value| |prefs: &mut Preferences| {
         prefs.set_pitch_semitones(f64::from(value));
-    });
+    }; |remote: &mut crate::connect::Mirror| remote.pitch(value));
     callback!(on_set_pitch_linked, |value| |prefs: &mut Preferences| prefs.set_pitch_linked(value));
     callback!(on_set_keep_speed, |value| |prefs: &mut Preferences| prefs.keep_speed_across_tracks = value);
     callback!(on_reset_speed, | | |prefs: &mut Preferences| {
         prefs.playback_rate = 1.0; prefs.pitch_semitones = 0.0;
-    });
+    }; |remote: &mut crate::connect::Mirror| { remote.rate(1.); remote.pitch(0.); });
 }
 
 #[cfg(test)]

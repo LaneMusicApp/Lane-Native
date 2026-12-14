@@ -796,7 +796,7 @@ fn collection_action(ui: &MainWindow, state: &mut State, action: CollectionActio
         rows.iter().filter_map(|row| usize::try_from(row.index).ok()).collect()
     };
     match action {
-        CollectionAction::Play if state.desktop.player.queue().context() == Some(context.as_str()) => {
+        CollectionAction::Play if state.mirror.is_none() && state.desktop.player.queue().context() == Some(context.as_str()) => {
             state.desktop.toggle();
         }
         CollectionAction::Play => state.play_catalog(&indices, 0, &context),

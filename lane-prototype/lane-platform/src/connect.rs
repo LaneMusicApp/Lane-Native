@@ -23,6 +23,8 @@ pub fn fit_message(value: &mut Value) -> bool {
         let (queue, minimum) = match value["t"].as_str() {
             Some("state") => (value["state"]["queue"].as_array_mut(), 0),
             Some("takeover") if value["index"] == 0 => (value["queue"].as_array_mut(), 1),
+            Some("cmd") if value["action"]["type"] == "load" && value["action"]["index"] == 0 =>
+                (value["action"]["queue"].as_array_mut(), 1),
             _ => return false,
         };
         let Some(queue) = queue.filter(|q| q.len() > minimum) else { return false };
