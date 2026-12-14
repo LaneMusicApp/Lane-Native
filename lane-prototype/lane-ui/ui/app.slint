@@ -25,6 +25,7 @@ export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, Setti
 // ---------------------------------------------------------------------------
 
 export struct TrackRow {
+    explicit: bool,
     index: int,
     title: string,
     artists: string,
@@ -805,6 +806,11 @@ component SelectionHit inherits Rectangle {
     }
 }
 
+component ExplicitMark inherits Rectangle {
+    width: 14px; height: 14px; border-radius: 3px; background: #ffffff99;
+    Text { text: "E"; color: black; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+}
+
 component TrackCard inherits Rectangle {
     in property <TrackRow> track;
     in property <bool> liked-actions;
@@ -830,6 +836,7 @@ component TrackCard inherits Rectangle {
             height: self.width;
             radius: 16px;
         }
+        if root.liked-actions: Rectangle { height: 2px; }
         Text {
             text: root.track.title;
             color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : Theme.foreground;
@@ -838,12 +845,17 @@ component TrackCard inherits Rectangle {
             overflow: elide;
             height: 18px;
         }
-        Text {
-            text: root.track.only-on-device != "" ? "Only on " + root.track.only-on-device : root.track.artists;
-            color: Theme.secondary;
-            font-size: 13px;
-            overflow: elide;
+        HorizontalLayout {
             height: 16px;
+            spacing: 5px;
+            if root.liked-actions && root.track.explicit: ExplicitMark { background: Theme.secondary; }
+            Text {
+                text: root.track.only-on-device != "" ? "Only on " + root.track.only-on-device : root.track.artists;
+                color: Theme.secondary;
+                font-size: 13px;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
         }
     }
     pending-play := Timer {
@@ -854,7 +866,7 @@ component TrackCard inherits Rectangle {
             if !App.selecting && root.track.only-on-device == "" { root.activate(); }
         }
     }
-    TouchArea {
+    card-hit := TouchArea {
         property <int> track-index: root.track.index;
         changed track-index => { pending-play.stop(); }
         clicked => {
@@ -877,6 +889,7 @@ component TrackCard inherits Rectangle {
     }
     options := TrackMenu {
         visible: !App.selecting;
+        opacity: !root.liked-actions || card-hit.has-hover || self.hovering ? 1 : 0;
         x: parent.width - self.width - 4px; y: 4px;
         index: root.track.index;
         remove-like: root.liked-actions;
@@ -1548,11 +1561,17 @@ component TrackOptions inherits PlaylistToolbarButton {
     label: root.reordering ? "Done" : "Sort by";
     clicked => { if root.reordering { root.reorder(); } else { options.show(); } }
     options := LaneMenu {
-        origin: root.absolute-position; width: 252px;
+        origin: root.absolute-position; width: root.likes ? 204px : 252px;
         anchor-x: root.width - self.width; anchor-y: root.height + 4px; trigger-height: root.height;
         for label[i] in ["Default order", "Date added", "Title", "Artist", "Duration", "Popularity", "Oldest first"]: MenuItem {
             text: Language.t(label); row-height: 30px;
-            icon: root.sort == i ? @image-url("icons/check.svg") : @image-url("icons/sort.svg");
+            icon: root.sort == i ? @image-url("icons/check.svg")
+                : !root.likes || i == 0 ? @image-url("icons/sort.svg")
+                : i == 1 ? @image-url("icons/calendar.svg")
+                : i == 2 ? @image-url("icons/music.svg")
+                : i == 3 ? @image-url("icons/artists.svg")
+                : i == 4 ? @image-url("icons/clock.svg")
+                : i == 5 ? @image-url("icons/rank-up.svg") : @image-url("icons/history.svg");
             clicked => { options.close(); root.sort = i; root.filter(); }
         }
         MenuItem {
@@ -1578,7 +1597,7 @@ component TrackOptions inherits PlaylistToolbarButton {
             clicked => { options.close(); root.reorder(); }
         }
         if root.likes: MenuItem {
-            text: App.tags-enabled ? "Disable genre / tempo filters" : "Enable genre / tempo (Deezer)";
+            text: App.tags-enabled ? "Disable genre / tempo" : "Genre / tempo (Deezer)";
             separator: true; icon: @image-url("icons/eq.svg"); enabled: App.catalog-enabled;
             clicked => { options.close(); App.tags-enabled = !App.tags-enabled; App.filter-likes(); }
         }
@@ -1587,6 +1606,10 @@ component TrackOptions inherits PlaylistToolbarButton {
 
 component LibraryPage inherits Rectangle {
     background: transparent;
+    private property <length> queue-width: max(140px, queue-caption.preferred-width + 52px);
+    private property <length> search-space: root.width - play-button.width - 310px;
+    private property <bool> wide: root.search-space >= root.queue-width + 190px;
+    queue-caption := Text { visible: false; text: Language.t("Add to queue"); font-size: 14px; font-weight: 500; }
     private property <bool> empty: App.likes-ready && App.likes-error == "" && App.track-count == 0;
     private property <string> duration: App.likes-duration >= 3600 ?
         floor(App.likes-duration / 3600) + " " + Language.t("hr") + " " + mod(floor(App.likes-duration / 60), 60) + " " + Language.t("min") :
@@ -1598,20 +1621,22 @@ component LibraryPage inherits Rectangle {
             height: 168px;
             LikedTile { width: 168px; height: 168px; border-radius: 10px; }
             VerticalLayout {
-                spacing: 4px;
+                spacing: 6px;
                 alignment: start;
-                Text { text: Language.t("Liked songs"); color: Theme.foreground; font-size: 30px; font-weight: 700; letter-spacing: -0.6px; }
+                Text { text: Language.t("Liked songs"); color: Theme.foreground; font-size: 30px; font-weight: 600; letter-spacing: -0.8px; }
                 if Auth.username != "" || Auth.name != "": Text { text: Auth.username != "" ? Auth.username : Auth.name; color: Theme.secondary; font-size: 15px; overflow: elide; }
                 HorizontalLayout {
                     alignment: start; spacing: 6px; padding-top: 8px;
                     Image { source: @image-url("icons/music.svg"); width: 13px; height: 13px; colorize: Theme.tertiary; }
-                    Text { text: Language.track-count(Language.selected, App.track-count) + " · " + root.duration + (App.tags-enabled && App.tag-status != "" ? " · " + App.tag-status : ""); color: Theme.tertiary; font-size: 12px; }
+                    Text { text: Language.track-count(Language.selected, App.track-count) + " · " + root.duration; color: Theme.tertiary; font-size: 12px; }
                 }
                 HorizontalLayout {
                     spacing: 8px; height: 44px; padding-top: 12px; alignment: start;
-                    PlaylistToolbarButton {
+                    play-button := PlaylistToolbarButton {
+                        property <bool> active: App.playing-context == "likes" && App.playing;
                         width: max(140px, play-caption.preferred-width + 56px); height: 32px; primary: true;
-                        label: Language.t("Play all"); icon: App.playing-context == "likes" && App.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); icon-size: 16px;
+                        label: Language.t(self.active ? "Pause" : "Play all");
+                        icon: self.active ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); icon-size: 16px;
                         icon-left: (self.width - play-caption.preferred-width - 24px) / 2;
                         caption: self.label; caption-left: self.icon-left + 24px; show-caption: true; caption-size: 14px;
                         play-caption := Text { visible: false; text: parent.label; font-size: 14px; }
@@ -1626,14 +1651,18 @@ component LibraryPage inherits Rectangle {
                         clicked => { App.liked-action(1); }
                     }
                     if !root.empty: TrackFind {
-                        width: min(220px, max(98px, root.width - 555px));
+                        width: clamp(root.search-space - (root.wide ? root.queue-width : 44px), 98px, 220px);
                         query <=> App.liked-query;
                         count: App.visible-liked-count; total: App.track-count;
                         filter => { App.filter-likes(); }
                         play => { App.liked-action(3); }
                     }
                     if !root.empty: PlaylistToolbarButton {
-                        width: 44px; label: Language.t("Add to queue"); icon: @image-url("icons/list-plus.svg");
+                        width: root.wide ? root.queue-width : 44px;
+                        label: queue-caption.text; caption: self.label; caption-size: 14px; show-caption: root.wide;
+                        icon: @image-url("icons/add.svg");
+                        icon-left: root.wide ? (self.width - queue-caption.preferred-width - 24px) / 2 : 14px;
+                        caption-left: self.icon-left + 24px;
                         enabled: App.playable-liked-count > 0;
                         clicked => { App.liked-action(2); }
                     }
@@ -1648,15 +1677,25 @@ component LibraryPage inherits Rectangle {
 
         if App.tags-enabled && !root.empty: Flickable {
             height: 36px;
-            content-width: max(self.width, 990px);
+            content-width: max(self.width, tags.preferred-width);
             content-height: 36px;
-            interactive: true;
-            for label[i] in ["All", "Fast", "Slow", "Rap", "Pop", "R&B", "Rock", "Electronic", "Jazz", "Classical"]: Button {
-                x: i * 99px; y: 2px; width: 94px; height: 30px;
-                text: (App.liked-tag == i ? "✓ " : "") + label
-                    + (i > 0 && App.tag-counts.length >= i ? " " + App.tag-counts[i - 1] : "");
-                enabled: i == 0 || (App.tag-counts.length >= i && App.tag-counts[i - 1] > 0);
-                clicked => { App.liked-tag = i; App.filter-likes(); }
+            tags := HorizontalLayout {
+                x: 0px; y: 3px; width: self.preferred-width; height: 30px; spacing: 8px;
+                for name[i] in ["All", "Fast", "Slow", "Rap", "Pop", "R&B", "Rock", "Electronic", "Jazz", "Classical"]: ChromeButton {
+                    property <int> count: i > 0 && App.tag-counts.length >= i ? App.tag-counts[i - 1] : 0;
+                    width: tag-caption.preferred-width + 24px; height: 30px; radius: 10px;
+                    primary: App.liked-tag == i; rest: Theme.panel;
+                    label: Language.t(name) + (i > 0 ? " " + self.count : "");
+                    caption: self.label; caption-left: 12px; show-caption: true;
+                    caption-color: self.primary ? Theme.surface : Theme.foreground;
+                    tag-caption := Text { visible: false; text: parent.label; font-size: 13px; font-weight: 500; }
+                    enabled: i == 0 || self.count > 0;
+                    accessible-checkable: true; accessible-checked: self.primary;
+                    clicked => { App.liked-tag = i; App.filter-likes(); }
+                }
+                if App.tag-status != "": Text {
+                    text: App.tag-status; color: Theme.tertiary; font-size: 12px; vertical-alignment: center;
+                }
             }
         }
         if root.empty: VerticalLayout {
@@ -2195,11 +2234,6 @@ component PlayerSlider inherits Rectangle {
             }
         }
     }
-}
-
-component ExplicitMark inherits Rectangle {
-    width: 14px; height: 14px; border-radius: 3px; background: #ffffff99;
-    Text { text: "E"; color: black; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
 }
 
 component FullscreenLyrics inherits Rectangle {
