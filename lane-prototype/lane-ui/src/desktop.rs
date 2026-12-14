@@ -137,8 +137,8 @@ mod synthetic_fixture_tests {
         let mut library = crate::library::Library::load(&assets, &snapshot).unwrap();
         let home = crate::home_snapshot::HomeSnapshot::load(&assets.join("home-fixture"), &mut library).unwrap();
         assert_eq!(library.len(), 1850);
-        for (region, offset) in [(&home.russia, 0usize), (&home.world, 12)] {
-            assert_eq!(region.row_count(), 12);
+        for (region, offset, count) in [(&home.russia, 0usize, lane_platform::catalog::COUNTRY_TRACKS), (&home.world, 12, 12)] {
+            assert_eq!(region.row_count(), count);
             for (position, row) in region.iter().enumerate() {
                 let track = &library.tracks[offset + position];
                 assert_eq!(row.rank, position as i32 + 1);
@@ -146,7 +146,7 @@ mod synthetic_fixture_tests {
                 assert_eq!(row.title, track.title);
                 assert_eq!(row.artist, track.artists);
                 assert_eq!(row.duration, track.duration);
-                assert_eq!(row.movement, if position < 6 { 1 } else { -1 });
+                assert_eq!(row.movement, if position < 6 { 1 } else if position < 12 { -1 } else { 2 });
                 assert!(row.cover_slot > 0);
                 assert!(library.covers[row.cover_slot as usize - 1].path(300).is_file());
             }

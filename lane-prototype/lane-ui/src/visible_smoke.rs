@@ -1244,7 +1244,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_page(), 9);
                 assert_eq!(app.get_detail_context(), "playlist:country-mix-RU");
                 assert_eq!(app.get_detail_country(), "Russia");
-                assert!(app.get_detail_tracks().row_count() > 0);
+                assert_eq!(app.get_detail_tracks().row_count(), lane_platform::catalog::COUNTRY_TRACKS);
                 click(ui.window(), 165.0, 495.0);
                 assert_eq!(collection_enqueues.get(), 2, "Country Mix queue action");
                 app.invoke_detail_back();
@@ -1252,7 +1252,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             0 => {
                 assert_eq!(app.get_page(), 0);
                 assert_eq!(app.get_track_count(), 1850);
-                assert_eq!(app.get_trends_russia().row_count(), 12);
+                assert_eq!(app.get_trends_russia().row_count(), lane_platform::catalog::COUNTRY_TRACKS);
                 assert_eq!(app.get_trends_world().row_count(), 12);
                 assert_eq!(app.get_release_model().row_count(), 12);
                 assert_eq!(app.get_weekly_chart().row_count(), 12);
@@ -1586,7 +1586,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(queued_search_track.get(), 2, "liked grid must enqueue once");
                 assert_eq!(played_search_track.get(), 2, "liked grid double-click must not play");
                 app.invoke_set_double_click_queues(false);
-                println!("HOME_SMOKE_OK library=1850 charts=24 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
+                println!("HOME_SMOKE_OK library=1850 charts=37 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}
