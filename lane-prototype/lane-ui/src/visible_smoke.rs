@@ -158,9 +158,15 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(app.get_volume(), 0.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
                 assert!((app.get_volume() - 0.81).abs() < 0.0001, "unmute did not restore volume");
+                entrance_frame = false;
                 click(window, 35.0, height - 40.0);
             }
             9 => {
+                assert!(shell.get_settings_open());
+                if !entrance_frame {
+                    entrance_frame = true;
+                    return;
+                }
                 click(window, left + 106.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Streaming Quality".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
@@ -1022,6 +1028,8 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
 /// WindowEvents in the same event stream. This keeps the actual X11 context
 /// menu acceptance separate from the cross-platform synthetic Home tests.
 pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
+    use slint::winit_030::WinitWindowAccessor;
+    let started = std::time::Instant::now();
     let weak = ui.as_weak();
     let queued = Rc::new(Cell::new(0));
     let played = Rc::new(Cell::new(0));
@@ -1033,6 +1041,11 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
         let app = ui.global::<App>();
         match step {
             0 => {
+                // Slint can run the first timer before winit creates the X11 window.
+                if ui.window().with_winit_window(|_| ()).is_none() {
+                    assert!(started.elapsed().as_secs() < 5, "native smoke window did not appear");
+                    return;
+                }
                 assert_eq!(app.get_page(), 0);
                 assert!(app.get_mix_model().row_count() > 0);
                 app.on_enqueue_mix({ let queued = queued.clone(); move |mix| queued.set(mix) });
