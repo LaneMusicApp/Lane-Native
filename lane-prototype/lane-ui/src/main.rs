@@ -544,6 +544,7 @@ impl State {
         match self.library.tracks.get(index) {
             Some(track) => TrackRow {
                 liked,
+                explicit: self.track(index).is_some_and(|t| t.explicit == Some(true)),
                 index: index as i32,
                 title: track.title.clone(),
                 artists: track.artists.clone(),
@@ -555,6 +556,7 @@ impl State {
                 let track = &self.remote_tracks[&index];
                 TrackRow {
                     liked,
+                    explicit: track.explicit.unwrap_or(false),
                     index: index as i32,
                     title: track.title.as_str().into(),
                     artists: track.artists.as_str().into(),
@@ -565,6 +567,7 @@ impl State {
             }
             None => TrackRow {
                 liked: false,
+                explicit: false,
                 index: -1,
                 title: SharedString::default(),
                 artists: SharedString::default(),
