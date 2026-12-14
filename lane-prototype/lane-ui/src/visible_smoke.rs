@@ -47,6 +47,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let mut step = 0;
     let global_smoke = std::env::var_os("LANE_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
     let mut global_wait = None;
+    let mut entrance_frame = false;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
     timer.start(TimerMode::Repeated, Duration::from_millis(340), move || {
@@ -75,6 +76,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             1 => {
                 assert!(shell.get_settings_open());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
+                // The entrance timer starts on the first rendered frame, not
+                // when the opening click is dispatched on a busy runner.
+                if !entrance_frame {
+                    entrance_frame = true;
+                    return;
+                }
                 drag(window, right + 20.0, top + 110.0, top + 140.0);
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
                 scroll_backdrop();
@@ -958,25 +965,20 @@ fn double_click(window: &Window, x: f32, y: f32) {
 
 // Winit's simulated WindowEvent is delivered to the main component. Real
 // X11 pointer events also reach its independently rendered PopupWindow.
-fn native_pointer_move(x: i32, y: i32, focus_main: bool) {
-    // A frameless Slint window may have no WM_NAME in a bare Xvfb session.
-    // Find the client by the process ID, or by its exact fixture geometry.
-    let pid = std::process::id().to_string();
-    let output = std::process::Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--pid", &pid]).output().expect("xdotool search");
-    let ids = String::from_utf8_lossy(&output.stdout);
-    let id = ids.lines().find(|id| {
-        let geometry = std::process::Command::new("xdotool").args(["getwindowgeometry", "--shell", id]).output();
-        geometry.is_ok_and(|value| {
-            let text = String::from_utf8_lossy(&value.stdout);
-            text.lines().any(|line| line == "WIDTH=1200") && text.lines().any(|line| line == "HEIGHT=780")
-        })
-    }).map(str::to_owned).or_else(|| {
-        let output = std::process::Command::new("xwininfo").args(["-root", "-tree"]).output().ok()?;
-        let tree = String::from_utf8_lossy(&output.stdout);
-        tree.lines().find(|line| line.contains(" 1200x780+"))
-            .and_then(|line| line.trim().split_whitespace().next()).map(str::to_owned)
-    }).expect("native smoke window missing (1200x780 fixture)");
+fn native_pointer_move(ui: &MainWindow, x: i32, y: i32, focus_main: bool) {
+    use slint::winit_030::{WinitWindowAccessor, winit::raw_window_handle::{HasWindowHandle, RawWindowHandle}};
+    // Target this window directly, even when Xvfb reports a different
+    // physical fixture size or the popup is another client of the same PID.
+    let id = ui.window().with_winit_window(|window| {
+        match window.window_handle().expect("native smoke handle").as_raw() {
+            RawWindowHandle::Xlib(handle) => handle.window.to_string(),
+            RawWindowHandle::Xcb(handle) => handle.window.get().to_string(),
+            _ => panic!("native pointer smoke requires X11"),
+        }
+    }).expect("native smoke window");
+    let scale = ui.window().scale_factor();
+    let x = (x as f32 * scale).round() as i32;
+    let y = (y as f32 * scale).round() as i32;
     if focus_main {
         let status = std::process::Command::new("xdotool")
             .args(["windowfocus", &id]).status().expect("xdotool focus");
@@ -1036,7 +1038,7 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
                 app.on_enqueue_mix({ let queued = queued.clone(); move |mix| queued.set(mix) });
                 app.on_play_mix({ let played = played.clone(); move |mix, _| played.set(mix) });
                 app.on_open_mix({ let opened = opened.clone(); move |mix| opened.set(mix) });
-                native_pointer_move(165, 620, true);
+                native_pointer_move(&ui, 165, 620, true);
             }
             1 => native_pointer_button(3, true),
             2 => native_pointer_button(3, false),
@@ -1045,7 +1047,7 @@ pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
                 assert_eq!(queued.get(), 0);
                 assert_eq!(played.get(), 0);
                 assert_eq!(opened.get(), 0);
-                native_pointer_move(205, 673, false);
+                native_pointer_move(&ui, 205, 673, false);
             }
             4 => native_pointer_button(1, true),
             5 => native_pointer_button(1, false),
