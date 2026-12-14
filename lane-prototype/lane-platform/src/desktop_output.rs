@@ -9,7 +9,7 @@ use std::{
 };
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait}};
-use super::{Shared, SEEK_NONE, FAILED};
+use super::{Shared, SEEK_NONE, OUTPUT_FAILED};
 
 pub(super) struct NativeOutput {
     _stream: cpal::Stream,
@@ -142,7 +142,7 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
         },
         move |_error| {
             failed.store(true, Ordering::Relaxed);
-            error_state.outcome.store(FAILED, Ordering::SeqCst);
+            error_state.outcome.store(OUTPUT_FAILED, Ordering::SeqCst);
         },
         None,
     ).map_err(|e| format!("Open audio output stream: {e}"))

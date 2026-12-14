@@ -38,8 +38,20 @@ fn content_range(response: &Response) -> Option<(u64, u64, u64)> {
     (start <= end && end < length && length <= MAX_BYTES).then_some((start, end, length))
 }
 
+enum RangeError { Network, Timeout, Http(u16) }
+
+impl RangeError {
+    fn message(self) -> String {
+        match self {
+            Self::Network => "Remote audio range network failure".into(),
+            Self::Timeout => "Remote audio range timed out".into(),
+            Self::Http(code) => format!("Remote audio range: HTTP {code}"),
+        }
+    }
+}
+
 fn range_request(client: &Client, url: &Url, user_agent: &'static str, mode: RangeMode,
-    start: u64, end: u64, timeout: Duration) -> Result<Response, String> {
+    start: u64, end: u64, timeout: Duration) -> Result<Response, RangeError> {
     let mut url = url.clone();
     let interval = format!("{start}-{end}");
     if matches!(mode, RangeMode::Query) {
@@ -57,10 +69,10 @@ fn range_request(client: &Client, url: &Url, user_agent: &'static str, mode: Ran
         .header(ACCEPT_ENCODING, "identity").timeout(timeout);
     if matches!(mode, RangeMode::Header) { request = request.header(RANGE, format!("bytes={interval}")); }
     let response = request.send().map_err(|error| {
-        if error.is_timeout() { "Remote audio range timed out".to_owned() } else { "Remote audio range network failure".to_owned() }
+        if error.is_timeout() { RangeError::Timeout } else { RangeError::Network }
     })?;
     if !response.status().is_success() {
-        return Err(format!("Remote audio range: HTTP {}", response.status().as_u16()));
+        return Err(RangeError::Http(response.status().as_u16()));
     }
     Ok(response)
 }
@@ -106,7 +118,8 @@ impl RemoteAudio {
             // style. Only fall back when a successful response ignored Range.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return Err("Remote audio probe timed out".into()); }
-            let mut response = range_request(&client, &url, user_agent, mode, 0, end, remaining)?;
+            let mut response = range_request(&client, &url, user_agent, mode, 0, end, remaining)
+                .map_err(RangeError::message)?;
             if let Some(length) = valid_range(&response, 0, end, length_hint, mode) {
                 let mut prefix = vec![0; (end + 1) as usize];
                 response.read_exact(&mut prefix)
@@ -501,46 +514,45 @@ impl Read for RangeSource {
         }
         let active = self.active.get_mut().map_err(|_| io::Error::other("Remote audio reader unavailable"))?;
         if active.as_ref().is_some_and(|block| self.pos > block.end || self.pos != block.next) { *active = None; }
-        if active.is_none() {
-            let end = (self.pos + self.block_bytes - 1).min(self.remote.length - 1);
-            let started = Instant::now();
-            let response = range_request(&self.remote.client, &self.remote.url, self.remote.user_agent,
-                self.remote.mode, self.pos, end, READ_TIMEOUT).map_err(io::Error::other)?;
-            if valid_range(&response, self.pos, end, Some(self.remote.length), self.remote.mode).is_none() {
-                return Err(io::Error::other("Remote audio response returned an invalid range"));
+        // A response can expire during playback or pause. Reopen at the first
+        // unread byte; share one retry budget across headers and body.
+        let mut retries = 0;
+        let deadline = Instant::now() + READ_TIMEOUT;
+        loop {
+            if retries > 0 {
+                std::thread::sleep(Duration::from_millis(100 * retries));
+                if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
             }
-            crate::catalog::playback_debug(format_args!("stage=stream_range start={} end={end} elapsed_ms={}", self.pos, started.elapsed().as_millis()));
-            *active = Some(BlockResponse { response, end, next: self.pos });
-        }
-        let block = active.as_mut().expect("range just opened");
-        let size = out.len().min((block.end - self.pos + 1) as usize);
-        let result = block.response.read(&mut out[..size]);
-        match result {
-            Ok(read) if read > 0 => {
+            if active.is_none() {
+                let end = (self.pos + self.block_bytes - 1).min(self.remote.length - 1);
+                let started = Instant::now();
+                let remaining = deadline.saturating_duration_since(started);
+                if remaining.is_zero() { return Err(io::Error::other(RangeError::Timeout.message())); }
+                let response = match range_request(&self.remote.client, &self.remote.url, self.remote.user_agent,
+                    self.remote.mode, self.pos, end, remaining) {
+                    Ok(response) => response,
+                    Err(RangeError::Network | RangeError::Timeout | RangeError::Http(408 | 500 | 502..=504))
+                        if retries < 2 => { retries += 1; continue; }
+                    Err(error) => return Err(io::Error::other(error.message())),
+                };
+                if valid_range(&response, self.pos, end, Some(self.remote.length), self.remote.mode).is_none() {
+                    return Err(io::Error::other("Remote audio response returned an invalid range"));
+                }
+                crate::catalog::playback_debug(format_args!("stage=stream_range start={} end={end} retries={retries} elapsed_ms={}", self.pos, started.elapsed().as_millis()));
+                *active = Some(BlockResponse { response, end, next: self.pos });
+            }
+            let block = active.as_mut().expect("range just opened");
+            let size = out.len().min((block.end - self.pos + 1) as usize);
+            if let Ok(read @ 1..) = block.response.read(&mut out[..size]) {
                 self.remote.record_bytes(self.pos, &out[..read]);
                 self.pos += read as u64;
                 block.next = self.pos;
-                Ok(read)
+                return Ok(read);
             }
-            _ if self.cancelled.load(Ordering::Relaxed) => Err(io::Error::other("Audio stream cancelled")),
-            _ => {
-                // A paused decoder can outlive an HTTP response's wall-clock
-                // timeout. Resume once at the exact unread byte, not at zero.
-                *active = None;
-                let end = (self.pos + self.block_bytes - 1).min(self.remote.length - 1);
-                let mut response = range_request(&self.remote.client, &self.remote.url, self.remote.user_agent,
-                    self.remote.mode, self.pos, end, READ_TIMEOUT).map_err(io::Error::other)?;
-                if valid_range(&response, self.pos, end, Some(self.remote.length), self.remote.mode).is_none() {
-                    return Err(io::Error::other("Remote audio retry returned an invalid range"));
-                }
-                let size = out.len().min((end - self.pos + 1) as usize);
-                let read = response.read(&mut out[..size]).map_err(|_| io::Error::other("Remote audio range transfer failed"))?;
-                if read == 0 { return Err(io::Error::other("Remote audio range ended prematurely")); }
-                self.remote.record_bytes(self.pos, &out[..read]);
-                self.pos += read as u64;
-                *active = Some(BlockResponse { response, end, next: self.pos });
-                Ok(read)
-            }
+            *active = None;
+            if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
+            if retries == 2 { return Err(io::Error::other("Remote audio range transfer failed")); }
+            retries += 1;
         }
     }
 }
@@ -599,6 +611,39 @@ mod tests {
         assert!(parse_sidx(&bytes, 128, 327, vec![0; 64]).is_none());
         bytes[24] |= 0x80;
         assert!(parse_sidx(&bytes, 128, 328, vec![0; 64]).is_none());
+    }
+
+    #[test]
+    fn interrupted_range_resumes_after_gateway_failure_but_stops_on_rate_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for (start, status) in [(4, 206), (7, 503), (7, 206), (1, 429)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&socket).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
+                assert!(headers.to_ascii_lowercase().contains(&format!("range: bytes={start}-11")));
+                if status == 206 {
+                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-11/12\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 12 - start).unwrap();
+                    socket.write_all(if start == 4 { b"efg" } else { b"hijkl" }).unwrap();
+                } else {
+                    write!(socket, "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+        });
+        let remote = RemoteAudio {
+            client: Client::new(), url: Url::parse(&format!("http://{address}/fixture")).unwrap(),
+            user_agent: "Lane test", length: 12, mode: RangeMode::Header,
+            cached: Arc::new(Mutex::new(None)), mp4_index: Arc::new(Mutex::new(None)),
+        };
+        let mut reader = remote.open(Arc::new(AtomicBool::new(false)));
+        reader.seek(SeekFrom::Start(4)).unwrap();
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"efghijkl");
+        reader.seek(SeekFrom::Start(1)).unwrap();
+        assert!(reader.read(&mut bytes).unwrap_err().to_string().contains("HTTP 429"));
+        server.join().unwrap();
     }
 
     #[test]

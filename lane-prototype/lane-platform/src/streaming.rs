@@ -34,6 +34,7 @@ const SEEK_NONE: u64 = u64::MAX;
 const ACTIVE: u32 = 0;
 const EOF: u32 = 1;
 const FAILED: u32 = 2;
+const OUTPUT_FAILED: u32 = 3;
 
 struct Shared {
     playing: AtomicBool,
@@ -231,7 +232,8 @@ impl StreamingPlayer {
         let child = Arc::new(Mutex::new(None));
         let worker_child = child.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let start_ms = if duration.is_zero() { 0 } else { position_ms.min(duration.as_millis() as u64) };
+        // Fragmented media can have a seekable timeline without a declared duration.
+        let start_ms = if duration.is_zero() { position_ms } else { position_ms.min(duration.as_millis() as u64) };
 
         // A timed-out startup must never be able to affect the next track.
         let previous = self.shared.clone();
@@ -275,7 +277,8 @@ impl StreamingPlayer {
                         FAILED
                     }
                 };
-                shared.outcome.store(outcome, Ordering::SeqCst);
+                // Preserve a device failure already reported by the callback or writer.
+                let _ = shared.outcome.compare_exchange(ACTIVE, outcome, Ordering::SeqCst, Ordering::SeqCst);
             });
         let thread = thread.map_err(|error| format!("spawn decoder: {error}"))?;
         self.child = Some(child);
@@ -356,7 +359,11 @@ impl StreamingPlayer {
     }
 
     pub fn failed(&self) -> bool {
-        self.shared.outcome.load(Ordering::SeqCst) == FAILED
+        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED)
+    }
+
+    pub fn output_failed(&self) -> bool {
+        self.shared.outcome.load(Ordering::SeqCst) == OUTPUT_FAILED
     }
 
     pub fn position(&self) -> Duration {
@@ -484,6 +491,12 @@ impl OutputSink {
     }
 
     fn write(&mut self, samples: &[i16], shared: &Shared) -> Result<bool, String> {
+        self.write_pcm(samples, shared).inspect_err(|_| {
+            shared.outcome.store(OUTPUT_FAILED, Ordering::SeqCst);
+        })
+    }
+
+    fn write_pcm(&mut self, samples: &[i16], shared: &Shared) -> Result<bool, String> {
         match self {
             #[cfg(test)]
             Self::Test(samples_out) => { samples_out.lock().unwrap().extend_from_slice(samples); Ok(true) }
@@ -1210,6 +1223,19 @@ mod tests {
         player.seek(0.98).unwrap();
         wait_for(&player, || player.finished());
         assert!(!player.failed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_pipe_reports_output_failure_without_losing_position() {
+        let player = StreamingPlayer::new().unwrap();
+        player.shared.position_ms.store(42000, Ordering::SeqCst);
+        let mut sink = OutputSink::Pipe {
+            stdin: None, child: Arc::new(Mutex::new(None)), rate: 48000, channels: 2,
+        };
+        assert!(sink.write(&[0, 0], &player.shared).is_err());
+        assert!(player.failed() && player.output_failed());
+        assert_eq!(player.position(), Duration::from_secs(42));
     }
 
     #[cfg(unix)]

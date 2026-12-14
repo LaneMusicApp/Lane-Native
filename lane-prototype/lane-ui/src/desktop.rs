@@ -175,6 +175,7 @@ pub struct Desktop {
     pub audio: Option<StreamingPlayer>,
     output_monitor: lane_platform::output_device::OutputDeviceMonitor,
     reopen_output: bool,
+    output_retried: bool,
     last_unmuted_volume: Option<f32>,
     pub sidebar_expanded: bool,
     pub liked_view: i32,
@@ -351,6 +352,7 @@ impl Desktop {
         if !fixture {
             return Ok(Self {
                 last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
+                output_retried: false,
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 providers: Default::default(),
@@ -406,6 +408,7 @@ impl Desktop {
             audio: None,
             output_monitor: Default::default(),
             reopen_output: false,
+            output_retried: false,
             last_unmuted_volume: None,
             player,
             catalog,
@@ -829,9 +832,21 @@ impl Desktop {
         if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
             self.player.position_ms = audio.position().as_millis() as f64;
             if audio.failed() {
+                let device = audio.output_failed();
+                if device && !self.output_retried && audio.submitted_ms() > 0
+                    && matches!(self.player.status, Status::Playing | Status::Paused)
+                {
+                    self.output_retried = true;
+                    self.reopen_output = true;
+                    if self.player.status == Status::Playing {
+                        self.apply(PlayerEffect::Resume);
+                    }
+                    return;
+                }
                 self.checkpoint_history(true, true, false);
                 self.retire_audio();
-                self.player.set_status(Status::Error, Some("Audio output failed".into()));
+                let message = if device { "Audio output failed" } else { "Could not read or decode audio" };
+                self.player.set_status(Status::Error, Some(message.into()));
             } else if audio.finished() && self.player.status == Status::Playing {
                 if advance && self.player.queue().repeat() == RepeatMode::One {
                     let path = audio.path().map(Path::to_path_buf);
@@ -840,6 +855,7 @@ impl Desktop {
                     let file = self.remote_file.clone();
                     self.retire_audio();
                     if let Some(path) = path {
+                        self.output_retried = false;
                         self.player.position_ms = 0.0;
                         self.player.set_status(Status::Loading, None);
                         self.schedule_audio(self.player.queue().session(), 0.0, path, file, false);
@@ -877,6 +893,7 @@ impl Desktop {
             PlayerEffect::Load { session, position_ms } => {
                 let requested = Instant::now();
                 self.reopen_output = false;
+                self.output_retried = false;
                 self.checkpoint_history(true, true, false);
                 if self.radio_refill.as_ref().is_some_and(|refill| refill.waiting ||
                     !self.player.queue().is_radio() ||
