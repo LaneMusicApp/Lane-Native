@@ -24,6 +24,14 @@ const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
+pub const COUNTRY_TRACKS: usize = 25;
+
+fn extend_country(tracks: &mut Vec<Track>, candidates: impl IntoIterator<Item = Track>) {
+    let mut seen: HashSet<_> = tracks.iter().map(|track| track.id.clone()).collect();
+    tracks.extend(candidates.into_iter()
+        .filter(|track| chart_match::is_playable(track) && track.duration_ms <= 900_000.0 && seen.insert(track.id.clone()))
+        .take(COUNTRY_TRACKS.saturating_sub(tracks.len())));
+}
 
 /// Opt-in local diagnostics. Never emit request URLs, headers, tokens or bodies.
 pub fn playback_debug(args: std::fmt::Arguments<'_>) {
@@ -323,13 +331,13 @@ impl Catalog {
     }
 
     fn country_fallback_tracks(&self, query: &str) -> Result<Vec<Track>, String> {
-        let lane = self.search_lane(query, "track").map(|items| {
+        let lane = self.search_catalog(query, "track").map(|items| {
             items.into_iter().filter_map(|item| match item {
                 catalog::SearchResult::Track { track, .. } if track.catalog_unavailable != Some(true) => Some(self.lane_track(track)),
                 _ => None,
-            }).take(20).collect::<Vec<_>>()
+            }).collect::<Vec<_>>()
         });
-        let audius = self.audius_tracks("search", &[("query", query), ("limit", "12")], 12);
+        let audius = self.audius_tracks("search", &[("query", query), ("limit", "25")], COUNTRY_TRACKS);
         let mut tracks = match (lane, audius) {
             (Ok(mut lane), Ok(audius)) => { lane.extend(audius); lane }
             (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) if !tracks.is_empty() => tracks,
@@ -694,7 +702,7 @@ impl Catalog {
         struct Feed { results: Vec<Song> }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Song { name: String, artist_name: String }
+        struct Song { name: String, artist_name: String, artwork_url100: Option<String> }
 
         if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
             return Err("Invalid country code".into());
@@ -707,37 +715,37 @@ impl Catalog {
             json(self.client.get(url), "Apple Music country chart")
         });
         let mut tracks = Vec::new();
-        let mut seen = HashSet::new();
-        let mut add = |tracks: &mut Vec<Track>, candidates: Vec<Track>| {
-            tracks.extend(candidates.into_iter()
-                .filter(|track| chart_match::is_playable(track) && track.duration_ms <= 900_000.0 && seen.insert(track.id.clone()))
-                .take(25_usize.saturating_sub(tracks.len())));
-        };
         if let Ok(chart) = chart {
             let deadline = std::time::Instant::now() + Duration::from_secs(9);
             for batch in chart.feed.results.chunks(8) {
-                if tracks.len() == 25 || std::time::Instant::now() >= deadline { break; }
+                if tracks.len() == COUNTRY_TRACKS || std::time::Instant::now() >= deadline { break; }
                 let matches = std::thread::scope(|scope| {
                     let jobs: Vec<_> = batch.iter().map(|song| scope.spawn(move || {
-                        self.chart_track_until(&song.name, &song.artist_name, deadline).ok().flatten()
+                        let mut track = self.chart_track_until(&song.name, &song.artist_name, deadline).ok()??;
+                        if track.cover_url.is_empty() { track.cover_url = song.artwork_url100.clone().unwrap_or_default(); }
+                        Some(track)
                     })).collect();
-                    jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect()
+                    jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect::<Vec<_>>()
                 });
-                add(&mut tracks, matches);
+                extend_country(&mut tracks, matches);
             }
         }
-        if tracks.len() < 25 {
+        if tracks.len() < COUNTRY_TRACKS {
             let query = if code == "ru" { "популярные русские песни".into() } else { format!("popular songs {name}") };
-            if let Ok(results) = self.country_fallback_tracks(&query) { add(&mut tracks, results); }
-            if tracks.len() < 25
-                && let Ok(results) = self.search_lane(&query, "playlist") {
+            if let Ok(results) = self.country_fallback_tracks(&query) { extend_country(&mut tracks, results); }
+            if tracks.len() < COUNTRY_TRACKS
+                && let Ok(results) = self.search_catalog(&format!("Top 50 {name}"), "playlist") {
                 for item in results.into_iter().take(2) {
+                    if tracks.len() == COUNTRY_TRACKS { break; }
                     if let catalog::SearchResult::Playlist(playlist) = item
                         && let Ok(catalog::Details::Playlist(details)) = self.details(catalog::DetailKind::Playlist, &playlist.id) {
-                        add(&mut tracks, details.tracks.into_iter().filter(|item| item.track.catalog_unavailable != Some(true))
-                            .map(|item| self.lane_track(item.track)).collect());
+                        extend_country(&mut tracks, details.tracks.into_iter().map(|item| self.lane_track(item.track)));
                     }
                 }
+            }
+            if tracks.len() < COUNTRY_TRACKS
+                && let Ok(results) = self.country_fallback_tracks(&format!("{name} top hits")) {
+                extend_country(&mut tracks, results);
             }
         }
         if tracks.is_empty() { return Err("No playable tracks found for this country".into()); }
@@ -1743,6 +1751,17 @@ mod audio_transport_tests {
     use super::*;
     use lane_core::player_state::AudioQuality;
     use std::{io::{BufRead, BufReader}, net::TcpListener};
+
+    #[test]
+    fn country_results_fill_gaps_without_reordering_the_chart() {
+        let track = |id: usize| Track { id: id.to_string(), duration_ms: 180_000.0, ..Default::default() };
+        let mut tracks = Vec::new();
+        extend_country(&mut tracks, [track(3), track(2), Track::default(), track(3)]);
+        extend_country(&mut tracks, (1..50).map(track));
+        assert_eq!(tracks.len(), 25);
+        assert_eq!(tracks.iter().take(4).map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3", "2", "1", "4"]);
+        assert_eq!(tracks.last().unwrap().id, "25");
+    }
 
     /// An isolated loopback provider: no account, public service or licensed
     /// media. Responses are deliberately controllable for failure tests.

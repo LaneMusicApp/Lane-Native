@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::client_track::Track;
 
 pub const MIX_COUNT: usize = 10;
-pub const TRACKS_PER_MIX: usize = 50;
+pub const TRACKS_PER_MIX: usize = 30;
 /// Share of a mix that comes from the listener's familiar tracks.
 pub const FAMILIAR_SHARE: f64 = 0.2;
 /// A mix needs at least this many tracks to be worth showing.
@@ -152,7 +152,9 @@ pub fn mix_artist_names(cluster: &[String], tracks: &[&Track], target: usize) ->
 /// by the cluster's artists are the "similar" pool. `history` seeds carry a
 /// lower weight than likes, as in the web client.
 pub fn build_daily_mixes(seeds: &[MixSeed], library: &[&Track]) -> Vec<DailyMix> {
-    build_daily_mixes_with(seeds, library, MIX_COUNT, TRACKS_PER_MIX)
+    let available = library.iter().map(|track| &track.id).collect::<HashSet<_>>().len();
+    let count = (available / TRACKS_PER_MIX).clamp(1, MIX_COUNT);
+    build_daily_mixes_with(seeds, library, count, TRACKS_PER_MIX)
 }
 
 fn build_daily_mixes_with(
@@ -222,6 +224,14 @@ fn build_daily_mixes_with(
             artists,
             track_ids: picked.iter().map(|track| track.id.clone()).collect(),
         });
+    }
+    // Reserve each artist's own tracks before filling short clusters.
+    let mut remaining = library.iter().filter(|track| used.insert(track.id.clone()));
+    for mix in &mut mixes {
+        while mix.track_ids.len() < per_mix {
+            let Some(track) = remaining.next() else { break };
+            mix.track_ids.push(track.id.clone());
+        }
     }
     mixes
 }
@@ -303,6 +313,17 @@ mod tests {
         let total: usize = mixes.iter().map(|mix| mix.track_ids.len()).sum();
         let unique: HashSet<&String> = mixes.iter().flat_map(|mix| &mix.track_ids).collect();
         assert_eq!(total, unique.len());
+    }
+
+    #[test]
+    fn fills_short_clusters_after_reserving_their_artists() {
+        let library: Vec<_> = (0..60).map(|i| track(&i.to_string(),
+            if i < 10 { "First" } else if i < 20 { "Second" } else { "Other" }, &[])).collect();
+        let seeds = library[..20].iter().cloned().map(MixSeed::liked).collect::<Vec<_>>();
+        let mixes = build_daily_mixes(&seeds, &library.iter().collect::<Vec<_>>());
+        assert_eq!(mixes.len(), 2);
+        assert!(mixes.iter().all(|mix| mix.track_ids.len() == 30));
+        assert_eq!(mixes.iter().flat_map(|mix| &mix.track_ids).collect::<HashSet<_>>().len(), 60);
     }
 
     #[test]

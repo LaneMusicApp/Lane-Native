@@ -1002,6 +1002,8 @@ impl AccountClient {
         let mut page: Page<DailyMix> = self.get(url.clone())?;
         page.items.truncate(10);
         for mix in &mut page.items {
+            // Keep the bounded candidate pool until unavailable/duplicate
+            // entries have been removed on the client.
             mix.tracks.truncate(50);
             for track in &mut mix.tracks {
                 resolve_cover(&url, track);

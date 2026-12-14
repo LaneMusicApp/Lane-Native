@@ -785,7 +785,7 @@ pub(super) struct PlaylistPreview {
 pub(super) fn artwork_slots<'a>(state: &mut State, tracks: impl Iterator<Item = &'a Track>) -> Vec<i32> {
     let mut slots = Vec::new();
     for track in tracks {
-        if track.id.starts_with("local:") { continue; }
+        if track.id.starts_with("local:") && !track.cover_url.starts_with("local-cover:") { continue; }
         let slot = state.register_cover(&track.cover_url);
         if slot > 0 && !slots.contains(&slot) { slots.push(slot); }
         if slots.len() == 4 { break; }
@@ -1239,16 +1239,16 @@ pub fn install(
             begin(&auth, &commands, Command::UpdateProfile(patch), "Saving profile…");
         }
     });
+    let pending_open = Rc::new(RefCell::new(None));
     ui.on_open_playlist({
+        let pending_open = pending_open.clone();
         let weak = ui.as_weak();
         let state = state.clone();
         let commands = commands.clone();
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
             let auth = ui.global::<Auth>();
-            if auth.get_busy() {
-                return;
-            }
+            if auth.get_locked() { return; }
             let mut state = state.borrow_mut();
             let Some(playlist) = state.playlists.get(index as usize).cloned() else {
                 return;
@@ -1261,7 +1261,11 @@ pub fn install(
             state.playlist_id.clone_from(&id);
             clear_playlist_tracks(&ui);
             ui.global::<App>().invoke_nav(8);
-            begin(&auth, &commands, Command::Playlist(id), "Loading playlist…");
+            if auth.get_busy() {
+                *pending_open.borrow_mut() = state.desktop.account_owner().map(|owner| (owner.to_owned(), id));
+            } else {
+                begin(&auth, &commands, Command::Playlist(id), "Loading playlist…");
+            }
         }
     });
     ui.global::<App>().on_toggle_like({
@@ -1364,10 +1368,9 @@ pub fn install(
     ui.global::<App>().on_share_release({
         let weak = ui.as_weak();
         let share = share_collection.clone();
-        move |index| {
+        move |id| {
             let Some(ui) = weak.upgrade() else { return };
-            let Ok(index) = usize::try_from(index) else { return };
-            let Some(target) = ui.global::<App>().get_release_targets().row_data(index) else { return };
+            let Some(target) = ui.global::<App>().get_release_targets().iter().find(|row| row.id == id) else { return };
             if target.kind == collections::ALBUM { share(target); }
         }
     });
@@ -1536,6 +1539,16 @@ pub fn install(
             }
             apply(&ui, &mut state.borrow_mut(), event);
         }
+        // Account sync and edits share a single worker. Resolve the last click
+        // against the refreshed library, never the old row position.
+        if !auth.get_busy() && let Some((owner, id)) = pending_open.borrow_mut().take() {
+            let state = state.borrow();
+            if !auth.get_locked() && state.desktop.account_owner() == Some(owner.as_str())
+                && ui.global::<App>().get_page() == 8 && state.playlist_id == id
+                && let Some(commands) = &state.account_commands {
+                begin(&auth, commands, Command::Playlist(id), "Loading playlist…");
+            }
+        }
     });
     let timer = Timer::default();
     let weak = ui.as_weak();
@@ -1643,7 +1656,10 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 auth.set_message(message.into());
             }
         }
-        Event::LikesCurrent => app.set_likes_error("".into()),
+        Event::LikesCurrent => {
+            app.set_likes_ready(true);
+            app.set_likes_error("".into());
+        }
         Event::LocalLikes(tracks) => {
             state.local_likes = tracks;
             publish_combined_likes(ui, state);
@@ -1670,8 +1686,18 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 .into_iter()
                 .enumerate()
                 .filter_map(|(index, mix)| {
-                    let tracks: Vec<_> = mix.tracks.into_iter().map(Track::from).collect();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut tracks: Vec<_> = mix.tracks.into_iter().map(Track::from)
+                        .filter(|track| !track.id.is_empty() && track.catalog_unavailable != Some(true)
+                            && seen.insert(track.id.clone()))
+                        .take(lane_core::mixes::TRACKS_PER_MIX).collect();
                     if tracks.is_empty() { return None; }
+                    let missing = lane_core::mixes::TRACKS_PER_MIX - tracks.len();
+                    tracks.extend(state.liked_rows().chain(state.history_model.iter().map(|row| row.index as usize))
+                        .filter_map(|i| state.track(i))
+                        .filter(|t| t.only_on_device.is_none() && t.catalog_unavailable != Some(true)
+                            && seen.insert(t.id.clone()))
+                        .take(missing).cloned());
                     Some(MixCard {
                         index: index as i32 + 1,
                         id: mix.id,
@@ -1771,6 +1797,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let UserPlaylistDetails { playlist, items } = details;
             let mut tracks: Vec<_> = items.into_iter().map(|item| {
                 let mut track: Track = item.track.into();
+                state.recover_artwork(&mut track);
                 track.playlist_added_at = Some(TrackDate::Text(item.added_at));
                 (item.id, track)
             }).collect();
@@ -1995,6 +2022,7 @@ fn publish_combined_likes(ui: &MainWindow, state: &mut State) {
     tracks.sort_by_cached_key(|track| std::cmp::Reverse(liked_time(track)));
     let mut seen = std::collections::HashSet::new();
     tracks.retain(|track| seen.insert(track.id.clone()));
+    for track in &mut tracks { state.recover_artwork(track); }
     let count = tracks.len();
     state.liked_ids = tracks.iter().map(|track| track.id.clone()).collect();
     let indices = state.register_tracks(tracks);

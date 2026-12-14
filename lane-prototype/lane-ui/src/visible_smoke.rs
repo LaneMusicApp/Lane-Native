@@ -1754,6 +1754,11 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
     let chart_index = app.get_weekly_chart().row_data(0).expect("weekly chart").index;
     assert!(chart_index >= 0);
     let release = Rc::new(Cell::new(-1));
+    let album_opened = Rc::new(Cell::new(false));
+    app.on_open_collection({
+        let opened = album_opened.clone();
+        move |album| opened.set(album.id == "fixture-release-0")
+    });
     let artist = Rc::new(Cell::new(-1));
     let play = Rc::new(Cell::new(-1));
     let queue = Rc::new(Cell::new(-1));
@@ -1814,6 +1819,22 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
             9 => {
                 assert_eq!(queue.get(), chart_index, "menu item must enqueue the chart track that opened the menu");
                 assert_eq!(play.get(), -1, "selecting a menu item must not click the track underneath");
+                right_click(ui.window(), 170.0, 205.0);
+            }
+            10 => {
+                // New network results can reorder the shelf while its menu is open.
+                let mut cards = app.get_release_model().iter().collect::<Vec<_>>();
+                let mut targets = app.get_release_targets().iter().collect::<Vec<_>>();
+                cards.swap(0, 1);
+                targets.swap(0, 1);
+                cards[0].index = 0;
+                cards[1].index = 1;
+                app.set_release_model(slint::ModelRc::new(slint::VecModel::from(cards)));
+                app.set_release_targets(slint::ModelRc::new(slint::VecModel::from(targets)));
+            }
+            11 => click(ui.window(), 210.0, 228.0),
+            12 => {
+                assert!(album_opened.get(), "the original release menu must survive a shelf refresh");
                 println!("HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true");
                 let _ = slint::quit_event_loop();
             }
@@ -2360,12 +2381,13 @@ mod menu_tests {
         assert!(!app.get_volume_open(), "volume must close without another click");
         click(ui.window(), 1085.0, player_y);
         assert!(app.get_devices_open() && !app.get_volume_open());
-        click(ui.window(), 1050.0, ui.get_player_top() - 24.0);
+        click(ui.window(), 1050.0, ui.get_player_top() - 98.0);
         assert!(shell.get_settings_open() && !app.get_devices_open(), "unpaired Connect opens settings");
         click(ui.window(), 40.0, 40.0);
         assert!(!shell.get_settings_open(), "dismiss settings and restore player shortcuts");
         let settings = ui.global::<crate::Settings>();
-        settings.set_pairing_code("fixture".into());
+        // Account discovery does not issue a manual pairing code.
+        settings.set_pairing_code("".into());
         settings.set_peers(slint::ModelRc::new(slint::VecModel::from(vec!["Fixture speaker".into()])));
         let transfer = Rc::new(Cell::new(-1));
         settings.on_transfer({ let transfer = transfer.clone(); move |index| transfer.set(index) });

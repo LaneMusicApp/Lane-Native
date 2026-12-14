@@ -39,7 +39,7 @@ fn fetch(catalog: &Catalog, world: bool) -> Feed {
     if !world {
         let songs = catalog.apple_chart("ru", 50).unwrap_or_default();
         let count = usize::from(!songs.is_empty());
-        return (songs.into_iter().take(30).collect(), count);
+        return (songs.into_iter().take(lane_platform::catalog::COUNTRY_TRACKS).collect(), count);
     }
     let mut charts = Vec::new();
     // Four concurrent requests maximum; preserve market order for equal ranks.

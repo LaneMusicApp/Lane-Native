@@ -117,6 +117,7 @@ export global Settings {
     in property <string> pairing-code;
     in property <string> pairing-status;
     in property <[string]> peers;
+    in property <int> playing-peer: -1;
     in property <string> import-message;
     in property <bool> import-busy;
     in property <bool> import-ready;
@@ -705,7 +706,7 @@ component ConnectSettings inherits VerticalLayout {
                     Text { x: parent.width - 138px; width: 126px; horizontal-alignment: right; text: Language.t("This device"); color: Theme.secondary; font-size: 12px; }
                 }
                 for peer[index] in Settings.peers: SettingButton {
-                    label: peer; description: Language.format("Playing on {name}", peer);
+                    label: peer; description: Language.t(index == Settings.playing-peer ? "Playing" : "Tap to play here");
                     height: 42px; left-aligned: true; icon: @image-url("icons/monitor.svg");
                     clicked => { Settings.transfer(index); }
                 }

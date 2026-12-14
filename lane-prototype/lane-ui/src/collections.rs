@@ -362,8 +362,12 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
         (row.kind != 0 || prefs.show_liked_collection)
             && (row.kind != LOCAL || prefs.show_local_collection)
             && (tab == 0 || tab == row.kind || tab == PLAYLIST && matches!(row.kind, 0 | OWNED | COUNTRY | LOCAL | CACHED))
-            && (query.is_empty() || (!matches!(row.kind, 0 | LOCAL | CACHED)
-                && format!("{} {}", row.title, row.subtitle).to_lowercase().contains(&query)))
+            && (query.is_empty() || !matches!(row.kind, 0 | LOCAL | CACHED) && {
+                let source = if row.kind == OWNED {
+                    source_label(state.playlists[row.position as usize].description.as_deref().unwrap_or_default())
+                } else { "" };
+                format!("{} {} {source}", row.title, row.subtitle).to_lowercase().contains(&query)
+            })
     });
     for row in &mut rows {
         row.pinned = is_pinned(state, row);
@@ -513,7 +517,8 @@ fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, erro
     let app = ui.global::<App>();
     let mut indices = fixture_indices(state, target);
     if target.kind == COUNTRY && target.id == "RU" {
-        indices = app.get_trends_russia().iter().filter_map(|track| usize::try_from(track.index).ok()).take(25).collect();
+        indices = app.get_trends_russia().iter().filter_map(|track| usize::try_from(track.index).ok())
+            .take(lane_platform::catalog::COUNTRY_TRACKS).collect();
     }
     if target.kind == ARTIST {
         let mut seen = HashSet::new();
@@ -657,7 +662,8 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
     let Some(mut target) = state.collections.current.clone() else { return };
     let app = ui.global::<App>();
     match result {
-        Ok(collection) => {
+        Ok(mut collection) => {
+            for track in &mut collection.tracks { state.recover_artwork(track); }
             state.collections.dates = collection.tracks.iter()
                 .map(|t| crate::track_search::timestamp(t.playlist_added_at.as_ref())).collect();
             if matches!(target.kind, PLAYLIST | CACHED) {
@@ -879,7 +885,10 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             match target.kind {
                 0 => app.invoke_nav(1),
                 LOCAL => app.invoke_nav(10),
-                OWNED => ui.invoke_open_playlist(target.position),
+                OWNED => {
+                    let position = state.borrow().playlists.iter().position(|p| p.id == target.id.as_str());
+                    if let Some(position) = position { ui.invoke_open_playlist(position as i32); }
+                }
                 _ => {
                     let mut state = state.borrow_mut();
                     if app.get_page() == 9 {

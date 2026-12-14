@@ -11,6 +11,7 @@ struct Peer {
     seen: u64,
     last_message: u64,
     last_seq: u64,
+    playing: bool,
 }
 
 struct Session {
@@ -217,6 +218,7 @@ impl Session {
             }
             if is_state && peer.last_seq > 0 && seq <= peer.last_seq { return; }
             if seq > 0 { peer.last_seq = seq; }
+            if is_state { peer.playing = value["state"]["status"] == "playing"; }
             peer.seen = now();
             peer.last_message = sent;
             peer.name = name.chars().take(40).collect();
@@ -227,6 +229,7 @@ impl Session {
                 seen: now(),
                 last_message: sent,
                 last_seq: seq,
+                playing: is_state && value["state"]["status"] == "playing",
             });
         } else {
             return;
@@ -400,6 +403,7 @@ impl Session {
 }
 
 fn clear(settings: &Settings) {
+    settings.set_playing_peer(-1);
     settings.set_peers(ModelRc::default());
     settings.set_pairing_code("".into());
     settings.set_pairing_status("".into());
@@ -548,6 +552,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
         let old = session.peers.len();
         session.peers.retain(|p| now().saturating_sub(p.seen) < 150_000);
         if changed || old != session.peers.len() {
+            let playing = session.peers.iter().enumerate().filter(|(_, peer)| session.online && peer.playing)
+                .max_by_key(|(_, peer)| peer.last_message).map_or(-1, |(i, _)| i as i32);
+            settings.set_playing_peer(playing);
             settings.set_peers(ModelRc::new(VecModel::from(session.peers.iter().map(|p| p.name.as_str().into()).collect::<Vec<_>>())));
             settings.set_pairing_status(if !session.online { "Connecting…" } else if session.peers.is_empty() {
                 "No other devices online. Enter the same pairing code in Lane on your other device."

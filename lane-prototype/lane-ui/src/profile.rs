@@ -177,10 +177,35 @@ impl Loaded {
     }
 }
 
+const SHARE_PREFIX: &str = "https://lane-app.site/s/";
+
 fn bio_token(line: &str) -> Option<&str> {
-    let token = line.trim().strip_prefix("https://lane-app.site/s/")?;
+    let token = line.trim().strip_prefix(SHARE_PREFIX)?;
     (token.len() == 22 && token.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
         .then_some(token)
+}
+
+fn bio_parts(bio: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for line in bio.lines() {
+        let mut start = 0;
+        for (offset, _) in line.match_indices(SHARE_PREFIX) {
+            let end = offset + SHARE_PREFIX.len() + 22;
+            let Some(link) = line.get(offset..end) else { continue };
+            if line[..offset].chars().next_back().is_some_and(|c| !c.is_whitespace() && !"([<\"«,;".contains(c))
+                || line[end..].chars().next().is_some_and(|c| !c.is_whitespace() && !")]>\",.!;:»".contains(c)) {
+                continue;
+            }
+            if bio_token(link).is_none() { continue; }
+            let before = line[start..offset].trim();
+            if !before.is_empty() { parts.push(before); }
+            parts.push(link);
+            start = end;
+        }
+        let rest = line[start..].trim();
+        if !rest.is_empty() || line.is_empty() { parts.push(rest); }
+    }
+    parts
 }
 
 fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
@@ -190,14 +215,15 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     let (send, receive) = mpsc::channel();
     app.on_resolve_bio(move |own, owner, bio| {
         let Some(catalog) = catalog.clone() else { return };
-        if bio.len() > 2000 || !bio.lines().any(|line| bio_token(line).is_some()) { return; }
+        if bio.len() > 2000 || !bio.contains(SHARE_PREFIX) { return; }
         let weak = weak.clone();
         let send = send.clone();
         let owner = owner.to_string();
         let bio = bio.to_string();
         std::thread::spawn(move || {
             let mut profiles = std::collections::HashMap::new();
-            for token in bio.lines().filter_map(bio_token).take(12) {
+            for token in bio_parts(&bio).into_iter().filter_map(bio_token) {
+                if profiles.len() == 12 { break; }
                 profiles.entry(token.to_owned()).or_insert_with(|| catalog.shared_profile(token));
             }
             if send.send((own, owner, bio, profiles)).is_ok() {
@@ -213,7 +239,7 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         while let Ok((own, owner, bio, profiles)) = receive.try_recv() {
             let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner != owner.as_str() || card.bio != bio.as_str() { continue; }
-            let lines = bio.lines().map(|line| {
+            let lines = bio_parts(&bio).into_iter().map(|line| {
                 if let Some(Some(profile)) = bio_token(line).and_then(|id| profiles.get(id)) {
                     return collections::profile_rows(&mut state.borrow_mut(), vec![profile.clone()]).remove(0);
                 }
@@ -380,10 +406,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_standalone_lane_share_links_are_previewed() {
+    fn inline_and_repeated_lane_shares_preserve_surrounding_text() {
         let token = "abcdefghijklmnopqrst-_";
         let link = format!("https://lane-app.site/s/{token}");
         assert_eq!(bio_token(&link), Some(token));
+        let bio = format!("Друзья: {link} {link} здесь\n{link}/extra");
+        assert_eq!(bio_parts(&bio), ["Друзья:", &link, &link, "здесь", &format!("{link}/extra")]);
+        let bio = format!("{link}/extra {link}");
+        assert_eq!(bio_parts(&bio), [format!("{link}/extra"), link.clone()]);
         assert_eq!(bio_token(&format!("{link}/extra")), None);
         assert_eq!(bio_token(&link.replace("lane-app.site", "example.invalid")), None);
         assert_eq!(bio_token("https://lane-app.site/s/short"), None);

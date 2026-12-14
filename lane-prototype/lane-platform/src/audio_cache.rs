@@ -96,14 +96,22 @@ impl AudioCache {
         Ok(())
     }
 
-    // Index older entries on a cache hit without copying their audio again.
+    fn metadata(path: &Path) -> Option<Track> {
+        let sidecar = path.with_extension("json");
+        let meta = fs::symlink_metadata(&sidecar).ok()?;
+        if !meta.is_file() || meta.len() > 256 * 1024 { return None; }
+        serde_json::from_reader(File::open(sidecar).ok()?).ok()
+    }
+
+    // Index older entries and repair missing artwork without copying audio.
     pub fn index_existing(&self, generation: u64) -> io::Result<()> {
         let Some(track) = &self.track else { return Ok(()) };
         let config = self.config.lock().expect("cache lock");
         if generation != config.generation || config.limit == 0 { return Ok(()); }
         for quality in [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High] {
             let path = self.path(&track.id, quality);
-            if self.contains(&track.id, quality) && !path.with_extension("json").exists() {
+            if self.contains(&track.id, quality) && Self::metadata(&path).is_none_or(|old|
+                old.id != track.id || old.cover_url.is_empty() && !track.cover_url.is_empty()) {
                 self.write_metadata(&path)?;
             }
         }
@@ -125,10 +133,7 @@ impl AudioCache {
         entries.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
         let mut seen = std::collections::HashSet::new();
         let tracks = entries.into_iter().filter_map(|(_, path)| {
-            let sidecar = path.with_extension("json");
-            let meta = fs::symlink_metadata(&sidecar).ok()?;
-            if !meta.is_file() || meta.len() > 256 * 1024 { return None; }
-            let track: Track = serde_json::from_reader(File::open(sidecar).ok()?).ok()?;
+            let track = Self::metadata(&path)?;
             let valid = [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High]
                 .into_iter().any(|q| self.path(&track.id, q) == path);
             (valid && seen.insert(track.id.clone())).then_some(track)
@@ -557,6 +562,12 @@ mod tests {
         let worker = first.for_track(&track);
         worker.index_existing(generation).unwrap();
         assert_eq!(first.tracks().unwrap(), vec![track.clone()]);
+        let track = Track { cover_url: "https://example.invalid/fixture.jpg".into(), ..track };
+        let with_art = first.for_track(&track);
+        with_art.index_existing(generation).unwrap();
+        worker.index_existing(generation).unwrap();
+        assert_eq!(first.tracks().unwrap(), vec![track.clone()]);
+        let worker = with_art;
         worker.put("track", AudioQuality::Low, &audio, generation).unwrap();
         assert_eq!(first.tracks().unwrap(), vec![track]);
         assert!(second.tracks().unwrap().is_empty());

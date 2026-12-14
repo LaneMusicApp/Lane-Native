@@ -322,11 +322,11 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     ui.global::<App>().on_save_release({
         let weak = weak.clone();
         let state = state.clone();
-        move |index| {
+        move |id| {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
-            let Ok(position) = usize::try_from(index) else { return };
-            let Some(target) = app.get_release_targets().row_data(position) else { return };
+            let Some(target) = app.get_release_targets().iter().find(|row| row.id == id) else { return };
+            let index = target.position;
             let mut state = state.borrow_mut();
             if app.get_page() != 0 || ui.global::<Auth>().get_busy() || state.account_commands.is_none() || state.releases.saving.is_some() { return; }
             if state.saved_albums.iter().any(|entry| entry.id == target.id) { return; }

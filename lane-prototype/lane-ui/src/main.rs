@@ -572,6 +572,16 @@ impl State {
         }
     }
 
+    fn recover_artwork(&self, track: &mut Track) {
+        if !track.cover_url.is_empty() || track.id.starts_with("local:") { return; }
+        if let Some(existing) = self.index_of(&track.id).and_then(|i| self.track(i))
+            .filter(|t| !t.cover_url.is_empty()) {
+            track.cover_url.clone_from(&existing.cover_url);
+        } else if let Some(id) = lane_platform::catalog::youtube_video_id(&track.id) {
+            track.cover_url = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+        }
+    }
+
     fn register_tracks(&mut self, tracks: Vec<Track>) -> Vec<usize> {
         tracks.into_iter().map(|mut track| {
             if let Some(&index) = self.remote_indices.get(&track.id) {
@@ -2436,7 +2446,13 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                             let offset = if page == 0 { app.get_return_home_offset() } else { 0.0 };
                             if page == 1 {
                                 if let Ok(mut state) = state.try_borrow_mut() {
-                                    rebuild_grid(&ui, &mut state);
+                                    if !app.get_liked_query().is_empty() || app.get_liked_tag() != 0 {
+                                        app.set_liked_query("".into());
+                                        app.set_liked_tag(0);
+                                        refresh_likes(&ui, &mut state);
+                                    } else {
+                                        rebuild_grid(&ui, &mut state);
+                                    }
                                 }
                             }
                             app.set_page(page);

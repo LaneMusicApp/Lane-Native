@@ -121,8 +121,29 @@ pub struct UserPlaylistDetails {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum AccountTrack {
-    Catalog(catalog::Track),
+    Catalog(#[serde(deserialize_with = "catalog_with_artwork")] catalog::Track),
     Snapshot(TrackSnapshot),
+}
+
+// Imported snapshots can have catalog-shaped credits but a flat coverUrl.
+// Without reading both fields the first untagged variant silently drops it.
+fn catalog_with_artwork<'de, D: serde::Deserializer<'de>>(input: D) -> Result<catalog::Track, D::Error> {
+    #[derive(Deserialize)]
+    struct Record {
+        #[serde(flatten)]
+        track: catalog::Track,
+        #[serde(rename = "coverUrl", alias = "cover_url")]
+        flat: Option<String>,
+    }
+    let Record { mut track, flat } = Record::deserialize(input)?;
+    if let Some(cover) = &mut track.cover {
+        if cover.url.is_empty() {
+            cover.url = cover.fallback_url.clone().filter(|url| !url.is_empty()).or(flat).unwrap_or_default();
+        }
+    } else if let Some(url) = flat {
+        track.cover = Some(catalog::Cover { url, width: 0.0, height: 0.0, fallback_url: None });
+    }
+    Ok(track)
 }
 
 impl AccountTrack {
@@ -284,6 +305,16 @@ pub enum PinKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_artwork_survives_catalog_shaped_imports() {
+        let mut item: AccountTrack = serde_json::from_value(serde_json::json!({
+            "id": "test", "title": "Title", "artists": [{"id":"a", "name":"Artist"}],
+            "durationMs": 120000, "cover": null, "coverUrl": "/art.jpg"
+        })).unwrap();
+        item.map_cover_url(|path| format!("https://example.invalid{path}"));
+        assert_eq!(client_track::Track::from(item).cover_url, "https://example.invalid/art.jpg");
+    }
 
     #[test]
     fn older_account_snapshots_keep_the_track_and_artwork() {
