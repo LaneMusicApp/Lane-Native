@@ -180,7 +180,10 @@ impl Loaded {
 const SHARE_PREFIX: &str = "https://lane-app.site/s/";
 
 fn bio_token(line: &str) -> Option<&str> {
-    let token = line.trim().strip_prefix(SHARE_PREFIX)?;
+    let line = line.trim();
+    let prefix = line.get(..SHARE_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(SHARE_PREFIX) { return None; }
+    let token = &line[SHARE_PREFIX.len()..];
     (token.len() == 22 && token.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
         .then_some(token)
 }
@@ -188,12 +191,17 @@ fn bio_token(line: &str) -> Option<&str> {
 fn bio_parts(bio: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     for line in bio.lines() {
+        let lowered = line.to_ascii_lowercase();
         let mut start = 0;
-        for (offset, _) in line.match_indices(SHARE_PREFIX) {
+        for (offset, _) in lowered.match_indices(SHARE_PREFIX) {
             let end = offset + SHARE_PREFIX.len() + 22;
             let Some(link) = line.get(offset..end) else { continue };
+            let suffix = &line[end..];
+            let after_link = suffix.chars().next().is_some_and(|c| {
+                !c.is_whitespace() && !")]>\",.!;:»?#".contains(c) && suffix != "/"
+            });
             if line[..offset].chars().next_back().is_some_and(|c| !c.is_whitespace() && !"([<\"«,;".contains(c))
-                || line[end..].chars().next().is_some_and(|c| !c.is_whitespace() && !")]>\",.!;:»".contains(c)) {
+                || after_link {
                 continue;
             }
             if bio_token(link).is_none() { continue; }
@@ -415,6 +423,9 @@ mod tests {
         let bio = format!("{link}/extra {link}");
         assert_eq!(bio_parts(&bio), [format!("{link}/extra"), link.clone()]);
         assert_eq!(bio_token(&format!("{link}/extra")), None);
+        let uppercase_prefix = format!("{}{}", SHARE_PREFIX.to_ascii_uppercase(), token);
+        assert_eq!(bio_token(&uppercase_prefix), Some(token));
+        assert_eq!(bio_parts(&format!("{link}?from=profile {link}/")), [link.as_str(), "?from=profile", link.as_str(), "/"]);
         assert_eq!(bio_token(&link.replace("lane-app.site", "example.invalid")), None);
         assert_eq!(bio_token("https://lane-app.site/s/short"), None);
     }

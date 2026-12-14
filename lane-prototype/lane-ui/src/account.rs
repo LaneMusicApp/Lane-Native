@@ -1698,6 +1698,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                         .filter(|t| t.only_on_device.is_none() && t.catalog_unavailable != Some(true)
                             && seen.insert(t.id.clone()))
                         .take(missing).cloned());
+                    if tracks.len() != lane_core::mixes::TRACKS_PER_MIX { return None; }
                     Some(MixCard {
                         index: index as i32 + 1,
                         id: mix.id,

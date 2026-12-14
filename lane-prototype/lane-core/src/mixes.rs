@@ -233,6 +233,10 @@ fn build_daily_mixes_with(
             mix.track_ids.push(track.id.clone());
         }
     }
+    mixes.retain(|mix| mix.track_ids.len() >= per_mix.max(MIN_MIX_TRACKS));
+    for (index, mix) in mixes.iter_mut().enumerate() {
+        mix.index = index + 1;
+    }
     mixes
 }
 
@@ -295,7 +299,7 @@ mod tests {
 
     #[test]
     fn mixes_group_top_artists_and_keep_artist_names_unique() {
-        let library: Vec<Track> = (0..40)
+        let library: Vec<Track> = (0..60)
             .map(|n| track(&format!("t{n}"), ["Solo", "Duo", "Trio"][n % 3], &[]))
             .collect();
         let seeds: Vec<MixSeed> = library.iter().take(12).cloned().map(MixSeed::liked).collect();
@@ -304,7 +308,7 @@ mod tests {
         assert!(!mixes.is_empty());
         for (position, mix) in mixes.iter().enumerate() {
             assert_eq!(mix.index, position + 1);
-            assert!(mix.track_ids.len() >= MIN_MIX_TRACKS);
+            assert_eq!(mix.track_ids.len(), 20);
             assert!(mix.artists.len() <= MIX_ARTIST_COUNT);
             let unique: HashSet<_> = mix.artists.iter().map(|a| a.to_lowercase()).collect();
             assert_eq!(unique.len(), mix.artists.len());
@@ -324,6 +328,13 @@ mod tests {
         assert_eq!(mixes.len(), 2);
         assert!(mixes.iter().all(|mix| mix.track_ids.len() == 30));
         assert_eq!(mixes.iter().flat_map(|mix| &mix.track_ids).collect::<HashSet<_>>().len(), 60);
+    }
+
+    #[test]
+    fn does_not_publish_daily_mixes_shorter_than_thirty_tracks() {
+        let library: Vec<_> = (0..29).map(|i| track(&i.to_string(), "Artist", &[])).collect();
+        let seeds = library.iter().take(10).cloned().map(MixSeed::liked).collect::<Vec<_>>();
+        assert!(build_daily_mixes(&seeds, &library.iter().collect::<Vec<_>>()).is_empty());
     }
 
     #[test]

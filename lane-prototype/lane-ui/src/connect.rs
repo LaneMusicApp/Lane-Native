@@ -188,6 +188,7 @@ impl Session {
             )
         {
             self.pending = Some((target.to_owned(), p.queue().session(), now()));
+            settings.set_pairing_status("Transferring…".into());
         } else {
             settings.set_pairing_status("Could not transfer playback.".into());
         }
@@ -252,6 +253,7 @@ impl Session {
                 self.peers.retain(|p| p.id != id);
                 if self.pending.as_ref().is_some_and(|(target, _, _)| target == id) {
                     self.pending = None;
+                    settings.set_pairing_status("The other device disconnected before playback transferred.".into());
                 }
             }
             "state" => {
@@ -278,6 +280,8 @@ impl Session {
                     }
                     self.pending = None;
                     self.was_active = false;
+                    settings.set_pairing_status("Playback transferred.".into());
+                    ui.global::<crate::App>().set_devices_open(false);
                     publish_player(ui, state);
                 } else if playing && matches!(value["state"]["status"].as_str(), Some("playing" | "loading"))
                     && (remote_epoch > self.epoch || (remote_epoch == self.epoch && id > self.id.as_str())) {
@@ -407,6 +411,7 @@ fn clear(settings: &Settings) {
     settings.set_peers(ModelRc::default());
     settings.set_pairing_code("".into());
     settings.set_pairing_status("".into());
+    settings.set_connect_linked(false);
 }
 
 /// Exercise the production receiver and its state responses against the PCM
@@ -479,6 +484,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             settings.set_pairing_code(code.into());
             settings.set_pairing_status("Connecting…".into());
             *active.borrow_mut() = Some(session);
+            settings.set_connect_linked(true);
         }
     });
     settings.on_transfer({
@@ -521,6 +527,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                     Ok(link) => {
                         *active = Some(Session::new(&state, link, true));
                         settings.set_pairing_status("Connecting…".into());
+                        settings.set_connect_linked(true);
                     }
                     Err(_) => {
                         settings.set_pairing_status("Connection failed".into());
@@ -549,6 +556,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                 }
             }
         }
+        if session.pending.as_ref().is_some_and(|(_, _, started)| now().saturating_sub(*started) >= 20_000) {
+            session.pending = None;
+            settings.set_pairing_status("The other device did not respond. Try again.".into());
+        }
         let old = session.peers.len();
         session.peers.retain(|p| now().saturating_sub(p.seen) < 150_000);
         if changed || old != session.peers.len() {
@@ -557,7 +568,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             settings.set_playing_peer(playing);
             settings.set_peers(ModelRc::new(VecModel::from(session.peers.iter().map(|p| p.name.as_str().into()).collect::<Vec<_>>())));
             settings.set_pairing_status(if !session.online { "Connecting…" } else if session.peers.is_empty() {
-                "No other devices online. Enter the same pairing code in Lane on your other device."
+                "No other devices online. Open Lane on another device signed in to this account."
             } else { "Tap to play here" }.into());
         }
         let state = state.borrow();

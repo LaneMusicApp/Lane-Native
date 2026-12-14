@@ -26,6 +26,38 @@ const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
 pub const COUNTRY_TRACKS: usize = 25;
 
+fn require_country_tracks(mut tracks: Vec<Track>) -> Result<Vec<Track>, String> {
+    let mut seen = HashSet::new();
+    tracks.retain(|track| !track.id.is_empty()
+        && track.catalog_unavailable != Some(true)
+        && track.only_on_device.is_none()
+        && seen.insert(track.id.clone()));
+    if tracks.len() < COUNTRY_TRACKS {
+        return Err(format!("Only {} of {COUNTRY_TRACKS} playable tracks found", tracks.len()));
+    }
+    tracks.truncate(COUNTRY_TRACKS);
+    Ok(tracks)
+}
+
+#[cfg(test)]
+mod country_mix_tests {
+    use super::*;
+
+    #[test]
+    fn country_mix_requires_twenty_five_tracks_and_caps_extra_results() {
+        let tracks = |count| (0..count).map(|n| Track {
+            id: n.to_string(), ..Track::default()
+        }).collect::<Vec<_>>();
+        assert!(require_country_tracks(tracks(COUNTRY_TRACKS - 1)).is_err());
+        assert_eq!(require_country_tracks(tracks(COUNTRY_TRACKS)).unwrap().len(), COUNTRY_TRACKS);
+        assert_eq!(require_country_tracks(tracks(COUNTRY_TRACKS + 2)).unwrap().len(), COUNTRY_TRACKS);
+        let mut duplicates = tracks(COUNTRY_TRACKS);
+        let first_id = duplicates[0].id.clone();
+        duplicates[1].id = first_id;
+        assert!(require_country_tracks(duplicates).is_err());
+    }
+}
+
 fn extend_country(tracks: &mut Vec<Track>, candidates: impl IntoIterator<Item = Track>) {
     let mut seen: HashSet<_> = tracks.iter().map(|track| track.id.clone()).collect();
     tracks.extend(candidates.into_iter()
@@ -717,7 +749,7 @@ impl Catalog {
         let mut tracks = Vec::new();
         if let Ok(chart) = chart {
             let deadline = std::time::Instant::now() + Duration::from_secs(9);
-            for batch in chart.feed.results.chunks(8) {
+            for batch in chart.feed.results.chunks(16) {
                 if tracks.len() == COUNTRY_TRACKS || std::time::Instant::now() >= deadline { break; }
                 let matches = std::thread::scope(|scope| {
                     let jobs: Vec<_> = batch.iter().map(|song| scope.spawn(move || {
@@ -748,8 +780,7 @@ impl Catalog {
                 extend_country(&mut tracks, results);
             }
         }
-        if tracks.is_empty() { return Err("No playable tracks found for this country".into()); }
-        Ok(tracks)
+        require_country_tracks(tracks)
     }
 
     pub fn audius_collection(&self, kind: catalog::DetailKind, id: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
