@@ -273,6 +273,8 @@ export global App {
     in property <string> lyrics-status: "Select a track";
     in property <string> lyrics-source;
     in property <string> lyrics-provider;
+    in property <[string]> lyrics-providers;
+    callback select-lyrics-provider(int);
     in-out property <bool> lyrics-flow: true;
     pure callback flow-frame(LyricRow, float) -> FlowFrame;
     in-out property <bool> lyrics-picker;
@@ -2789,11 +2791,12 @@ component FullscreenPlayer inherits Rectangle {
                 label: "Lane Flow"; icon: @image-url("icons/sparkles.svg"); selected: root.flow;
                 clicked => { App.lyrics-flow = true; App.lyrics-picker = false; }
             }
-            LyricsChoice {
-                label: root.provider; icon: @image-url("icons/list.svg"); selected: !root.flow;
-                clicked => { App.lyrics-flow = false; App.lyrics-picker = false; }
+            for provider[index] in App.lyrics-providers: LyricsChoice {
+                label: provider == "My lyrics" ? Language.t("Your lyrics") : Language.t(provider);
+                icon: @image-url("icons/list.svg"); selected: !root.flow && App.lyrics-provider == provider;
+                clicked => { App.select-lyrics-provider(index); App.lyrics-flow = false; App.lyrics-picker = false; }
             }
-            if root.custom && App.lyrics-can-edit: LyricsChoice {
+            if App.lyrics-can-edit: LyricsChoice {
                 label: Language.t("Edit lyrics"); icon: @image-url("icons/list-plus.svg");
                 clicked => { App.lyrics-picker = false; App.edit-track-lyrics(-1); }
             }
