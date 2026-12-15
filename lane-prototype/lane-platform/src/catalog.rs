@@ -24,7 +24,7 @@ const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
-pub const COUNTRY_TRACKS: usize = 25;
+pub const COUNTRY_TRACKS: usize = 30;
 
 fn require_country_tracks(mut tracks: Vec<Track>) -> Result<Vec<Track>, String> {
     let mut seen = HashSet::new();
@@ -44,7 +44,7 @@ mod country_mix_tests {
     use super::*;
 
     #[test]
-    fn country_mix_requires_twenty_five_tracks_and_caps_extra_results() {
+    fn country_mix_requires_thirty_tracks_and_caps_extra_results() {
         let tracks = |count| (0..count).map(|n| Track {
             id: n.to_string(), ..Track::default()
         }).collect::<Vec<_>>();
@@ -299,12 +299,14 @@ impl Catalog {
         struct Response { feed: Feed }
         #[derive(Deserialize)]
         struct Feed { results: Vec<AppleSong> }
-        let request = if self.lane.as_str().trim_end_matches('/') == LANE_API {
+        let direct = || {
             self.client.get(format!("https://rss.marketingtools.apple.com/api/v2/{country}/music/most-played/{size}/songs.json"))
-        } else {
+        };
+        let proxy = || {
             self.client.get(self.lane.join("/v1/public/charts/apple").expect("valid endpoint"))
                 .query(&[("country", country), ("size", &size.to_string())])
         };
+        let load = |request| -> Result<Vec<AppleSong>, String> {
         let response: Response = json(request, "Apple Music charts")?;
         let mut seen = HashSet::new();
         let songs: Vec<_> = response.feed.results.into_iter().map(|mut song| {
@@ -319,6 +321,12 @@ impl Catalog {
         }).filter(|song|
             !song.id.is_empty() && !song.title.is_empty() && seen.insert(song.id.clone())).take(size).collect();
         if songs.is_empty() { Err("Apple Music chart is empty".into()) } else { Ok(songs) }
+        };
+        if self.lane.as_str().trim_end_matches('/') == LANE_API {
+            load(direct()).or_else(|_| load(proxy()))
+        } else {
+            load(proxy()).or_else(|_| load(direct()))
+        }
     }
 
     pub fn popular(&self) -> Result<Vec<Track>, String> {
@@ -369,7 +377,7 @@ impl Catalog {
                 _ => None,
             }).collect::<Vec<_>>()
         });
-        let audius = self.audius_tracks("search", &[("query", query), ("limit", "25")], COUNTRY_TRACKS);
+        let audius = self.audius_tracks("search", &[("query", query), ("limit", "30")], COUNTRY_TRACKS);
         let mut tracks = match (lane, audius) {
             (Ok(mut lane), Ok(audius)) => { lane.extend(audius); lane }
             (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) if !tracks.is_empty() => tracks,
@@ -1789,9 +1797,9 @@ mod audio_transport_tests {
         let mut tracks = Vec::new();
         extend_country(&mut tracks, [track(3), track(2), Track::default(), track(3)]);
         extend_country(&mut tracks, (1..50).map(track));
-        assert_eq!(tracks.len(), 25);
+        assert_eq!(tracks.len(), 30);
         assert_eq!(tracks.iter().take(4).map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3", "2", "1", "4"]);
-        assert_eq!(tracks.last().unwrap().id, "25");
+        assert_eq!(tracks.last().unwrap().id, "30");
     }
 
     /// An isolated loopback provider: no account, public service or licensed

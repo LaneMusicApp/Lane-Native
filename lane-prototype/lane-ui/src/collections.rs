@@ -460,7 +460,22 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
         } else {
             state.saved_collection_dates.get(&(row.kind, row.id.to_string())).copied().unwrap_or_default()
         };
-        (match row.kind { 0 => 0, LOCAL => 1, CACHED => 2, _ => 3 }, std::cmp::Reverse(timestamp))
+        let order = match row.kind {
+            0 => 0, LOCAL => 1, CACHED => 2,
+            PLAYLIST if state.youtube_playlists.iter().any(|tile| tile.id == row.id) => 3,
+            OWNED => {
+                let playlist = &state.playlists[row.position as usize];
+                let source = lane_platform::account::playlist_source(playlist.description.as_deref().unwrap_or_default());
+                let title = playlist.title.to_lowercase();
+                match source {
+                    Some("yandex") => 4,
+                    Some("spotify") if title.contains("liked songs") || title.contains("likes songs") => 5,
+                    _ => 6,
+                }
+            }
+            _ => 6,
+        };
+        (order, std::cmp::Reverse(timestamp))
     });
     rows
 }

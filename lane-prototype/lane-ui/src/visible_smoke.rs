@@ -1236,7 +1236,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(collection_enqueues.get(), 1, "Daily Mix queue action");
                 app.invoke_nav(0);
                 app.invoke_open_collection(crate::CollectionRow {
-                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 25 · Russia".into(),
+                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 30 · Russia".into(),
                     ..Default::default()
                 });
             }

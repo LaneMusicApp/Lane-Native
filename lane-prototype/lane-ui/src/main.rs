@@ -634,6 +634,8 @@ impl State {
         if self.remote_tracks.len() <= HIGH_WATER { return; }
         let app = ui.global::<App>();
         let mut keep = HashSet::new();
+        keep.extend(app.get_search_history().iter().filter(|row| row.kind == 1)
+            .map(|row| row.track.index as usize));
         for list in [&self.popular, &self.trending, &self.search_results,
                      &self.visible_likes, &self.playable_likes, &self.local_media.indices] {
             keep.extend(list.iter().copied());
@@ -1862,21 +1864,34 @@ fn publish_search_history(ui: &MainWindow, state: &mut State) {
     state.desktop.player.preferences.migrate_search_history();
     let history = &state.desktop.player.preferences.search_items;
     let shown = app.get_search_history();
-    if shown.row_count() == history.len() && shown.iter().zip(history).all(|(row,item)| row.key.as_str() == item.key().as_str() && match item { SearchHistoryItem::Query { title } => row.title.as_str() == title.as_str(), SearchHistoryItem::Track { track } => row.title.as_str() == track.title.as_str(), SearchHistoryItem::Collection { title, .. } => row.title.as_str() == title.as_str() }) {
+    if shown.row_count() == history.len() && shown.iter().zip(history).all(|(row,item)| {
+        row.key.as_str() == item.key().as_str() && match item {
+            SearchHistoryItem::Query { title } | SearchHistoryItem::Collection { title, .. } => row.title.as_str() == title,
+            SearchHistoryItem::Track { track } => row.title.as_str() == track.title
+                && row.track.liked == state.liked_ids.contains(&track.id)
+                && state.index_of(&track.id) == Some(row.track.index as usize),
+        }
+    }) {
         return;
     }
     let history = history.clone();
     let rows = history.into_iter().map(|item| {
         let key = item.key();
+        let mut track_row = TrackRow::default();
         let (kind, title, subtitle, cover) = match item {
             SearchHistoryItem::Query { title } => (0, title, String::new(), String::new()),
-            SearchHistoryItem::Track { track } => (1, track.title, track.artists, track.cover_url),
+            SearchHistoryItem::Track { track } => {
+                let index = state.index_of(&track.id).unwrap_or_else(|| state.register_tracks(vec![track.clone()])[0]);
+                track_row = state.track_row(index);
+                (1, track.title, track.artists, track.cover_url)
+            }
             SearchHistoryItem::Collection { kind, title, subtitle, cover_url, .. } =>
                 (if kind == collections::ARTIST { 3 } else { 2 }, title, subtitle, cover_url),
         };
         SearchHistoryRow { key: key.into(), kind, title: title.into(), subtitle: subtitle.into(),
-            cover_slot: state.register_cover(&cover) }
+            track: track_row, cover_slot: state.register_cover(&cover) }
     }).collect::<Vec<_>>();
+    app.set_search_history_height(rows.iter().map(|row| if row.kind == 0 { 46.0 } else { 70.0 }).sum());
     app.set_search_history(ModelRc::new(VecModel::from(rows)));
 }
 

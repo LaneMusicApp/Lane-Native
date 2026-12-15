@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 
 use lane_platform::catalog::Catalog;
+use lane_platform::artwork_cache::ArtworkCache;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -35,6 +36,7 @@ struct Entry {
 }
 
 struct Request {
+    disk: Option<ArtworkCache>,
     key: CoverKey,
     source: CoverSource,
     target: u32,
@@ -47,12 +49,22 @@ pub enum CoverSource {
     Banner(std::sync::Arc<str>),
 }
 
+impl CoverSource {
+    fn url(&self) -> Option<&str> {
+        match self {
+            Self::Remote(url) | Self::Banner(url) if !url.starts_with("data:") => Some(url),
+            _ => None,
+        }
+    }
+}
+
 struct Response {
     key: CoverKey,
     decoded: Result<SharedPixelBuffer<Rgba8Pixel>, String>,
 }
 
 pub struct CoverCache {
+    pub disk: Option<ArtworkCache>,
     budget: usize,
     used: usize,
     entries: HashMap<CoverKey, Entry>,
@@ -74,8 +86,27 @@ impl CoverCache {
         catalog: Option<Catalog>,
         notify: impl Fn() + Clone + Send + 'static,
     ) -> Self {
-        let (request_tx, request_rx) = std::sync::mpsc::sync_channel::<Request>(48);
+        let (request_tx, disk_rx) = std::sync::mpsc::sync_channel::<Request>(96);
+        let (network_tx, request_rx) = std::sync::mpsc::sync_channel::<Request>(96);
         let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Response>(2);
+        let disk_result = result_tx.clone();
+        let disk_notify = notify.clone();
+        std::thread::spawn(move || {
+            while let Ok(request) = disk_rx.recv() {
+                if let Some(cache) = &request.disk
+                    && let Some(url) = request.source.url()
+                    && let Some(bytes) = cache.read(url, Duration::from_secs(7 * 86400))
+                {
+                    let hit = decode(&request, None, Some(bytes));
+                    if hit.decoded.is_ok() {
+                        if disk_result.send(hit).is_err() { break; }
+                        disk_notify();
+                        continue;
+                    }
+                }
+                if network_tx.send(request).is_err() { break; }
+            }
+        });
         let request_rx = std::sync::Arc::new(std::sync::Mutex::new(request_rx));
 
         for _ in 0..4 {
@@ -94,7 +125,7 @@ impl CoverCache {
                                 Err(_) => break,
                             }
                         };
-                        let decoded = decode(request, catalog.as_ref());
+                        let decoded = decode(&request, catalog.as_ref(), None);
                         if result_tx.send(decoded).is_err() {
                             break;
                         }
@@ -105,6 +136,7 @@ impl CoverCache {
         }
 
         Self {
+            disk: None,
             budget: budget_bytes,
             used: 0,
             peak_used: 0,
@@ -135,7 +167,10 @@ impl CoverCache {
         if (target as usize).pow(2) * 4 <= self.budget
             && !self.pending.contains(&key) && !self.failed.contains_key(&key.source_variant())
         {
-            match self.request_tx.try_send(Request { key, source: source(), target }) {
+            if self.pending.len() >= 96 {
+                self.queue_full = true;
+            } else {
+            match self.request_tx.try_send(Request { key, source: source(), target, disk: self.disk.clone() }) {
                 Ok(()) => {
                     self.pending.insert(key);
                     self.requested += 1;
@@ -143,8 +178,13 @@ impl CoverCache {
                 Err(TrySendError::Full(_)) => self.queue_full = true,
                 Err(TrySendError::Disconnected(_)) => {}
             }
+            }
         }
-        Image::default()
+        // Keep the existing thumbnail visible while another resolution loads.
+        self.entries.iter().filter(|(other, _)| other.cover == key.cover
+            && other.blurred == key.blurred && (other.corner_radius == 0) == (key.corner_radius == 0))
+            .min_by_key(|(other, _)| other.size.abs_diff(key.size))
+            .map(|(_, entry)| entry.image.clone()).unwrap_or_default()
     }
 
     fn touch(&mut self, key: CoverKey) {
@@ -158,7 +198,7 @@ impl CoverCache {
     pub fn poll(&mut self) -> Option<(CoverKey, bool)> {
         let Response { key, decoded } = self.result_rx.try_recv().ok()?;
         self.pending.remove(&key);
-        let retry = self.pending.len() < 24 && std::mem::take(&mut self.queue_full);
+        let retry = self.pending.len() < 72 && std::mem::take(&mut self.queue_full);
         let pixels = match decoded {
             Ok(rgba) => rgba,
             Err(error) => {
@@ -214,8 +254,8 @@ impl CoverCache {
     }
 }
 
-fn decode(request: Request, catalog: Option<&Catalog>) -> Response {
-    let decoded = match request.source {
+fn decode(request: &Request, catalog: Option<&Catalog>, cached: Option<Vec<u8>>) -> Response {
+    let decoded = match &request.source {
         CoverSource::File(path) => std::fs::File::open(path)
             .map_err(|error| error.to_string())
             .and_then(|file| decode_image(BufReader::new(file), request.target)),
@@ -223,13 +263,22 @@ fn decode(request: Request, catalog: Option<&Catalog>) -> Response {
             .ok_or_else(|| "No local cover".to_owned())
             .and_then(|path| std::fs::File::open(path).map_err(|error| error.to_string()))
             .and_then(|file| decode_image(BufReader::new(file), request.target)),
-        CoverSource::Remote(url) => catalog.ok_or_else(|| "Catalog is offline".to_owned())
-            .and_then(|catalog| catalog.cover(&url))
-            .and_then(|bytes| decode_image(Cursor::new(bytes), request.target)),
-        CoverSource::Banner(url) => catalog.ok_or_else(|| "Catalog is offline".to_owned())
-            .and_then(|catalog| catalog.cover(&url))
-            .and_then(|bytes| read_image(Cursor::new(bytes)))
-            .map(|image| image.thumbnail(request.target, request.target).into_rgba8()),
+        CoverSource::Remote(url) | CoverSource::Banner(url) => {
+            let hit = cached.is_some();
+            cached.map(Ok).unwrap_or_else(|| catalog.ok_or_else(|| "Catalog is offline".to_owned())
+                .and_then(|catalog| catalog.cover(url))).and_then(|bytes| {
+                let reader = Cursor::new(&bytes);
+                let image = if matches!(request.source, CoverSource::Banner(_)) {
+                    read_image(reader)?.thumbnail(request.target, request.target).into_rgba8()
+                } else {
+                    decode_image(reader, request.target)?
+                };
+                if !hit && let Some(cache) = &request.disk && request.source.url().is_some() {
+                    let _ = cache.store(url, &bytes);
+                }
+                Ok(image)
+            })
+        }
     }.map(|mut rgba| {
         if request.key.blurred {
             // CSS blur(24px) on a 1260px square at the reference window size.

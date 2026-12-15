@@ -216,6 +216,14 @@ fn bio_parts(bio: &str) -> Vec<&str> {
     parts
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LinkPreview {
+    backend: String,
+    username: String,
+    title: Option<String>,
+    avatar: Option<String>,
+}
+
 fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     let app = ui.global::<App>();
     let weak = ui.as_weak();
@@ -225,16 +233,35 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         let Some(catalog) = catalog.clone() else { return };
         if bio.len() > 2000 || !bio.contains(SHARE_PREFIX) { return; }
         let weak = weak.clone();
+        let Some(ui) = weak.upgrade() else { return };
+        let viewer = ui.global::<App>().get_account_profile().owner.to_string();
         let send = send.clone();
         let owner = owner.to_string();
         let bio = bio.to_string();
         std::thread::spawn(move || {
+            let cache = crate::desktop::profile_dir().ok().filter(|_| !viewer.is_empty())
+                .map(|root| lane_platform::artwork_cache::ArtworkCache::new(&root, &viewer));
             let mut profiles = std::collections::HashMap::new();
             for token in bio_parts(&bio).into_iter().filter_map(bio_token) {
                 if profiles.len() == 12 { break; }
-                profiles.entry(token.to_owned()).or_insert_with(|| catalog.shared_profile(token));
+                profiles.entry(token.to_owned()).or_insert_with(|| {
+                    let key = format!("bio:{token}");
+                    if let Some(cache) = &cache
+                        && let Some(bytes) = cache.read(&key, std::time::Duration::from_secs(900))
+                        && let Ok(preview) = serde_json::from_slice::<LinkPreview>(&bytes)
+                    {
+                        return Some(preview);
+                    }
+                    let p = catalog.shared_profile(token)?;
+                    let preview = LinkPreview { backend: p.backend, username: p.social.username,
+                        title: p.display_name, avatar: p.avatar_url };
+                    if let Some(cache) = &cache && let Ok(bytes) = serde_json::to_vec(&preview) {
+                        let _ = cache.store(&key, &bytes);
+                    }
+                    Some(preview)
+                });
             }
-            if send.send((own, owner, bio, profiles)).is_ok() {
+            if send.send((viewer, own, owner, bio, profiles)).is_ok() {
                 let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_bio_ready());
             }
         });
@@ -244,12 +271,19 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     app.on_bio_ready(move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
-        while let Ok((own, owner, bio, profiles)) = receive.try_recv() {
+        while let Ok((viewer, own, owner, bio, profiles)) = receive.try_recv() {
+            if app.get_account_profile().owner != viewer.as_str() { continue; }
             let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner != owner.as_str() || card.bio != bio.as_str() { continue; }
             let lines = bio_parts(&bio).into_iter().map(|line| {
                 if let Some(Some(profile)) = bio_token(line).and_then(|id| profiles.get(id)) {
-                    return collections::profile_rows(&mut state.borrow_mut(), vec![profile.clone()]).remove(0);
+                    let username = &profile.username;
+                    let avatar = profile.avatar.as_deref().unwrap_or_default();
+                    let title = profile.title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(username);
+                    let mut row = collections::row(collections::USER, &format!("{}:{username}", profile.backend),
+                        title, &format!("@{username} · Profile"), avatar);
+                    row.cover_slot = state.borrow_mut().register_cover(avatar);
+                    return row;
                 }
                 CollectionRow { title: line.into(), ..Default::default() }
             }).collect::<Vec<_>>();

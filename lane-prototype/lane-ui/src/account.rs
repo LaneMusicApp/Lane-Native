@@ -1581,6 +1581,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     match event {
         Event::Signup(response) => signup::apply(&auth, response),
         Event::User(user, owner, _) => {
+            state.covers.disk = crate::desktop::profile_dir().ok()
+                .map(|root| lane_platform::artwork_cache::ArtworkCache::new(&root, &owner));
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             state.desktop.providers.set_owner(ui, Some(&owner));
             let mut card = app.get_account_profile();

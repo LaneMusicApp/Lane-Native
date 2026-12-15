@@ -5,6 +5,26 @@ Lane, уменьшив потребление ресурсов, не измен�
 дизайн, привычные сценарии и каналы обновлений. Код старого Lane остаётся
 эталоном поведения и запасным рабочим клиентом до приёмки.
 
+### Desktop 15 декабря — исходная матрица и TODO
+
+| Worktree / база | Ответственный | Исходное состояние | Проверка / блокер |
+|---|---|---|---|
+| main 38e47fd | launcher | чистый | `lane-native --which` → main |
+| glowing-pixel / swift-tiger 38e47fd | интегратор (main.rs, app.slint, settings, UI) | 12 идентичных файлов, включая artwork_cache.rs; продолжение в swift-tiger, desktop-parity-dec15 | diff --check OK, тесты ещё не запускались |
+| swift-tiger | Connect | platform/ui connect.rs | нет A17, тестовой пары |
+| swift-tiger | каталог | collections.rs, trends.rs, catalog.rs | проверить TTL, partial, restart |
+| Lane-main e88f753 / lanes-app-main без Git | только чтение | локальные эталоны | нет парного baseline |
+
+Очередь проверки (пункты задания; до результатов NOT STARTED, кроме указанных):
+
+- P0 1: идентичность, статусы relay, heartbeat, Mirror, pairing, handoff 8 и двусторонняя проверка.
+- P0 2,4: Top 30 и raw cache IMPLEMENTED частично в исходном diff; TTL, stale, atomic, изоляция, нагрузка и offline restart.
+- P1 3,5–8: миксы 0–2000+, поиск и история, меню по контексту, сортировка и сетка, создание/импорт с проверкой повторной отправки.
+- P1 9–12: активные индикаторы, sidebar, палитра и рекомендации Vibe, Tune, прерывание анимаций.
+- P0 13: разрешение доступных форматов, истечение URL, seek, first PCM, 30 min.
+- P1 14–15: bio, Flow, Discord, OAuth, A/B экранов 1200×780 и 1100×705, процессные метрики и кадры 60/120/144.
+- P0 16–18: подписанное обновление/rollback, Wayland shortcuts, staged migration, три desktop CI на итоговом SHA. P2: отдельная мобильная приёмка.
+
 ### Интеграция (14 декабря 2026)
 
 Синтетический чарт России расширен с 12 до 25 треков: `home-smoke` проверяет
