@@ -112,7 +112,7 @@ export component ChromeButton inherits Rectangle {
         background: root.primary ? (Theme.light ? Theme.foreground : #f4f4f4) : root.enabled && !Shell.settings-open && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? (Theme.light ? Theme.panel : #292929) : root.rest;
         border-width: keys.has-focus && root.enabled ? 1px : 0px;
         border-color: Theme.secondary;
-        animate width, height { duration: 100ms; easing: ease-out; }
+        animate width, height { duration: root.nav ? 0ms : 100ms; easing: ease-out; }
         animate background { duration: 150ms; }
 
         property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : 0.7;
@@ -126,7 +126,7 @@ export component ChromeButton inherits Rectangle {
         }
         Text {
             x: root.caption-left + (root.show-caption ? 0px : -4px);
-            width: max(0px, parent.width - self.x - 8px);
+            width: root.nav ? 178px - self.x - 8px : max(0px, parent.width - self.x - 8px);
             text: root.caption;
             color: root.caption-color;
             vertical-alignment: center;
@@ -193,8 +193,9 @@ export component LaneSidebar inherits Rectangle {
     border-bottom-left-radius: self.border-top-left-radius;
     border-top-right-radius: 4px;
     border-bottom-right-radius: 4px;
-    background: Shell.expanded && !Theme.light ? @linear-gradient(90deg, #00000080 0%, #00000047 100%) : Theme.surface;
-    backdrop-blur: Shell.expanded && page == 0 ? 18px : 0px;
+    property <float> expansion: clamp((self.width - 58px) / 142px, 0, 1);
+    background: @linear-gradient(90deg, Theme.surface.transparentize(0.5 * self.expansion) 0%, Theme.surface.transparentize(0.72 * self.expansion) 100%);
+    backdrop-blur: page == 0 ? 18px * self.expansion : 0px;
     clip: true;
     tooltip-delay := Timer {
         interval: 200ms;
@@ -295,8 +296,8 @@ export component LaneSidebar inherits Rectangle {
                 }
             }
             Text {
-                x: 44px;
-                width: max(0px, parent.width - 52px);
+                x: Shell.expanded ? 44px : 40px;
+                width: 126px;
                 text: pin.title;
                 font-size: 13px;
                 font-weight: 500;
@@ -304,7 +305,8 @@ export component LaneSidebar inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
                 opacity: Shell.expanded ? 1 : 0;
-                animate opacity { duration: 140ms; easing: ease-out; }
+                animate x { duration: 180ms; delay: Shell.expanded ? 45ms : 0ms; easing: ease-out; }
+                animate opacity { duration: 140ms; delay: Shell.expanded ? 45ms : 0ms; easing: ease-out; }
             }
             property <bool> tooltip-active: pin-hit.has-hover;
             changed tooltip-active => {

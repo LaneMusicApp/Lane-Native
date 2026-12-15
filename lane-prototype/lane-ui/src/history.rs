@@ -53,7 +53,7 @@ impl Source {
                 .or_else(|| self.mix_index(state).filter(|n| *n > 0).map(|n| format!("Daily Mix {n}"))),
             Self::Album(_) => state.track(track).map(|t| t.album.as_ref().map_or_else(|| t.title.clone(), |a| a.title.clone()).to_string()),
             Self::Radio(_) => state.track(track).map(|t| format!("Radio: {}", t.title)),
-            Self::Country(id) => country_code(id).and_then(super::home::country_name).map(|name| format!("Top 25 · {name}")),
+            Self::Country(id) => country_code(id).and_then(super::home::country_name).map(|name| format!("Top 30 · {name}")),
             _ => None,
         }.filter(|title| !title.is_empty()).unwrap_or_else(|| self.label().into())
     }

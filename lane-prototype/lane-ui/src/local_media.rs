@@ -292,7 +292,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let mut state = state.borrow_mut();
             let tracks = state.local_media.indices.iter().filter_map(|&index| state.track(index).cloned()).collect::<Vec<_>>();
             if tracks.is_empty() { return; }
-            state.desktop.shuffle_tracks(tracks, "local");
+            state.shuffle_selection(tracks, "local");
             publish_player(&ui, &mut state);
         }
     });

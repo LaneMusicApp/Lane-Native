@@ -33,6 +33,33 @@ pub(super) fn sync_switches<T: Clone + PartialEq + 'static, K: PartialEq>(
     current
 }
 
+fn distribution_name(release: &str) -> Option<String> {
+    ["NAME=", "PRETTY_NAME="].iter().find_map(|key| {
+        let value = release.lines().find_map(|line| line.strip_prefix(key))?
+            .trim().trim_matches(['"', '\'']).trim();
+        if value.is_empty() || value.chars().any(char::is_control) { return None; }
+        Some(format!("PC ({})", value.chars().take(35).collect::<String>()))
+    })
+}
+
+pub(super) fn default_device_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        if cfg!(target_os = "windows") { return "PC (Windows)".into(); }
+        if cfg!(target_os = "macos") { return "Mac".into(); }
+        ["/etc/os-release", "/usr/lib/os-release"].into_iter()
+            .find_map(|path| distribution_name(&std::fs::read_to_string(path).ok()?))
+            .unwrap_or_else(|| "PC (Linux)".into())
+    })
+}
+
+#[test]
+fn linux_connect_name_prefers_short_distro_and_handles_missing_fields() {
+    assert_eq!(distribution_name("PRETTY_NAME=\"Fedora Linux 43\"\nNAME=\"Fedora Linux\"").as_deref(), Some("PC (Fedora Linux)"));
+    assert_eq!(distribution_name("NAME=''\nPRETTY_NAME='Test Linux'").as_deref(), Some("PC (Test Linux)"));
+    assert_eq!(distribution_name("ID=test"), None);
+}
+
 fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     let d = &prefs.discord;
     let sync_rows = |current, rows| sync_switches(current, rows, |row: &IntegrationRow| row.option);
@@ -65,7 +92,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_sync_theme(prefs.sync_theme);
     settings.set_connect_account(prefs.connect_account);
     settings.set_device_name(if prefs.device_name.is_empty() {
-        if cfg!(target_os = "windows") { "PC (Windows)" } else if cfg!(target_os = "macos") { "Mac" } else { "PC (Linux)" }
+        default_device_name()
     } else { &prefs.device_name }.into());
     settings.set_download_likes(prefs.download_likes);
     settings.set_download_limit(match prefs.download_limit_gb { n @ (2 | 5 | 20 | 255) => n.into(), _ => 5 });

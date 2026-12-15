@@ -5,6 +5,142 @@ Lane, уменьшив потребление ресурсов, не измен�
 дизайн, привычные сценарии и каналы обновлений. Код старого Lane остаётся
 эталоном поведения и запасным рабочим клиентом до приёмки.
 
+### Desktop 15 декабря 2026 — отчёт интеграции
+
+Код: `b716179c7da20e503ae24379b2da50b72e35e427`, worktree `swift-tiger`,
+ветка `desktop-parity-dec15`, исходник `38e47fd`. Последующий коммит
+отчёта меняет только этот файл. SHA вершины: `git rev-parse HEAD`.
+`main` и `glowing-pixel` сохранены, `lane-native --which` показывает release
+в `/home/lufkins/Downloads/Lane-Native`, а не тестируемую сборку. Публикации нет.
+Отчёт за вечер 14 декабря не найден. Проверены локальные источники;
+`Lane-main` на `e88f753`, отдельная папка `lanes-app-main` без Git.
+
+Статус относится к указанному сценарию, не ко всему разделу. В колонке файлов
+`U` = `lane-ui/src`, `P` = `lane-platform/src`, Slint = `lane-ui/ui`.
+
+| № | Причина, сделанное и файлы | Проверка | Остаток |
+|---|---|---|---|
+| 1 | Случайный ID на Session и общий флаг двух направлений. `P/connect.rs`, `U/{connect,settings,main,account,local_media,collections}.rs`, `app.slint`, `interface.tsv`: lease по профилю/owner, состояние GET+POST на одной relay, 12 с до ошибки, повторный hello, имена Linux, границы popup, Mirror load без локального fallback. | UNIT VERIFIED: два процесса моделируются отдельными lease, loopback HTTP 429/503/HTML, AEAD и wire. SYNTHETIC SMOKE VERIFIED: targeted commands, старый seq, volume, seek, detach, очередь 8, защита локальной очереди. | **P0 LIVE NOT VERIFIED**: A17/Fedora/Electron, код, оба направления, тема, reconnect, выход, авария, stale/дубли и доверие аккаунту. Relay health не доказывает наличие peer. Согласовать capability `queue-v2` с отправкой ограниченных частей по запросу и подтверждением сессии; v1 оставляет 8. |
+| 2 | Лимит 25, повторная запись TTL при чтении, неполное сохранение. `P/catalog.rs`, `U/{trends,collections,desktop,history,visible_smoke}.rs`, `home-fixture/catalog.json`, `rust.yml`: 30, раздельные источники, bounded workers, атомарное сохранение и stale. | LIVE VERIFIED: свежие RU 30 и World 30 из 10 рынков, отдельно weekly и all-time по 20 (другой API). UNIT VERIFIED: срок, restart, partial, порча. SYNTHETIC SMOKE VERIFIED: обе ленты, региональная очередь, releases. | Проверить долгий реальный offline/restart, недоступный регион и 429 у провайдера; не все позиции всегда удаётся сопоставить с аудио. |
+| 3 | Принудительный добор до 30 и отбрасывание коротких подборок. `lane-core/src/mixes.rs`, `U/{home,account}.rs`: минимум 5, до 50 Daily, разнесение артистов, без добивки чужими треками. `MixCover.tsx` использует HSL по индексу, как Native. | UNIT VERIFIED: 0–30, 60 и 2001, дубли. SYNTHETIC SMOKE VERIFIED: открытие и запуск. | P1: радио и повторное расширение, дневное сохранение, A/B мозаики. |
+| 4 | HTTP GET без raw cache. `P/{artwork_cache,lib}.rs`, `U/{covers,account,main,profile}.rs`: хешированные ключи, 256 MiB на owner, лимит 6 MiB, отдельный disk worker, 4 HTTP worker, 48 pending, thumbnail и метрики. | UNIT VERIFIED: offline reopen, четыре медленных запроса, повреждение, eviction и разделение владельцев. | P1: HTTP revalidation/ETag, реальная смена аккаунта, 2000 отдельных изображений, разные DPI. |
+| 5 | Неполные строки истории. `U/main.rs`, `app.slint`: track row, лайк и удержание индекса. | SYNTHETIC SMOKE VERIFIED: фокус, категории, ввод, stale, Escape, история, очередь. LIVE VERIFIED: публичный поиск кириллица/латиница. | P1: перезапуск, удаление, provider/People и пагинация под аккаунтом. |
+| 6 | Действия очереди в режиме Mirror затрагивали локальный плеер. `app.slint`, `U/{main,account,collections}.rs`: недоступность неподдерживаемых команд. | SYNTHETIC SMOKE VERIFIED: меню чарта, микса, ввод с клавиатуры. | P1: полное сравнение набора и порядка меню, download/share, отрицательные рекомендации по контекстам. |
+| 7 | Обрезка результатов под шапкой, порядок импорта. `app.slint`, `U/collections.rs`: sticky blur сетки, непрозрачный list как в LibraryPage, сортировка и перенос controls. | SYNTHETIC SMOKE VERIFIED: Library, Likes и локальные файлы. Снимки 1200×780 и 1100×705. | P1: реальные импорты, иконки, счётчики, pins и длинные списки. |
+| 8 | Страница 7 вместо диалога. `app.slint`, `U/{account,main,collections}.rs`, `P/account.rs`: окно 440px, вкладки, 50/300 UTF-16, превью, POST и отдельная обложка, добавление из выбора, CSV/Яндекс и открытие Lane. | UNIT VERIFIED: ввод, повторный клик, busy, Escape, сохранение страницы. Проверены два размера Native; устранено наложение превью. | P1: реальный CRUD, обрыв после POST, ошибка PUT, отмена, остальные URL/clipboard. Открытие публичной ссылки не равнозначно импорту. |
+| 9–10 | Вместо перестановки индикатора менялся только цвет. `app.slint`, `chrome.slint`: x/width, fade и задержка pins, фон зависит от текущей ширины. | IMPLEMENTED; синтетическая навигация работает. | P1: остальные группы фильтров, смена направления анимации, A/B по кадрам. |
+| 11–12 | В коде уже есть палитра, фильтры, выезд Tune. `U/main.rs`: предотвращён локальный старт Vibe при Mirror. | SYNTHETIC SMOKE VERIFIED: выбор параметров и навигация. | Полный A/B палитры и пополнения очереди NOT STARTED; рекомендации, непрерывная сессия и быстрые клики не приняты. |
+| 13 | Отбирался только AAC; Opus без WebM demux, просроченный URL. `P/{catalog,streaming,remote_audio}.rs`, `U/{desktop,main,visible_smoke}.rs`, Cargo.toml/lock и синтетическая тишина: прямой разрешённый WebM Opus, однократное обновление явно истёкшего progressive источника, локализованные ошибки. | UNIT VERIFIED: WebM, истечение, Range, отказ, отмена. SYNTHETIC SMOKE VERIFIED: PCM, пауза, seek, next, fullscreen. | **P0 LIVE NOT VERIFIED**: физический вывод, YouTube/SC cache hit/miss, HLS, длинные файлы, сон, seek 25/50/90%, 30 min. UNPLAYABLE у провайдера не превращается в разрешённую запись. |
+| 14 | Case-sensitive проверка bio до парсера. `U/{profile,visible_smoke}.rs`, `app.slint`: единый разбор, лимит 500, bounded worker, проверка viewer/owner. | UNIT VERIFIED: uppercase Slint → worker → модель, подменный ответ, смена профиля. | P1: живые карточки, Discord IPC с клиентом, OAuth вход/refresh/revoke, Flow rate/pitch, скриншоты всех экранов Electron. |
+| 15 | Не хватало метрик. `U/{covers,main,visible_smoke}.rs`, `P/{catalog,streaming}.rs` — результаты ниже. | SYNTHETIC SMOKE VERIFIED, один Linux renderer. | P1: проверить стоимость idle, GPU, dropped frames, 60/120/144 Гц, 2000+ в UI. |
+| 16 | Electron использует electron-updater и bundle-manager, Native dev channel не обслуживает подписанный переход. Wayland backend глобальных клавиш выключен с объяснением. | BLOCKED: подписанный 1.8.x → 2.0.0, rollback; portal NOT STARTED. | P0: тестовая инфраструктура подписания, version/package metadata и rollback; P1: GNOME portal и media keys. |
+| 17 | Раннее создание папки мешало повторной попытке. `lane-storage/src/bin/lane-import-player.rs`, `lane-storage/Cargo.toml`: предварительный staging на том же диске. | UNIT VERIFIED: повтор не перезаписывает, owner, paused, позиция, исходник. | P0: полная миграция, keyring, история, локальные файлы, кэш, lyrics, prefs, pins, прерывание, ENOSPC и rollback. |
+| 18 | CI прежней ревизии не относится к этой ветке. | BLOCKED: нет разрешения на push/продвижение. | P0: три desktop CI на точном SHA. P2: Android/iOS отдельно, мобильная сборка не запускалась. |
+
+#### Замеры и приёмка
+
+Linux Weston headless, software GL, scale 1, 1200×780, offline, 1850
+синтетических треков с 25 локальными изображениями. По одному 60-секундному
+прогону, `LANE_UI_SCROLL_SECONDS=60`. До — установленный `lane-native`
+из main (встроенный SHA не установлен), после — release `b716179`.
+Суммарные пики дерева `/proc` каждые 250 мс, CPU в % одного ядра,
+кадры по FRAME_STATS. Не сравнение с Electron. Нагрузка хоста не
+фиксировалась, фоновые сборки могли влиять на результат.
+
+| Сценарий | RSS/PSS/USS KiB до → после | CPU до → после | frame p95 ms до → после | средние FPS ≈ |
+|---|---|---|---|---|
+| Scroll | 225360/211957/206976 → 226300/212910/207960 | 877.6 → 883.8 | 40.95 → 41.17 | 25.7 → 25.6 |
+| Idle Home с визуализацией | 219332/206035/201112 → 218092/204705/199740 | 745.2 → 868.1 | 27.40 → 34.98 | 52.8 → 44.8 |
+
+Ускорение не подтверждено. Scroll после: 1257 memory hits, 25 local hits,
+0 disk/HTTP (локальные ассеты), peak pending 11, decode max 955 µs.
+До — 25 декодированных обложек, разбивки hits нет. CPU idle и p95 требуют
+повторного профилирования. GPU memory и пропущенные кадры не измерены.
+
+Первый успешный `output.write` минус действие в `audio-transport-smoke`,
+монотонные метки, 10 запусков с синтетическим WAV и ALSA null. Play:
+p50 566.7 ms, p95/max 767.0 ms; Next: p50 54.9 ms, p95/max 280.3 ms
+(nearest rank для p95); 10/10 каждого ≤1500 ms, 0 сбоев. Нет baseline
+PCM, физических или сетевых данных. Это не подтверждает пользовательский SLA.
+
+`cargo test --locked --workspace -j 2` — 281 passed, 7 ignored;
+`cargo build --locked --release -p lane-ui -j 2` — OK. Отдельно в ходе
+интеграции прошли три public metadata и два ALSA null теста; live_account_contract
+и live_keyring_roundtrip не запускались. Smoke release: home, home-lower
+(1920×1164), global-search, playlist-search, likes, local, settings,
+audio-transport/Connect — OK. Ошибочные размеры в начальных запусках
+исправлены в окружении. Для сравнения с Electron требуется разрешённый
+синтетический профиль с теми же данными. Далее — матрица P0 из строк 1,
+13, 16–18. Ни один синтетический результат не разрешает продвижение.
+
+### Desktop 15 декабря — исходная матрица и TODO
+
+| Worktree / база | Ответственный | Исходное состояние | Проверка / блокер |
+|---|---|---|---|
+| main 38e47fd | launcher | чистый | `lane-native --which` → main |
+| glowing-pixel / swift-tiger 38e47fd | интегратор (main.rs, app.slint, settings, UI) | 12 идентичных файлов, включая artwork_cache.rs; продолжение в swift-tiger, desktop-parity-dec15 | diff --check OK, тесты ещё не запускались |
+| swift-tiger | Connect | platform/ui connect.rs | нет A17, тестовой пары |
+| swift-tiger | каталог | collections.rs, trends.rs, catalog.rs | проверить TTL, partial, restart |
+| Lane-main e88f753 / lanes-app-main без Git | только чтение | локальные эталоны | нет парного baseline |
+
+Очередь проверки (пункты задания; до результатов NOT STARTED, кроме указанных):
+
+- P0 1: идентичность, статусы relay, heartbeat, Mirror, pairing, handoff 8 и двусторонняя проверка.
+- P0 2,4: Top 30 и raw cache IMPLEMENTED частично в исходном diff; TTL, stale, atomic, изоляция, нагрузка и offline restart.
+- P1 3,5–8: миксы 0–2000+, поиск и история, меню по контексту, сортировка и сетка, создание/импорт с проверкой повторной отправки.
+- P1 9–12: активные индикаторы, sidebar, палитра и рекомендации Vibe, Tune, прерывание анимаций.
+- P0 13: разрешение доступных форматов, истечение URL, seek, first PCM, 30 min.
+- P1 14–15: bio, Flow, Discord, OAuth, A/B экранов 1200×780 и 1100×705, процессные метрики и кадры 60/120/144.
+- P0 16–18: подписанное обновление/rollback, Wayland shortcuts, staged migration, три desktop CI на итоговом SHA. P2: отдельная мобильная приёмка.
+
+#### Интеграция после checkpoint 549244f
+
+`swift-tiger`: Connect (lease, relay TX/RX, очередь команд, статусы, имя Linux,
+Mirror), Top 30 RU/world и кеши, WebM/Opus и локализованные ошибки,
+ограниченный worker bio — IMPLEMENTED. Старые клиенты принимают максимум
+8 треков; поддержка хвоста требует согласования версии протокола.
+Первый `cargo test --locked --workspace -j 2` остановлен ошибкой TrySendError,
+после её исправления второй дошёл до устаревшего ожидания 12 вместо 30 в
+bundled_home_fixture_matches_synthetic_library. Обновлены обе синтетические
+ленты, ожидания и CI-маркер. Повторить на итоговом SHA. LIVE NOT VERIFIED.
+
+#### Продолжение после 6a73cc8, swift-tiger
+
+- UNIT VERIFIED: `cargo test --locked --workspace -j 2` после исправления
+  размеров Top 30 и добавления теста Create прошёл; отдельно `cargo test
+  --locked -p lane-core -j 2 mixes::` — 6/6. По `useDailyMixes.ts` и
+  `buildDailyMixes.ts` Daily допускает 5–50, Country остаётся 30. Локальный
+  подбор не воспроизводит полное сетевое расширение radio-of-radio.
+- LIVE VERIFIED только публичная метаинформация: `cargo test --locked -p
+  lane-platform -j 2 catalog::live_ -- --ignored --nocapture`: 2/2,
+  weekly/all-time 20/20, Apple RU 50, латиница/кириллица 23/25 песен.
+- SYNTHETIC SMOKE VERIFIED на промежуточной Linux release: Weston,
+  1200×780, `home-smoke`, `global-search-smoke`, `audio-transport-smoke`
+  (ALSA null). У Home фиксированные координаты требуют 1200×780, у поиска
+  необходим `LANE_UI_HOME_SNAPSHOT`. Прогон с 1100×705 попал мимо Tune.
+- IMPLEMENTED: Cache pipeline 48, резерв для disk, контроль размера и
+  метрики; обновление истёкшего progressive источника, отметка первого PCM;
+  модальное создание с обложкой и описанием, перенос выбора, пути CSV/Яндекс
+  и открытие Lane ID; sticky Library и индикатор, sidebar. Импорт всех URL
+  Electron, серверный CRUD, потеря ответа после POST и визуальный A/B открыты.
+  Staged import: проверка SQLite до резервирования имени новой директории,
+  исходная БД не открывается. Это не миграция всей учётной записи.
+- Следующий шаг: повторить полный набор на итоговой ревизии, отдельно
+  проверить совместное обнаружение Fedora/A17 и подписанный handoff.
+
+#### Проверки 6458bb6 и визуальная корректировка
+
+`cargo test --locked --workspace -j 2`: 280 passed, 7 ignored. Дополнительно
+`cargo test --locked -p lane-ui -j 2 live_public_top_thirty -- --ignored
+--nocapture` — LIVE VERIFIED: свежие 30 RU и 30 world, все 10 рынков.
+`ALSA_CONFIG_PATH=… cargo test --locked -p lane-platform -j 2
+actual_output_transport -- --ignored --nocapture`: оба теста прошли
+на виртуальном ALSA null. Нет проверки динамиков и авторизованного потока.
+Снимок Native 1200×780 выявил наложение превью на поле имени, заданы
+явные координаты. `cargo test --locked -p lane-ui -j 2 uppercase_bio`
+прошёл: событие Slint → worker → модель с подменным публичным ответом,
+смена владельца и повторный запрос. Живая карточка профиля не проверена.
+
 ### Интеграция (14 декабря 2026)
 
 Синтетический чарт России расширен с 12 до 25 треков: `home-smoke` проверяет

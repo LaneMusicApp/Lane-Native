@@ -531,6 +531,7 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
         match step {
             0 => {
                 assert_eq!(app.get_page(), 1);
+                lane_platform::catalog::playback_debug(format_args!("stage=fixture_play"));
                 click(window, main_left + 75.0, 250.0);
             }
             1 if app.get_now_index() == 0 && app.get_playing() && playing && submitted >= 400 => {
@@ -548,6 +549,7 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 click(window, center, player_y);
             }
             5 if playing && position >= resumed_ms + 300 => {
+                lane_platform::catalog::playback_debug(format_args!("stage=fixture_next"));
                 click(window, center + 40.0, player_y);
                 assert_eq!(app.get_now_index(), 1);
             }
@@ -1236,7 +1238,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(collection_enqueues.get(), 1, "Daily Mix queue action");
                 app.invoke_nav(0);
                 app.invoke_open_collection(crate::CollectionRow {
-                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 25 · Russia".into(),
+                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 30 · Russia".into(),
                     ..Default::default()
                 });
             }
@@ -1253,7 +1255,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_page(), 0);
                 assert_eq!(app.get_track_count(), 1850);
                 assert_eq!(app.get_trends_russia().row_count(), lane_platform::catalog::COUNTRY_TRACKS);
-                assert_eq!(app.get_trends_world().row_count(), 12);
+                assert_eq!(app.get_trends_world().row_count(), 30);
                 assert_eq!(app.get_release_model().row_count(), 12);
                 assert_eq!(app.get_weekly_chart().row_count(), 12);
                 assert_eq!(app.get_all_time_chart().row_count(), 12);
@@ -1586,7 +1588,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(queued_search_track.get(), 2, "liked grid must enqueue once");
                 assert_eq!(played_search_track.get(), 2, "liked grid double-click must not play");
                 app.invoke_set_double_click_queues(false);
-                println!("HOME_SMOKE_OK library=1850 charts=37 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
+                println!("HOME_SMOKE_OK library=1850 charts=60 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true");
                 let _ = slint::quit_event_loop();
             }
             _ => {}
@@ -2171,6 +2173,78 @@ mod menu_tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(self.0.clone())
         }
+    }
+
+    #[test]
+    fn uppercase_bio_reaches_worker_and_rejects_late_profile_result() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let app = ui.global::<App>();
+        let (sent, received) = std::sync::mpsc::channel();
+        crate::profile::install_bio_with(&ui, |_| None, move |token| {
+            sent.send(token.to_string()).unwrap();
+            serde_json::from_str(r#"{"backend":"liner","username":"fixture"}"#).ok()
+        }, |_| 0);
+        let bio = "https://LANE-APP.SITE/s/abcdefghijklmnopqrst-_?from=bio";
+        let mut card = crate::ProfileCard { owner: "liner:first".into(), bio: bio.into(), ..Default::default() };
+        app.set_public_profile(card.clone());
+        app.invoke_resolve_bio(false, card.owner.clone(), bio.into());
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), "abcdefghijklmnopqrst-_");
+        card.owner = "liner:second".into();
+        app.set_public_profile(card.clone());
+        app.invoke_bio_ready();
+        assert_eq!(app.get_public_profile().bio_lines.row_count(), 0);
+        app.invoke_resolve_bio(false, card.owner, bio.into());
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        while app.get_public_profile().bio_lines.row_count() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            app.invoke_bio_ready();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.get_public_profile().bio_lines.row_data(0).unwrap().title, "fixture");
+    }
+
+    #[test]
+    fn create_playlist_modal_handles_submit_busy_and_escape_without_navigation() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_locked(false);
+        app.set_page(3);
+        app.on_has_query(|s| !s.trim().is_empty());
+        app.on_limit_text(|s, _| s);
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        ui.on_save_playlist_title({
+            let submissions = submissions.clone();
+            let weak = ui.as_weak();
+            move |title, description| {
+                submissions.borrow_mut().push((title.to_string(), description.to_string()));
+                weak.unwrap().global::<Auth>().set_busy(true);
+            }
+        });
+        ui.show().unwrap();
+        app.set_creating_playlist(true);
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(220));
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 504., 414.);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Mix".into() });
+        click(ui.window(), 600., 563.);
+        click(ui.window(), 600., 563.);
+        assert_eq!(&*submissions.borrow(), &[("Mix".to_owned(), String::new())]);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert!(app.get_creating_playlist());
+        auth.set_busy(false);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert!(!app.get_creating_playlist());
+        assert_eq!(app.get_page(), 3);
+        ui.hide().unwrap();
     }
 
     #[test]

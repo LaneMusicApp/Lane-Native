@@ -35,6 +35,8 @@ const ACTIVE: u32 = 0;
 const EOF: u32 = 1;
 const FAILED: u32 = 2;
 const OUTPUT_FAILED: u32 = 3;
+const EXPIRED_READ: u32 = 4;
+pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
 
 struct Shared {
     playing: AtomicBool,
@@ -190,7 +192,7 @@ impl StreamingPlayer {
                 self.remote_cancel = Some(cancelled);
                 return self.start_source(file.path(), position_ms, false, source, None);
             }
-            Some(AudioStream::Ranges(remote)) => remote,
+            Some(AudioStream::Ranges(remote)) => remote.independent_reader(),
         };
         self.stop_thread();
         let extension = file.path().extension().and_then(|value| value.to_str());
@@ -206,18 +208,19 @@ impl StreamingPlayer {
                 Ok(source) => {
                     seekable.store(true, Ordering::Relaxed);
                     crate::catalog::playback_debug(format_args!("stage=stream_probe_incremental elapsed_ms={}", started.elapsed().as_millis()));
-                    source
+                    Ok(source)
                 }
+                Err(error) if remote.terminal_read() => Err(error),
                 Err(error) => {
                     crate::catalog::playback_debug(format_args!("stage=stream_probe_seekable_fallback error={error}"));
-                    open_media_source(Box::new(remote.open(cancelled.clone())), extension)?
+                    open_media_source(Box::new(remote.open(cancelled.clone())), extension)
                 }
             }
         } else {
-            open_media_source(Box::new(remote.open(cancelled.clone())), extension)?
-        };
+            open_media_source(Box::new(remote.open(cancelled.clone())), extension)
+        }.map_err(|error| if remote.expired_read() { EXPIRED_PROGRESSIVE_SOURCE.into() } else { error })?;
         self.remote_cancel = Some(cancelled.clone());
-        let remote_seek = Some((remote.clone(), cancelled, extension == Some("m4a")));
+        let remote_seek = Some((remote, cancelled, extension == Some("m4a")));
         self.start_source(file.path(), position_ms, false, source, remote_seek)
     }
 
@@ -256,6 +259,7 @@ impl StreamingPlayer {
             .name("lane-audio-decode".into())
             .spawn(move || {
                 let output_started = std::time::Instant::now();
+                let progressive = remote_seek.as_ref().map(|(remote, _, _)| remote.clone());
                 let result = match OutputSink::open(worker_child, sample_rate, channels, &shared) {
                     Ok(mut output) => {
                         crate::catalog::playback_debug(format_args!("stage=output_open elapsed_s={:.3}", output_started.elapsed().as_secs_f64()));
@@ -274,7 +278,7 @@ impl StreamingPlayer {
                     Ok(()) => EOF,
                     Err(error) => {
                         eprintln!("audio stream failed: {error}");
-                        FAILED
+                        if progressive.is_some_and(|remote| remote.expired_read()) { EXPIRED_READ } else { FAILED }
                     }
                 };
                 // Preserve a device failure already reported by the callback or writer.
@@ -359,7 +363,11 @@ impl StreamingPlayer {
     }
 
     pub fn failed(&self) -> bool {
-        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED)
+        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED | EXPIRED_READ)
+    }
+
+    pub fn expired_read(&self) -> bool {
+        self.shared.outcome.load(Ordering::SeqCst) == EXPIRED_READ
     }
 
     pub fn output_failed(&self) -> bool {
@@ -702,7 +710,7 @@ fn decode_loop(
             let fast = match remote_seek.as_ref() {
                 Some(remote) => match indexed_seek(remote, seek, track_id, sample_rate) {
                     Ok(result) => result,
-                    Err(error) if shared.stop.load(Ordering::Relaxed) || error.contains("HTTP 429") => return Err(error),
+                    Err(error) if shared.stop.load(Ordering::Relaxed) || remote.0.terminal_read() || error.contains("HTTP 429") => return Err(error),
                     Err(error) => {
                         crate::catalog::playback_debug(format_args!("stage=seek_index_failed error={error}"));
                         None
@@ -864,10 +872,10 @@ fn decode_loop(
                     crate::catalog::playback_debug(format_args!("stage=seek_pcm elapsed_ms={}", seek_start.elapsed().as_millis()));
                 }
                 if submitted_frames == 0 {
+                    crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
                     if let Some((remote, cancelled, _)) = &remote_seek {
                         remote.fill_in_background(cancelled.clone(), shared.seeking.clone());
                     }
-                    crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
                 }
                 written_frames += frames as u64;
                 submitted_frames += output_frames as u64;
@@ -925,6 +933,15 @@ fn bytemuck_i16(samples: &[i16]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_decoder_accepts_synthetic_webm_opus() {
+        // 150 ms stereo silence generated with ffmpeg anullsrc + libopus.
+        let mut file = tempfile::Builder::new().suffix(".webm").tempfile().unwrap();
+        file.write_all(include_bytes!("test-silence.webm")).unwrap();
+        file.flush().unwrap();
+        validate_audio_file(file.path()).unwrap();
+    }
 
     #[test]
     fn native_decoder_accepts_synthetic_ogg_opus() {

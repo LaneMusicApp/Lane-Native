@@ -24,7 +24,65 @@ const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
-pub const COUNTRY_TRACKS: usize = 25;
+pub const COUNTRY_TRACKS: usize = 30;
+
+#[derive(Debug)]
+pub struct AppleFeed {
+    pub songs: Vec<AppleSong>,
+    pub stale: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MixSource {
+    Chart,
+    Stale,
+    Search,
+}
+
+fn load_apple(request: RequestBuilder, size: usize) -> Result<AppleFeed, String> {
+    #[derive(Deserialize)]
+    struct Response {
+        feed: Feed,
+        #[serde(default)]
+        stale: bool,
+    }
+    #[derive(Deserialize)]
+    struct Feed {
+        results: Vec<serde_json::Value>,
+    }
+    let response: Response = json(request, "Apple Music charts")?;
+    let mut seen = HashSet::new();
+    let songs: Vec<_> = response
+        .feed
+        .results
+        .into_iter()
+        .filter_map(|row| serde_json::from_value::<AppleSong>(row).ok())
+        .filter(|song| {
+            !song.id.trim().is_empty()
+                && !song.title.trim().is_empty()
+                && seen.insert(song.id.clone())
+        })
+        .take(size)
+        .map(|mut song| {
+            if let Some((base, file)) = song.cover.rsplit_once('/')
+                && let Some((size, extension)) = file.rsplit_once('.')
+                && size.ends_with("bb")
+                && matches!(extension, "jpg" | "png" | "webp")
+            {
+                song.cover = format!("{base}/300x300bb.{extension}");
+            }
+            song
+        })
+        .collect();
+    if songs.is_empty() {
+        Err("Apple Music chart is empty".into())
+    } else {
+        Ok(AppleFeed {
+            songs,
+            stale: response.stale,
+        })
+    }
+}
 
 fn require_country_tracks(mut tracks: Vec<Track>) -> Result<Vec<Track>, String> {
     let mut seen = HashSet::new();
@@ -44,7 +102,7 @@ mod country_mix_tests {
     use super::*;
 
     #[test]
-    fn country_mix_requires_twenty_five_tracks_and_caps_extra_results() {
+    fn country_mix_requires_thirty_tracks_and_caps_extra_results() {
         let tracks = |count| (0..count).map(|n| Track {
             id: n.to_string(), ..Track::default()
         }).collect::<Vec<_>>();
@@ -69,7 +127,9 @@ fn extend_country(tracks: &mut Vec<Track>, candidates: impl IntoIterator<Item = 
 pub fn playback_debug(args: std::fmt::Arguments<'_>) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var("LANE_PLAYBACK_DEBUG").as_deref() == Ok("1")) {
-        eprintln!("LANE_PLAYBACK {args}");
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let us = START.get_or_init(Instant::now).elapsed().as_micros();
+        eprintln!("LANE_PLAYBACK {args} monotonic_us={us}");
     }
 }
 
@@ -293,32 +353,56 @@ impl Catalog {
 
     /// Public Apple Music chart, identical to the web client's source.
     pub fn apple_chart(&self, country: &str, size: usize) -> Result<Vec<AppleSong>, String> {
-        if !matches!(country, "ru" | "us" | "gb" | "de" | "fr" | "br" | "mx" | "jp" | "kr" | "es" | "it")
-            || !matches!(size, 50 | 100) { return Err("Invalid chart market".into()); }
-        #[derive(Deserialize)]
-        struct Response { feed: Feed }
-        #[derive(Deserialize)]
-        struct Feed { results: Vec<AppleSong> }
-        let request = if self.lane.as_str().trim_end_matches('/') == LANE_API {
+        self.apple_feed(country, size).map(|feed| feed.songs)
+    }
+
+    pub fn apple_feed(&self, country: &str, size: usize) -> Result<AppleFeed, String> {
+        if country.len() != 2
+            || !country.bytes().all(|c| c.is_ascii_lowercase())
+            || !matches!(size, 50 | 100)
+        {
+            return Err("Invalid chart market".into());
+        }
+        let direct = || {
             self.client.get(format!("https://rss.marketingtools.apple.com/api/v2/{country}/music/most-played/{size}/songs.json"))
-        } else {
-            self.client.get(self.lane.join("/v1/public/charts/apple").expect("valid endpoint"))
+        };
+        let proxy = || {
+            self.client
+                .get(
+                    self.lane
+                        .join("/v1/public/charts/apple")
+                        .expect("valid endpoint"),
+                )
                 .query(&[("country", country), ("size", &size.to_string())])
         };
-        let response: Response = json(request, "Apple Music charts")?;
-        let mut seen = HashSet::new();
-        let songs: Vec<_> = response.feed.results.into_iter().map(|mut song| {
-            if let Some((base, file)) = song.cover.rsplit_once('/') {
-                if let Some((size, extension)) = file.rsplit_once('.') {
-                    if size.ends_with("bb") && matches!(extension, "jpg" | "png" | "webp") {
-                        song.cover = format!("{base}/300x300bb.{extension}");
+        let load =
+            |request: RequestBuilder| load_apple(request.timeout(Duration::from_secs(12)), size);
+        let primary_direct = self.lane.as_str().trim_end_matches('/') == LANE_API;
+        let primary = load(if primary_direct { direct() } else { proxy() });
+        match primary {
+            Ok(ref feed) if !feed.stale && feed.songs.len() >= COUNTRY_TRACKS => primary,
+            Err(ref error) if is_rate_limited(error) => primary,
+            _ => {
+                let other = load(if primary_direct { proxy() } else { direct() });
+                match (&primary, &other) {
+                    (Ok(first), Ok(second))
+                        if (
+                            first.songs.len() >= COUNTRY_TRACKS,
+                            !first.stale,
+                            first.songs.len(),
+                        ) >= (
+                            second.songs.len() >= COUNTRY_TRACKS,
+                            !second.stale,
+                            second.songs.len(),
+                        ) =>
+                    {
+                        primary
                     }
+                    (Ok(_), Err(_)) => primary,
+                    _ => other,
                 }
             }
-            song
-        }).filter(|song|
-            !song.id.is_empty() && !song.title.is_empty() && seen.insert(song.id.clone())).take(size).collect();
-        if songs.is_empty() { Err("Apple Music chart is empty".into()) } else { Ok(songs) }
+        }
     }
 
     pub fn popular(&self) -> Result<Vec<Track>, String> {
@@ -369,7 +453,7 @@ impl Catalog {
                 _ => None,
             }).collect::<Vec<_>>()
         });
-        let audius = self.audius_tracks("search", &[("query", query), ("limit", "25")], COUNTRY_TRACKS);
+        let audius = self.audius_tracks("search", &[("query", query), ("limit", "30")], COUNTRY_TRACKS);
         let mut tracks = match (lane, audius) {
             (Ok(mut lane), Ok(audius)) => { lane.extend(audius); lane }
             (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) if !tracks.is_empty() => tracks,
@@ -728,59 +812,90 @@ impl Catalog {
     }
 
     pub fn country_mix(&self, code: &str, name: &str) -> Result<Vec<Track>, String> {
-        #[derive(Deserialize)]
-        struct Chart { feed: Feed }
-        #[derive(Deserialize)]
-        struct Feed { results: Vec<Song> }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Song { name: String, artist_name: String, artwork_url100: Option<String> }
+        self.country_mix_with_source(code, name)
+            .map(|(tracks, _)| tracks)
+    }
 
+    pub fn country_mix_with_source(
+        &self,
+        code: &str,
+        name: &str,
+    ) -> Result<(Vec<Track>, MixSource), String> {
         if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
             return Err("Invalid country code".into());
         }
         let code = code.to_ascii_lowercase();
-        let request = self.client.get(self.lane.join("/v1/public/charts/apple").expect("valid endpoint"))
-            .query(&[("country", code.as_str()), ("size", "50")]);
-        let chart: Result<Chart, _> = json(request, "Lane country chart").or_else(|_| {
-            let url = format!("https://rss.marketingtools.apple.com/api/v2/{code}/music/most-played/50/songs.json");
-            json(self.client.get(url), "Apple Music country chart")
-        });
         let mut tracks = Vec::new();
-        if let Ok(chart) = chart {
+        let mut source = MixSource::Chart;
+        if let Ok(chart) = self.apple_feed(&code, 50) {
+            if chart.stale {
+                source = MixSource::Stale;
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(9);
-            for batch in chart.feed.results.chunks(16) {
-                if tracks.len() == COUNTRY_TRACKS || std::time::Instant::now() >= deadline { break; }
+            for batch in chart.songs.chunks(8) {
+                if tracks.len() == COUNTRY_TRACKS || std::time::Instant::now() >= deadline {
+                    break;
+                }
                 let matches = std::thread::scope(|scope| {
-                    let jobs: Vec<_> = batch.iter().map(|song| scope.spawn(move || {
-                        let mut track = self.chart_track_until(&song.name, &song.artist_name, deadline).ok()??;
-                        if track.cover_url.is_empty() { track.cover_url = song.artwork_url100.clone().unwrap_or_default(); }
-                        Some(track)
-                    })).collect();
-                    jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect::<Vec<_>>()
+                    let jobs: Vec<_> = batch
+                        .iter()
+                        .map(|song| {
+                            scope.spawn(move || {
+                                let mut track = self
+                                    .chart_track_until(&song.title, &song.artist, deadline)
+                                    .ok()??;
+                                if track.cover_url.is_empty() {
+                                    track.cover_url = song.cover.clone();
+                                }
+                                Some(track)
+                            })
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .filter_map(|job| job.join().ok().flatten())
+                        .collect::<Vec<_>>()
                 });
                 extend_country(&mut tracks, matches);
             }
         }
         if tracks.len() < COUNTRY_TRACKS {
-            let query = if code == "ru" { "популярные русские песни".into() } else { format!("popular songs {name}") };
-            if let Ok(results) = self.country_fallback_tracks(&query) { extend_country(&mut tracks, results); }
+            source = MixSource::Search;
+            let query = if code == "ru" {
+                "популярные русские песни".into()
+            } else {
+                format!("popular songs {name}")
+            };
+            if let Ok(results) = self.country_fallback_tracks(&query) {
+                extend_country(&mut tracks, results);
+            }
             if tracks.len() < COUNTRY_TRACKS
-                && let Ok(results) = self.search_catalog(&format!("Top 50 {name}"), "playlist") {
+                && let Ok(results) = self.search_catalog(&format!("Top 50 {name}"), "playlist")
+            {
                 for item in results.into_iter().take(2) {
-                    if tracks.len() == COUNTRY_TRACKS { break; }
+                    if tracks.len() == COUNTRY_TRACKS {
+                        break;
+                    }
                     if let catalog::SearchResult::Playlist(playlist) = item
-                        && let Ok(catalog::Details::Playlist(details)) = self.details(catalog::DetailKind::Playlist, &playlist.id) {
-                        extend_country(&mut tracks, details.tracks.into_iter().map(|item| self.lane_track(item.track)));
+                        && let Ok(catalog::Details::Playlist(details)) =
+                            self.details(catalog::DetailKind::Playlist, &playlist.id)
+                    {
+                        extend_country(
+                            &mut tracks,
+                            details
+                                .tracks
+                                .into_iter()
+                                .map(|item| self.lane_track(item.track)),
+                        );
                     }
                 }
             }
             if tracks.len() < COUNTRY_TRACKS
-                && let Ok(results) = self.country_fallback_tracks(&format!("{name} top hits")) {
+                && let Ok(results) = self.country_fallback_tracks(&format!("{name} top hits"))
+            {
                 extend_country(&mut tracks, results);
             }
         }
-        require_country_tracks(tracks)
+        require_country_tracks(tracks).map(|tracks| (tracks, source))
     }
 
     pub fn audius_collection(&self, kind: catalog::DetailKind, id: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
@@ -1086,7 +1201,7 @@ impl Catalog {
     }
 
     /// Desktop parity: use the existing Lane client's anonymous direct player
-    /// profiles. Only already-available AAC URLs are accepted; no authentication,
+    /// profiles. Only already-available direct audio URLs are accepted; no
     /// signature deciphering, access-gate overrides or token minting.
     pub fn linked_youtube_audio(
         &self, access: &crate::integrations::Access, id: &str, quality: lane_core::player_state::AudioQuality,
@@ -1094,11 +1209,11 @@ impl Catalog {
     ) -> Option<(AudioFile, lane_core::player_state::AudioQuality)> {
         let video = youtube_video_id(id)?;
         let data = access.youtube("player", serde_json::json!({"videoId":video})).ok()?;
-        let (url, quality) = direct_aac_format(&data, quality)?;
+        let (url, quality, suffix) = direct_audio_format(&data, quality)?;
         let remote = crate::remote_audio::RemoteAudio::probe_with_timeout(
             self.youtube_direct.clone(), url, "Lane", None, cancelled, Duration::from_secs(5),
         ).ok()?;
-        Some((AudioFile::streaming(remote, ".m4a").ok()?, quality))
+        Some((AudioFile::streaming(remote, suffix).ok()?, quality))
     }
 
     /// Only the foreground account profile receives authorization. Never pass
@@ -1131,10 +1246,10 @@ impl Catalog {
             .timeout(Duration::from_secs(8))
             .json(&serde_json::json!({"videoId":id, "context":context}));
         let body = json::<serde_json::Value>(request, "YouTube account player").ok()?;
-        let (url, _) = direct_aac_format(&body, quality)?;
+        let (url, _, suffix) = direct_audio_format(&body, quality)?;
         let remote = crate::remote_audio::RemoteAudio::probe(self.youtube_direct.clone(), url,
             TV_AGENT, None, cancelled).ok()?;
-        AudioFile::streaming(remote, ".m4a").ok()
+        AudioFile::streaming(remote, suffix).ok()
     }
 
 
@@ -1209,9 +1324,9 @@ impl Catalog {
             login_required |= summary.status == "LOGIN_REQUIRED";
             playback_debug(format_args!("stage=direct_formats track={id} profile={} status={} audio_itags={:?} aac_direct={} aac_cipher={} opus_direct={}",
                 profile.name, summary.status, summary.itags, summary.aac_direct, summary.aac_cipher, summary.opus_direct));
-            let Some((url, actual_quality)) = direct_aac_format(&body, quality) else {
-                playback_debug(format_args!("stage=direct_no_aac track={id} profile={}", profile.name));
-                last_error = format!("YouTube direct player: {} (no available AAC URL)", summary.status);
+            let Some((url, actual_quality, suffix)) = direct_audio_format(&body, quality) else {
+                playback_debug(format_args!("stage=direct_no_format profile={}", profile.name));
+                last_error = format!("YouTube direct player: {} (no supported direct audio)", summary.status);
                 continue;
             };
             let timeout = deadline.saturating_duration_since(Instant::now());
@@ -1226,7 +1341,7 @@ impl Catalog {
                     profile.user_agent, length_hint, cancelled, probe_timeout) {
                     Ok(remote) => {
                         playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={}", profile.name, remote.len()));
-                        return AudioFile::streaming(remote, ".m4a").map(|audio| (audio, actual_quality));
+                        return AudioFile::streaming(remote, suffix).map(|audio| (audio, actual_quality));
                     }
                     Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                     Err(error) => {
@@ -1239,14 +1354,14 @@ impl Catalog {
                 }
             }
             let request = self.youtube_direct.get(url).header("User-Agent", profile.user_agent);
-            match self.save_audio_with_timeout(request, ".m4a", "YouTube direct audio",
+            match self.save_audio_with_timeout(request, suffix, "YouTube direct audio",
                 timeout.min(Duration::from_secs(30)), || cancelled.load(Ordering::Relaxed)) {
                 Ok(audio) => return Ok((audio, actual_quality)),
                 Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                 Err(error) => { last_error = error; }
             }
         }
-        if login_required { return Err("YouTube direct player: LOGIN_REQUIRED (no available AAC URL)".into()); }
+        if login_required { return Err("YouTube direct player: LOGIN_REQUIRED".into()); }
         Err(last_error)
     }
 
@@ -1584,33 +1699,36 @@ fn youtube_media_url(url: &Url) -> bool {
         && url.path() == "/videoplayback"
 }
 
-fn direct_aac_format(
+fn direct_audio_format(
     body: &serde_json::Value,
     requested: lane_core::player_state::AudioQuality,
-) -> Option<(Url, lane_core::player_state::AudioQuality)> {
+) -> Option<(Url, lane_core::player_state::AudioQuality, &'static str)> {
     use lane_core::player_state::AudioQuality;
     if body.pointer("/playabilityStatus/status")?.as_str()? != "OK" { return None; }
     let formats = body.pointer("/streamingData/adaptiveFormats")?.as_array()?;
     let order = match requested {
-        AudioQuality::High => [141, 140, 139],
-        AudioQuality::Standard => [140, 141, 139],
-        AudioQuality::Low => [139, 140, 141],
+        AudioQuality::High => [141, 140, 251, 250, 139, 249],
+        AudioQuality::Standard => [140, 251, 141, 250, 139, 249],
+        AudioQuality::Low => [139, 249, 250, 140, 251, 141],
     };
     for itag in order {
         for format in formats {
-            if format.get("itag").and_then(|v| v.as_u64()) != Some(itag)
-                || !format.get("mimeType").and_then(|v| v.as_str())
-                    .is_some_and(|mime| mime.split(';').next() == Some("audio/mp4")) {
-                continue;
-            }
+            if format.get("itag").and_then(|v| v.as_u64()) != Some(itag) { continue; }
+            let Some(mime) = format.get("mimeType").and_then(|v| v.as_str()) else { continue };
+            let suffix = match (itag, mime.split(';').next()) {
+                (139..=141, Some("audio/mp4")) => ".m4a",
+                (249..=251, Some("audio/webm")) if mime.split(';').skip(1)
+                    .any(|param| matches!(param.trim(), "codecs=\"opus\"" | "codecs=opus")) => ".webm",
+                _ => continue,
+            };
             let Some(url) = format.get("url").and_then(|v| v.as_str())
                 .and_then(|url| Url::parse(url).ok()).filter(youtube_media_url) else { continue; };
             let quality = match itag {
                 141 => AudioQuality::High,
-                139 => AudioQuality::Low,
+                139 | 249 | 250 => AudioQuality::Low,
                 _ => AudioQuality::Standard,
             };
-            return Some((url, quality));
+            return Some((url, quality, suffix));
         }
     }
     None
@@ -1789,9 +1907,9 @@ mod audio_transport_tests {
         let mut tracks = Vec::new();
         extend_country(&mut tracks, [track(3), track(2), Track::default(), track(3)]);
         extend_country(&mut tracks, (1..50).map(track));
-        assert_eq!(tracks.len(), 25);
+        assert_eq!(tracks.len(), 30);
         assert_eq!(tracks.iter().take(4).map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3", "2", "1", "4"]);
-        assert_eq!(tracks.last().unwrap().id, "25");
+        assert_eq!(tracks.last().unwrap().id, "30");
     }
 
     /// An isolated loopback provider: no account, public service or licensed
@@ -1833,6 +1951,25 @@ mod audio_transport_tests {
             requests
         });
         (origin, worker)
+    }
+
+    #[test]
+    fn rate_limit_does_not_trigger_another_chart_request() {
+        let (origin, server) = serve(vec![("429 Too Many Requests", "application/json", vec![])]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        assert!(is_rate_limited(&catalog.apple_feed("ru", 50).unwrap_err()));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn apple_feed_skips_invalid_rows_and_preserves_staleness() {
+        let body = br#"{"stale":true,"feed":{"results":[{},null,{"id":"1","name":"Song","artworkUrl100":"https://example.invalid/100x100bb.jpg"},{"id":"1","name":"Duplicate"}]}}"#;
+        let (origin, server) = serve(vec![("200 OK", "application/json", body.to_vec())]);
+        let feed = load_apple(Client::new().get(origin), 50).unwrap();
+        assert!(feed.stale);
+        assert_eq!(feed.songs.len(), 1);
+        assert!(feed.songs[0].cover.ends_with("/300x300bb.jpg"));
+        server.join().unwrap();
     }
 
     fn fixture() -> Vec<u8> {
@@ -1877,12 +2014,18 @@ mod audio_transport_tests {
                 { "itag": 251, "mimeType": "audio/webm", "url": "https://rr3.googlevideo.com/videoplayback" }
             ]}
         });
-        let (url, quality) = direct_aac_format(&body, AudioQuality::High).unwrap();
+        let (url, quality, suffix) = direct_audio_format(&body, AudioQuality::High).unwrap();
+        assert_eq!(suffix, ".m4a");
         assert_eq!(quality, AudioQuality::Standard);
         assert_eq!(url.host_str(), Some("rr1.googlevideo.com"));
-        assert_eq!(direct_aac_format(&body, AudioQuality::Low).unwrap().1, AudioQuality::Low);
+        assert_eq!(direct_audio_format(&body, AudioQuality::Low).unwrap().1, AudioQuality::Low);
+        let formats = body["streamingData"]["adaptiveFormats"].as_array_mut().unwrap();
+        formats.drain(..4);
+        assert!(direct_audio_format(&body, AudioQuality::High).is_none());
+        body["streamingData"]["adaptiveFormats"][0]["mimeType"] = serde_json::json!("audio/webm; codecs=\"opus\"");
+        assert_eq!(direct_audio_format(&body, AudioQuality::High).unwrap().2, ".webm");
         body["playabilityStatus"]["status"] = serde_json::json!("LOGIN_REQUIRED");
-        assert!(direct_aac_format(&body, AudioQuality::Standard).is_none());
+        assert!(direct_audio_format(&body, AudioQuality::Standard).is_none());
         for raw in [
             "http://rr1.googlevideo.com/videoplayback",
             "https://user@rr1.googlevideo.com/videoplayback",
@@ -1926,7 +2069,7 @@ mod audio_transport_tests {
         assert_eq!(summary.itags, vec![140, 251]);
         assert_eq!(summary.aac_cipher, 1);
         assert_eq!(summary.opus_direct, 1);
-        assert!(direct_aac_format(&body, lane_core::player_state::AudioQuality::Standard).is_none());
+        assert!(direct_audio_format(&body, lane_core::player_state::AudioQuality::Standard).is_none());
     }
 
     #[test]

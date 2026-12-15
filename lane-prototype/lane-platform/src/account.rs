@@ -766,12 +766,16 @@ impl AccountClient {
     }
 
     pub fn create_playlist(&mut self, title: &str) -> Result<UserPlaylist, Error> {
+        self.create_playlist_with_description(title, "")
+    }
+
+    pub fn create_playlist_with_description(&mut self, title: &str, description: &str) -> Result<UserPlaylist, Error> {
         let url = self.api_url(&["v1", "me", "playlists"])?;
-        self.request(
-            Method::POST,
-            url,
-            Some(json!({ "title": title, "isPublic": false })),
-        )
+        let mut body = json!({ "title": title, "isPublic": false });
+        if !description.is_empty() {
+            body["description"] = json!(edit_playlist_description("", description, None)?);
+        }
+        self.request(Method::POST, url, Some(body))
     }
 
     pub fn linked_provider(&mut self, provider: crate::integrations::Provider) -> Result<Option<crate::integrations::Access>, Error> {

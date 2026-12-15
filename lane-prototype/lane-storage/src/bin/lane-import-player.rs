@@ -104,10 +104,19 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::DirBuilderExt;
         dir.mode(0o700);
     }
-    dir.create(destination)?;
-    let pending = destination.join("staging");
-    dir.create(&pending)?;
-    let path = pending.join("snapshots.sqlite3");
+    // Stage on the destination volume. An interrupted write or an out-of-space
+    // error must not reserve the requested profile name before verification.
+    if destination.try_exists()? {
+        return Err("destination already exists".into());
+    }
+    let parent = destination.parent().ok_or("missing profile parent")?;
+    let pending = tempfile::Builder::new().prefix(".lane-import-").tempdir_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(pending.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let path = pending.path().join("snapshots.sqlite3");
     {
         let mut db = SqliteStorage::open(&path)?;
         if db.save(key, None, &native)? != SaveResult::Saved(1) {
@@ -121,7 +130,14 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
             return Err("staged snapshot verification failed".into());
         }
     }
-    fs::rename(pending, destination.join("lane-slint"))?;
+    fs::File::options().write(true).open(&path)?.sync_all()?;
+    dir.create(destination)?;
+    if let Err(error) = fs::rename(pending.path(), destination.join("lane-slint")) {
+        // Only remove the empty directory created by this invocation.
+        let _ = fs::remove_dir(destination);
+        return Err(error.into());
+    }
+    let _ = pending.keep();
     println!(
         "PLAYER_IMPORT_OK tracks={} status={:?}",
         expected.queue().entries().len(),
