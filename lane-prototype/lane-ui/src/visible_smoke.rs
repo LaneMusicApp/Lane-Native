@@ -2176,6 +2176,37 @@ mod menu_tests {
     }
 
     #[test]
+    fn uppercase_bio_reaches_worker_and_rejects_late_profile_result() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let app = ui.global::<App>();
+        let (sent, received) = std::sync::mpsc::channel();
+        crate::profile::install_bio_with(&ui, |_| None, move |token| {
+            sent.send(token.to_string()).unwrap();
+            serde_json::from_str(r#"{"backend":"liner","username":"fixture"}"#).ok()
+        }, |_| 0);
+        let bio = "https://LANE-APP.SITE/s/abcdefghijklmnopqrst-_?from=bio";
+        let mut card = crate::ProfileCard { owner: "liner:first".into(), bio: bio.into(), ..Default::default() };
+        app.set_public_profile(card.clone());
+        app.invoke_resolve_bio(false, card.owner.clone(), bio.into());
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), "abcdefghijklmnopqrst-_");
+        card.owner = "liner:second".into();
+        app.set_public_profile(card.clone());
+        app.invoke_bio_ready();
+        assert_eq!(app.get_public_profile().bio_lines.row_count(), 0);
+        app.invoke_resolve_bio(false, card.owner, bio.into());
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        while app.get_public_profile().bio_lines.row_count() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            app.invoke_bio_ready();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.get_public_profile().bio_lines.row_data(0).unwrap().title, "fixture");
+    }
+
+    #[test]
     fn create_playlist_modal_handles_submit_busy_and_escape_without_navigation() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();

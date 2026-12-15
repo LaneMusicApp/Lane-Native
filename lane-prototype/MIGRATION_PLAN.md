@@ -60,6 +60,19 @@ bundled_home_fixture_matches_synthetic_library. Обновлены обе син
 - Следующий шаг: повторить полный набор на итоговой ревизии, отдельно
   проверить совместное обнаружение Fedora/A17 и подписанный handoff.
 
+#### Проверки 6458bb6 и визуальная корректировка
+
+`cargo test --locked --workspace -j 2`: 280 passed, 7 ignored. Дополнительно
+`cargo test --locked -p lane-ui -j 2 live_public_top_thirty -- --ignored
+--nocapture` — LIVE VERIFIED: свежие 30 RU и 30 world, все 10 рынков.
+`ALSA_CONFIG_PATH=… cargo test --locked -p lane-platform -j 2
+actual_output_transport -- --ignored --nocapture`: оба теста прошли
+на виртуальном ALSA null. Нет проверки динамиков и авторизованного потока.
+Снимок Native 1200×780 выявил наложение превью на поле имени, заданы
+явные координаты. `cargo test --locked -p lane-ui -j 2 uppercase_bio`
+прошёл: событие Slint → worker → модель с подменным публичным ответом,
+смена владельца и повторный запрос. Живая карточка профиля не проверена.
+
 ### Интеграция (14 декабря 2026)
 
 Синтетический чарт России расширен с 12 до 25 треков: `home-smoke` проверяет

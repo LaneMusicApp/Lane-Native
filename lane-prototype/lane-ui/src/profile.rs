@@ -217,7 +217,7 @@ fn bio_parts(bio: &str) -> Vec<&str> {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct LinkPreview {
+pub(super) struct LinkPreview {
     backend: String,
     username: String,
     title: Option<String>,
@@ -232,10 +232,27 @@ fn preview_tokens(bio: &str) -> Vec<String> {
 }
 
 fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    let Some(catalog) = state.borrow().catalog.clone() else { return };
+    let state = state.clone();
+    install_bio_with(ui, move |viewer| {
+        crate::desktop::profile_dir().ok().filter(|_| !viewer.is_empty())
+            .map(|root| lane_platform::artwork_cache::ArtworkCache::new(&root, viewer))
+    }, move |token| {
+        let p = catalog.shared_profile(token)?;
+        Some(LinkPreview { backend: p.backend, username: p.social.username,
+            title: p.display_name, avatar: p.avatar_url })
+    }, move |avatar| state.borrow_mut().register_cover(avatar));
+}
+
+pub(super) fn install_bio_with(
+    ui: &MainWindow,
+    cache_for: impl Fn(&str) -> Option<lane_platform::artwork_cache::ArtworkCache> + Send + 'static,
+    resolve: impl Fn(&str) -> Option<LinkPreview> + Send + 'static,
+    register: impl Fn(&str) -> i32 + 'static,
+) {
     use std::sync::{Arc, Mutex};
     let app = ui.global::<App>();
     let weak = ui.as_weak();
-    let Some(catalog) = state.borrow().catalog.clone() else { return };
     let (send, receive) = mpsc::sync_channel(2);
     // Keep only the latest pending bio per view; repeated navigation must
     // never spawn a thread per profile or queue an unbounded list of URLs.
@@ -257,8 +274,7 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         while let Ok(own) = requests.recv() {
             let Some((viewer, owner, bio, tokens)) = jobs.lock().unwrap()[own as usize].take() else { continue };
             if tokens.is_empty() { continue; }
-            let cache = crate::desktop::profile_dir().ok().filter(|_| !viewer.is_empty())
-                .map(|root| lane_platform::artwork_cache::ArtworkCache::new(&root, &viewer));
+            let cache = cache_for(&viewer);
             let mut profiles = std::collections::HashMap::new();
             for token in &tokens {
                 if jobs.lock().unwrap()[own as usize].is_some() { break; }
@@ -270,9 +286,7 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
                     {
                         return Some(preview);
                     }
-                    let p = catalog.shared_profile(token)?;
-                    let preview = LinkPreview { backend: p.backend, username: p.social.username,
-                        title: p.display_name, avatar: p.avatar_url };
+                    let preview = resolve(token)?;
                     if let Some(cache) = &cache
                         && preview.avatar.as_deref().is_none_or(|url| !url.contains(['?', '#', '@']))
                         && let Ok(bytes) = serde_json::to_vec(&preview) {
@@ -286,7 +300,6 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
             let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_bio_ready());
         }
     });
-    let state = state.clone();
     let weak = ui.as_weak();
     app.on_bio_ready(move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -303,7 +316,7 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
                     let title = profile.title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(username);
                     let mut row = collections::row(collections::USER, &format!("{}:{username}", profile.backend),
                         title, &format!("@{username} · Profile"), avatar);
-                    row.cover_slot = state.borrow_mut().register_cover(avatar);
+                    row.cover_slot = register(avatar);
                     return row;
                 }
                 CollectionRow { title: line.into(), ..Default::default() }

@@ -4775,11 +4775,13 @@ component ProfileView inherits VerticalLayout {
     property <bool> picking;
     private property <ProfileCard> card: root.own ? App.account-profile : App.public-profile;
     private property <string> bio: root.card.bio;
+    private property <string> bio-owner: root.card.owner;
     function preview-bio() {
         if root.card.bio-lines.length == 0 { App.resolve-bio(root.own, root.card.owner, root.bio); }
     }
     init => { root.preview-bio(); }
     changed bio => { root.preview-bio(); }
+    changed bio-owner => { root.preview-bio(); }
     spacing: root.own ? 28px : 32px;
     Rectangle {
         background: Theme.ink.transparentize(0.95); border-radius: 16px; clip: true;
@@ -6705,14 +6707,14 @@ export component MainWindow inherits Window {
                 Rectangle {
                     visible: !draft.importing; x: 20px; y: draft.pending ? 76px : 125px; width: parent.width - 40px; height: 210px;
                     Rectangle {
-                        width: 76px; height: 76px; border-radius: 12px; background: Theme.hover; clip: true;
+                        x: 0px; y: 0px; width: 76px; height: 76px; border-radius: 12px; background: Theme.hover; clip: true;
                         if root.draft-art.width > 0: Image { source: root.draft-art; image-fit: cover; }
                         if root.draft-art.width == 0: Image { width: 24px; height: 24px; source: @image-url("icons/music.svg"); colorize: Theme.secondary; }
                         TouchArea { enabled: !Auth.busy && !root.choosing-art; mouse-cursor: pointer; clicked => { root.choose-playlist-art(); } }
                     }
                     AccountButton { x: 90px; y: 19px; width: 160px; label: Language.t("Change cover"); enabled: !Auth.busy && !root.choosing-art; clicked => { root.choose-playlist-art(); } }
                     title-field := LineEdit {
-                        y: 90px; width: parent.width - 56px; height: 38px; enabled: !Auth.busy;
+                        x: 0px; y: 90px; width: parent.width - 56px; height: 38px; enabled: !Auth.busy;
                         placeholder-text: Language.t("Playlist name");
                         init => { if !draft.importing { self.focus(); } }
                         edited => { self.text = App.limit-text(self.text, 50); }
