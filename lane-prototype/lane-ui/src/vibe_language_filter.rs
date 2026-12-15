@@ -65,7 +65,13 @@ impl Cache {
                 });
             }
             drop(sender);
-            let budget = if !first { 16000 } else if language.instrumental() { 8000 } else { 1500 };
+            // Retain Electron's short path for an already usable pool. Only
+            // extend the deadline when there is too little explicit evidence.
+            let has_versions = language.instrumental() && candidates.iter().filter(|t|
+                !exclude.contains(&t.id) && !verdicts.contains_key(&t.id)
+                    && vibe_language::title_fallback(&t.title, &t.artists, language))
+                .map(|t| &t.id).collect::<HashSet<_>>().len() >= 3;
+            let budget = if !first { 16000 } else if language.instrumental() && !has_versions { 8000 } else { 1500 };
             let deadline = Instant::now() + Duration::from_millis(budget);
             let mut matches = 0;
             let mut completed = 0;

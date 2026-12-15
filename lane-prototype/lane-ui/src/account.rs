@@ -59,7 +59,7 @@ pub(crate) enum Command {
     ImportStep {
         owner: String,
         step: crate::imports::Write,
-        result: mpsc::SyncSender<Result<String, &'static str>>,
+        result: mpsc::SyncSender<Result<crate::imports::Checkpoint, &'static str>>,
     },
     EditPlaylist(String, String, String, bool),
     DeletePlaylist(String),
@@ -198,6 +198,68 @@ fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Op
         mode = PageMode::Older;
     }
     Ok(())
+}
+
+fn import_step(client: &mut AccountClient, step: crate::imports::Write)
+    -> Result<crate::imports::Checkpoint, &'static str> {
+    use crate::imports::{Checkpoint, Write};
+    let message = |error: Error| error.message();
+    let ordered_ids = |mut page: UserPlaylistDetails| {
+        page.items.sort_by(|a,b| a.position.total_cmp(&b.position));
+        page.items.into_iter().map(|item| Track::from(item.track).id).collect::<Vec<_>>()
+    };
+    match step {
+        Write::Begin(plan) => {
+            let pending = plan.pending_label();
+            let tag = plan.tag();
+            let lists = client.playlists().map_err(message)?;
+            // Only reuse an exact, private import from the current account.
+            // A title alone never identifies the destination.
+            let eligible = |p: &&UserPlaylist| !p.is_public && p.title == plan.title;
+            let mut unfinished = lists.iter().filter(eligible)
+                .filter(|p| p.description.as_deref() == Some(pending.as_str()));
+            if let Some(p) = unfinished.next() {
+                if unfinished.next().is_some() { return Err("Multiple unfinished imports. Check your library."); }
+                let page = client.playlist(&p.id).map_err(message)?;
+                if page.playlist.is_public || page.playlist.description.as_deref() != Some(pending.as_str()) {
+                    return Err("Imported playlist changed. Check your library.");
+                }
+                let existing = ordered_ids(page);
+                if !plan.ids.starts_with(&existing) { return Err("Imported playlist changed. Check your library."); }
+                return Ok(Checkpoint { id: p.id.clone(), added: existing.len(), finished: false });
+            }
+            for (index, p) in lists.iter().filter(eligible)
+                .filter(|p| p.description.as_deref() == Some(tag.as_str())).enumerate() {
+                if index == 4 { return Err("Multiple matching imports. Check your library."); }
+                if ordered_ids(client.playlist(&p.id).map_err(message)?) == plan.ids {
+                    return Ok(Checkpoint { id: p.id.clone(), added: plan.ids.len(), finished: true });
+                }
+            }
+            if plan.lookup_only { return Err("Playlist creation not confirmed. Check your library before restarting import."); }
+            let playlist = client.create_playlist_with_description(&plan.title, &pending).map_err(message)?;
+            return Ok(Checkpoint { id: playlist.id, ..Default::default() });
+        }
+        Write::Finish(id, plan) => {
+            let page = client.playlist(&id).map_err(message)?;
+            let description = page.playlist.description.as_deref().unwrap_or_default();
+            let tag = plan.tag();
+            let finalized = description == tag;
+            if page.playlist.is_public || (!finalized && description != plan.pending_label()) || ordered_ids(page) != plan.ids {
+                return Err("Imported playlist changed. Check your library.");
+            }
+            if finalized { return Ok(Checkpoint::default()); }
+            client.update_playlist(&id, serde_json::json!({"description":tag})).map_err(message)?;
+        }
+        Write::Reconcile(id, track) => {
+            let playlist = client.playlist(&id).map_err(message)?;
+            if !playlist.items.into_iter().any(|item| Track::from(item.track).id == track.id) {
+                client.add_playlist_track(&id, &track).map_err(message)?;
+            }
+        }
+        Write::Add(id, track) => { client.add_playlist_track(&id, &track).map_err(message)?; }
+        Write::Like(track) => { client.set_liked(&track, true).map_err(message)?; }
+    }
+    Ok(Checkpoint::default())
 }
 
 fn run_worker(commands: Receiver<Command>, events: Events) {
@@ -409,22 +471,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     let _ = result.send(Err("Account changed"));
                     continue;
                 }
-                let write = match step {
-                    crate::imports::Write::Create(title) => client.create_playlist(&title).map(|p| p.id),
-                    crate::imports::Write::Tag(id, source) => client.update_playlist(&id, serde_json::json!({
-                            "description":format!("\u{2063}lane-source:{source}")
-                        })).map(|playlist| playlist.id),
-                    crate::imports::Write::Reconcile(id, track) => client.playlist(&id).and_then(|playlist| {
-                        if playlist.items.into_iter().any(|item| Track::from(item.track).id == track.id) {
-                            Ok(id)
-                        } else {
-                            client.add_playlist_track(&id, &track).map(|_| id)
-                        }
-                    }),
-                    crate::imports::Write::Add(id, track) => client.add_playlist_track(&id, &track).map(|_| id),
-                    crate::imports::Write::Like(track) => client.set_liked(&track, true).map(|_| String::new()),
-                };
-                let _ = result.send(write.map_err(|error| error.message()));
+                let _ = result.send(import_step(&mut client, step));
                 if !client.has_session() {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));

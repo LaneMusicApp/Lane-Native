@@ -166,7 +166,10 @@ impl Profile {
                 Err(_) => break,
             };
             pool.extend(tracks.into_iter().filter(|track| vibe_taste::is_vibe_track(track) && seen.insert(track.id.clone())));
-            if !self.language.instrumental() && pool.len() >= 20 { break; }
+            if pool.len() >= 20 && (!self.language.instrumental() || pool.iter().filter(|track|
+                crate::vibe_language::title_fallback(&track.title, &track.artists, self.language)).take(3).count() >= 3) {
+                break;
+            }
         }
         if pool.is_empty() && Instant::now() >= deadline { self.language_cache.unavailable.store(true, Ordering::Relaxed); }
         cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -253,6 +256,20 @@ fn collect_radio(receive: mpsc::Receiver<Vec<Track>>, exclude: &HashSet<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "read-only public catalog and LRCLIB metadata; no audio or account"]
+    fn public_instrumental_cold_start() {
+        let catalog = Catalog::new().unwrap();
+        let profile = Profile::new(vec![], vec![], vec![], Character::Default, Mood::Any, Language::from_key("instrumental"));
+        let start = Instant::now();
+        let tracks = profile.initial_batch(&catalog, &HashSet::new());
+        eprintln!("instrumental cold start: tracks={} elapsed_ms={} partial_errors={}",
+            tracks.len(), start.elapsed().as_millis(), profile.unavailable());
+        assert!(!tracks.is_empty());
+        assert!(tracks.iter().all(vibe_taste::is_vibe_track));
+        assert_eq!(tracks.iter().map(|t| &t.id).collect::<HashSet<_>>().len(), tracks.len());
+    }
+
     #[test]
     fn radio_ignores_duplicates_unavailable_and_excluded_tracks() {
         let (send, receive) = mpsc::channel();

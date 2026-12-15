@@ -488,7 +488,9 @@ impl Catalog {
     }
 
     pub fn try_vibe_song_search(&self, query: &str) -> Result<Vec<Track>, String> {
-        Ok(self.search_lane(query, "track")?.into_iter().filter_map(|item| match item {
+        // The legacy /v1/search may return HTTP 200 with no rows. Use the
+        // same typed Music catalog as Search, including its provider metadata.
+        Ok(self.search_catalog(query, "track")?.into_iter().filter_map(|item| match item {
             catalog::SearchResult::Track { track, .. } => Some(self.lane_track(track)),
             _ => None,
         }).take(30).collect())
@@ -499,7 +501,7 @@ impl Catalog {
     }
 
     pub fn try_vibe_playlist_search(&self, query: &str) -> Result<Vec<Track>, String> {
-        let ids = self.search_lane(query, "playlist")?.into_iter().filter_map(|item| match item {
+        let ids = self.search_catalog(query, "playlist")?.into_iter().filter_map(|item| match item {
             catalog::SearchResult::Playlist(playlist) => Some(playlist.id),
             _ => None,
         }).take(2).collect::<Vec<_>>();
