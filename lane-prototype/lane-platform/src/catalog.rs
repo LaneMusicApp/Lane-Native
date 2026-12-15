@@ -484,26 +484,36 @@ impl Catalog {
     /// The original My Vibe pool searches Lane's catalog (not arbitrary
     /// videos) and grows from at most two playlists per query.
     pub fn vibe_song_search(&self, query: &str) -> Vec<Track> {
-        self.search_lane(query, "track").unwrap_or_default().into_iter().filter_map(|item| match item {
+        self.try_vibe_song_search(query).unwrap_or_default()
+    }
+
+    pub fn try_vibe_song_search(&self, query: &str) -> Result<Vec<Track>, String> {
+        Ok(self.search_lane(query, "track")?.into_iter().filter_map(|item| match item {
             catalog::SearchResult::Track { track, .. } => Some(self.lane_track(track)),
             _ => None,
-        }).take(30).collect()
+        }).take(30).collect())
     }
 
     pub fn vibe_playlist_search(&self, query: &str) -> Vec<Track> {
-        let ids = self.search_lane(query, "playlist").unwrap_or_default().into_iter().filter_map(|item| match item {
+        self.try_vibe_playlist_search(query).unwrap_or_default()
+    }
+
+    pub fn try_vibe_playlist_search(&self, query: &str) -> Result<Vec<Track>, String> {
+        let ids = self.search_lane(query, "playlist")?.into_iter().filter_map(|item| match item {
             catalog::SearchResult::Playlist(playlist) => Some(playlist.id),
             _ => None,
         }).take(2).collect::<Vec<_>>();
         std::thread::scope(|scope| {
             let jobs: Vec<_> = ids.iter().map(|id| scope.spawn(move || {
                 match self.details(catalog::DetailKind::Playlist, id) {
-                    Ok(catalog::Details::Playlist(details)) => details.tracks.into_iter().take(30)
-                        .map(|track| self.lane_track(track.track)).collect::<Vec<_>>(),
-                    _ => Vec::new(),
+                    Ok(catalog::Details::Playlist(details)) => Some(details.tracks.into_iter().take(30)
+                        .map(|track| self.lane_track(track.track)).collect::<Vec<_>>()),
+                    _ => None,
                 }
             })).collect();
-            jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
+            let lists: Vec<_> = jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect();
+            if !ids.is_empty() && lists.is_empty() { return Err("Vibe playlists unavailable".into()); }
+            Ok(lists.into_iter().flatten().collect())
         })
     }
 
@@ -1023,9 +1033,21 @@ impl Catalog {
             _ => return Err("Lane server audio codec is not supported by the native decoder".into()),
         };
         if codec.contains("opus") || mime.contains("webm") { return Err("Lane server audio codec is not supported by the native decoder".into()); }
-        let file = self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Lane server audio",
-            Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?;
-        let size = std::fs::metadata(file.path()).map_err(|_| "Could not inspect Lane server audio")?.len();
+        let file = match crate::remote_audio::RemoteAudio::probe_with_timeout(
+            self.youtube_direct.clone(), url.clone(), "Lane/1.8 (native)", Some(stream.size),
+            cancelled, Duration::from_secs(5)) {
+            Ok(remote) => AudioFile::streaming(remote, suffix)?,
+            Err(error) if error == "Remote audio source does not support verified byte ranges"
+                && !cancelled.load(Ordering::Relaxed) => {
+                self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Lane server audio",
+                    Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?
+            }
+            Err(error) => return Err(error),
+        };
+        let size = match &file.1 {
+            Some(AudioStream::Ranges(remote)) => remote.len(),
+            _ => std::fs::metadata(file.path()).map_err(|_| "Could not inspect Lane server audio")?.len(),
+        };
         if size != stream.size { return Err("Lane server audio size mismatch".into()); }
         let bitrate = if duration_ms.is_finite() && duration_ms > 0.0 { size as f64 * 8_000.0 / duration_ms } else { 128_000.0 };
         let quality = if suffix == ".flac" || suffix == ".wav" || bitrate >= 192_000.0 { AudioQuality::High }
@@ -1384,8 +1406,17 @@ impl Catalog {
         if let AudioSourceId::Audius(raw) = source {
             if prefetch { return Err("Audius deferred to foreground".into()); }
             playback_debug(format_args!("stage=provider track={id} source=Audius"));
-            let url = format!("{AUDIUS_API}/tracks/{raw}/stream");
-            let request = self.client.get(url).query(&[("app_name", "Lane")]);
+            let url = Url::parse(&format!("{AUDIUS_API}/tracks/{raw}/stream?app_name=Lane"))
+                .map_err(|_| "Invalid Audius stream endpoint")?;
+            if progressive {
+                match crate::remote_audio::RemoteAudio::probe(self.client.clone(), url.clone(),
+                    "Lane/1.8 (native)", None, cancelled_flag) {
+                    Ok(remote) => return AudioFile::streaming(remote, ".mp3").map(|audio| (audio, quality)),
+                    Err(error) if error == "Remote audio source does not support verified byte ranges" && !cancelled() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let request = self.client.get(url);
             return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
         }
         if let AudioSourceId::SoundCloud(raw) = source {
@@ -1416,7 +1447,7 @@ impl Catalog {
                             playback_debug(format_args!("stage=sc_stream_ready track={id} bytes={}", remote.len()));
                             return AudioFile::streaming(remote, suffix);
                         }
-                        Err(error) if is_rate_limited(&error) || cancelled() => return Err(error),
+                        Err(error) if error.contains("HTTP ") || cancelled() => return Err(error),
                         Err(error) => playback_debug(format_args!("stage=sc_stream_probe_failed track={id} error={error}")),
                     }
                 }

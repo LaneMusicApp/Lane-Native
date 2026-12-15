@@ -2,6 +2,7 @@
 use std::{collections::{HashSet, HashMap}, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
 use lane_core::client_track::Track;
 use lane_platform::catalog::Catalog;
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{vibe_taste::{self, Character, Mood, Taste}, vibe_language::Language, vibe_language_filter::Cache};
 
 fn pool_queries(character: Character, mood: Mood, language: Language) -> Vec<String> {
@@ -14,9 +15,8 @@ fn pool_queries(character: Character, mood: Mood, language: Language) -> Vec<Str
         Mood::Any => &["English language hits", "popular songs in English"],
     };
     if language.instrumental() {
-        let mut queries = vec!["музыка без слов".into(), "instrumental music".into()];
-        if mood != Mood::Any { queries.extend(en.iter().map(|q| format!("{q} instrumental"))); }
-        return queries;
+        if mood != Mood::Any { return en.iter().map(|q| format!("{q} instrumental")).collect(); }
+        return vec!["музыка без слов".into(), "instrumental music".into()];
     }
     if language.any() {
         if mood != Mood::Any { return mood.queries().iter().map(|q| (*q).into()).collect(); }
@@ -93,6 +93,20 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn cancellation(&self) -> Arc<AtomicBool> { self.language_cache.cancelled.clone() }
+    pub fn unavailable(&self) -> bool { self.language_cache.unavailable.load(Ordering::Relaxed) }
+
+    pub fn initial_batch(&self, catalog: &Catalog, exclude: &HashSet<String>) -> Vec<Track> {
+        let tracks = self.batch(catalog, exclude, true);
+        if !tracks.is_empty() || !self.language.instrumental() || self.cancellation().load(Ordering::Relaxed) {
+            return tracks;
+        }
+        // One bounded expansion through radio, preserving confirmed verdicts.
+        // Don't hammer a failed catalog when there were no seeds.
+        if self.unavailable() && self.mood_pool.lock().is_ok_and(|pool| pool.is_none()) { return tracks; }
+        self.batch(catalog, exclude, false)
+    }
+
     pub fn new(liked: Vec<Track>, history: Vec<Track>, popular: Vec<Track>, character: Character, mood: Mood, language: Language) -> Self {
         let eligible = |tracks: Vec<Track>, cap| tracks.into_iter().filter(vibe_taste::is_vibe_track).take(cap).collect::<Vec<_>>();
         let liked = eligible(liked, 300);
@@ -130,10 +144,11 @@ impl Profile {
             let sender = sender.clone();
             let jobs = jobs.clone();
             let cancelled = cancelled.clone();
+            let superseded = self.cancellation();
             std::thread::spawn(move || {
-                while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                while !cancelled.load(Ordering::Relaxed) && !superseded.load(Ordering::Relaxed) {
                     let Some((query, playlist)) = jobs.lock().ok().and_then(|mut jobs| jobs.pop_front()) else { break; };
-                    let tracks = if playlist { catalog.vibe_playlist_search(&query) } else { catalog.vibe_song_search(&query) };
+                    let tracks = if playlist { catalog.try_vibe_playlist_search(&query) } else { catalog.try_vibe_song_search(&query) };
                     if sender.send(tracks).is_err() { break; }
                 }
             });
@@ -142,12 +157,18 @@ impl Profile {
         let deadline = Instant::now() + Duration::from_millis(4500);
         let mut pool = Vec::new();
         let mut seen = HashSet::new();
-        while pool.len() < 60 {
+        while pool.len() < 60 && !self.language_cache.cancelled.load(Ordering::Relaxed) {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
-            let Ok(tracks) = receiver.recv_timeout(remaining) else { break };
+            let tracks = match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(Ok(tracks)) => tracks,
+                Ok(Err(_)) => { self.language_cache.unavailable.store(true, Ordering::Relaxed); continue; }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            };
             pool.extend(tracks.into_iter().filter(|track| vibe_taste::is_vibe_track(track) && seen.insert(track.id.clone())));
-            if pool.len() >= 20 { break; }
+            if !self.language.instrumental() && pool.len() >= 20 { break; }
         }
+        if pool.is_empty() && Instant::now() >= deadline { self.language_cache.unavailable.store(true, Ordering::Relaxed); }
         cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         pool.truncate(60);
         if !pool.is_empty() && let Ok(mut cache) = self.mood_pool.lock() { *cache = Some((Instant::now(), pool.clone())); }
@@ -165,6 +186,7 @@ impl Profile {
         let exclude = &excluded;
         let cold = feedback.liked_tracks.is_empty() && self.history.is_empty() && self.popular.is_empty();
         let mood_pool = self.mood_pool(catalog, cold);
+        if self.language_cache.cancelled.load(Ordering::Relaxed) { return Vec::new(); }
         if self.mood != Mood::Any && mood_pool.is_empty() { return Vec::new(); }
         if self.mood == Mood::Any && self.character == Character::Popular && self.popular.is_empty() && mood_pool.is_empty() { return Vec::new(); }
         let mut rng = fastrand::Rng::new();
@@ -194,7 +216,7 @@ impl Profile {
                 });
             }
             drop(send);
-            collect_radio(receive, exclude, Duration::from_secs(if first { 3 } else { 7 }))
+            collect_radio(receive, exclude, Duration::from_secs(if first { 3 } else { 7 }), &self.language_cache.cancelled)
         };
         if self.character == Character::Popular && mood_pool.is_empty() { candidates.extend(self.popular.iter().cloned()); }
         candidates.extend(mood_pool.iter().cloned());
@@ -211,13 +233,17 @@ impl Profile {
     }
 }
 
-fn collect_radio(receive: mpsc::Receiver<Vec<Track>>, exclude: &HashSet<String>, budget: Duration) -> Vec<Track> {
+fn collect_radio(receive: mpsc::Receiver<Vec<Track>>, exclude: &HashSet<String>, budget: Duration, cancelled: &AtomicBool) -> Vec<Track> {
     let deadline = Instant::now() + budget;
     let mut tracks = Vec::new();
     let mut seen = HashSet::new();
-    while tracks.len() < 20 {
+    while tracks.len() < 20 && !cancelled.load(Ordering::Relaxed) {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
-        let Ok(batch) = receive.recv_timeout(left) else { break };
+        let batch = match receive.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(batch) => batch,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        };
         tracks.extend(batch.into_iter().filter(|t| vibe_taste::is_vibe_track(t)
             && !exclude.contains(&t.id) && seen.insert(t.id.clone())));
     }
@@ -235,7 +261,7 @@ mod tests {
         send.send(vec![song("old"), song("a"), song("a"), Track::default()]).unwrap();
         send.send(vec![song("b")]).unwrap();
         drop(send);
-        let tracks = collect_radio(receive, &HashSet::from(["old".to_owned()]), Duration::from_secs(3));
+        let tracks = collect_radio(receive, &HashSet::from(["old".to_owned()]), Duration::from_secs(3), &AtomicBool::new(false));
         assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
     }
     #[test]

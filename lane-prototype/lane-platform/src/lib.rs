@@ -28,6 +28,7 @@ pub mod output_device;
 mod soundcloud;
 mod chart_match;
 mod remote_audio;
+mod vibe_spectrum;
 
 use serde::{Deserialize, Serialize};
 use lane_audio::AudioBackend;

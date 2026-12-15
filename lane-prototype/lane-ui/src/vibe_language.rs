@@ -210,7 +210,8 @@ pub fn script_verdict(text: &str, min_letters: usize) -> Verdict {
 pub fn title_fallback(title: &str, artist: &str, language: Language) -> bool {
     let lower = title.to_lowercase();
     if language.instrumental() {
-        return ["instrumental", "инструментал", "без слов", "без вокала"].iter().any(|term| lower.contains(term));
+        return lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| word == "instrumental")
+            || ["инструментал", "без слов", "без вокала"].iter().any(|term| lower.contains(term));
     }
     let name = format!("{title} {artist}");
     let from_name = script_verdict(&name, 35);

@@ -197,7 +197,7 @@ struct VibeLaunch {
     character: vibe_taste::Character,
     mood: vibe_taste::Mood,
     language: vibe_language::Language,
-    cancelled: bool,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     restart: bool,
     result: std::sync::mpsc::Receiver<(vibe_session::Profile, Vec<Track>)>,
 }
@@ -765,7 +765,7 @@ impl State {
     fn start_account_vibe(&mut self, ui: &MainWindow) {
         let app = ui.global::<App>();
         if let Some(pending) = &mut self.vibe_launch {
-            pending.cancelled = true;
+            pending.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
             pending.restart = false;
             app.set_vibe_loading(false);
             app.set_vibe_message("Previous request cancelled. Try again when it finishes.".into());
@@ -779,15 +779,16 @@ impl State {
         let mood = vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood);
         let language = vibe_language::Language::from_key(&self.desktop.player.preferences.vibe_language);
         let profile = self.vibe_profile(character, mood, language);
+        let cancelled = profile.cancellation();
         let exclude = self.desktop.player.queue().current().map(|track| HashSet::from([track.id.clone()])).unwrap_or_default();
         let session = self.desktop.player.queue().session();
         let (sender, result) = std::sync::mpsc::sync_channel(1);
         match std::thread::Builder::new().name("lane-vibe-start".into()).spawn(move || {
-            let batch = profile.batch(&catalog, &exclude, true);
+            let batch = profile.initial_batch(&catalog, &exclude);
             let _ = sender.send((profile, batch));
         }) {
             Ok(_) => {
-                self.vibe_launch = Some(VibeLaunch { session, character, mood, language, cancelled: false, restart: false, result });
+                self.vibe_launch = Some(VibeLaunch { session, character, mood, language, cancelled, restart: false, result });
                 app.set_vibe_loading(true);
                 app.set_vibe_message("Preparing My Vibe…".into());
             }
@@ -801,7 +802,7 @@ impl State {
     fn apply_vibe_settings(&mut self, ui: &MainWindow) {
         let app = ui.global::<App>();
         if let Some(pending) = &mut self.vibe_launch {
-            pending.cancelled = true;
+            pending.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
             pending.restart = true;
             app.set_vibe_loading(true);
             app.set_vibe_message("Updating My Vibe…".into());
@@ -816,6 +817,9 @@ impl State {
     fn poll_vibe(&mut self, ui: &MainWindow) {
         use std::sync::mpsc::TryRecvError;
         let Some(pending) = self.vibe_launch.as_ref() else { return };
+        if pending.session != self.desktop.player.queue().session() {
+            pending.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let result = match pending.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Disconnected) => None,
@@ -828,7 +832,7 @@ impl State {
             self.start_account_vibe(ui);
             return;
         }
-        if pending.cancelled || pending.session != self.desktop.player.queue().session()
+        if pending.cancelled.load(std::sync::atomic::Ordering::Relaxed) || pending.session != self.desktop.player.queue().session()
             || pending.character != vibe_taste::Character::from_index(self.desktop.player.preferences.vibe_character)
             || pending.mood != vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood)
             || pending.language != vibe_language::Language::from_key(&self.desktop.player.preferences.vibe_language) {
@@ -839,6 +843,10 @@ impl State {
             tracks.retain(|track| self.desktop.player.preferences.can_recommend(track));
             (profile, tracks)
         });
+        if result.as_ref().is_none_or(|(profile, tracks)| tracks.is_empty() && profile.unavailable()) {
+            app.set_vibe_message("Recommendation sources unavailable. Try again later.".into());
+            return;
+        }
         let Some((profile, tracks)) = result.filter(|(_, tracks)| !tracks.is_empty()) else {
             app.set_vibe_message("No matching recommendations yet. Choose another setting or try again.".into());
             return;
@@ -3292,9 +3300,9 @@ fn install_timers(
             state.vibe.set_visible(visible);
             if !visible { return; }
             let (width, height) = (ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0);
-            let levels = state.desktop.audio.as_ref().map(|audio| audio.vibe_levels());
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
+            let levels = state.desktop.audio.as_ref().filter(|_| playing).map(|audio| audio.vibe_levels());
             if let Some(frame) = state.vibe.frame(width, height,
                     playing, app.get_playing() || app.get_player_loading(), levels, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
                 if let Some(soft) = frame.soft { app.set_vibe_soft_image(soft); }

@@ -262,7 +262,6 @@ pub struct VibeRenderer {
     seconds: f32,
     bass: f32,
     pulse: f32,
-    synth_phase: f32,
     playing: bool,
     palette: [Rgb; 3],
     target_palette: [Rgb; 3],
@@ -308,7 +307,6 @@ impl VibeRenderer {
             seconds: 0.0,
             bass: 0.0,
             pulse: 0.0,
-            synth_phase: 0.0,
             playing: false,
             palette: ambient_palette(0.0),
             target_palette: ambient_palette(0.0),
@@ -412,11 +410,7 @@ impl VibeRenderer {
         self.phase += dt;
         let (raw, level) = if self.playing {
             // Silence from a working decoder is data, not a missing analyser.
-            levels.unwrap_or_else(|| {
-                self.synth_phase += dt * (118.0 / 60.0);
-                let phase = self.synth_phase.fract();
-                ((1.0 - phase).powi(3) * 0.55 + 0.1, 0.25 + (self.synth_phase * 0.7).sin() * 0.05)
-            })
+            levels.unwrap_or_default()
         } else { (0.0, 0.0) };
         self.peak = raw.max(self.peak * 0.5_f32.powf(dt / 4.0));
         let target = if self.peak > 0.02 { raw / self.peak } else { 0.0 };

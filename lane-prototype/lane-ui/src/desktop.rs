@@ -12,6 +12,70 @@ use lane_core::{
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
 };
 use lane_platform::catalog::{AudioFile, Catalog};
+
+// Bound outstanding blocking requests across rapid track switches. Do not
+// join a losing HTTP worker on the path to the first audio sample.
+fn race_audio<T: Send + 'static>(
+    cancelled: &AtomicBool,
+    direct: impl FnOnce(Arc<AtomicBool>) -> Option<T> + Send + 'static,
+    server: impl FnOnce(Arc<AtomicBool>) -> Option<T> + Send + 'static,
+) -> Option<T> {
+    use std::sync::atomic::AtomicUsize;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::Relaxed); }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (send, receive) = mpsc::sync_channel(2);
+    let jobs: [Box<dyn FnOnce(Arc<AtomicBool>) -> Option<T> + Send>; 2] =
+        [Box::new(direct), Box::new(server)];
+    for (name, job) in ["direct", "server"].into_iter().zip(jobs) {
+        if cancelled.load(Ordering::Relaxed) { break; }
+        let previous = ACTIVE.fetch_add(1, Ordering::Relaxed);
+        let permit = Permit;
+        if previous >= 4 { break; }
+        let stop = stop.clone();
+        let send = send.clone();
+        let _ = std::thread::Builder::new().name(format!("lane-resolve-{name}")).spawn(move || {
+            let _permit = permit;
+            if !stop.load(Ordering::Relaxed) && let Some(audio) = job(stop) {
+                let _ = send.send((name, audio));
+            }
+        });
+    }
+    drop(send);
+    let winner = loop {
+        if cancelled.load(Ordering::Relaxed) { break None; }
+        match receive.recv_timeout(Duration::from_millis(25)) {
+            Ok((name, audio)) => {
+                playback_debug(format_args!("stage=resolver_winner source={name}"));
+                break Some(audio);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    };
+    stop.store(true, Ordering::Relaxed);
+    winner
+}
+
+#[test]
+fn media_race_does_not_wait_for_a_stalled_source() {
+    let (done, finished) = mpsc::channel();
+    let (started, ready) = mpsc::channel();
+    let winner = race_audio(&AtomicBool::new(false), move |stop| {
+        started.send(()).unwrap();
+        let start = Instant::now();
+        while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done.send(stop.load(Ordering::Relaxed)).unwrap();
+        None
+    }, move |_| { ready.recv().unwrap(); Some(42) });
+    assert_eq!(winner, Some(42));
+    assert!(finished.recv_timeout(Duration::from_secs(1)).unwrap());
+}
 use lane_platform::audio_cache::AudioCache;
 use lane_platform::catalog::playback_debug;
 use lane_platform::streaming::StreamingPlayer;
@@ -811,12 +875,16 @@ impl Desktop {
         }
         self.poll_audio_download();
         self.poll_audio_open();
+        if self.player.status == Status::Playing && self.audio.as_ref()
+            .is_some_and(|audio| audio.is_playing() && !audio.output_active()) {
+            self.player.set_status(Status::Loading, None);
+        }
         // Device initialization is not playback: the decoder can still be
         // waiting for its first network packet. Publish Playing only once
         // PCM has actually been accepted by the output sink.
         if self.player.status == Status::Loading {
             if let Some(audio) = self.audio.as_ref() {
-                if audio.submitted_ms() > 0 {
+                if audio.output_active() || (audio.finished() && audio.submitted_ms() > 0) {
                     let session = self.player.queue().session();
                     if let Some((_, requested)) = self.play_requested.take().filter(|(id, _)| *id == session) {
                         playback_debug(format_args!("stage=startup_pcm session={session} elapsed_s={:.3}", requested.elapsed().as_secs_f64()));
@@ -964,7 +1032,7 @@ impl Desktop {
                         }
                     }
                 } else if let Some(audio) = &self.audio {
-                    if audio.submitted_ms() == 0 { self.player.set_status(Status::Loading, None); }
+                    if !audio.output_active() { self.player.set_status(Status::Loading, None); }
                     audio.play();
                 }
             }
@@ -1272,9 +1340,8 @@ impl Desktop {
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    // Try a directly playable public YouTube stream first,
-                    // just as look-ahead does. A healthy stream never waits
-                    // for the account worker's unrelated network queue.
+                    // Preserve explicit account-first playback before racing
+                    // independent Lane and public direct media resolvers.
                     let linked = youtube.as_ref().and_then(|access| catalog.linked_youtube_audio(access, &id, quality, &flag));
                     let direct = if let Some((audio, _)) = linked {
                         Some(audio)
@@ -1286,63 +1353,35 @@ impl Desktop {
                             catalog.youtube_account_stream(owner, &track, quality, &flag));
                         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
                         let account_stream: Option<AudioFile> = None;
-                        let mut direct = account_stream;
-                        if direct.is_none() {
-                            match catalog.prefetch_track_audio_with_quality(&track, quality, &flag) {
-                                Ok((audio, retrieved_quality)) => {
-                                    store_quality = Some(retrieved_quality);
-                                    direct = Some(audio);
-                                }
-                                Err(error) => {
-                                    playback_debug(format_args!("stage=foreground_direct_miss session={session} error={error}"));
-                                }
-                            }
-                        }
-                        direct
+                        account_stream
                     } else { None };
                     if let Some(audio) = direct { Ok(audio) } else {
-                    let server = account.filter(|_| session != 0 && !flag.load(Ordering::Relaxed)).and_then(|(commands, owner)| {
+                    let resolved = account.filter(|_| session != 0 && !flag.load(Ordering::Relaxed)).and_then(|(commands, owner)| {
                         let video_id = lane_platform::catalog::youtube_video_id(&id)?;
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        let (result, response) = mpsc::sync_channel(1);
-                        let started = Instant::now();
-                        playback_debug(format_args!("stage=server_resolve session={session} track={id:?}"));
-                        commands.send(crate::account::Command::PlaybackUrl {
-                            owner, video_id: video_id.to_owned(), deadline,
-                            cancelled: flag.clone(), result,
-                        }).ok()?;
-                        loop {
-                            if flag.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                                playback_debug(format_args!("stage=server_timeout session={session} track={id:?} elapsed_ms={}", started.elapsed().as_millis()));
-                                return None;
-                            }
-                            match response.recv_timeout(Duration::from_millis(50)) {
-                                Ok(Ok(Some(stream))) => {
-                                    playback_debug(format_args!("stage=server_hit session={session} track={id:?} elapsed_ms={}", started.elapsed().as_millis()));
-                                    return Some(stream);
+                        let video_id = video_id.to_owned();
+                        let public = catalog.clone();
+                        let candidate = track.clone();
+                        let server = catalog.clone();
+                        let duration = track.duration_ms;
+                        race_audio(&flag,
+                            move |stop| public.prefetch_track_audio_with_quality(&candidate, quality, &stop).ok(),
+                            move |stop| {
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                let (result, response) = mpsc::sync_channel(1);
+                                commands.send(crate::account::Command::PlaybackUrl {
+                                    owner, video_id, deadline, cancelled: stop.clone(), result,
+                                }).ok()?;
+                                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                                    match response.recv_timeout(Duration::from_millis(50)) {
+                                        Ok(Ok(Some(stream))) => return server.download_liner_audio(&stream, duration, &stop).ok(),
+                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                        _ => break,
+                                    }
                                 }
-                                Ok(Ok(None)) => {
-                                    playback_debug(format_args!("stage=server_miss session={session} track={id:?}"));
-                                    return None;
-                                }
-                                Ok(Err(error)) => {
-                                    playback_debug(format_args!("stage=server_failed session={session} track={id:?} error={error}"));
-                                    return None;
-                                }
-                                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            }
-                        }
-                    }).and_then(|stream| {
-                        match catalog.download_liner_audio(&stream, track.duration_ms, &flag) {
-                            Ok(audio) => Some(audio),
-                            Err(error) => {
-                                playback_debug(format_args!("stage=server_media_failed session={session} track={id:?} error={error}"));
                                 None
-                            }
-                        }
+                            })
                     });
-                    server.map(Ok).unwrap_or_else(|| {
+                    resolved.map(Ok).unwrap_or_else(|| {
                         if session == 0 { catalog.prefetch_track_audio_with_quality(&track, quality, &flag) }
                         else { catalog.playable_track_audio_with_quality(&track, quality, &flag) }
                     })
