@@ -218,8 +218,8 @@ pub enum Event {
 }
 
 fn response(
-    result: reqwest::Result<reqwest::blocking::Response>,
-) -> Result<reqwest::blocking::Response, (ResultCode, Duration)> {
+    result: reqwest::Result<reqwest::Response>,
+) -> Result<reqwest::Response, (ResultCode, Duration)> {
     let delay = Duration::from_secs(5);
     let response = result.map_err(|e| {
         (
@@ -235,19 +235,20 @@ fn response(
         return Ok(response);
     }
     let status = response.status().as_u16();
-    let delay = if status == 429 {
-        Duration::from_secs(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(30)
-                .clamp(30, 600),
-        )
-    } else {
-        delay
-    };
+    let minimum = if status == 429 { 30 } else { 5 };
+    let delay = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.parse::<u64>().ok().or_else(|| {
+                let at = chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp();
+                u64::try_from(at).ok()?.checked_sub(now() / 1000)
+            })
+        })
+        .unwrap_or_default()
+        .max(minimum);
+    let delay = Duration::from_secs(delay);
     Err((ResultCode::Http(status), delay))
 }
 
@@ -281,7 +282,44 @@ impl Drop for Link {
 struct Publication {
     text: String,
     bye: bool,
+    presence: bool,
+    discovery: bool,
+    queued: Instant,
     closed: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Pending(VecDeque<Arc<Publication>>);
+
+impl Pending {
+    fn push(&mut self, message: Arc<Publication>) {
+        // A state or idle heartbeat supersedes older presence, never a
+        // discovery request, command, transfer acknowledgement or settings.
+        if message.presence {
+            self.0.retain(|p| !p.presence);
+        }
+        if message.discovery {
+            self.0.retain(|p| !p.discovery);
+        }
+        self.0.push_back(message);
+    }
+
+    fn prune(&mut self) {
+        self.0.retain(|p| {
+            (p.bye || !p.closed.load(Ordering::Acquire))
+                && p.queued.elapsed() < Duration::from_secs(60)
+        });
+    }
+}
+
+fn backoff(failures: &mut u32, minimum: Duration) -> Instant {
+    let seconds = (1u64 << (*failures).min(8)).min(120);
+    *failures = failures.saturating_add(1);
+    let delay = minimum.max(Duration::from_secs(seconds));
+    let jitter = Duration::from_millis(rand::random::<u64>() % 1000);
+    let now = Instant::now();
+    now.checked_add(delay.saturating_add(jitter))
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 86400))
 }
 
 const RELAYS: [&str; 2] = ["https://ntfy.sh", "https://ntfy.envs.net"];
@@ -290,7 +328,7 @@ fn relay_worker(
     relay: &str,
     keys: Arc<Keys>,
     index: usize,
-    input: mpsc::Receiver<Arc<Publication>>,
+    mut input: tokio::sync::mpsc::Receiver<Arc<Publication>>,
     output: mpsc::SyncSender<Event>,
     online: Arc<Mutex<Statuses>>,
     seen: Arc<Mutex<VecDeque<String>>>,
@@ -316,11 +354,20 @@ fn relay_worker(
             }
         }
     };
-    let builder = reqwest::blocking::Client::builder();
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        report(0, ResultCode::Network);
+        return;
+    };
+    let _guard = runtime.enter();
+    let builder = reqwest::Client::builder();
     #[cfg(test)]
     let builder = builder.no_proxy();
     let Ok(client) = builder
-        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(6))
+        .read_timeout(Duration::from_secs(70))
         .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
@@ -328,96 +375,159 @@ fn relay_worker(
         return;
     };
     let url = format!("{relay}/{}", keys.topic);
-    let mut since = (now() / 1000).to_string();
-    // Let the initial hello go first, so the first poll can deliver its replies.
-    let mut poll = Instant::now() + Duration::from_millis(200);
-    let mut limited = Instant::now();
-    loop {
-        match input.recv_timeout(poll.saturating_duration_since(Instant::now())) {
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Ok(message) if message.closed.load(Ordering::Acquire) && !message.bye => continue,
-            Ok(message) if Instant::now() >= limited => {
-                match response(client.post(&url).body(message.text.clone()).send()) {
-                    Ok(_) => report(1, ResultCode::Ok),
-                    Err((code, delay)) => {
-                        limited = Instant::now() + delay;
-                        report(1, code);
+    // Both futures run on this relay's thread. A successful response in
+    // either direction cannot shorten a cooldown imposed by the other.
+    let limited = std::cell::Cell::new(Instant::now());
+    let publish = async {
+        let mut pending = Pending::default();
+        let mut failures = 0;
+        loop {
+            pending.prune();
+            let wait = limited.get().saturating_duration_since(Instant::now());
+            if pending.0.is_empty() || !wait.is_zero() {
+                tokio::select! {
+                    item = input.recv(), if pending.0.len() < 32 => match item {
+                        Some(p) => pending.push(p),
+                        None => return,
+                    },
+                    _ = tokio::time::sleep(wait.min(Duration::from_secs(1))), if !pending.0.is_empty() => {}
+                }
+                continue;
+            }
+            let message = pending.0.pop_front().unwrap();
+            let result = client
+                .post(&url)
+                .timeout(Duration::from_secs(6))
+                .body(message.text.clone())
+                .send()
+                .await;
+            match response(result) {
+                Ok(_) => {
+                    failures = 0;
+                    report(1, ResultCode::Ok);
+                }
+                Err((code, delay)) => {
+                    limited.set(limited.get().max(backoff(&mut failures, delay)));
+                    report(1, code);
+                    if matches!(
+                        code,
+                        ResultCode::Timeout
+                            | ResultCode::Network
+                            | ResultCode::Http(408 | 429 | 500..=599)
+                    ) {
+                        // Retry identical ciphertext for cross-relay deduplication.
+                        pending.0.push_front(message);
                     }
                 }
             }
-            _ => {}
         }
-        if Instant::now() < poll {
-            continue;
+    };
+    let subscribe = async {
+        let mut since = (now() / 1000).to_string();
+        let mut failures = 0;
+        loop {
+            while Instant::now() < limited.get() {
+                tokio::time::sleep_until(limited.get().into()).await;
+            }
+            let started = Instant::now();
+            let attempt: Result<(), (ResultCode, Duration)> = async {
+                let mut stream = response(
+                    client
+                        .get(format!("{url}/json"))
+                        .query(&[("since", &since)])
+                        .send()
+                        .await,
+                )?;
+                let invalid = (ResultCode::InvalidResponse, Duration::from_secs(2));
+                let mut line = Vec::new();
+                let mut opened = false;
+                loop {
+                    let chunk = stream
+                        .chunk()
+                        .await
+                        .map_err(|e| {
+                            (
+                                if e.is_timeout() {
+                                    ResultCode::Timeout
+                                } else {
+                                    ResultCode::Network
+                                },
+                                Duration::from_secs(1),
+                            )
+                        })?
+                        .ok_or(invalid)?;
+                    for &byte in chunk.iter() {
+                        if byte != b'\n' {
+                            if line.len() >= 16 * 1024 {
+                                return Err(invalid);
+                            }
+                            line.push(byte);
+                            continue;
+                        }
+                        let row: Value = serde_json::from_slice(&line).map_err(|_| invalid)?;
+                        line.clear();
+                        let event = row["event"].as_str().ok_or(invalid)?;
+                        if !matches!(event, "message" | "open" | "keepalive") {
+                            continue;
+                        }
+                        if !opened {
+                            opened = true;
+                            report(0, ResultCode::Ok);
+                        }
+                        if event != "message" {
+                            continue;
+                        }
+                        if let Some(id) = row["id"].as_str().filter(|s| s.len() <= 64) {
+                            since = id.to_owned();
+                        }
+                        let Some(text) = row["message"].as_str() else {
+                            continue;
+                        };
+                        let Some(message) = keys.open(text) else {
+                            continue;
+                        };
+                        // The UI accepts commands only once both directions work.
+                        // Keep this frame under backpressure rather than marking it
+                        // seen while the initial POST (or its retry) is outstanding.
+                        while !online.lock().is_ok_and(|s| s.health() == Health::Connected) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        let Ok(mut recent) = seen.lock() else {
+                            continue;
+                        };
+                        if recent.iter().any(|previous| previous == text) {
+                            continue;
+                        }
+                        // Both relays carry the exact same ciphertext, as in Electron.
+                        // Only remember a message after the bounded UI queue accepts it.
+                        // Apply backpressure on this worker, never on the UI. Advancing
+                        // `since` and dropping a full-queue command loses it permanently.
+                        if output.send(Event::Incoming(message)).is_err() {
+                            return Ok(());
+                        }
+                        recent.push_back(text.to_owned());
+                        if recent.len() > 300 {
+                            recent.pop_front();
+                        }
+                    }
+                }
+            }
+            .await;
+            let Err((code, delay)) = attempt else { return };
+            if started.elapsed() >= Duration::from_secs(70) {
+                failures = 0;
+            }
+            report(0, code);
+            let retry = backoff(&mut failures, delay);
+            if matches!(code, ResultCode::Http(_)) {
+                limited.set(limited.get().max(retry));
+            }
+            tokio::time::sleep_until(retry.into()).await;
         }
-        let mut body = String::new();
-        let request = client
-            .get(format!("{url}/json"))
-            .query(&[("poll", "1"), ("since", &since)])
-            .send();
-        let rows = response(request).and_then(|r| {
-            let invalid = (ResultCode::InvalidResponse, Duration::from_secs(5));
-            r.take(256 * 1024)
-                .read_to_string(&mut body)
-                .map_err(|_| invalid)?;
-            body.lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| {
-                    let row = serde_json::from_str::<Value>(line).map_err(|_| invalid)?;
-                    row["event"].is_string().then_some(row).ok_or(invalid)
-                })
-                .collect::<Result<Vec<_>, _>>()
-        });
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err((code, delay)) => {
-                report(0, code);
-                poll = Instant::now() + delay;
-                continue;
-            }
-        };
-        report(0, ResultCode::Ok);
-        poll = Instant::now() + Duration::from_millis(1500);
-        // Keep the cursor behind replies that arrived before the first
-        // successful publication. They can be delivered on the next poll.
-        if !online.lock().is_ok_and(|s| s.health() == Health::Connected) {
-            continue;
-        }
-        for row in rows {
-            if row["event"]
-                .as_str()
-                .is_some_and(|event| event != "message")
-            {
-                continue;
-            }
-            if let Some(id) = row["id"].as_str().filter(|s| s.len() <= 64) {
-                since = id.to_owned();
-            }
-            let Some(text) = row["message"].as_str() else {
-                continue;
-            };
-            let Some(message) = keys.open(text) else {
-                continue;
-            };
-            let Ok(mut recent) = seen.lock() else {
-                continue;
-            };
-            if recent.iter().any(|previous| previous == text) {
-                continue;
-            }
-            // Both relays carry the exact same ciphertext, as in Electron.
-            // Only remember a message after the bounded UI queue accepts it.
-            // Apply backpressure on this worker, never on the UI. Advancing
-            // `since` and dropping a full-queue command loses it permanently.
-            if output.send(Event::Incoming(message)).is_err() {
-                return;
-            }
-            recent.push_back(text.to_owned());
-            if recent.len() > 300 {
-                recent.pop_front();
-            }
-        }
-    }
+    };
+    runtime.block_on(async {
+        tokio::select! { _ = publish => {}, _ = subscribe => {} }
+    });
 }
 
 pub fn start(code: &str) -> std::io::Result<Link> {
@@ -437,7 +547,7 @@ fn start_link(keys: Keys) -> std::io::Result<Link> {
     let seen = Arc::new(Mutex::new(VecDeque::new()));
     let mut relays = Vec::new();
     for (index, relay) in RELAYS.into_iter().enumerate() {
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
         let (keys, output, online, seen) =
             (keys.clone(), output.clone(), online.clone(), seen.clone());
         std::thread::Builder::new()
@@ -459,18 +569,24 @@ fn start_link(keys: Keys) -> std::io::Result<Link> {
                     let text = Arc::new(Publication {
                         text,
                         bye,
+                        presence: value["t"] == "state"
+                            || (value["t"] == "hello" && value["requestState"] == false),
+                        discovery: value["t"] == "hello" && value["requestState"] == true,
+                        queued: Instant::now(),
                         closed: stopping.clone(),
                     });
                     // Fan out before waiting on a busy relay. Backpressure reaches the
                     // UI queue without silently dropping commands at the second hop.
                     let mut busy = Vec::new();
                     for relay in &relays {
-                        if let Err(mpsc::TrySendError::Full(text)) = relay.try_send(text.clone()) {
+                        if let Err(tokio::sync::mpsc::error::TrySendError::Full(text)) =
+                            relay.try_send(text.clone())
+                        {
                             busy.push((relay, text));
                         }
                     }
                     for (relay, text) in busy {
-                        let _ = relay.send(text);
+                        let _ = relay.blocking_send(text);
                     }
                 }
             }
@@ -527,18 +643,132 @@ fn both_directions_must_succeed_on_one_relay() {
 }
 
 #[test]
-fn loopback_relay_reports_first_failure_and_rejects_html_polls() {
+#[ignore = "real-time loopback: includes a 31-second Retry-After"]
+fn streaming_cooldown_preserves_commands_and_coalesces_state() {
+    use std::{net::TcpListener, thread};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let relay = format!("http://{}", server.local_addr().unwrap());
+    let (send, input) = tokio::sync::mpsc::channel(16);
+    let (output, events) = mpsc::sync_channel(16);
+    let keys = Arc::new(Keys::new("loopback"));
+    let peer = keys.clone();
+    let worker = thread::spawn(move || {
+        relay_worker(
+            &relay,
+            keys,
+            0,
+            input,
+            output,
+            Arc::default(),
+            Arc::default(),
+        )
+    });
+    let enqueue = |text: &str, presence| {
+        send.blocking_send(Arc::new(Publication {
+            text: text.into(),
+            bye: false,
+            presence,
+            discovery: false,
+            queued: Instant::now(),
+            closed: Arc::default(),
+        }))
+        .unwrap()
+    };
+    let start = Instant::now();
+    let mut subscription = None;
+    let mut posts = Vec::new();
+    let mut limited = None;
+    while posts.len() < 4 {
+        assert!(start.elapsed() < Duration::from_secs(40));
+        let Ok((mut client, _)) = server.accept() else {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+        }
+        if headers.starts_with(b"GET ") {
+            assert!(subscription.is_none());
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"event\":\"open\"}}\n"
+            )
+            .unwrap();
+            subscription = Some(client);
+            enqueue("a", false);
+            continue;
+        }
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        posts.push(byte[0]);
+        if let Some(at) = limited {
+            assert!(Instant::now().duration_since(at) >= Duration::from_secs(31));
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        } else {
+            limited = Some(Instant::now());
+            write!(client, "HTTP/1.1 429 Limited\r\nRetry-After: 31\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            enqueue("x", true);
+            enqueue("b", false);
+            enqueue("y", true);
+        }
+    }
+    assert_eq!(posts, b"aaby");
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(2)),
+        Ok(Event::Status(Health::RateLimited))
+    ));
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(2)),
+        Ok(Event::Status(Health::Connected))
+    ));
+    let message = serde_json::json!({"t":"cmd"});
+    let text = peer.seal(&message).unwrap();
+    let sent = Instant::now();
+    for _ in 0..2 {
+        writeln!(
+            subscription.as_mut().unwrap(),
+            "{{\"event\":\"message\",\"message\":\"{text}\"}}"
+        )
+        .unwrap();
+    }
+    assert!(
+        matches!(events.recv_timeout(Duration::from_secs(2)), Ok(Event::Incoming(v)) if v == message)
+    );
+    eprintln!(
+        "loopback: GET=1 POST=4 429=1 elapsed={:?} delivery={:?}",
+        start.elapsed(),
+        sent.elapsed()
+    );
+    assert!(events.recv_timeout(Duration::from_millis(150)).is_err());
+    drop(send);
+    worker.join().unwrap();
+}
+
+#[test]
+fn loopback_relay_reports_first_failure_and_rejects_html_streams() {
     use std::{net::TcpListener, thread};
     for (post, get, body, expected) in [
-        (200, 200, "", Health::Connected),
+        (200, 200, "{\"event\":\"open\"}\n", Health::Connected),
         (200, 200, "<html>", Health::Offline),
         (200, 503, "", Health::Offline),
-        (429, 200, "", Health::RateLimited),
+        (429, 200, "{\"event\":\"open\"}\n", Health::RateLimited),
         (200, 429, "", Health::RateLimited),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
+            let mut subscription = None;
             for _ in 0..2 {
                 let (mut client, _) = listener.accept().unwrap();
                 client
@@ -554,16 +784,31 @@ fn loopback_relay_reports_first_failure_and_rejects_html_polls() {
                     client.read_exact(&mut byte).unwrap();
                     (post, "")
                 } else {
+                    assert!(!String::from_utf8_lossy(&request).contains("poll="));
                     (get, body)
                 };
+                if data.starts_with('{') {
+                    write!(client, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{data}").unwrap();
+                    subscription = Some(client);
+                    continue;
+                }
                 write!(client, "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",data.len()).unwrap();
+                if status != 200 || !data.is_empty() {
+                    break;
+                }
+            }
+            if let Some(mut stream) = subscription {
+                let _ = stream.read(&mut [0]);
             }
         });
-        let (send, input) = mpsc::sync_channel(1);
+        let (send, input) = tokio::sync::mpsc::channel(1);
         let (output, events) = mpsc::sync_channel(4);
-        send.send(Arc::new(Publication {
+        send.blocking_send(Arc::new(Publication {
             text: "x".into(),
             bye: false,
+            presence: false,
+            discovery: false,
+            queued: Instant::now(),
             closed: Arc::default(),
         }))
         .unwrap();
@@ -581,9 +826,9 @@ fn loopback_relay_reports_first_failure_and_rejects_html_polls() {
         assert!(
             matches!(events.recv_timeout(Duration::from_secs(8)), Ok(Event::Status(h)) if h == expected)
         );
-        server.join().unwrap();
         drop(send);
         worker.join().unwrap();
+        server.join().unwrap();
     }
 }
 
