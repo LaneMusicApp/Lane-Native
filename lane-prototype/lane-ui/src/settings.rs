@@ -72,7 +72,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_youtube_rows(sync_rows(settings.get_youtube_rows(), rows(&[
         (OptionId::AccountPlayback, "Play through your account", "Request YouTube audio with your signed-in account so streams are not blocked.", prefs.youtube_account_playback),
         (OptionId::Prompt, "Ask to sign in", "Show the sign-in card when YouTube blocks playback instead of skipping the track.", prefs.youtube_prompt),
-        (OptionId::SyncLibrary, "Sync library", "Show playlists from your YouTube account in the library next to Liner playlists.", prefs.youtube_library),
+        (OptionId::SyncLibrary, "Sync library", "Show playlists from your YouTube account in the library next to Lane playlists.", prefs.youtube_library),
     ])));
     settings.set_discord_display(sync_rows(settings.get_discord_display(), rows(&[
         (OptionId::Format, "Status Format", "Choose what appears in Discord's 'Listening to...' status header.", false),
@@ -82,7 +82,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
         (OptionId::Paused, "Show when Paused", "Keep status visible on Discord with a paused indicator when music is paused.", d.paused),
     ])));
     settings.set_discord_buttons(sync_rows(settings.get_discord_buttons(), rows(&[
-        (OptionId::ListenButton, "'Listen on Lane' Button", "Add an interactive button linking to the song on Lane.", d.listen_button),
+        (OptionId::ListenButton, "Lane on GitHub", "Link to the Lane repository on GitHub.", d.listen_button),
         (OptionId::DownloadButton, "'Get Lane' Button", "Add a button inviting people to the Lane Discord server.", d.download_button),
     ])));
     settings.set_show_presence(query.is_empty() || crate::locale::matches("Discord Rich Presence", query));
@@ -1515,8 +1515,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 let settings = ui.global::<Settings>();
                 crate::collections::library_rows(&ui, &state.borrow());
                 if value && settings.get_youtube_connected() && state.borrow().youtube_playlists.is_empty() {
-                    settings.set_youtube_connected(false);
-                    settings.invoke_youtube_link();
+                    settings.invoke_youtube_library_refresh();
                 }
             }
         }
@@ -1607,7 +1606,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 let url = match link {
                     0 => "https://t.me/therikky_ls",
                     1 => "https://discord.gg/D5saRWxcUx",
-                    2 => "https://github.com/therikky-lk/lanes-app",
+                    2 => "https://github.com/LaneMusicApp/lanes-app",
                     3 => "https://exportify.app/",
                     4 => {
                         if let Some(ui) = weak.upgrade() {

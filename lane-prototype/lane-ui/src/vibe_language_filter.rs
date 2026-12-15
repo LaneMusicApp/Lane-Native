@@ -53,7 +53,7 @@ impl Cache {
                 });
             }
             drop(sender);
-            let budget = if first { 1500 } else { 7000 };
+            let budget = if first { 1500 } else { 16000 };
             let deadline = Instant::now() + Duration::from_millis(budget);
             while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
                 let Ok((id, verdict)) = receiver.recv_timeout(remaining) else { break; };

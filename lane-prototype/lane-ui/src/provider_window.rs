@@ -42,6 +42,7 @@ enum Reply {
 struct Identity {
     name: String,
     avatar: Option<String>,
+    subtitle: String,
 }
 
 pub fn yandex_login(alive: &Weak<()>) -> Result<Option<Access>, &'static str> {
@@ -63,7 +64,7 @@ pub fn spotify(
         Reply::Spotify(profile) => Ok(profile.map(|p| ProviderProfile {
             name: p.name,
             avatar: p.avatar,
-            subtitle: String::new(),
+            subtitle: p.subtitle,
         })),
         Reply::Cancelled => Ok(None),
         _ => Err(FAILED),
@@ -341,7 +342,8 @@ impl Spotify {
         // Profile decoration is optional. Use only the visible player widget;
         // never request a private Web Player token or inspect the login form.
         if self.since.unwrap().elapsed() >= Duration::from_secs(5) {
-            return Ok(Some(Reply::Spotify(Some(Identity::default()))));
+            // A stale partition cookie alone cannot confirm an account.
+            return Err(std::io::Error::other("Spotify identity unavailable").into());
         }
         if view.url()?.starts_with(SPOTIFY) {
             let (send, receive) = mpsc::channel();
@@ -351,7 +353,9 @@ impl Spotify {
                 const widget = document.querySelector('[data-testid="user-widget-link"],[data-testid="user-widget-avatar"]');
                 if (!widget) return null;
                 const image = widget.querySelector('img');
-                return {name: image?.alt || widget.title || widget.textContent.trim(), avatar: image?.src};
+                const link = widget.closest('a') || widget.querySelector('a');
+                const subtitle = link?.pathname?.match(/^\/user\/([a-zA-Z0-9._-]{1,100})\/?$/)?.[1] || '';
+                return {name: image?.alt || widget.title || widget.textContent.trim(), avatar: image?.src, subtitle};
             })()"#, move |json| {
                 if let Ok(mut profile) = serde_json::from_str::<Identity>(&json) {
                     profile.name = profile.name.trim().chars().filter(|c| !c.is_control()).take(100).collect();

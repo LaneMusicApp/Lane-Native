@@ -375,10 +375,17 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     continue;
                 }
                 let write = match step {
-                    crate::imports::Write::Create(title, source) => client.create_playlist(&title)
-                        .and_then(|playlist| client.update_playlist(&playlist.id, serde_json::json!({
+                    crate::imports::Write::Create(title) => client.create_playlist(&title).map(|p| p.id),
+                    crate::imports::Write::Tag(id, source) => client.update_playlist(&id, serde_json::json!({
                             "description":format!("\u{2063}lane-source:{source}")
-                        }))).map(|playlist| playlist.id),
+                        })).map(|playlist| playlist.id),
+                    crate::imports::Write::Reconcile(id, track) => client.playlist(&id).and_then(|playlist| {
+                        if playlist.items.into_iter().any(|item| Track::from(item.track).id == track.id) {
+                            Ok(id)
+                        } else {
+                            client.add_playlist_track(&id, &track).map(|_| id)
+                        }
+                    }),
                     crate::imports::Write::Add(id, track) => client.add_playlist_track(&id, &track).map(|_| id),
                     crate::imports::Write::Like(track) => client.set_liked(&track, true).map(|_| String::new()),
                 };

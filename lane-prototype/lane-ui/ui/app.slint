@@ -202,6 +202,7 @@ export global App {
     in-out property <bool> volume-open;
     callback choose-quality(int);
     callback backdrop-tick(bool);
+    callback vibe-tick(bool);
     public function volume-wheel(step: float) {
         root.set-volume(pow(clamp(round(sqrt(root.volume) * 100) / 100 + step, 0, 1), 2));
     }
@@ -2811,7 +2812,7 @@ component VisibleVibeHero inherits Rectangle {
             Rectangle {
                 width: title-row.preferred-width; height: 34px;
                 accessible-role: button;
-                accessible-label: App.vibe-loading ? "Cancel My Vibe" : App.vibe-playing ? "Pause" : "Play My Vibe";
+                accessible-label: Language.t(App.vibe-loading ? "Cancel My Vibe" : App.vibe-playing ? "Pause" : "Play My Vibe");
                 accessible-action-default => { App.toggle-vibe(); }
                 title-row := HorizontalLayout {
                     alignment: center; spacing: 12px;
@@ -2840,14 +2841,14 @@ component VisibleVibeHero inherits Rectangle {
         HorizontalLayout {
             alignment: center; spacing: 8px;
             ChromeButton {
-                label: "Vibe settings"; icon: @image-url("icons/vibe-settings.svg");
+                label: Language.t("Vibe settings"); icon: @image-url("icons/vibe-settings.svg");
                 width: 36px; height: 36px; radius: 12px; rest: Theme.hover;
                 enabled: Auth.enabled && !Auth.locked;
                 selected: true; nav: true; hover-background: Theme.active;
                 clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = true; }
             }
             ChromeButton {
-                label: root.expanded ? "Collapse My Vibe" : "Expand My Vibe";
+                label: Language.t(root.expanded ? "Collapse" : "Expand My Vibe");
                 icon: root.expanded ? @image-url("icons/up.svg") : @image-url("icons/down.svg");
                 width: 36px; height: 36px; radius: 12px; rest: Theme.hover;
                 selected: true; nav: true; hover-background: Theme.active;
@@ -2857,15 +2858,15 @@ component VisibleVibeHero inherits Rectangle {
         if (App.vibe-character > 0 || App.vibe-mood > 0 || App.vibe-language > 0): HorizontalLayout {
             alignment: center; spacing: 8px;
             if App.vibe-character > 0: VibeChip {
-                label: App.vibe-character == 1 ? "Favorites" : App.vibe-character == 2 ? "Unfamiliar" : "Popular";
+                label: Language.t(App.vibe-character == 1 ? "Favorites" : App.vibe-character == 2 ? "Unfamiliar" : "Popular");
                 clear => { App.set-vibe-character(0); }
             }
             if App.vibe-mood > 0: VibeChip {
-                label: App.vibe-mood == 1 ? "Energetic" : App.vibe-mood == 2 ? "Happy" : App.vibe-mood == 3 ? "Calm" : "Sad";
+                label: Language.t(App.vibe-mood == 1 ? "Energetic" : App.vibe-mood == 2 ? "Happy" : App.vibe-mood == 3 ? "Calm" : "Sad");
                 clear => { App.set-vibe-mood(0); }
             }
             if App.vibe-language > 0: VibeChip {
-                label: App.vibe-language-label;
+                label: Language.t(App.vibe-language-label);
                 clear => { App.set-vibe-language(0); }
             }
         }
@@ -2897,7 +2898,7 @@ component VibeLanguageGrid inherits Rectangle {
     height: 20px + ceil(choices.length / columns) * pitch;
     HorizontalLayout {
         x: 0px; y: 0px; height: 20px; spacing: 12px; cross-axis-alignment: center;
-        Text { text: root.title; color: Theme.secondary; font-size: 13px; font-weight: 600; }
+        Text { text: Language.t(root.title); color: Theme.secondary; font-size: 13px; font-weight: 600; }
         Rectangle { height: 1px; background: Theme.active; }
     }
     for choice[i] in choices: Rectangle {
@@ -2912,9 +2913,9 @@ component VibeLanguageGrid inherits Rectangle {
             y: -25px; width: min(root.width, hint.preferred-width + 16px);
             x: clamp((parent.width - self.width) / 2, -parent.x, root.width - parent.x - self.width);
             height: 24px; border-radius: 6px; background: Theme.foreground;
-            hint := Text { text: choice.name; font-size: 12px; color: Theme.surface; horizontal-alignment: center; vertical-alignment: center; }
+            hint := Text { text: Language.t(choice.name); font-size: 12px; color: Theme.surface; horizontal-alignment: center; vertical-alignment: center; }
         }
-        accessible-role: button; accessible-label: choice.name + " (" + choice.code + ")";
+        accessible-role: button; accessible-label: Language.t(choice.name) + " (" + choice.code + ")";
         accessible-checkable: true; accessible-checked: App.vibe-language == choice.index;
         accessible-action-default => { App.set-vibe-language(App.vibe-language == choice.index ? 0 : choice.index); App.vibe-language-picker-open = false; }
         flag-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.set-vibe-language(App.vibe-language == choice.index ? 0 : choice.index); App.vibe-language-picker-open = false; } }
@@ -2924,7 +2925,7 @@ component VibeLanguageGrid inherits Rectangle {
 component VibeLanguagePicker inherits Rectangle {
     border-radius: 16px; border-width: 1px; border-color: Theme.border; background: Theme.surface;
     TouchArea {}
-    Text { x: 20px; y: 20px; height: 36px; width: parent.width - 82px; text: "Other languages"; color: Theme.foreground; font-size: 16px; font-weight: 600; }
+    Text { x: 20px; y: 20px; height: 36px; width: parent.width - 82px; text: Language.t("Other languages"); color: Theme.foreground; font-size: 16px; font-weight: 600; }
     ChromeButton { x: parent.width - 54px; y: 16px; width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
         icon: @image-url("icons/close.svg"); label: "Close language selector"; clicked => { App.vibe-language-picker-open = false; }
     }
@@ -3055,9 +3056,9 @@ component VibeSettingsPanel inherits Rectangle {
             x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 12px;
             HorizontalLayout {
                 height: 36px; spacing: 8px; cross-axis-alignment: center;
-                Text { horizontal-stretch: 1; text: "Tune My Vibe"; font-size: 20px; font-weight: 700; color: Theme.foreground; }
+                Text { horizontal-stretch: 1; text: Language.t("Tune My Vibe"); font-size: 20px; font-weight: 700; color: Theme.foreground; }
                 ChromeButton { width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
-                    icon: @image-url("icons/vibe-reset.svg"); label: "Reset"; icon-size: 17px;
+                    icon: @image-url("icons/vibe-reset.svg"); label: Language.t("Reset"); icon-size: 17px;
                     enabled: App.vibe-character != 0 || App.vibe-mood != 0 || App.vibe-language != 0;
                     clicked => { App.reset-vibe-settings(); }
                 }
@@ -3065,7 +3066,7 @@ component VibeSettingsPanel inherits Rectangle {
                     icon: @image-url("icons/close.svg"); label: "Close My Vibe settings"; clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; }
                 }
             }
-            Text { text: "by character"; font-size: 14px; font-weight: 600; color: Theme.secondary; }
+            Text { text: Language.t("by character"); font-size: 14px; font-weight: 600; color: Theme.secondary; }
             Rectangle {
                 height: 72px; border-radius: 12px; background: Theme.elevated;
                 HorizontalLayout {
@@ -3082,19 +3083,19 @@ component VibeSettingsPanel inherits Rectangle {
                                 height: 22px;
                                 Image { width: 22px; height: 22px; source: item.icon; colorize: item.tint; }
                             }
-                            Text { text: item.name; font-size: 12px; font-weight: 550; color: Theme.foreground; horizontal-alignment: center; overflow: elide; }
+                            Text { text: Language.t(item.name); font-size: 12px; font-weight: 550; color: Theme.foreground; horizontal-alignment: center; overflow: elide; }
                         }
                         if i > 0 && App.vibe-character != i && App.vibe-character != i + 1: Rectangle {
                             x: 0px; y: 8px; width: 1px; height: parent.height - 16px;
                             background: Theme.active;
                         }
-                        accessible-role: button; accessible-label: item.name;
+                        accessible-role: button; accessible-label: Language.t(item.name);
                         accessible-action-default => { App.set-vibe-character(App.vibe-character == i + 1 ? 0 : i + 1); }
                         character-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.set-vibe-character(App.vibe-character == i + 1 ? 0 : i + 1); } }
                     }
                 }
             }
-            Text { text: "by mood"; height: 20px; font-size: 14px; font-weight: 600; color: Theme.secondary; }
+            Text { text: Language.t("by mood"); height: 20px; font-size: 14px; font-weight: 600; color: Theme.secondary; }
             HorizontalLayout {
                 height: 98px; spacing: 8px;
                 for label[i] in ["Energetic", "Happy", "Calm", "Sad"]: Rectangle {
@@ -3115,14 +3116,14 @@ component VibeSettingsPanel inherits Rectangle {
                                     : @linear-gradient(160deg, #bebeff 0%, #685af5 55%, #4628aa 100%);
                             }
                         }
-                        Text { text: label; color: Theme.foreground; font-size: 13.5px; font-weight: 550; horizontal-alignment: center; }
+                        Text { text: Language.t(label); color: Theme.foreground; font-size: 13.5px; font-weight: 550; horizontal-alignment: center; }
                     }
-                    accessible-role: button; accessible-label: label;
+                    accessible-role: button; accessible-label: Language.t(label);
                     accessible-action-default => { App.set-vibe-mood(App.vibe-mood == i + 1 ? 0 : i + 1); }
                     TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.set-vibe-mood(App.vibe-mood == i + 1 ? 0 : i + 1); } }
                 }
             }
-            Text { text: "by language"; height: 20px; font-size: 14px; font-weight: 600; color: Theme.secondary; }
+            Text { text: Language.t("by language"); height: 20px; font-size: 14px; font-weight: 600; color: Theme.secondary; }
             HorizontalLayout {
                 height: 44px; spacing: 6px;
                 Rectangle {
@@ -3131,7 +3132,7 @@ component VibeSettingsPanel inherits Rectangle {
                         x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px;
                         for name[i] in ["Russian", "English", "Other languages"]: ChromeButton {
                             x: i * self.width; y: 0px; width: parent.width / 3; height: parent.height;
-                            label: name + (i == 2 && App.vibe-language > 3 ? ": " + App.vibe-language-label : "");
+                            label: Language.t(name) + (i == 2 && App.vibe-language > 3 ? ": " + Language.t(App.vibe-language-label) : "");
                             selected: i == 2 ? App.vibe-language > 3 : App.vibe-language == i + 1;
                             if i > 0 && !self.selected && App.vibe-language != i: Rectangle {
                                 x: 0px; width: 1px; height: parent.height - 8px; background: Theme.active;
@@ -3154,7 +3155,7 @@ component VibeSettingsPanel inherits Rectangle {
                 }
                 ChromeButton {
                     width: 44px; height: 44px; radius: 12px; rest: Theme.elevated;
-                    label: "No vocals"; icon: @image-url("icons/mic-off.svg"); icon-size: 21px;
+                    label: Language.t("No vocals"); icon: @image-url("icons/mic-off.svg"); icon-size: 21px;
                     primary: App.vibe-language == 3;
                     clicked => { App.set-vibe-language(App.vibe-language == 3 ? 0 : 3); }
                 }
@@ -5729,6 +5730,23 @@ export component MainWindow inherits Window {
     out property <length> liked-grid-width: max(0px, surface.width - 32px);
     out property <length> liked-grid-height: max(0px, surface.height - 204px - (App.tags-enabled ? 44px : 0px));
     out property <length> vibe-height: vibe-expanded ? max(400px, surface.height) : 400px;
+    in property <bool> window-visible: true;
+    private property <length> home-scroll: App.page == 0 ? App.scroll-offset : 0px;
+    changed home-scroll => { if App.page == 0 { vibe-resume.restart(); } }
+    vibe-resume := Timer {
+        running: false;
+        interval: 180ms;
+        triggered => { self.stop(); }
+    }
+    private property <bool> animate-vibe: window-visible && !Auth.locked && App.page == 0
+        && !App.fullscreen-player && !App.vibe-settings-open && !Shell.settings-open
+        && !Shell.search-open && home-scroll > -vibe-height && !vibe-resume.running;
+    changed animate-vibe => { App.vibe-tick(self.animate-vibe); }
+    Timer {
+        running: root.animate-vibe;
+        interval: 8ms;
+        triggered => { App.vibe-tick(true); }
+    }
     out property <length> vibe-render-width: vibe-expanded ? surface.width : min(1200px, max(1px, surface.width - 10px));
     out property <length> player-top: surface.y + surface.height + 6px;
     out property <length> picker-top;

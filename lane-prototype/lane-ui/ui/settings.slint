@@ -6,7 +6,7 @@ import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
-export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, avatar: image, message: string }
+export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, ConnectAccount }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
@@ -123,6 +123,9 @@ export global Settings {
     in property <string> import-message;
     in property <bool> import-busy;
     in property <bool> import-ready;
+    in property <bool> import-retry;
+    in property <bool> import-open;
+    callback open-import();
     in property <bool> import-saving;
     in property <bool> import-yandex;
     in property <bool> youtube-connected;
@@ -164,7 +167,9 @@ export global Settings {
     callback pair(string);
     callback transfer(int);
     callback import-tracks(bool);
-    callback youtube-link();
+    callback youtube-restore();
+    callback youtube-disconnect();
+    callback youtube-library-refresh();
     callback yandex-link();
     callback spotify-link();
     callback cancel-import();
@@ -515,11 +520,11 @@ component YoutubeAccount inherits VerticalLayout {
                     visible: false; text: Language.t(root.action);
                     font-family: Settings.shortcut-font; font-size: 14px; font-weight: 500;
                 }
-                enabled: root.shared ? !Settings.provider-busy :
-                    !Auth.locked && (root.cancelling || (!Auth.busy && !Settings.youtube-busy));
+                enabled: !Auth.locked && !Settings.provider-busy &&
+                    (root.cancelling || (!Auth.busy && !Settings.youtube-busy));
                 opacity: self.enabled ? 1 : 0.6;
                 clicked => {
-                    if root.shared { Settings.youtube-link(); }
+                    if root.shared { Settings.youtube-disconnect(); }
                     else { Settings.provider-action("", false); }
                 }
             }
@@ -552,7 +557,8 @@ component ProviderSettings inherits VerticalLayout {
         avatar: root.account.avatar;
         title: root.account.name != "" ? root.account.name : root.yandex ? Language.t("Yandex Music")
             : root.account.connected ? "Spotify" : Language.t("Not signed in");
-        subtitle: Language.t(root.spotify && root.account.busy ? "Checking Spotify sign-in…" : root.account.connecting ? "Waiting for Yandex sign-in…"
+        subtitle: root.account.connected && !root.account.busy && root.account.subtitle != "" ? root.account.subtitle :
+            Language.t(root.spotify && root.account.busy ? "Checking Spotify sign-in…" : root.account.connecting ? "Waiting for Yandex sign-in…"
             : root.account.connected ? "Connected" : root.yandex ? "Not signed in" : "Sign in to import personal playlists.");
         HorizontalLayout {
             spacing: 8px;
@@ -594,7 +600,10 @@ component ProviderSettings inherits VerticalLayout {
                     width: 94px; height: 34px; label: Language.t("Cancel"); clicked => { Settings.cancel-import(); }
                 }
                 if Settings.import-ready: AccountButton {
-                    primary: true; width: 100px; height: 34px; label: Language.t("Import"); clicked => { Settings.confirm-import(); }
+                    primary: true; width: 100px; height: 34px; label: Language.t(Settings.import-retry ? "Retry" : "Import"); clicked => { Settings.confirm-import(); }
+                }
+                if Settings.import-open: AccountButton {
+                    primary: true; width: 160px; height: 34px; label: Language.t("Open playlist"); clicked => { Settings.open-import(); }
                 }
             }
         }

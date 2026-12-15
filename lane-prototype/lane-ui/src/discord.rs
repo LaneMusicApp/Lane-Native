@@ -69,7 +69,7 @@ fn activity(
         return Value::Null;
     }
     let (artist, title) = (text(&track.artists), text(&track.title));
-    let (mut name, mode) = match p.format {
+    let (name, mode) = match p.format {
         1 => (artist.clone(), 1),
         2 => (title.clone(), 2),
         3 => (format!("{artist} - {title}"), 1),
@@ -89,7 +89,6 @@ fn activity(
     if paused {
         let field = if mode == 2 { &mut details } else { &mut state };
         *field = paused_text(field);
-        if mode == 0 { name = paused_text(&name); }
     }
     let mut a = json!({"type":2, "name":text(&name), "details":text(&details),
         "state":text(&state), "status_display_type":mode});
@@ -115,7 +114,7 @@ fn activity(
     let mut buttons = vec![];
     if p.listen_button {
         buttons.push(
-            json!({"label":"Lane on GitHub","url":"https://github.com/therikky-lk/lanes-app"}),
+            json!({"label":"Lane on GitHub","url":"https://github.com/LaneMusicApp/lanes-app"}),
         );
     }
     if p.download_button {
@@ -354,6 +353,7 @@ mod tests {
         for format in 0..5 {
             let prefs = DiscordPreferences { format, ..Default::default() };
             let a = activity(&track, &prefs, true, 10, 90, "");
+            if format == 0 { assert_eq!(a["name"], "Lane"); }
             assert!(a["details"].as_str().unwrap().ends_with(" (Paused)") ||
                 a["state"].as_str().unwrap().ends_with(" (Paused)"));
             assert!(a.get("timestamps").is_none());

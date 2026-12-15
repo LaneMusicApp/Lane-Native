@@ -208,7 +208,6 @@ struct State {
     library: Library,
     covers: CoverCache,
     vibe: vibe::VibeView,
-    vibe_timer: Option<Rc<Timer>>,
     vibe_launch: Option<VibeLaunch>,
     charts: trends::Controller,
     releases: new_releases::Controller,
@@ -1363,7 +1362,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         library,
         covers,
         vibe: vibe::VibeView::new(),
-        vibe_timer: None,
         vibe_launch: None,
         charts: trends::Controller::default(),
         releases: new_releases::Controller::default(),
@@ -3280,27 +3278,19 @@ fn install_timers(
     {
         let weak = weak.clone();
         let weak_state = Rc::downgrade(&state);
-        let timer = Rc::new(Timer::default());
-        let weak_timer = Rc::downgrade(&timer);
-        timer.start(TimerMode::Repeated, Duration::from_millis(8), move || {
-            let (Some(ui), Some(state), Some(timer)) = (weak.upgrade(), weak_state.upgrade(), weak_timer.upgrade()) else { return };
+        ui.global::<App>().on_vibe_tick(move |visible| {
+            let (Some(ui), Some(state)) = (weak.upgrade(), weak_state.upgrade()) else { return };
             let app = ui.global::<App>();
-            let shell = ui.global::<Shell>();
-            let visible = !ui.global::<Auth>().get_locked()
-                && app.get_page() == 0 && !app.get_fullscreen_player() && !app.get_vibe_settings_open()
-                && !shell.get_settings_open() && !shell.get_search_open()
-                && app.get_scroll_offset() > -400.0 && ui.window().is_visible()
-                && !ui.window().is_minimized();
-            let interval = Duration::from_millis(if visible { 8 } else { 80 });
-            if timer.interval() != interval { timer.set_interval(interval); }
             let mut state = state.borrow_mut();
+            let visible = visible && ui.window().is_visible() && !ui.window().is_minimized();
             state.vibe.set_visible(visible);
-            let (width, height) = if visible { (ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0) } else { (1.0, 1.0) };
-            let bass = state.desktop.audio.as_ref().map(|audio| audio.bass_level());
+            if !visible { return; }
+            let (width, height) = (ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0);
+            let levels = state.desktop.audio.as_ref().map(|audio| audio.vibe_levels());
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
             if let Some(frame) = state.vibe.frame(width, height,
-                    playing, bass, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
+                    playing, app.get_playing() || app.get_player_loading(), levels, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
                 if let Some(soft) = frame.soft { app.set_vibe_soft_image(soft); }
                 let [x, y, w, h] = frame.bounds;
                 app.set_vibe_silk_x(x);
@@ -3311,7 +3301,6 @@ fn install_timers(
                 app.set_vibe_phase(frame.phase);
             }
         });
-        state.borrow_mut().vibe_timer = Some(timer);
     }
 
     // UI state: playback position, window resize, periodic metrics.
@@ -3327,6 +3316,7 @@ fn install_timers(
         let mut last_history_flush = Instant::now();
         timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
             let Some(ui) = weak.upgrade() else { return };
+            ui.set_window_visible(ui.window().is_visible() && !ui.window().is_minimized());
             let scale = ui.window().scale_factor();
             let width = ui.window().size().width as f32 / scale;
             let height = ui.window().size().height as f32 / scale;

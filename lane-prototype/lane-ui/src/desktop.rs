@@ -1189,6 +1189,12 @@ impl Desktop {
         { let _ = id; false }
     }
 
+    fn skip_public_prefetch(&self, id: &str) -> bool {
+        self.youtube_account_first(id) || (self.player.preferences.youtube_account_playback
+            && lane_platform::catalog::youtube_video_id(id).is_some()
+            && self.youtube.as_ref().is_some_and(|access| !access.is_native_youtube() && access.active()))
+    }
+
     fn maybe_prefetch_audio(&mut self) {
         if self.player.status != Status::Playing || self.catalog.is_none() ||
             self.audio_fixture.is_some() || self.audio_request.is_some() ||
@@ -1199,7 +1205,7 @@ impl Desktop {
             .filter(|track| !track.id.starts_with("local:") && track.only_on_device.is_none())
             .map(|track| (**track).clone());
         let Some(track) = next else { self.cancel_prefetch(); return };
-        if self.youtube_account_first(&track.id) { self.cancel_prefetch(); return; }
+        if self.skip_public_prefetch(&track.id) { self.cancel_prefetch(); return; }
         let quality = self.player.preferences.audio_quality;
         if self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == quality) { return; }
         self.cancel_prefetch();
@@ -1213,7 +1219,7 @@ impl Desktop {
     fn start_audio_download(&mut self) {
         if !self.audio_downloads.can_start() { return; }
         let Some((session, track)) = self.audio_request.take() else { return };
-        if !self.youtube_account_first(&track.id) && self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == self.player.preferences.audio_quality) {
+        if !self.skip_public_prefetch(&track.id) && self.prefetch.as_ref().is_some_and(|p| p.id == track.id && p.quality == self.player.preferences.audio_quality) {
             let mut download = self.prefetch.take().expect("checked prefetch").download;
             download.session = session;
             self.audio_downloads.active = Some(download);
