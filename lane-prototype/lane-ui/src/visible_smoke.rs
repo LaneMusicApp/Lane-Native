@@ -2551,6 +2551,14 @@ mod menu_tests {
         assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
         assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
         app.set_lyrics_provider("LRCLIB".into());
+        app.set_lyrics_providers(slint::ModelRc::new(slint::VecModel::from(vec![
+            "LRCLIB".into(), "My lyrics".into(),
+        ])));
+        let selected_source = Rc::new(Cell::new(-1));
+        app.on_select_lyrics_provider({
+            let selected_source = selected_source.clone();
+            move |index| selected_source.set(index)
+        });
         app.on_flow_frame(crate::lyrics::flow_frame);
         app.set_progress(0.005);
         app.set_lyrics_synced(true);
@@ -2566,6 +2574,10 @@ mod menu_tests {
         assert!(app.get_lyrics_picker() && app.get_lyrics_flow());
         click(ui.window(), 620.0, 105.0);
         assert!(!app.get_lyrics_picker() && !app.get_lyrics_flow(), "select original synced lyrics");
+        assert_eq!(selected_source.get(), 0);
+        click(ui.window(), 620.0, 17.0);
+        click(ui.window(), 620.0, 145.0);
+        assert_eq!(selected_source.get(), 1, "second discovered source must be clickable");
         click(ui.window(), 620.0, 17.0);
         click(ui.window(), 620.0, 65.0);
         assert!(app.get_lyrics_flow() && !app.get_lyrics_picker(), "switch back to Lane Flow");
