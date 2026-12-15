@@ -246,6 +246,8 @@ pub struct AccountClient {
     refresh_uncertain: bool,
 }
 
+pub mod comments;
+
 impl AccountClient {
     pub fn new() -> Result<Self, Error> {
         Self::with_vault(Box::new(KeyringImpl))
@@ -628,6 +630,21 @@ impl AccountClient {
         let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
         let url = endpoint(LEGACY_API, &["v1", "me", "profile-customization", backend]);
         self.request(Method::PATCH, url, Some(patch))
+    }
+
+    pub fn follow_list(&mut self, owner: &str, following: bool) -> Result<Vec<crate::catalog::PublicProfile>, Error> {
+        let session = self.session.as_ref().ok_or(Error::Expired)?;
+        let (backend, id) = owner.split_once(':').ok_or(Error::InvalidResponse)?;
+        if backend != session.backend.name() || id.is_empty() || matches!(id, "." | "..") {
+            return Err(Error::InvalidResponse);
+        }
+        let kind = if following { "following" } else { "followers" };
+        let mut people: Vec<crate::catalog::PublicProfile> = self.get(self.api_url(&["v1", "users", id, kind])?)?;
+        for person in &mut people {
+            person.backend = backend.to_owned();
+            if person.social.username.is_empty() { person.social.username.clone_from(&person.social.id); }
+        }
+        Ok(people)
     }
 
     pub fn follow_user(&mut self, id: &str, follow: bool) -> Result<(bool, Option<u64>), Error> {

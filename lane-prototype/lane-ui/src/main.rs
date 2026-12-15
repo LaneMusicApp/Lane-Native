@@ -21,6 +21,7 @@ mod discord;
 mod connect;
 mod downloads;
 mod imports;
+mod comments;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod provider_window;
 mod profile_media;
@@ -397,6 +398,10 @@ impl State {
         self.playlists.clear();
         self.saved_playlists.clear();
         self.youtube_playlists.clear();
+        ui.global::<Comments>().set_active(false);
+        ui.global::<FollowList>().invoke_close();
+        ui.global::<Comments>().set_rows(Default::default());
+        ui.global::<Comments>().set_draft("".into());
         self.desktop.youtube = None;
         ui.global::<Settings>().set_youtube_connected(false);
         ui.global::<Settings>().set_provider_message("".into());
@@ -1504,6 +1509,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     timers.push(connect::install(&ui, state.clone(), account_enabled && options.scenario == "idle"));
     timers.push(downloads::install(&ui, state.clone()));
     timers.push(imports::install(&ui, state.clone()));
+    comments::install(&ui, state.clone());
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
         timers.push(overlay::install(&ui));

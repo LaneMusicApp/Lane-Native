@@ -45,6 +45,17 @@ pub(crate) enum Command {
         request: lane_platform::integrations::ProviderRequest,
         result: mpsc::SyncSender<Result<lane_platform::integrations::ProviderSession, &'static str>>,
     },
+    FollowList {
+        owner: String,
+        following: bool,
+        result: mpsc::SyncSender<Result<Vec<lane_platform::catalog::PublicProfile>, &'static str>>,
+    },
+    Comments {
+        owner: String,
+        track: String,
+        action: lane_platform::account::comments::Action,
+        result: mpsc::SyncSender<Result<lane_platform::account::comments::Update, &'static str>>,
+    },
     ImportStep {
         owner: String,
         step: crate::imports::Write,
@@ -363,6 +374,30 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     continue;
                 }
                 let _ = result.send(client.provider_session(request).map_err(|error| error.message()));
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
+            Command::FollowList { owner, following, result } => {
+                if owner != account_owner || !client.has_session() {
+                    let _ = result.send(Err("Account changed"));
+                    continue;
+                }
+                let _ = result.send(client.follow_list(&account_owner, following).map_err(|e| e.message()));
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
+            Command::Comments { owner, track, action, result } => {
+                if owner != account_owner || !client.has_session() {
+                    let _ = result.send(Err("Account changed"));
+                    continue;
+                }
+                let _ = result.send(client.comments(&track, action).map_err(|e| e.message()));
                 if !client.has_session() {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));

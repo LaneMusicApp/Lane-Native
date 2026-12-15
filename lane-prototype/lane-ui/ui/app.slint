@@ -2095,6 +2095,103 @@ component LyricsEditor inherits Rectangle {
     }
 }
 
+export struct CommentRow { id: string, author: string, avatar: int, body: string, mine: bool, photo: bool }
+export global Comments {
+    in-out property <bool> active;
+    in property <bool> available;
+    in property <bool> busy;
+    in property <bool> more;
+    in property <string> error;
+    in property <[CommentRow]> rows;
+    in-out property <string> draft;
+    in-out property <string> confirm;
+    callback refresh();
+    callback load();
+    callback post(string);
+    callback remove(string);
+    in property <image> preview;
+    in-out property <image> viewer;
+    in property <bool> attached;
+    callback attach();
+    callback photo(string);
+    callback profile(string);
+    pure callback valid(string, bool) -> bool;
+    changed active => { self.refresh(); }
+}
+
+component DiscussionPanel inherits VerticalLayout {
+    spacing: 8px;
+    Timer { running: Comments.busy; interval: 100ms; triggered => { Comments.refresh(); } }
+    if Comments.error != "": Text {
+        text: Language.t(Comments.error); color: Theme.secondary; wrap: word-wrap;
+    }
+    if Comments.available && !Comments.busy && Comments.rows.length == 0 && Comments.error == "": Text {
+        text: Language.t("No comments yet"); color: Theme.secondary; horizontal-alignment: center;
+    }
+    list := ListView {
+        vertical-stretch: 1;
+        for item in Comments.rows: VerticalLayout {
+            width: list.visible-width;
+            padding: 8px; spacing: 5px;
+            HorizontalLayout {
+                spacing: 4px;
+                if item.avatar > 0: CoverArt { width: 32px; height: 32px; radius: 16px; cover-slot: item.avatar; }
+                Rectangle {
+                    height: 32px; horizontal-stretch: 1;
+                    Text { text: item.author; font-size: 14px; font-weight: 600; color: Theme.foreground; overflow: elide; }
+                    TouchArea { enabled: !Comments.busy; mouse-cursor: MouseCursor.pointer;
+                        accessible-role: button; accessible-label: item.author;
+                        clicked => { Comments.profile(item.id); } }
+                }
+                if item.mine && Comments.confirm == item.id: Button {
+                    text: Language.t("Cancel"); clicked => { Comments.confirm = ""; }
+                }
+                if item.mine: Button {
+                    text: Comments.confirm == item.id ? "✓" : "×";
+                    accessible-label: Language.t("Delete comment"); enabled: !Comments.busy;
+                    clicked => {
+                        if Comments.confirm == item.id { Comments.remove(item.id); }
+                        else { Comments.confirm = item.id; }
+                    }
+                }
+            }
+            Text { text: item.body; wrap: word-wrap; font-size: 14px; color: Theme.foreground; }
+            if item.photo: Button {
+                text: Language.t("Open photo"); enabled: !Comments.busy;
+                clicked => { Comments.photo(item.id); }
+            }
+        }
+    }
+    if Comments.busy: Text { text: Language.t("Loading…"); color: Theme.secondary; }
+    if Comments.available && !Comments.busy && (Comments.more || (Comments.error != "" && Comments.rows.length == 0)): Button {
+        text: Language.t(Comments.error != "" ? "Retry" : "Load older comments");
+        clicked => { Comments.load(); }
+    }
+    if Comments.viewer.width > 0: Rectangle {
+        height: 180px;
+        Image { source: Comments.viewer; image-fit: contain; }
+        TouchArea { clicked => { Comments.viewer = @image-url(""); } }
+    }
+    if Comments.attached: Image { height: 80px; source: Comments.preview; image-fit: contain; }
+    if Comments.available: HorizontalLayout {
+        spacing: 6px; padding-bottom: 10px;
+        Button {
+            text: Comments.attached ? "×" : "+"; accessible-label: Language.t(Comments.attached ? "Cancel" : "Attach a photo");
+            enabled: !Comments.busy; clicked => { Comments.attach(); }
+        }
+        LineEdit {
+            horizontal-stretch: 1; text <=> Comments.draft; enabled: !Comments.busy;
+            placeholder-text: Language.t("Write a comment…");
+            accepted(value) => { if Comments.valid(value, Comments.attached) { Comments.post(value); } }
+        }
+        Button {
+            text: "↑"; accessible-label: Language.t("Post comment");
+            enabled: !Comments.busy && Comments.valid(Comments.draft, Comments.attached);
+            clicked => { Comments.post(Comments.draft); }
+        }
+    }
+}
+
 component QueuePanel inherits Rectangle {
     in property <[QueueRow]> queue-model;
     in property <bool> fullscreen: false;
@@ -2107,7 +2204,7 @@ component QueuePanel inherits Rectangle {
     drop-shadow-color: #0000004d;
     drop-shadow-offset-x: -16px;
     drop-shadow-blur: 36px;
-    init => { center-current.start(); }
+    init => { center-current.start(); Comments.active = false; }
     changed current-position => {
         self.dragging = -1;
         self.grab-distance = 0px;
@@ -2117,6 +2214,7 @@ component QueuePanel inherits Rectangle {
         if self.tab == 0 { center-current.restart(); }
         App.queue-context-position = -1;
         App.lyrics-tab = self.tab == 1;
+        Comments.active = self.tab == 2;
         if self.tab == 1 { App.request-lyrics(); }
     }
     center-current := Timer {
@@ -2152,10 +2250,10 @@ component QueuePanel inherits Rectangle {
             x: 4px + index * (tabs.tab-width + 4px);
             y: 4px; width: tabs.tab-width; height: 27px;
             accessible-role: AccessibleRole.tab;
-            accessible-label: label;
+            accessible-label: Language.t(label);
             accessible-action-default => { root.tab = index; }
             Text {
-                text: label; font-size: 13px;
+                text: Language.t(label); font-size: 13px; overflow: elide;
                 color: root.tab == index || tab-hit.has-hover ? Theme.foreground : Theme.secondary;
                 font-weight: root.tab == index ? 500 : 400;
                 horizontal-alignment: center; vertical-alignment: center;
@@ -2199,9 +2297,12 @@ component QueuePanel inherits Rectangle {
     if root.tab == 1: LyricsPanel {
         x: 10px; y: 103px; width: parent.width - 20px; height: parent.height - self.y;
     }
-    if root.tab == 2 || (root.tab == 0 && queue-model.length == 0): Text {
+    if root.tab == 2: DiscussionPanel {
+        x: 10px; y: 103px; width: parent.width - 20px; height: parent.height - self.y;
+    }
+    if root.tab == 0 && queue-model.length == 0: Text {
         y: 101px; height: parent.height - self.y;
-        text: root.tab == 0 ? "Queue is empty" : "No comments available";
+        text: Language.t("Queue is empty");
         color: Theme.tertiary; font-size: 14px;
         horizontal-alignment: center; vertical-alignment: center;
     }
@@ -4755,11 +4856,74 @@ component LocalTracksPage inherits Rectangle {
     }
 }
 
-component ProfileStat inherits VerticalLayout {
+export global FollowList {
+    in property <bool> open;
+    in property <bool> following;
+    in property <bool> busy;
+    in property <string> error;
+    in property <[CollectionRow]> rows;
+    callback show(bool);
+    callback close();
+    callback receive();
+}
+
+component FollowDialog inherits Rectangle {
+    background: #0008;
+    TouchArea { clicked => { FollowList.close(); } scroll-event => { return accept; } }
+    Timer { running: FollowList.busy; interval: 100ms; triggered => { FollowList.receive(); } }
+    Rectangle {
+        width: min(420px, parent.width - 32px); height: min(620px, parent.height * 0.85);
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        background: Theme.surface; border-radius: 16px;
+        TouchArea {}
+        VerticalLayout {
+            padding: 12px; spacing: 8px;
+            HorizontalLayout {
+                height: 36px;
+                Text { text: Language.t(FollowList.following ? "Following" : "Followers"); color: Theme.foreground;
+                    font-size: 17px; font-weight: 600; horizontal-stretch: 1; }
+                Button { text: "×"; accessible-label: Language.t("Close"); clicked => { FollowList.close(); } }
+            }
+            if FollowList.rows.length == 0: Text {
+                text: Language.t(FollowList.busy ? "Loading" : FollowList.error != "" ? FollowList.error : "No results");
+                color: Theme.secondary; horizontal-alignment: center; wrap: word-wrap;
+            }
+            people := ListView {
+                vertical-stretch: 1;
+                for person in FollowList.rows: Rectangle {
+                    height: 64px; width: people.visible-width; border-radius: 12px;
+                    background: person-hit.has-hover ? Theme.ink.transparentize(0.92) : transparent;
+                    HorizontalLayout {
+                        padding: 10px; spacing: 12px;
+                        CoverArt { width: 42px; height: 42px; radius: 21px; cover-slot: person.cover-slot; }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: person.title; color: Theme.foreground; font-weight: 600; overflow: elide; }
+                            Text { text: person.subtitle; color: Theme.secondary; font-size: 13px; overflow: elide; }
+                        }
+                    }
+                    person-hit := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => {
+                            App.open-collection(person);
+                            FollowList.close();
+                            Shell.settings-open = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ProfileStat inherits Rectangle {
     in property <string> label;
     in property <string> value;
     in property <bool> duration;
     horizontal-stretch: 1; preferred-width: 0px;
+    in property <bool> clickable;
+    callback clicked();
+    VerticalLayout {
     spacing: 4px;
     Text {
         text: Language.profile-stat(Language.selected, root.value, root.duration); color: Theme.foreground;
@@ -4768,6 +4932,12 @@ component ProfileStat inherits VerticalLayout {
     Text {
         text: root.label; color: Theme.tertiary; horizontal-alignment: center;
         font-size: 11px; wrap: word-wrap;
+    }
+    }
+    if root.clickable: TouchArea {
+        accessible-role: button; accessible-label: root.label + " " + root.value;
+        accessible-action-default => { root.clicked(); }
+        mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); }
     }
 }
 
@@ -4891,8 +5061,10 @@ component ProfileView inherits VerticalLayout {
                     padding-top: 18px; spacing: 8px;
                     ProfileStat { label: Language.t("Listening time"); value: root.card.listened; duration: true; }
                     ProfileStat { label: Language.t("Liked Songs"); value: root.card.likes; }
-                    ProfileStat { label: Language.t("Followers"); value: root.card.followers; }
-                    if root.own: ProfileStat { label: Language.t("Following"); value: root.card.following-count; }
+                    ProfileStat { label: Language.t("Followers"); value: root.card.followers;
+                        clickable: root.own; clicked => { FollowList.show(false); } }
+                    if root.own: ProfileStat { label: Language.t("Following"); value: root.card.following-count;
+                        clickable: true; clicked => { FollowList.show(true); } }
                 }
                 if root.card.can-follow: Rectangle { height: 12px; }
                 if root.card.can-follow: AccountButton {
@@ -5642,6 +5814,10 @@ component AudioPopover inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    property <int> discussion-track: App.now-index;
+    changed discussion-track => { if Comments.active { Comments.refresh(); } }
+    property <bool> discussion-visible: (App.fullscreen-player ? App.fullscreen-queue-open : Shell.queue-open) && !Auth.locked;
+    changed discussion-visible => { if !self.discussion-visible { Comments.active = false; } }
     in property <bool> loading;
     in property <int> load-percent;
     in property <string> load-label;
@@ -5841,7 +6017,8 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape {
-                if App.queue-context-position >= 0 { App.queue-context-position = -1; }
+                if FollowList.open { FollowList.close(); }
+                else if App.queue-context-position >= 0 { App.queue-context-position = -1; }
                 else if App.daily-context-mix > 0 { App.daily-context-mix = -1; }
                 else if App.library-context-open { App.library-context-open = false; }
                 else if App.vibe-settings-open && App.vibe-language-picker-open { App.vibe-language-picker-open = false; }
@@ -6996,6 +7173,7 @@ export component MainWindow inherits Window {
             x: parent.width - self.width - (self.fullscreen ? 6px : Auth.locked || Shell.edge-to-edge ? 13px : 18px);
             y: self.fullscreen ? 0px : Auth.locked || Shell.edge-to-edge ? 13px : 18px;
         }
+        if FollowList.open && !Auth.locked: FollowDialog { z: 8; }
         if Shell.settings-open && !Auth.locked: Rectangle {
             z: 5;
             property <bool> entered: false;
