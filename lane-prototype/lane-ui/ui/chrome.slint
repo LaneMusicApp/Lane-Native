@@ -193,8 +193,9 @@ export component LaneSidebar inherits Rectangle {
     border-bottom-left-radius: self.border-top-left-radius;
     border-top-right-radius: 4px;
     border-bottom-right-radius: 4px;
-    background: Shell.expanded && !Theme.light ? @linear-gradient(90deg, #00000080 0%, #00000047 100%) : Theme.surface;
-    backdrop-blur: Shell.expanded && page == 0 ? 18px : 0px;
+    property <float> expansion: clamp((self.width - 58px) / 142px, 0, 1);
+    background: @linear-gradient(90deg, Theme.surface.transparentize(0.5 * self.expansion) 0%, Theme.surface.transparentize(0.72 * self.expansion) 100%);
+    backdrop-blur: page == 0 ? 18px * self.expansion : 0px;
     clip: true;
     tooltip-delay := Timer {
         interval: 200ms;
@@ -295,7 +296,7 @@ export component LaneSidebar inherits Rectangle {
                 }
             }
             Text {
-                x: 44px;
+                x: Shell.expanded ? 44px : 40px;
                 width: 126px;
                 text: pin.title;
                 font-size: 13px;
@@ -304,7 +305,8 @@ export component LaneSidebar inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
                 opacity: Shell.expanded ? 1 : 0;
-                animate opacity { duration: 140ms; easing: ease-out; }
+                animate x { duration: 180ms; delay: Shell.expanded ? 45ms : 0ms; easing: ease-out; }
+                animate opacity { duration: 140ms; delay: Shell.expanded ? 45ms : 0ms; easing: ease-out; }
             }
             property <bool> tooltip-active: pin-hit.has-hover;
             changed tooltip-active => {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lane_core::{
     client_track::Track,
-    mixes::{MixSeed, TRACKS_PER_MIX, build_daily_mixes},
+    mixes::{MixSeed, MIN_MIX_TRACKS, build_daily_mixes},
 };
 use slint::{Color, ModelRc, SharedString, VecModel};
 
@@ -90,7 +90,7 @@ fn local_mix_cards(likes: &[&Track], history: &[&Track], by_id: HashMap<&str, us
             let track_indices: Vec<usize> = mix.track_ids.iter()
                 .filter_map(|id| by_id.get(id.as_str()).copied())
                 .collect();
-            (track_indices.len() == TRACKS_PER_MIX).then(|| MixCard {
+            (track_indices.len() >= MIN_MIX_TRACKS).then(|| MixCard {
                 index: mix.index as i32,
                 id: format!("daily-mix-{}", mix.index),
                 title: format!("Daily Mix {}", mix.index).into(),

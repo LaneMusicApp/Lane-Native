@@ -531,6 +531,8 @@ impl State {
         ui.set_playlist_identity("".into());
         ui.set_playlist_description("".into());
         ui.set_playlist_cover_slot(0);
+        ui.global::<App>().set_creating_playlist(false);
+        ui.invoke_reset_playlist_draft();
         ui.set_playlist_share_link("".into());
         ui.set_playlist_editable(false);
         ui.invoke_reset_account_view();
@@ -1158,6 +1160,7 @@ fn threads() -> u64 {
 }
 
 fn print_metrics(label: &str, state: &State) {
+    if label == "exit" { state.covers.print_metrics(); }
     let (pss, rss, swap) = smaps_rollup();
     let (position_ms, playing) = match state.desktop.audio.as_ref() {
         Some(audio) => (audio.position().as_millis() as u64, audio.is_playing()),
@@ -1546,6 +1549,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // of racing the first Home frame with the profiling timer.
     if options.scenario == "library" {
         ui.global::<App>().invoke_nav(1);
+    }
+    if matches!(options.scenario.as_str(), "library-shot" | "playlist-create-shot") && !remote_enabled {
+        let app = ui.global::<App>();
+        app.invoke_nav(3);
+        if options.scenario == "playlist-create-shot" {
+            ui.global::<Auth>().set_enabled(true);
+            app.invoke_nav(7);
+        }
     }
     if options.scenario == "window-state-smoke" {
         ui.global::<App>().invoke_nav(1);
@@ -2358,6 +2369,15 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         }
     });
     ui.global::<App>().on_has_query(|text| !text.trim().is_empty());
+    ui.global::<App>().on_utf16_length(|text| text.encode_utf16().count() as i32);
+    ui.global::<App>().on_limit_text(|text, limit| {
+        let mut available = limit.max(0) as usize;
+        text.chars().take_while(|ch| {
+            if ch.len_utf16() > available { return false; }
+            available -= ch.len_utf16();
+            true
+        }).collect::<String>().into()
+    });
     ui.global::<App>().on_record_search_query({
         let weak = weak.clone(); let state = state.clone();
         move |query| if let Some(ui) = weak.upgrade() {
@@ -2500,6 +2520,12 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     app.set_vibe_language_picker_open(false);
                 }
                 match page {
+                    7 => {
+                        if !ui.global::<Auth>().get_busy() {
+                            ui.global::<Auth>().set_message("".into());
+                            app.set_creating_playlist(true);
+                        }
+                    }
                     2 if shell.get_search_open() => shell.set_search_open(false),
                     2 => shell.invoke_open_search(),
                     4 => {

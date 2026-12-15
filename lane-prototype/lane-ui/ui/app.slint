@@ -412,6 +412,9 @@ export global App {
     in property <int> likes-duration;
     in property <string> likes-error;
     in-out property <int> playlist-picker-track: -1;
+    in-out property <bool> creating-playlist;
+    pure callback utf16-length(string) -> int;
+    pure callback limit-text(string, int) -> string;
     in property <CollectionRow> detail;
     in property <string> detail-status;
     in property <string> detail-description;
@@ -4462,6 +4465,29 @@ component SearchResults inherits ListView {
     }
 }
 
+component SlidingIndicator inherits Rectangle {
+    background: Theme.foreground;
+    border-radius: 10px;
+    animate x, width { duration: 260ms; easing: cubic-bezier(0.2, 0.85, 0.35, 1); }
+}
+
+component LibraryTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback activate();
+    height: 32px; width: caption.preferred-width + 36px;
+    border-radius: 10px;
+    background: root.selected ? transparent : hit.has-hover ? Theme.active : Theme.hover;
+    animate background { duration: 150ms; }
+    caption := Text {
+        text: Language.t(root.label); font-size: 13px;
+        color: root.selected ? Theme.surface : Theme.secondary;
+        vertical-alignment: center; horizontal-alignment: center;
+        animate color { duration: 150ms; }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.activate(); } }
+}
+
 component LibraryIndex inherits Rectangle {
     property <int> tab <=> App.library-tab;
     property <bool> list-layout <=> App.library-list;
@@ -4469,31 +4495,34 @@ component LibraryIndex inherits Rectangle {
     property <length> tile-width: (self.width - 64px - (self.columns - 1) * 24px) / self.columns;
     property <[CollectionRow]> entries: App.library-rows;
     property <int> stride: self.list-layout ? 1 : self.columns;
+    function select-tab(index: int) {
+        App.select-library-tab(index); Settings.save-library-display(index, root.list-layout);
+    }
+    property <bool> narrow: self.width < tabs.width + 468px;
+    property <length> header-height: self.narrow ? 151px : 107px;
+    Rectangle {
+        z: 1; y: 0px; height: root.header-height;
+        background: root.list-layout ? Theme.surface : results.content-y < 0px ? Theme.surface.transparentize(0.65) : transparent;
+        backdrop-blur: !root.list-layout && results.content-y < 0px ? 20px : 0px;
+        TouchArea {}
+    }
     Text {
-        x: 32px; y: 20px; text: Language.t("Library"); color: Theme.foreground;
+        z: 2; x: 32px; y: 20px; text: Language.t("Library"); color: Theme.foreground;
         font-size: 26px; font-weight: 700; letter-spacing: -0.65px;
     }
-    HorizontalLayout {
-        x: 32px; y: 63px; width: parent.width - 64px; height: 34px;
-        spacing: 8px; alignment: start;
-        for label[i] in ["All", "Playlists", "Albums", "Artists"]: Rectangle {
-            width: tab-label.preferred-width + 36px; height: 32px; border-radius: 10px;
-            background: root.tab == i ? Theme.foreground : tab-pointer.has-hover ? Theme.active : Theme.hover;
-            animate background { duration: 150ms; }
-            tab-label := Text {
-                text: Language.t(label); font-size: 13px; color: root.tab == i ? Theme.surface : Theme.secondary;
-                vertical-alignment: center; horizontal-alignment: center;
-            }
-            tab-pointer := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    App.select-library-tab(i); Settings.save-library-display(i, root.list-layout);
-                }
-            }
+    tabs := Rectangle {
+        z: 2; x: 32px; y: 63px; width: artists.x + artists.width; height: 32px;
+        SlidingIndicator {
+            x: root.tab == 1 ? playlists.x : root.tab == 2 ? albums.x : root.tab == 3 ? artists.x : 0px;
+            width: root.tab == 1 ? playlists.width : root.tab == 2 ? albums.width : root.tab == 3 ? artists.width : all.width;
         }
+        all := LibraryTab { x: 0px; label: "All"; selected: root.tab == 0; activate => { root.select-tab(0); } }
+        playlists := LibraryTab { x: all.width + 8px; label: "Playlists"; selected: root.tab == 1; activate => { root.select-tab(1); } }
+        albums := LibraryTab { x: playlists.x + playlists.width + 8px; label: "Albums"; selected: root.tab == 2; activate => { root.select-tab(2); } }
+        artists := LibraryTab { x: albums.x + albums.width + 8px; label: "Artists"; selected: root.tab == 3; activate => { root.select-tab(3); } }
     }
     HorizontalLayout {
-        x: parent.width - self.width - 32px; y: 63px; width: 394px; height: 34px;
+        z: 2; x: root.narrow ? 32px : parent.width - self.width - 32px; y: root.header-height - 44px; width: 394px; height: 34px;
         spacing: 10px;
         ChromeButton {
             icon: @image-url("icons/add.svg"); icon-size: 20px; label: "Playlist actions";
@@ -4539,26 +4568,27 @@ component LibraryIndex inherits Rectangle {
     }
     changed tab => { results.content-y = 0px; }
     changed list-layout => { results.content-y = 0px; }
-    if root.list-layout: Rectangle { y: 107px; height: 1px; background: Theme.border; }
+    if root.list-layout: Rectangle { z: 2; y: root.header-height; height: 1px; background: Theme.border; }
     results := ListView {
-        x: root.list-layout ? 24px : 32px; y: root.list-layout ? 110px : 107px;
+        x: root.list-layout ? 24px : 32px; y: 0px;
         width: parent.width - (root.list-layout ? 48px : 56px); height: parent.height - self.y;
         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
         vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
         for line in ceil(root.entries.length / root.stride): Rectangle {
-            height: root.list-layout ? 68px : root.tile-width + 68px;
+            property <length> inset: line == 0 ? root.header-height + (root.list-layout ? 3px : 0px) : 0px;
+            height: self.inset + (root.list-layout ? 68px : root.tile-width + 68px);
             for column in min(root.stride, root.entries.length - line * root.stride): CollectionTile {
                 entry: root.entries[line * root.stride + column];
                 list-layout: root.list-layout;
                 library-actions: true;
-                x: column * (root.tile-width + 24px); y: 0px;
+                x: column * (root.tile-width + 24px); y: parent.inset;
                 width: root.list-layout ? parent.width - 8px : root.tile-width;
             }
         }
     }
     if root.entries.length == 0: VerticalLayout {
         property <bool> filtered: App.has-query(App.library-query);
-        y: 111px; height: self.filtered ? 300px : 320px; width: 360px;
+        y: root.header-height + 4px; height: self.filtered ? 300px : 320px; width: 360px;
         alignment: center; spacing: 6px;
         Text {
             text: parent.filtered ? "No results found" : root.tab == 1 ? "No playlists yet"
@@ -5653,7 +5683,21 @@ export component MainWindow inherits Window {
     in property <bool> playlist-pinned;
     in property <bool> playlist-editable;
     callback open-playlist(int);
-    callback save-playlist-title(string);
+    callback save-playlist-title(string, string);
+    callback choose-playlist-art();
+    callback reset-playlist-draft();
+    in property <bool> choosing-art;
+    in-out property <int> draft-revision;
+    in-out property <image> draft-art;
+    property <bool> draft-open: App.creating-playlist && !Auth.locked;
+    changed draft-open => {
+        root.draft-revision += 1;
+        if !self.draft-open {
+            root.reset-playlist-draft();
+            root.draft-art = @image-url("");
+            shortcuts.focus();
+        }
+    }
     callback edit-playlist(string, string, bool);
     callback delete-playlist();
     callback share-playlist();
@@ -5739,6 +5783,13 @@ export component MainWindow inherits Window {
         key-pressed(event) => {
             if root.loading { return accept; }
             if Auth.locked { return reject; }
+            if App.creating-playlist {
+                if event.text == Key.Escape {
+                    if !Auth.busy { App.creating-playlist = false; }
+                    return accept;
+                }
+                return reject;
+            }
             if App.lyrics-editor-open {
                 if event.text == Key.Escape { App.close-lyrics-editor(); return accept; }
                 return reject;
@@ -5926,46 +5977,6 @@ export component MainWindow inherits Window {
                 }
                 if App.page == 9 && App.detail.kind == 6: PublicProfilePage { }
                 if App.page == 9 && App.detail.kind != 6 && !App.collection-page: CollectionDetail { }
-                if App.page == 7: Rectangle {
-                    x: 32px; y: 58px; width: parent.width - 64px; height: parent.height - 58px;
-                    Text { text: "Playlists"; color: Theme.foreground; font-size: 32px; font-weight: 750; }
-                    if Auth.enabled: HorizontalLayout {
-                        y: 52px; height: 40px; spacing: 8px;
-                        new-title := LineEdit {
-                            placeholder-text: "New playlist name";
-                            enabled: !Auth.busy;
-                            accepted => { if self.text != "" { root.save-playlist-title(self.text); } }
-                        }
-                        AccountButton {
-                            width: 140px; label: "Create playlist"; primary: true;
-                            enabled: !Auth.busy && new-title.text != "";
-                            clicked => { root.save-playlist-title(new-title.text); }
-                        }
-                    }
-                    HorizontalLayout {
-                        y: 98px; height: 36px; spacing: 8px;
-                        public-id := LineEdit {
-                            placeholder-text: "Public playlist ID or link";
-                            accepted => { App.open-public-playlist(self.text); }
-                        }
-                        AccountButton {
-                            width: 130px; label: "Open playlist"; enabled: public-id.text != "";
-                            clicked => { App.open-public-playlist(public-id.text); }
-                        }
-                    }
-                    Text {
-                        y: 143px; text: Auth.message != "" ? Auth.message : root.playlists.length == 0 ? "No owned playlists" : "";
-                        color: Theme.secondary;
-                    }
-                    ListView {
-                        y: 169px; height: parent.height - self.y;
-                        for title[index] in root.playlists: AccountButton {
-                            label: title;
-                            enabled: !Auth.busy;
-                            clicked => { root.open-playlist(index); }
-                        }
-                    }
-                }
                 if App.page == 8: detail := Rectangle {
                     property <bool> picking-track;
                     property <bool> editing;
@@ -6403,7 +6414,7 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 16px; spacing: 8px;
                             Text { text: "Add to playlist"; color: Theme.foreground; font-size: 20px; }
-                            if root.playlists.length == 0: Text { text: "Create a playlist in Library first."; color: Theme.secondary; }
+                            AccountButton { label: Language.t("Create playlist"); enabled: !Auth.busy; clicked => { App.nav(7); } }
                             ListView {
                                 for title[position] in root.playlists: Button {
                                     height: 36px; text: title; enabled: !Auth.busy;
@@ -6653,6 +6664,92 @@ export component MainWindow inherits Window {
                     icon: @image-url("icons/close.svg"); label: "Close lyrics"; clicked => { App.lyrics-open = false; }
                 }
                 LyricsPanel { x: 15px; y: 52px; width: parent.width - 30px; height: parent.height - 65px; }
+            }
+        }
+        draft-layer := Rectangle {
+            z: 8;
+            property <float> progress: root.draft-open ? 1 : 0;
+            animate progress { duration: 190ms; easing: ease-out; }
+            visible: self.progress > 0 && !Auth.locked;
+            background: #0008.transparentize(1 - self.progress);
+            backdrop-blur: 12px * self.progress;
+            TouchArea { clicked => { if !Auth.busy { App.creating-playlist = false; } } }
+            if draft-layer.progress > 0: draft := Rectangle {
+                property <bool> importing: !Auth.enabled;
+                property <bool> pending: App.playlist-picker-track >= 0 || App.picking-selection;
+                property <bool> valid: App.has-query(title-field.text) && !root.choosing-art && !Auth.busy && Auth.enabled;
+                width: min(440px, parent.width - 32px); height: self.importing ? 340px : 412px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2 + 12px * (1 - draft-layer.progress);
+                opacity: draft-layer.progress;
+                border-radius: 20px; border-width: 1px; border-color: Theme.border;
+                background: Theme.elevated.transparentize(0.1); backdrop-blur: 24px;
+                drop-shadow-blur: 56px; drop-shadow-color: #0006; drop-shadow-offset-y: 20px;
+                TouchArea {}
+                Text { x: 20px; y: 18px; height: 22px; text: Language.t(draft.importing ? "Import" : "Create playlist"); font-size: 18px; font-weight: 500; color: Theme.foreground; }
+                Text { x: 20px; y: 42px; height: 17px; width: parent.width - 70px; overflow: elide; text: Language.t(draft.importing ? "Import a playlist" : draft.pending ? "Add to playlist" : "Create an empty playlist"); font-size: 13px; color: Theme.tertiary; }
+                ChromeButton { x: parent.width - 52px; y: 16px; width: 32px; height: 32px; label: Language.t("Close"); icon: @image-url("icons/close.svg"); enabled: !Auth.busy; clicked => { App.creating-playlist = false; } }
+                if !draft.pending: Rectangle {
+                    x: 20px; y: 73px; width: parent.width - 40px; height: 38px; border-radius: 12px; background: Theme.surface;
+                    Rectangle {
+                        x: draft.importing ? parent.width / 2 + 2px : 4px; y: 4px; width: (parent.width - 12px) / 2; height: 30px;
+                        border-radius: 9px; background: Theme.elevated;
+                        animate x { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                    }
+                    for caption[i] in ["Create playlist", "Import"]: Rectangle {
+                        width: parent.width / 2; x: i * self.width;
+                        Text { text: Language.t(caption); font-size: 13px; color: draft.importing == (i == 1) ? Theme.foreground : Theme.secondary; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { enabled: !Auth.busy && (i == 1 || Auth.enabled); mouse-cursor: pointer; clicked => { draft.importing = i == 1; Auth.message = ""; } }
+                    }
+                }
+                Rectangle {
+                    visible: !draft.importing; x: 20px; y: draft.pending ? 76px : 125px; width: parent.width - 40px; height: 210px;
+                    Rectangle {
+                        width: 76px; height: 76px; border-radius: 12px; background: Theme.hover; clip: true;
+                        if root.draft-art.width > 0: Image { source: root.draft-art; image-fit: cover; }
+                        if root.draft-art.width == 0: Image { width: 24px; height: 24px; source: @image-url("icons/music.svg"); colorize: Theme.secondary; }
+                        TouchArea { enabled: !Auth.busy && !root.choosing-art; mouse-cursor: pointer; clicked => { root.choose-playlist-art(); } }
+                    }
+                    AccountButton { x: 90px; y: 19px; width: 160px; label: Language.t("Change cover"); enabled: !Auth.busy && !root.choosing-art; clicked => { root.choose-playlist-art(); } }
+                    title-field := LineEdit {
+                        y: 90px; width: parent.width - 56px; height: 38px; enabled: !Auth.busy;
+                        placeholder-text: Language.t("Playlist name");
+                        init => { if !draft.importing { self.focus(); } }
+                        edited => { self.text = App.limit-text(self.text, 50); }
+                        accepted => { if draft.valid { root.save-playlist-title(self.text, description.text); } }
+                    }
+                    Text { x: parent.width - 54px; y: 90px; height: 38px; width: 54px; horizontal-alignment: right; text: App.utf16-length(title-field.text) + "/50"; font-size: 12px; color: Theme.tertiary; }
+                    description := TextEdit {
+                        y: 140px; height: 66px; width: parent.width; enabled: !Auth.busy;
+                        edited => { self.text = App.limit-text(self.text, 300); }
+                    }
+                    if description.text == "": Text { x: 12px; y: 151px; text: Language.t("Description (optional)"); font-size: 13px; color: Theme.tertiary; }
+                }
+                if draft.importing: VerticalLayout {
+                    x: 20px; y: 125px; width: parent.width - 40px; height: 138px; spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        public-id := LineEdit { placeholder-text: "Lane playlist ID / URL"; accepted => { App.open-public-playlist(self.text); } }
+                        AccountButton { width: 110px; label: Language.t("Open"); enabled: App.has-query(public-id.text); clicked => { App.open-public-playlist(public-id.text); } }
+                    }
+                    if Auth.enabled: HorizontalLayout {
+                        spacing: 8px;
+                        AccountButton { label: "Exportify CSV"; enabled: !Settings.import-busy && !Settings.import-ready; clicked => { Settings.import-tracks(false); } }
+                        AccountButton { label: "Music from Yandex"; enabled: !Settings.import-busy && !Settings.import-ready; clicked => { Settings.import-tracks(true); } }
+                    }
+                    Text { text: Language.t(Settings.import-message); color: Theme.secondary; wrap: word-wrap; font-size: 13px; }
+                }
+                Text { x: 20px; y: parent.height - 70px; width: parent.width - 40px; height: 22px; text: Language.t(Auth.message); color: Theme.secondary; font-size: 12px; overflow: elide; }
+                if !draft.importing: AccountButton {
+                    x: 20px; y: parent.height - 52px; width: parent.width - 40px; height: 36px; primary: true;
+                    label: Language.t(Auth.busy ? "Creating playlist…" : "Create playlist"); enabled: draft.valid;
+                    clicked => { root.save-playlist-title(title-field.text, description.text); }
+                }
+                if draft.importing && (Settings.import-ready || Settings.import-busy): HorizontalLayout {
+                    x: 20px; y: parent.height - 54px; width: parent.width - 40px; height: 38px; spacing: 8px;
+                    AccountButton { label: Language.t("Cancel"); enabled: !Settings.import-saving; clicked => { Settings.cancel-import(); } }
+                    AccountButton { label: Language.t("Import"); primary: true; enabled: Settings.import-ready && !Settings.import-saving; clicked => { Settings.confirm-import(); } }
+                }
             }
         }
         if App.lyrics-editor-open && !Auth.locked: Rectangle {

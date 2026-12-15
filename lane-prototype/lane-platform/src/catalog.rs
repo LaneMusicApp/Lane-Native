@@ -127,7 +127,9 @@ fn extend_country(tracks: &mut Vec<Track>, candidates: impl IntoIterator<Item = 
 pub fn playback_debug(args: std::fmt::Arguments<'_>) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var("LANE_PLAYBACK_DEBUG").as_deref() == Ok("1")) {
-        eprintln!("LANE_PLAYBACK {args}");
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let us = START.get_or_init(Instant::now).elapsed().as_micros();
+        eprintln!("LANE_PLAYBACK {args} monotonic_us={us}");
     }
 }
 

@@ -39,7 +39,7 @@ pub(crate) enum Command {
     Playlist(String),
     Preview(String, String, String),
     SetLiked(Box<Track>, bool),
-    CreatePlaylist(String),
+    CreatePlaylist { owner: String, title: String, description: String, cover: Option<Vec<u8>> },
     ProviderSession {
         owner: String,
         request: lane_platform::integrations::ProviderRequest,
@@ -98,7 +98,7 @@ enum Event {
     CollectionSaved(SearchResult, bool),
     Playlist(UserPlaylistDetails),
     Preview(String, String, String, Option<(usize, Vec<String>)>),
-    PlaylistCreated(UserPlaylist),
+    PlaylistCreated(UserPlaylist, bool),
     PlaylistDeleted(String, Option<Vec<Pin>>, Option<&'static str>),
     PlaylistShared(String, String),
     CatalogShared(String),
@@ -495,8 +495,19 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     }).or_else(|error| {
                         if client.has_session() { Ok(Event::LikesFailed(error.message(), true)) } else { Err(error) }
                     }),
-                    Command::CreatePlaylist(title) => {
-                        client.create_playlist(&title).map(Event::PlaylistCreated)
+                    Command::CreatePlaylist { owner, title, description, cover } => {
+                        if owner.is_empty() || owner != account_owner {
+                            Err(Error::Expired)
+                        } else {
+                            client.create_playlist_with_description(&title, &description).map(|playlist| {
+                                // The create has committed. A failed PUT must never retry the POST.
+                                let Some(bytes) = cover else { return Event::PlaylistCreated(playlist, false) };
+                                match client.change_playlist_cover(&playlist.id, Some(&bytes)) {
+                                    Ok(updated) => Event::PlaylistCreated(updated, false),
+                                    Err(_) => Event::PlaylistCreated(playlist, true),
+                                }
+                            })
+                        }
                     }
                     Command::EditPlaylist(id, title, description, public) => {
                         let write = client.edit_playlist(&id, &title, &description, public).map(drop);
@@ -1291,14 +1302,66 @@ pub fn install(
             );
         }
     });
+    let draft = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+    ui.on_reset_playlist_draft({
+        let draft = draft.clone();
+        move || { draft.lock().unwrap().take(); }
+    });
+    ui.on_choose_playlist_art({
+        let weak = ui.as_weak();
+        let draft = draft.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_choosing_art() || !ui.global::<App>().get_creating_playlist() { return; }
+            let revision = ui.get_draft_revision();
+            let weak = ui.as_weak();
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            {
+                ui.set_choosing_art(true);
+                let draft = draft.clone();
+                std::thread::spawn(move || {
+                    let result = rfd::FileDialog::new()
+                        .add_filter("Cover image", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file().map(|path| {
+                            let jpeg = encode_artwork(&path)?;
+                            let rgba = image::load_from_memory(&jpeg).map_err(|_| "Cannot read cover.")?
+                                .thumbnail(160, 160).to_rgba8();
+                            let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                rgba.as_raw(), rgba.width(), rgba.height());
+                            Ok::<_, &'static str>((jpeg, pixels))
+                        });
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_choosing_art(false);
+                        if ui.get_draft_revision() != revision || !ui.global::<App>().get_creating_playlist() { return; }
+                        match result {
+                            Some(Ok((jpeg, pixels))) => {
+                                *draft.lock().unwrap() = Some(jpeg);
+                                ui.set_draft_art(slint::Image::from_rgba8(pixels));
+                                ui.global::<Auth>().set_message("".into());
+                            }
+                            Some(Err(message)) => ui.global::<Auth>().set_message(message.into()),
+                            None => {}
+                        }
+                    });
+                });
+            }
+        }
+    });
     ui.on_save_playlist_title({
         let weak = ui.as_weak();
         let commands = commands.clone();
-        move |title| {
+        let state = state.clone();
+        move |title, description| {
             let Some(ui) = weak.upgrade() else { return };
+            let auth = ui.global::<Auth>();
+            if auth.get_busy() || auth.get_locked() || ui.get_choosing_art() || !ui.global::<App>().get_creating_playlist() { return; }
+            let Some(owner) = state.borrow().desktop.account_owner().map(str::to_owned) else { return };
             let title = title.trim();
-            if title.is_empty() { return; }
-            begin(&ui.global::<Auth>(), &commands, Command::CreatePlaylist(title.into()), "Creating playlist…");
+            let description = description.trim();
+            if title.is_empty() || title.encode_utf16().count() > 50 || description.encode_utf16().count() > 300 { return; }
+            begin(&auth, &commands, Command::CreatePlaylist {
+                owner, title: title.into(), description: description.into(), cover: draft.lock().unwrap().clone(),
+            }, "Creating playlist…");
         }
     });
     ui.on_edit_playlist({
@@ -1688,18 +1751,11 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 .enumerate()
                 .filter_map(|(index, mix)| {
                     let mut seen = std::collections::HashSet::new();
-                    let mut tracks: Vec<_> = mix.tracks.into_iter().map(Track::from)
+                    let tracks: Vec<_> = mix.tracks.into_iter().map(Track::from)
                         .filter(|track| !track.id.is_empty() && track.catalog_unavailable != Some(true)
                             && seen.insert(track.id.clone()))
                         .take(lane_core::mixes::TRACKS_PER_MIX).collect();
-                    if tracks.is_empty() { return None; }
-                    let missing = lane_core::mixes::TRACKS_PER_MIX - tracks.len();
-                    tracks.extend(state.liked_rows().chain(state.history_model.iter().map(|row| row.index as usize))
-                        .filter_map(|i| state.track(i))
-                        .filter(|t| t.only_on_device.is_none() && t.catalog_unavailable != Some(true)
-                            && seen.insert(t.id.clone()))
-                        .take(missing).cloned());
-                    if tracks.len() != lane_core::mixes::TRACKS_PER_MIX { return None; }
+                    if tracks.len() < lane_core::mixes::MIN_MIX_TRACKS { return None; }
                     Some(MixCard {
                         index: index as i32 + 1,
                         id: mix.id,
@@ -1837,10 +1893,29 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_busy(false);
             auth.set_message(local_error.unwrap_or("").into());
         }
-        Event::PlaylistCreated(playlist) => {
+        Event::PlaylistCreated(playlist, cover_failed) => {
+            let id = playlist.id.clone();
             update_playlist_summary(ui, state, playlist, true);
             auth.set_busy(false);
-            auth.set_message("Playlist created.".into());
+            app.set_creating_playlist(false);
+            auth.set_message(if cover_failed { "Playlist created. Could not upload cover." } else { "Playlist created." }.into());
+            if app.get_picking_selection() || app.get_playlist_picker_track() >= 0 {
+                let weak = ui.as_weak();
+                let owner = state.desktop.account_owner().map(str::to_owned);
+                let track = app.get_playlist_picker_track();
+                let selection = app.get_picking_selection();
+                let Some(position) = state.playlists.iter().position(|p| p.id == id) else { return };
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    let app = ui.global::<App>();
+                    if owner.as_deref() != Some(app.get_account_profile().owner.as_str())
+                        || app.get_playlist_picker_track() != track || app.get_picking_selection() != selection { return; }
+                    if selection { app.invoke_apply_selection(1, position as i32); }
+                    else { ui.invoke_add_track_to_playlist(track, position as i32); }
+                    app.set_playlist_picker_track(-1);
+                    app.set_picking_selection(false);
+                });
+            }
         }
         Event::PlaylistDeleted(id, pins, message) => {
             state.playlists.retain(|playlist| playlist.id != id);

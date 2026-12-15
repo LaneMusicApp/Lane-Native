@@ -837,9 +837,9 @@ impl Desktop {
             self.player.position_ms = audio.position().as_millis() as f64;
             if audio.failed() {
                 let device = audio.output_failed();
+                let submitted = audio.submitted_ms();
                 if audio.expired_read() && self.refresh_expired_audio(false) { return; }
-                let Some(audio) = self.audio.as_ref() else { return };
-                if device && !self.output_retried && audio.submitted_ms() > 0
+                if device && !self.output_retried && submitted > 0
                     && matches!(self.player.status, Status::Playing | Status::Paused)
                 {
                     self.output_retried = true;
@@ -1505,6 +1505,26 @@ mod audio_download_tests {
         assert!(!cancelled.load(Ordering::Relaxed));
         sender.send(Err("prefetched result".into())).unwrap();
         assert!(matches!(desktop.audio_downloads.take_ready(), Some((99, Err(message))) if message == "prefetched result"));
+    }
+
+    #[test]
+    fn expiry_refresh_preserves_position_is_bounded_and_cancels_on_pause() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        desktop.play_tracks(vec![Track { id: "sc:1".into(), ..Track::default() }], 0, "test");
+        let session = desktop.player.queue().session();
+        desktop.player.position_ms = 42_500.0;
+        desktop.player.set_status(Status::Paused, None);
+        assert!(!desktop.refresh_expired_audio(false));
+        desktop.player.set_status(Status::Playing, None);
+        assert!(desktop.refresh_expired_audio(false));
+        assert_eq!(desktop.player.position_ms, 42_500.0);
+        assert_eq!(desktop.player.status, Status::Loading);
+        let active = desktop.audio_downloads.active.as_ref().unwrap();
+        assert_eq!(active.session, session);
+        let cancelled = active.cancelled.clone();
+        assert!(!desktop.refresh_expired_audio(false));
+        desktop.apply(PlayerEffect::CancelLoad);
+        assert!(cancelled.load(Ordering::Relaxed));
     }
 
     #[test]

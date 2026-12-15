@@ -2,8 +2,8 @@
 //! One response at a time; no complete-track staging or parallel range fetches.
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use reqwest::{Url, blocking::{Client, Response}, header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE, USER_AGENT}};
 use symphonia::core::io::MediaSource;
@@ -28,6 +28,21 @@ pub(crate) struct RemoteAudio {
     mode: RangeMode,
     mp4_index: Arc<Mutex<Option<Option<Arc<Mp4Index>>>>>,
     cached: Arc<Mutex<Option<RangeCache>>>,
+    refusal: Arc<OnceLock<u16>>,
+    expired_read: Arc<AtomicBool>,
+}
+
+// Only absolute Unix seconds from known progressive media URL schemes.
+// Relative lifetimes, ambiguous parameters and HTTP errors aren't expiry evidence.
+fn expired_url(url: &Url, now: u64) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    let key = if host.ends_with(".googlevideo.com") { "expire" }
+        else if host.ends_with(".sndcdn.com") { "Expires" }
+        else { return false };
+    let mut values = url.query_pairs().filter(|(name, _)| name == key);
+    let Some((_, value)) = values.next() else { return false };
+    values.next().is_none() && value.len() == 10 && value.bytes().all(|b| b.is_ascii_digit())
+        && value.parse::<u64>().is_ok_and(|at| at >= 1_000_000_000 && at <= now)
 }
 
 fn content_range(response: &Response) -> Option<(u64, u64, u64)> {
@@ -96,6 +111,19 @@ fn valid_range(response: &Response, start: u64, end: u64, hint: Option<u64>, mod
 impl RemoteAudio {
     pub(crate) fn len(&self) -> u64 { self.length }
 
+    // Share verified bytes and refusals, never a speculative worker's expiry signal.
+    pub(crate) fn independent_reader(&self) -> Self {
+        Self { expired_read: Arc::new(AtomicBool::new(false)), ..self.clone() }
+    }
+
+    pub(crate) fn expired_read(&self) -> bool {
+        self.expired_read.load(Ordering::Relaxed) && self.refusal.get().is_none()
+    }
+
+    pub(crate) fn terminal_read(&self) -> bool {
+        self.refusal.get().is_some() || self.expired_read()
+    }
+
     pub(crate) fn probe(client: Client, url: Url, user_agent: &'static str,
         length_hint: Option<u64>, cancelled: &AtomicBool) -> Result<Self, String> {
         Self::probe_with_timeout(client, url, user_agent, length_hint, cancelled, Duration::from_secs(8))
@@ -132,7 +160,8 @@ impl RemoteAudio {
                     if cache.record(0, &prefix).is_err() { cached = None; }
                 }
                 crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={}", prefix.len(), cached.as_ref().is_some_and(|cache| !cache.covered.is_empty())));
-                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(cached)) });
+                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(cached)),
+                    refusal: Default::default(), expired_read: Default::default() });
             }
         }
         Err("Remote audio source does not support verified byte ranges".into())
@@ -436,7 +465,7 @@ impl RemoteAudio {
             if CACHE_FILL_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
             state.fill_started = true;
         }
-        let remote = self.clone();
+        let remote = self.independent_reader();
         let spawned = std::thread::Builder::new().name("lane-cache-fill".into()).spawn(move || {
             struct Release;
             impl Drop for Release {
@@ -524,6 +553,14 @@ impl Read for RangeSource {
                 if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
             }
             if active.is_none() {
+                if let Some(&code) = self.remote.refusal.get() {
+                    return Err(io::Error::other(RangeError::Http(code).message()));
+                }
+                if SystemTime::now().duration_since(UNIX_EPOCH)
+                    .is_ok_and(|now| expired_url(&self.remote.url, now.as_secs())) {
+                    self.remote.expired_read.store(true, Ordering::Relaxed);
+                    return Err(io::Error::other("Progressive audio URL expired"));
+                }
                 let end = (self.pos + self.block_bytes - 1).min(self.remote.length - 1);
                 let started = Instant::now();
                 let remaining = deadline.saturating_duration_since(started);
@@ -533,6 +570,10 @@ impl Read for RangeSource {
                     Ok(response) => response,
                     Err(RangeError::Network | RangeError::Timeout | RangeError::Http(408 | 500 | 502..=504))
                         if retries < 2 => { retries += 1; continue; }
+                    Err(RangeError::Http(code @ (401 | 403 | 407 | 429 | 451))) => {
+                        let _ = self.remote.refusal.set(code);
+                        return Err(io::Error::other(RangeError::Http(code).message()));
+                    }
                     Err(error) => return Err(io::Error::other(error.message())),
                 };
                 if valid_range(&response, self.pos, end, Some(self.remote.length), self.remote.mode).is_none() {
@@ -582,6 +623,41 @@ impl MediaSource for RangeSource {
 mod tests {
     use super::*;
     use std::{io::{BufRead, BufReader, Write}, net::TcpListener, thread};
+
+    #[test]
+    fn progressive_expiry_requires_an_unambiguous_absolute_provider_deadline() {
+        let expired = |url: &str| expired_url(&Url::parse(url).unwrap(), 1_800_000_000);
+        assert!(expired("https://a.googlevideo.com/v?expire=1800000000"));
+        assert!(expired("https://a.sndcdn.com/v?Expires=1700000000"));
+        assert!(!expired("https://a.googlevideo.com/v?expire=1800000001"));
+        assert!(!expired("https://a.googlevideo.com/v?expire=3600"));
+        assert!(!expired("https://a.googlevideo.com/v?expire=1700000000&expire=1900000000"));
+        assert!(!expired("https://other.invalid/v?expire=1700000000"));
+    }
+
+    #[test]
+    fn expired_read_serves_cached_bytes_and_refusals_override_refresh() {
+        let mut cache = RangeCache::new().unwrap();
+        cache.record(0, b"ab").unwrap();
+        let remote = RemoteAudio {
+            client: Client::new(), url: Url::parse("https://fixture.googlevideo.com/v?expire=1600000000").unwrap(),
+            user_agent: "Lane test", length: 12, mode: RangeMode::Header,
+            cached: Arc::new(Mutex::new(Some(cache))), mp4_index: Default::default(),
+            refusal: Default::default(), expired_read: Default::default(),
+        };
+        let mut reader = remote.open(Default::default());
+        let mut bytes = [0; 2];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ab");
+        assert!(!remote.expired_read());
+        assert!(reader.read(&mut bytes).is_err());
+        assert!(remote.expired_read());
+        let other = remote.independent_reader();
+        assert!(!other.expired_read());
+        other.refusal.set(403).unwrap();
+        assert!(!remote.expired_read());
+        assert!(reader.read(&mut bytes).unwrap_err().to_string().contains("HTTP 403"));
+    }
 
     #[test]
     fn sparse_cache_only_returns_received_bytes_and_merges_holes() {
@@ -634,6 +710,7 @@ mod tests {
         let remote = RemoteAudio {
             client: Client::new(), url: Url::parse(&format!("http://{address}/fixture")).unwrap(),
             user_agent: "Lane test", length: 12, mode: RangeMode::Header,
+            refusal: Default::default(), expired_read: Default::default(),
             cached: Arc::new(Mutex::new(None)), mp4_index: Arc::new(Mutex::new(None)),
         };
         let mut reader = remote.open(Arc::new(AtomicBool::new(false)));

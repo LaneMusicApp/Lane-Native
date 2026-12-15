@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::client_track::Track;
 
 pub const MIX_COUNT: usize = 10;
-pub const TRACKS_PER_MIX: usize = 30;
+pub const TRACKS_PER_MIX: usize = 50;
 /// Share of a mix that comes from the listener's familiar tracks.
 pub const FAMILIAR_SHARE: f64 = 0.2;
 /// A mix needs at least this many tracks to be worth showing.
@@ -152,9 +152,16 @@ pub fn mix_artist_names(cluster: &[String], tracks: &[&Track], target: usize) ->
 /// by the cluster's artists are the "similar" pool. `history` seeds carry a
 /// lower weight than likes, as in the web client.
 pub fn build_daily_mixes(seeds: &[MixSeed], library: &[&Track]) -> Vec<DailyMix> {
+    let usable = |track: &Track| !track.id.trim().is_empty()
+        && track.catalog_unavailable != Some(true) && track.only_on_device.is_none();
+    let library: Vec<_> = library.iter().copied().filter(|track| usable(track)).collect();
     let available = library.iter().map(|track| &track.id).collect::<HashSet<_>>().len();
-    let count = (available / TRACKS_PER_MIX).clamp(1, MIX_COUNT);
-    build_daily_mixes_with(seeds, library, count, TRACKS_PER_MIX)
+    if available < MIN_MIX_TRACKS { return vec![]; }
+    let seeds: Vec<_> = seeds.iter().filter(|seed| usable(&seed.track)).cloned().collect();
+    // The local fallback has no radio expansion. Keep small artist clusters
+    // together rather than filling them with unrelated library tracks.
+    let count = available.div_ceil(TRACKS_PER_MIX).min(MIX_COUNT);
+    build_daily_mixes_with(&seeds, &library, count, TRACKS_PER_MIX)
 }
 
 fn build_daily_mixes_with(
@@ -217,6 +224,14 @@ fn build_daily_mixes_with(
             continue;
         }
         for track in &picked { used.insert(track.id.clone()); }
+        // Electron spreadArtists: preserve order except for adjacent repeats.
+        let mut last = String::new();
+        for i in 0..picked.len() {
+            if let Some(next) = picked[i..].iter().position(|track| primary_artist_key(track) != last) {
+                picked[i..=i + next].rotate_right(1);
+            }
+            last = primary_artist_key(picked[i]);
+        }
         let cluster: Vec<String> = group.iter().map(|artist| artist.name.clone()).collect();
         let artists = mix_artist_names(&cluster, &picked, MIX_ARTIST_COUNT);
         mixes.push(DailyMix {
@@ -224,18 +239,6 @@ fn build_daily_mixes_with(
             artists,
             track_ids: picked.iter().map(|track| track.id.clone()).collect(),
         });
-    }
-    // Reserve each artist's own tracks before filling short clusters.
-    let mut remaining = library.iter().filter(|track| used.insert(track.id.clone()));
-    for mix in &mut mixes {
-        while mix.track_ids.len() < per_mix {
-            let Some(track) = remaining.next() else { break };
-            mix.track_ids.push(track.id.clone());
-        }
-    }
-    mixes.retain(|mix| mix.track_ids.len() >= per_mix.max(MIN_MIX_TRACKS));
-    for (index, mix) in mixes.iter_mut().enumerate() {
-        mix.index = index + 1;
     }
     mixes
 }
@@ -320,21 +323,29 @@ mod tests {
     }
 
     #[test]
-    fn fills_short_clusters_after_reserving_their_artists() {
+    fn short_artist_clusters_do_not_absorb_unrelated_tracks() {
         let library: Vec<_> = (0..60).map(|i| track(&i.to_string(),
             if i < 10 { "First" } else if i < 20 { "Second" } else { "Other" }, &[])).collect();
         let seeds = library[..20].iter().cloned().map(MixSeed::liked).collect::<Vec<_>>();
         let mixes = build_daily_mixes(&seeds, &library.iter().collect::<Vec<_>>());
         assert_eq!(mixes.len(), 2);
-        assert!(mixes.iter().all(|mix| mix.track_ids.len() == 30));
-        assert_eq!(mixes.iter().flat_map(|mix| &mix.track_ids).collect::<HashSet<_>>().len(), 60);
+        assert!(mixes.iter().all(|mix| mix.track_ids.len() == 10));
+        assert_eq!(mixes.iter().flat_map(|mix| &mix.track_ids).collect::<HashSet<_>>().len(), 20);
     }
 
     #[test]
-    fn does_not_publish_daily_mixes_shorter_than_thirty_tracks() {
-        let library: Vec<_> = (0..29).map(|i| track(&i.to_string(), "Artist", &[])).collect();
-        let seeds = library.iter().take(10).cloned().map(MixSeed::liked).collect::<Vec<_>>();
-        assert!(build_daily_mixes(&seeds, &library.iter().collect::<Vec<_>>()).is_empty());
+    fn daily_mix_boundaries_ignore_duplicate_ids_and_cap_at_fifty() {
+        for count in (0..=30).chain([60, 2001]) {
+            let library: Vec<_> = (0..count).map(|i| track(&i.to_string(), "Artist", &[])).collect();
+            let seeds = library.iter().take(10).cloned().map(MixSeed::liked).collect::<Vec<_>>();
+            let rows = library.iter().chain(&library).collect::<Vec<_>>();
+            let mixes = build_daily_mixes(&seeds, &rows);
+            assert_eq!(mixes.len(), usize::from(count >= 5));
+            if let Some(mix) = mixes.first() {
+                assert_eq!(mix.track_ids.len(), count.min(50));
+                assert_eq!(mix.track_ids.iter().collect::<HashSet<_>>().len(), mix.track_ids.len());
+            }
+        }
     }
 
     #[test]

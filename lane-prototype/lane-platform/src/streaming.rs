@@ -872,10 +872,10 @@ fn decode_loop(
                     crate::catalog::playback_debug(format_args!("stage=seek_pcm elapsed_ms={}", seek_start.elapsed().as_millis()));
                 }
                 if submitted_frames == 0 {
+                    crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
                     if let Some((remote, cancelled, _)) = &remote_seek {
                         remote.fill_in_background(cancelled.clone(), shared.seeking.clone());
                     }
-                    crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
                 }
                 written_frames += frames as u64;
                 submitted_frames += output_frames as u64;

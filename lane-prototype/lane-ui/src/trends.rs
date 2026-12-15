@@ -59,7 +59,9 @@ pub(super) fn write_cache(path: &Path, value: &impl Serialize) -> std::io::Resul
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension("tmp");
+    // Two clients can share this public cache, but must never truncate
+    // one another's in-progress file. Each path has one writer per process.
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = std::fs::File::create(&temp)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
@@ -671,6 +673,18 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "public chart metadata only; requires network access"]
+    fn live_public_top_thirty() {
+        let catalog = Catalog::new().unwrap();
+        for world in [false, true] {
+            let feed = fetch(&catalog, world);
+            println!("CHART world={world} markets={} rows={} stale={}", feed.markets, feed.songs.len(), feed.stale);
+            assert!(complete(&feed.songs));
+            assert_eq!(feed.markets, if world { MARKETS.len() } else { 1 });
+            assert!(!feed.stale);
+        }
+    }
     fn song(id: &str, title: &str) -> AppleSong {
         AppleSong {
             id: id.into(),

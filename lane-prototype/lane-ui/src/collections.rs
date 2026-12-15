@@ -1093,6 +1093,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 ui.global::<Auth>().set_message("Enter a playlist ID or a Lane playlist link.".into());
                 return;
             };
+            ui.global::<App>().set_creating_playlist(false);
             ui.global::<App>().invoke_open_collection(row(PLAYLIST, &id, "Public playlist", "", ""));
         }
     });

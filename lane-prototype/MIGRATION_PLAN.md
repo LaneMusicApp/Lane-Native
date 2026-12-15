@@ -36,6 +36,30 @@ Mirror), Top 30 RU/world и кеши, WebM/Opus и локализованные 
 bundled_home_fixture_matches_synthetic_library. Обновлены обе синтетические
 ленты, ожидания и CI-маркер. Повторить на итоговом SHA. LIVE NOT VERIFIED.
 
+#### Продолжение после 6a73cc8, swift-tiger
+
+- UNIT VERIFIED: `cargo test --locked --workspace -j 2` после исправления
+  размеров Top 30 и добавления теста Create прошёл; отдельно `cargo test
+  --locked -p lane-core -j 2 mixes::` — 6/6. По `useDailyMixes.ts` и
+  `buildDailyMixes.ts` Daily допускает 5–50, Country остаётся 30. Локальный
+  подбор не воспроизводит полное сетевое расширение radio-of-radio.
+- LIVE VERIFIED только публичная метаинформация: `cargo test --locked -p
+  lane-platform -j 2 catalog::live_ -- --ignored --nocapture`: 2/2,
+  weekly/all-time 20/20, Apple RU 50, латиница/кириллица 23/25 песен.
+- SYNTHETIC SMOKE VERIFIED на промежуточной Linux release: Weston,
+  1200×780, `home-smoke`, `global-search-smoke`, `audio-transport-smoke`
+  (ALSA null). У Home фиксированные координаты требуют 1200×780, у поиска
+  необходим `LANE_UI_HOME_SNAPSHOT`. Прогон с 1100×705 попал мимо Tune.
+- IMPLEMENTED: Cache pipeline 48, резерв для disk, контроль размера и
+  метрики; обновление истёкшего progressive источника, отметка первого PCM;
+  модальное создание с обложкой и описанием, перенос выбора, пути CSV/Яндекс
+  и открытие Lane ID; sticky Library и индикатор, sidebar. Импорт всех URL
+  Electron, серверный CRUD, потеря ответа после POST и визуальный A/B открыты.
+  Staged import: проверка SQLite до резервирования имени новой директории,
+  исходная БД не открывается. Это не миграция всей учётной записи.
+- Следующий шаг: повторить полный набор на итоговой ревизии, отдельно
+  проверить совместное обнаружение Fedora/A17 и подписанный handoff.
+
 ### Интеграция (14 декабря 2026)
 
 Синтетический чарт России расширен с 12 до 25 треков: `home-smoke` проверяет

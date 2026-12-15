@@ -531,6 +531,7 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
         match step {
             0 => {
                 assert_eq!(app.get_page(), 1);
+                lane_platform::catalog::playback_debug(format_args!("stage=fixture_play"));
                 click(window, main_left + 75.0, 250.0);
             }
             1 if app.get_now_index() == 0 && app.get_playing() && playing && submitted >= 400 => {
@@ -548,6 +549,7 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 click(window, center, player_y);
             }
             5 if playing && position >= resumed_ms + 300 => {
+                lane_platform::catalog::playback_debug(format_args!("stage=fixture_next"));
                 click(window, center + 40.0, player_y);
                 assert_eq!(app.get_now_index(), 1);
             }
@@ -2171,6 +2173,47 @@ mod menu_tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(self.0.clone())
         }
+    }
+
+    #[test]
+    fn create_playlist_modal_handles_submit_busy_and_escape_without_navigation() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_locked(false);
+        app.set_page(3);
+        app.on_has_query(|s| !s.trim().is_empty());
+        app.on_limit_text(|s, _| s);
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        ui.on_save_playlist_title({
+            let submissions = submissions.clone();
+            let weak = ui.as_weak();
+            move |title, description| {
+                submissions.borrow_mut().push((title.to_string(), description.to_string()));
+                weak.unwrap().global::<Auth>().set_busy(true);
+            }
+        });
+        ui.show().unwrap();
+        app.set_creating_playlist(true);
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(220));
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 504., 414.);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Mix".into() });
+        click(ui.window(), 600., 563.);
+        click(ui.window(), 600., 563.);
+        assert_eq!(&*submissions.borrow(), &[("Mix".to_owned(), String::new())]);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert!(app.get_creating_playlist());
+        auth.set_busy(false);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert!(!app.get_creating_playlist());
+        assert_eq!(app.get_page(), 3);
+        ui.hide().unwrap();
     }
 
     #[test]
