@@ -41,7 +41,7 @@ pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
 struct Shared {
     playing: AtomicBool,
     volume: AtomicU32,
-    bass: AtomicU32,
+    vibe_levels: AtomicU32,
     effects: Mutex<PcmEffectsConfig>,
     rate: Mutex<RateConfig>,
     seek_ms: AtomicU64,
@@ -57,7 +57,7 @@ impl Shared {
         Self {
             playing: AtomicBool::new(true),
             volume: AtomicU32::new(0.8f32.to_bits()),
-            bass: AtomicU32::new(0.0f32.to_bits()),
+            vibe_levels: AtomicU32::new(0.0f32.to_bits()),
             effects: Mutex::new(PcmEffectsConfig::default()),
             rate: Mutex::new(RateConfig::default()),
             seek_ms: AtomicU64::new(SEEK_NONE),
@@ -252,7 +252,7 @@ impl StreamingPlayer {
         shared.playing.store(playing, Ordering::SeqCst);
         shared.position_ms.store(start_ms, Ordering::SeqCst);
         shared.submitted_ms.store(0, Ordering::SeqCst);
-        shared.bass.store(0.0f32.to_bits(), Ordering::Relaxed);
+        shared.vibe_levels.store(0, Ordering::Relaxed);
         shared.seek_ms.store(if start_ms == 0 { SEEK_NONE } else { start_ms }, Ordering::SeqCst);
         shared.outcome.store(ACTIVE, Ordering::SeqCst);
         let thread = std::thread::Builder::new()
@@ -382,8 +382,9 @@ impl StreamingPlayer {
 
     pub fn is_seeking(&self) -> bool { self.shared.seeking.load(Ordering::Relaxed) }
 
-    pub fn bass_level(&self) -> f32 {
-        f32::from_bits(self.shared.bass.load(Ordering::Relaxed))
+    pub fn vibe_levels(&self) -> (f32, f32) {
+        let levels = self.shared.vibe_levels.load(Ordering::Relaxed);
+        ((levels & 65535) as f32 / 65535.0, (levels >> 16) as f32 / 65535.0)
     }
 
     pub fn duration(&self) -> Duration {
@@ -696,6 +697,8 @@ fn decode_loop(
     let mut stretched = Vec::new();
     let mut pause_started: Option<std::time::Instant> = None;
     let mut lowpass = 0.0_f32;
+    let mut wide = 0.0_f32;
+    let wide_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 8000.0 / sample_rate.max(1) as f32).exp();
     let mut effects = PcmEffects::new(sample_rate.max(1) as f32);
     let alpha = 1.0 - (-2.0 * std::f32::consts::PI * 160.0 / sample_rate.max(1) as f32).exp();
 
@@ -749,8 +752,9 @@ fn decode_loop(
                 seek_started = Some(seek_start);
                 decoder.reset();
                 lowpass = 0.0;
+                wide = 0.0;
                 effects = PcmEffects::new(sample_rate.max(1) as f32);
-                shared.bass.store(0.0f32.to_bits(), Ordering::Relaxed);
+                shared.vibe_levels.store(0, Ordering::Relaxed);
                 written_frames = seek * sample_rate / 1000;
                 if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
                     shared.position_ms.store(seek, Ordering::SeqCst);
@@ -850,13 +854,17 @@ fn decode_loop(
                 }
                 effects.process(samples, channels);
                 let mut energy = 0.0_f32;
+                let mut broadband = 0.0_f32;
                 for frame in samples.chunks_exact(channels) {
                     let mono = frame.iter().map(|&s| f32::from(s) / 32768.0).sum::<f32>() / channels as f32;
                     lowpass += alpha * (mono - lowpass);
                     energy += lowpass * lowpass;
+                    wide += wide_alpha * (mono - wide);
+                    broadband += wide * wide;
                 }
-                let bass = ((energy / output_frames.max(1) as f32).sqrt() * 3.0).clamp(0.0, 1.0);
-                shared.bass.store(bass.to_bits(), Ordering::Relaxed);
+                // Publish both RMS bands from the same decoder block in one atomic write.
+                let rms = |sum: f32| (((sum / output_frames as f32).sqrt() * 3.0).min(1.0) * 65535.0) as u32;
+                shared.vibe_levels.store(rms(energy) | (rms(broadband) << 16), Ordering::Relaxed);
                 if (volume - 1.0).abs() > f32::EPSILON {
                     for sample in samples.iter_mut() {
                         *sample = (*sample as f32 * volume) as i16;

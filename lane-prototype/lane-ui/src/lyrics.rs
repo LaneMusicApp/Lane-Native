@@ -129,7 +129,8 @@ pub(crate) struct View {
     pending: Option<Pending>,
     owner: Option<String>,
     target: Option<String>,
-    loaded: Option<Lyrics>,
+    sources: Vec<(&'static str, Lyrics)>,
+    selected: usize,
     cache: VecDeque<(String, Lyrics)>,
     storage: Option<SqliteStorage>,
     editor: Option<Rc<EditorTarget>>,
@@ -145,7 +146,9 @@ impl View {
         app.set_lyrics_can_edit(target.is_some() && self.owner.is_some());
         app.set_lyrics_status(if target.is_some() { "Loading lyrics…" } else { "Select a track" }.into());
         self.target = target;
-        self.loaded = None;
+        self.sources.clear();
+        self.selected = 0;
+        app.set_lyrics_providers(Default::default());
         self.attempted = false;
         self.needs_provider = false;
         self.set_offset(ui, 0);
@@ -188,15 +191,27 @@ impl View {
         ui.global::<App>().set_lyrics_offset(offset_ms as f32);
     }
 
-    fn show(&mut self, ui: &MainWindow, lyrics: Lyrics, source: &str) {
+    fn offer(&mut self, ui: &MainWindow, lyrics: Lyrics, source: &'static str) {
+        if lyrics.lines.is_empty() || self.sources.iter().any(|(name, _)| *name == source) { return; }
+        self.sources.push((source, lyrics));
+        ui.global::<App>().set_lyrics_providers(ModelRc::new(VecModel::from(
+            self.sources.iter().map(|(name, _)| slint::SharedString::from(*name)).collect::<Vec<_>>()
+        )));
+        // A late catalogue result must not replace the user's custom text.
+        if self.sources.len() == 1 { self.select(ui, 0); }
+    }
+
+    fn select(&mut self, ui: &MainWindow, index: usize) {
+        let Some((source, lyrics)) = self.sources.get(index) else { return };
+        self.selected = index;
         let app = ui.global::<App>();
-        let rows = flow_rows(&lyrics, f64::from(app.get_duration_seconds()) * 1000.);
+        let rows = flow_rows(lyrics, f64::from(app.get_duration_seconds()) * 1000.);
         let timing = if lyrics.synced { "Synced lyrics" } else { "Plain lyrics" };
         app.set_lyrics_source(format!("{source} · {timing}").into());
-        app.set_lyrics_provider(source.into());
+        app.set_lyrics_provider((*source).into());
         app.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
         app.set_lyrics_synced(lyrics.synced);
-        self.loaded = Some(lyrics);
+        app.set_lyrics_status("".into());
     }
 
     fn update(&mut self, ui: &MainWindow, track: Option<&Track>, position: f64, online: bool, owner: Option<&str>) {
@@ -226,8 +241,9 @@ impl View {
                         self.cache.retain(|(id, _)| id != &pending.id);
                         self.cache.push_back((pending.id, lyrics.clone()));
                         while self.cache.len() > 24 { self.cache.pop_front(); }
-                        self.show(ui, lyrics, "LRCLIB");
+                        self.offer(ui, lyrics, "LRCLIB");
                     }
+                    _ if !self.sources.is_empty() => {}
                     Ok(None) => app.set_lyrics_status("No matching lyrics found in LRCLIB".into()),
                     Err(error) => app.set_lyrics_status(error.into()),
                 }
@@ -244,16 +260,16 @@ impl View {
                 self.start_provider_request(ui, track);
             }
         }
-        app.set_lyrics_pending(self.target.is_some() && (self.needs_provider || self.pending.as_ref()
+        app.set_lyrics_pending(self.sources.is_empty() && self.target.is_some() && (self.needs_provider || self.pending.as_ref()
             .is_some_and(|request| !request.cancelled.load(Ordering::Relaxed))));
-        let active = self.loaded.as_ref().filter(|lyrics| lyrics.synced).map_or(-1, |lyrics| {
+        let active = self.sources.get(self.selected).filter(|(_, lyrics)| lyrics.synced).map_or(-1, |(_, lyrics)| {
             let time = position - f64::from(self.offset_ms);
             lyrics.lines.partition_point(|line| line.at_ms.is_some_and(|at| at as f64 <= time)) as i32 - 1
         });
         if app.get_lyrics_current() != active { app.set_lyrics_current(active); }
     }
 
-    /// Returns whether the only remaining source is the remote provider.
+    /// Remote results may supplement custom text, but never send local tracks.
     fn show_immediate(&mut self, ui: &MainWindow, track: &Track, online: bool) -> bool {
         let app = ui.global::<App>();
         if let Some(owner) = self.owner.clone() {
@@ -261,8 +277,7 @@ impl View {
                 Ok(saved) => {
                     self.set_offset(ui, saved.offset_ms);
                     if !saved.content.is_empty() {
-                        self.show(ui, Lyrics::from_text(&saved.content), "My lyrics");
-                        return false;
+                        self.offer(ui, Lyrics::from_text(&saved.content), "My lyrics");
                     }
                 }
                 Err(error) => {
@@ -271,7 +286,7 @@ impl View {
             }
         }
         if let Some(lyrics) = self.cache.iter().find(|(id, _)| id == &track.id).map(|(_, lyrics)| lyrics.clone()) {
-            self.show(ui, lyrics, "LRCLIB");
+            self.offer(ui, lyrics, "LRCLIB");
             return false;
         }
         if track.id.starts_with("local:") {
@@ -281,13 +296,13 @@ impl View {
                 .map(|text| Lyrics::from_text(&text))
                 .filter(|lyrics| !lyrics.lines.is_empty());
             if let Some(lyrics) = embedded {
-                self.show(ui, lyrics, "Local file");
-            } else {
+                self.offer(ui, lyrics, "Local file");
+            } else if self.sources.is_empty() {
                 app.set_lyrics_status("No embedded lyrics in this local file".into());
             }
             return false;
         }
-        if !online {
+        if !online && self.sources.is_empty() {
             app.set_lyrics_status("Lyrics unavailable in offline mode".into());
         }
         online
@@ -316,7 +331,7 @@ impl View {
     }
 
     fn adjust(&mut self, ui: &MainWindow, amount: f32, relative: bool) {
-        if !amount.is_finite() || !self.loaded.as_ref().is_some_and(|lyrics| lyrics.synced) { return; }
+        if !amount.is_finite() || !self.sources.get(self.selected).is_some_and(|(_, lyrics)| lyrics.synced) { return; }
         let adjusted = |offset: i32| {
             let base = if relative { offset } else { 0 };
             base.saturating_add(amount.round() as i32).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS)
@@ -431,6 +446,16 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     app.on_request_lyrics({
         let with_state = with_state.clone();
         move || with_state(&publish)
+    });
+    app.on_select_lyrics_provider({
+        let with_state = with_state.clone();
+        move |index| with_state(&|ui, state| {
+            let current = state.mirror.as_ref().map(|r| &r.queue[0]).or_else(|| state.desktop.player.queue().current());
+            if current.map(|t| t.id.as_str()) != state.lyrics_view.target.as_deref()
+                || state.desktop.account_owner() != state.lyrics_view.owner.as_deref() { return; }
+            state.lyrics_view.select(ui, index as usize);
+            publish(ui, state);
+        })
     });
     app.on_adjust_lyrics_offset({
         let with_state = with_state.clone();
@@ -556,6 +581,34 @@ mod tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(self.0.clone())
         }
+    }
+
+    #[test]
+    fn custom_text_survives_discovery_and_chooser_resets_on_track_change() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let app = ui.global::<App>();
+        let track = Track { id: "fixture".into(), ..Track::default() };
+        let owner = "fixture:listener";
+        let mut store = SqliteStorage::open(":memory:").unwrap();
+        custom::update(&mut store, owner, &track.id, |saved| saved.content = "Fixture".into()).unwrap();
+        let mut view = View {
+            owner: Some(owner.into()), storage: Some(store),
+            cache: VecDeque::from([(track.id.clone(), Lyrics::from_text("[00:01] Fixture"))]),
+            ..View::default()
+        };
+        assert!(!view.show_immediate(&ui, &track, false));
+        assert_eq!(app.get_lyrics_providers().row_count(), 2);
+        assert_eq!(app.get_lyrics_provider(), "My lyrics");
+        assert!(!app.get_lyrics_synced());
+        view.select(&ui, 1);
+        assert_eq!(app.get_lyrics_provider(), "LRCLIB");
+        assert!(app.get_lyrics_synced());
+        view.clear(&ui, Some("other".into()));
+        view.select(&ui, 1);
+        assert_eq!(app.get_lyrics_providers().row_count(), 0);
+        assert!(app.get_lyrics_provider().is_empty());
     }
 
     #[test]

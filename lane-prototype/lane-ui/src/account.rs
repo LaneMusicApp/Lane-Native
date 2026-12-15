@@ -45,6 +45,17 @@ pub(crate) enum Command {
         request: lane_platform::integrations::ProviderRequest,
         result: mpsc::SyncSender<Result<lane_platform::integrations::ProviderSession, &'static str>>,
     },
+    FollowList {
+        owner: String,
+        following: bool,
+        result: mpsc::SyncSender<Result<Vec<lane_platform::catalog::PublicProfile>, &'static str>>,
+    },
+    Comments {
+        owner: String,
+        track: String,
+        action: lane_platform::account::comments::Action,
+        result: mpsc::SyncSender<Result<lane_platform::account::comments::Update, &'static str>>,
+    },
     ImportStep {
         owner: String,
         step: crate::imports::Write,
@@ -369,16 +380,47 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 }
                 continue;
             }
+            Command::FollowList { owner, following, result } => {
+                if owner != account_owner || !client.has_session() {
+                    let _ = result.send(Err("Account changed"));
+                    continue;
+                }
+                let _ = result.send(client.follow_list(&account_owner, following).map_err(|e| e.message()));
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
+            Command::Comments { owner, track, action, result } => {
+                if owner != account_owner || !client.has_session() {
+                    let _ = result.send(Err("Account changed"));
+                    continue;
+                }
+                let _ = result.send(client.comments(&track, action).map_err(|e| e.message()));
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
             Command::ImportStep { owner, step, result } => {
                 if owner != account_owner || !client.has_session() {
                     let _ = result.send(Err("Account changed"));
                     continue;
                 }
                 let write = match step {
-                    crate::imports::Write::Create(title, source) => client.create_playlist(&title)
-                        .and_then(|playlist| client.update_playlist(&playlist.id, serde_json::json!({
+                    crate::imports::Write::Create(title) => client.create_playlist(&title).map(|p| p.id),
+                    crate::imports::Write::Tag(id, source) => client.update_playlist(&id, serde_json::json!({
                             "description":format!("\u{2063}lane-source:{source}")
-                        }))).map(|playlist| playlist.id),
+                        })).map(|playlist| playlist.id),
+                    crate::imports::Write::Reconcile(id, track) => client.playlist(&id).and_then(|playlist| {
+                        if playlist.items.into_iter().any(|item| Track::from(item.track).id == track.id) {
+                            Ok(id)
+                        } else {
+                            client.add_playlist_track(&id, &track).map(|_| id)
+                        }
+                    }),
                     crate::imports::Write::Add(id, track) => client.add_playlist_track(&id, &track).map(|_| id),
                     crate::imports::Write::Like(track) => client.set_liked(&track, true).map(|_| String::new()),
                 };

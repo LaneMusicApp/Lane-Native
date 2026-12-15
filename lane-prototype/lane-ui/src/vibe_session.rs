@@ -53,6 +53,7 @@ fn pool_queries(character: Character, mood: Mood, language: Language) -> Vec<Str
 
 #[derive(Clone, Default)]
 struct Feedback {
+    recent_seeds: Vec<String>,
     played: HashMap<String, Track>,
     skipped: HashSet<String>,
     liked: HashSet<String>,
@@ -88,7 +89,7 @@ pub struct Profile {
     pub mood: Mood,
     pub language: Language,
     language_cache: Arc<Cache>,
-    mood_pool: Arc<Mutex<Option<Vec<Track>>>>,
+    mood_pool: Arc<Mutex<Option<(Instant, Vec<Track>)>>>,
 }
 
 impl Profile {
@@ -114,10 +115,12 @@ impl Profile {
         }
     }
 
-    fn mood_pool(&self, catalog: &Catalog) -> Vec<Track> {
-        let queries = pool_queries(self.character, self.mood, self.language);
+    fn mood_pool(&self, catalog: &Catalog, cold: bool) -> Vec<Track> {
+        let character = if cold && self.character == Character::Default { Character::Popular } else { self.character };
+        let queries = pool_queries(character, self.mood, self.language);
         if queries.is_empty() { return Vec::new(); }
-        if let Ok(cache) = self.mood_pool.lock() && let Some(pool) = cache.as_ref() { return pool.clone(); }
+        if let Ok(cache) = self.mood_pool.lock() && let Some((at, pool)) = cache.as_ref()
+            && at.elapsed() < Duration::from_secs(600) { return pool.clone(); }
         let (sender, receiver) = mpsc::channel();
         let jobs = std::collections::VecDeque::from(queries.into_iter().flat_map(|query| [(query.clone(), false), (query, true)]).collect::<Vec<_>>());
         let jobs = Arc::new(Mutex::new(jobs));
@@ -147,7 +150,7 @@ impl Profile {
         }
         cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         pool.truncate(60);
-        if !pool.is_empty() && let Ok(mut cache) = self.mood_pool.lock() { *cache = Some(pool.clone()); }
+        if !pool.is_empty() && let Ok(mut cache) = self.mood_pool.lock() { *cache = Some((Instant::now(), pool.clone())); }
         pool
     }
 
@@ -160,25 +163,38 @@ impl Profile {
         let mut excluded = exclude.clone();
         excluded.extend(feedback.played.keys().cloned());
         let exclude = &excluded;
-        let mood_pool = self.mood_pool(catalog);
+        let cold = feedback.liked_tracks.is_empty() && self.history.is_empty() && self.popular.is_empty();
+        let mood_pool = self.mood_pool(catalog, cold);
         if self.mood != Mood::Any && mood_pool.is_empty() { return Vec::new(); }
         if self.mood == Mood::Any && self.character == Character::Popular && self.popular.is_empty() && mood_pool.is_empty() { return Vec::new(); }
         let mut rng = fastrand::Rng::new();
         let pool = if mood_pool.is_empty() { &self.popular } else { &mood_pool };
         let mood_ids: HashSet<_> = mood_pool.iter().map(|track| track.id.clone()).collect();
-        let seeds = taste.seeds(pool, self.character, !mood_pool.is_empty(), exclude, &mut rng);
-        let mut history: Vec<_> = exclude.iter().take(100).cloned().collect();
+        let mut avoid = exclude.clone();
+        avoid.extend(feedback.recent_seeds);
+        let seeds = taste.seeds(pool, self.character, !mood_pool.is_empty(), &avoid, &mut rng);
+        let mut history: Vec<_> = exclude.iter().cloned().collect();
         history.sort();
+        history.truncate(100);
         let mut candidates = if first && (!mood_pool.is_empty() || (self.character == Character::Popular && self.popular.len() >= 20)) {
             pool.clone()
         } else {
-            std::thread::scope(|scope| {
-                let jobs: Vec<_> = seeds.iter().map(|seed| {
-                    let history = &history;
-                    scope.spawn(move || catalog.radio(&seed.id, history).unwrap_or_default())
-                }).collect();
-                jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect::<Vec<_>>()
-            })
+            if let Ok(mut feedback) = self.feedback.lock() {
+                feedback.recent_seeds.retain(|id| !seeds.iter().any(|seed| seed.id == *id));
+                feedback.recent_seeds.splice(..0, seeds.iter().map(|s| s.id.clone()));
+                feedback.recent_seeds.truncate(30);
+            }
+            let (send, receive) = mpsc::channel();
+            for seed in seeds {
+                let catalog = catalog.clone();
+                let history = history.clone();
+                let send = send.clone();
+                std::thread::spawn(move || {
+                    let _ = send.send(catalog.radio(&seed.id, &history).unwrap_or_default());
+                });
+            }
+            drop(send);
+            collect_radio(receive, exclude, Duration::from_secs(if first { 3 } else { 7 }))
         };
         if self.character == Character::Popular && mood_pool.is_empty() { candidates.extend(self.popular.iter().cloned()); }
         candidates.extend(mood_pool.iter().cloned());
@@ -195,9 +211,33 @@ impl Profile {
     }
 }
 
+fn collect_radio(receive: mpsc::Receiver<Vec<Track>>, exclude: &HashSet<String>, budget: Duration) -> Vec<Track> {
+    let deadline = Instant::now() + budget;
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    while tracks.len() < 20 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+        let Ok(batch) = receive.recv_timeout(left) else { break };
+        tracks.extend(batch.into_iter().filter(|t| vibe_taste::is_vibe_track(t)
+            && !exclude.contains(&t.id) && seen.insert(t.id.clone())));
+    }
+    tracks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn radio_ignores_duplicates_unavailable_and_excluded_tracks() {
+        let (send, receive) = mpsc::channel();
+        let song = |id: &str| Track { id: id.into(), title: id.into(), artists: "Artist".into(),
+            duration_ms: 180_000.0, music_video_type: Some("MUSIC_VIDEO_TYPE_ATV".into()), ..Default::default() };
+        send.send(vec![song("old"), song("a"), song("a"), Track::default()]).unwrap();
+        send.send(vec![song("b")]).unwrap();
+        drop(send);
+        let tracks = collect_radio(receive, &HashSet::from(["old".to_owned()]), Duration::from_secs(3));
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    }
     #[test]
     fn original_early_skip_and_confirmed_like_feedback() {
         let song = |id: &str| Track { id: id.into(), title: id.into(), artists: "Artist".into(),

@@ -195,7 +195,7 @@ impl ProfileCustomization {
     }
 }
 
-fn valid_profile_query(username: &str, exact: bool) -> bool {
+pub(crate) fn valid_profile_query(username: &str, exact: bool) -> bool {
     (1..=64).contains(&username.chars().count()) && username.chars().all(|c|
         c.is_alphanumeric() || matches!(c, '_' | '.' | '-') || (!exact && c == ' '))
 }

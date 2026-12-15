@@ -410,7 +410,82 @@ fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     });
 }
 
+fn install_follow_list(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    let dialog = ui.global::<crate::FollowList>();
+    let pending = Rc::new(RefCell::new(None));
+    dialog.on_show({
+        let pending = pending.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        move |following| {
+            let Some(ui) = weak.upgrade() else { return };
+            let state = state.borrow();
+            let Some(owner) = state.desktop.account_owner() else { return };
+            if owner != ui.global::<App>().get_account_profile().owner.as_str() { return; }
+            let dialog = ui.global::<crate::FollowList>();
+            let (result, rx) = mpsc::sync_channel(1);
+            let command = account::Command::FollowList { owner: owner.to_owned(), following, result };
+            let started = state.account_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok());
+            *pending.borrow_mut() = started.then(|| (owner.to_owned(), following, rx));
+            dialog.set_rows(Default::default());
+            dialog.set_following(following);
+            dialog.set_error(if started { "".into() } else { "Account unavailable".into() });
+            dialog.set_busy(started);
+            dialog.set_open(true);
+        }
+    });
+    dialog.on_close({
+        let pending = pending.clone();
+        let weak = ui.as_weak();
+        move || {
+            pending.borrow_mut().take();
+            if let Some(ui) = weak.upgrade() {
+                let dialog = ui.global::<crate::FollowList>();
+                dialog.set_open(false);
+                dialog.set_rows(Default::default());
+                dialog.set_busy(false);
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    let state = state.clone();
+    dialog.on_receive(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut job = pending.borrow_mut();
+        let Some((owner, following, rx)) = job.as_ref() else { return };
+        let dialog = ui.global::<crate::FollowList>();
+        let app = ui.global::<App>();
+        let mut card = app.get_account_profile();
+        let mut state = state.borrow_mut();
+        if state.desktop.account_owner() != Some(owner) || card.owner.as_str() != owner {
+            drop(job);
+            dialog.invoke_close();
+            return;
+        }
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => dialog.set_error("Account unavailable".into()),
+            Ok(Err(message)) => dialog.set_error(message.into()),
+            Ok(Ok(mut people)) => {
+                let total = count(Some(people.len() as u64));
+                if *following { card.following_count = total; } else { card.followers = total; }
+                app.set_account_profile(card);
+                for person in &mut people {
+                    person.avatar_url = person.avatar_url.take().and_then(|url| {
+                        state.catalog.as_ref().map(|catalog| catalog.profile_media_url(&url))
+                    });
+                }
+                let rows = collections::profile_rows(&mut state, people);
+                dialog.set_rows(Rc::new(VecModel::from(rows)).into());
+            }
+        }
+        job.take();
+        dialog.set_busy(false);
+    });
+}
+
 pub fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    install_follow_list(ui, state);
     install_picker(ui, state);
     install_bio(ui, state);
     let app = ui.global::<App>();

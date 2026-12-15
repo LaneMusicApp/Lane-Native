@@ -35,7 +35,30 @@ fn decode(bytes: Vec<u8>) -> Option<DynamicImage> {
     Some(reader.decode().ok()?.thumbnail(1600, 1600))
 }
 
-fn display(image: &DynamicImage) -> Image {
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub(super) fn pick_image() -> (bool, Option<DynamicImage>) {
+    let path = rfd::FileDialog::new()
+        .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+        .pick_file();
+    let image = path.as_ref().and_then(|path| {
+        use std::io::Read;
+        let mut data = Vec::new();
+        let file = std::fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        file.take(20 * 1024 * 1024 + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() > 20 * 1024 * 1024 {
+            return None;
+        }
+        decode(data)
+    });
+    (path.is_some(), image)
+}
+
+pub(super) fn display(image: &DynamicImage) -> Image {
     let rgba = image.to_rgba8();
     Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         rgba.as_raw(),
@@ -101,24 +124,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, commands: Send
             let _ = std::thread::Builder::new()
                 .name("lane-profile-picker".into())
                 .spawn(move || {
-                    let path = rfd::FileDialog::new()
-                        .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-                        .pick_file();
-                    let image = path.as_ref().and_then(|path| {
-                        use std::io::Read;
-                        let mut data = Vec::new();
-                        let file = std::fs::File::open(path).ok()?;
-                        if !file.metadata().ok()?.is_file() {
-                            return None;
-                        }
-                        file.take(20 * 1024 * 1024 + 1)
-                            .read_to_end(&mut data)
-                            .ok()?;
-                        if data.len() > 20 * 1024 * 1024 {
-                            return None;
-                        }
-                        decode(data)
-                    });
+                    let (picked, image) = pick_image();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         let auth = ui.global::<Auth>();
                         if !auth.invoke_is_media_owner(owner.into()) {
@@ -128,7 +134,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, commands: Send
                         if let Some(image) = image {
                             auth.set_crop_banner(banner);
                             auth.set_crop(display(&image));
-                        } else if path.is_some() {
+                        } else if picked {
                             auth.set_media_message(
                                 "Choose a JPEG, PNG or WebP under 20 MB.".into(),
                             );

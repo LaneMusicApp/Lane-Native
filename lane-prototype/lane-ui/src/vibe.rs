@@ -268,6 +268,10 @@ pub struct VibeRenderer {
     target_palette: [Rgb; 3],
     mood_palette: Option<[Rgb; 3]>,
     has_track: bool,
+    playback_active: bool,
+    peak: f32,
+    level: f32,
+    motion: f32,
 }
 
 impl VibeRenderer {
@@ -310,6 +314,10 @@ impl VibeRenderer {
             target_palette: ambient_palette(0.0),
             mood_palette: None,
             has_track: false,
+            playback_active: false,
+            peak: 0.35,
+            level: 0.0,
+            motion: 1.0,
         };
         renderer.frame_interval = renderer.mode.interval();
         renderer
@@ -385,7 +393,7 @@ impl VibeRenderer {
         };
     }
 
-    pub fn tick(&mut self, dt: f32, playing: bool, input_bass: Option<f32>) -> bool {
+    pub fn tick(&mut self, dt: f32, playing: bool, levels: Option<(f32, f32)>) -> bool {
         self.playing = playing;
         let dt = dt.clamp(0.0, 0.1);
         self.seconds += dt;
@@ -397,23 +405,26 @@ impl VibeRenderer {
         let remainder = self.accumulator % interval;
         let elapsed = (self.accumulator - remainder).min(0.1);
         self.accumulator = remainder;
-        self.step(elapsed, input_bass)
+        self.step(elapsed, levels)
     }
 
-    fn step(&mut self, dt: f32, input_bass: Option<f32>) -> bool {
+    fn step(&mut self, dt: f32, levels: Option<(f32, f32)>) -> bool {
         self.phase += dt;
-        let motion = 1.0;
-        let level = if self.playing { (self.bass + 0.2).min(1.0) } else { 0.15 };
-        self.time += dt * (0.8 + level * 1.4) * motion;
-        if self.playing {
-            self.synth_phase += dt * (118.0 / 60.0);
-            let phase = self.synth_phase % 1.0;
-            let target = input_bass.unwrap_or_else(|| ((1.0 - phase).powi(3) * 0.55 + 0.1).clamp(0.0, 1.0));
-            self.bass += (target.clamp(0.0, 1.0) - self.bass) * (dt * 12.0).min(1.0);
-        } else {
-            self.bass = (0.08 + 0.05 * (self.time * 0.7).sin()).max(0.0);
-        }
-        let ambient = !self.has_track || !self.playing;
+        let (raw, level) = if self.playing {
+            // Silence from a working decoder is data, not a missing analyser.
+            levels.unwrap_or_else(|| {
+                self.synth_phase += dt * (118.0 / 60.0);
+                let phase = self.synth_phase.fract();
+                ((1.0 - phase).powi(3) * 0.55 + 0.1, 0.25 + (self.synth_phase * 0.7).sin() * 0.05)
+            })
+        } else { (0.0, 0.0) };
+        self.peak = raw.max(self.peak * 0.5_f32.powf(dt / 4.0));
+        let target = if self.peak > 0.02 { raw / self.peak } else { 0.0 };
+        let speed = if target > self.bass { 18.0 } else { 5.0 };
+        self.bass += (target - self.bass) * (dt * speed).min(1.0);
+        self.level += ((level * 2.2).min(1.0) - self.level) * (dt * 6.0).min(1.0);
+        self.time += dt * (0.8 + self.level * 1.4) * self.motion;
+        let ambient = !self.has_track || !self.playback_active;
         let target = self.mood_palette.unwrap_or_else(|| if ambient { ambient_palette(self.seconds) } else { self.target_palette });
         self.pulse *= (-dt * 2.6).exp();
         let blend = (dt * 2.5).min(1.0);
@@ -467,7 +478,7 @@ impl VibeRenderer {
         let cy = BLEED + hero_height / 2.0;
         let cap = if hero_height > HERO_HEIGHT + 50.0 { 440.0 } else { 280.0 };
         let radius = (w * 0.4).min(hero_height * 0.42).min(cap);
-        let b = self.bass + self.pulse * 0.9;
+        let b = self.bass * self.motion + self.pulse * 0.9;
         let r = radius * (1.0 + self.pulse * 0.07);
         let [hi, main, deep] = self.palette;
 
@@ -964,6 +975,7 @@ pub struct VibeView {
     generation: u64,
     visible: bool,
     in_flight: bool,
+    dimensions: (f32, f32),
     mode: VibeRenderMode,
     palette: Option<[Rgb; 3]>,
     pulse: u64,
@@ -971,7 +983,7 @@ pub struct VibeView {
 
 struct FrameRequest {
     generation: u64,
-    width: f32, height: f32, playing: bool, bass: Option<f32>,
+    width: f32, height: f32, playing: bool, playback_active: bool, levels: Option<(f32, f32)>,
     mood: crate::vibe_taste::Mood,
     palette: Option<[Rgb; 3]>, pulse: u64, mode: VibeRenderMode,
 }
@@ -1006,6 +1018,13 @@ impl VibeView {
         let (out, frames) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("lane-vibe-render".into()).spawn(move || {
             let mut renderer = VibeRenderer::unallocated();
+            #[cfg(target_os = "linux")]
+            if std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .output().is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"false")
+            {
+                renderer.motion = 0.3;
+            }
             let mut quality = FrameQuality::default();
             let mut last: Option<(u64, Instant)> = None;
             let mut pulse = 0;
@@ -1028,6 +1047,7 @@ impl VibeView {
                 let dt = last.filter(|(generation, _)| *generation == req.generation)
                     .map_or(0.016, |(_, at)| started.duration_since(at).as_secs_f32());
                 last = Some((req.generation, started));
+                renderer.playback_active = req.playback_active;
                 renderer.set_mode(req.mode);
                 renderer.set_mood(req.mood);
                 if let Some(palette) = req.palette {
@@ -1039,7 +1059,7 @@ impl VibeView {
                 let adaptive = matches!(req.mode, VibeRenderMode::Retimed | VibeRenderMode::Layered);
                 let scale = if adaptive { quality.scale() } else { 1.0 };
                 let resized = renderer.resize_with_quality(req.width, req.height, scale);
-                let updated = renderer.tick(dt, req.playing, req.bass);
+                let updated = renderer.tick(dt, req.playing, req.levels);
                 let image = (updated || resized || resumed).then(|| (renderer.render_live(resized || resumed), renderer.phase()));
                 if image.is_some() && !resized && adaptive {
                     quality.observe(started.elapsed().as_secs_f32() * 1000.0);
@@ -1056,7 +1076,7 @@ impl VibeView {
                 if out.send(FrameResult { generation: req.generation, image }).is_err() { break; }
             }
         }).expect("start Vibe renderer");
-        Self { request, frames, generation: 0, visible: false, in_flight: false,
+        Self { request, frames, generation: 0, visible: false, in_flight: false, dimensions: (0.0, 0.0),
             mode: VibeRenderMode::from_env(), palette: None, pulse: 0 }
     }
     pub fn set_visible(&mut self, visible: bool) {
@@ -1084,7 +1104,11 @@ impl VibeView {
         self.generation = self.generation.wrapping_add(1);
         self.mode
     }
-    pub fn frame(&mut self, width: f32, height: f32, playing: bool, bass: Option<f32>, mood: crate::vibe_taste::Mood) -> Option<VibeFrame> {
+    pub fn frame(&mut self, width: f32, height: f32, playing: bool, playback_active: bool, levels: Option<(f32, f32)>, mood: crate::vibe_taste::Mood) -> Option<VibeFrame> {
+        if self.dimensions != (width, height) {
+            self.dimensions = (width, height);
+            self.generation = self.generation.wrapping_add(1);
+        }
         let mut current = None;
         if let Ok(result) = self.frames.try_recv() {
             self.in_flight = false;
@@ -1102,7 +1126,7 @@ impl VibeView {
         }
         if self.visible && !self.in_flight {
             let request = FrameRequest { generation: self.generation, width, height, playing,
-                bass, mood, palette: self.palette, pulse: self.pulse, mode: self.mode };
+                playback_active, levels, mood, palette: self.palette, pulse: self.pulse, mode: self.mode };
             if self.request.try_send(request).is_ok() { self.in_flight = true; }
         }
         current
@@ -1112,6 +1136,22 @@ impl VibeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_silence_never_triggers_fallback_and_level_is_independent_of_bass() {
+        let mut renderer = VibeRenderer::new();
+        renderer.playing = true;
+        for _ in 0..60 { renderer.step(0.016, Some((0.0, 0.0))); }
+        assert_eq!(renderer.bass, 0.0);
+        assert_eq!(renderer.level, 0.0);
+        renderer.step(0.016, Some((0.0, 0.5)));
+        assert!(renderer.level > 0.0);
+        assert_eq!(renderer.bass, 0.0);
+        renderer.step(0.016, Some((0.9, 0.5)));
+        let hit = renderer.bass;
+        renderer.step(0.016, Some((0.0, 0.0)));
+        assert!(hit > 0.25 && renderer.bass > hit * 0.9 && renderer.bass < hit);
+    }
 
     #[test]
     fn native_frames_follow_twenty_fps_cadence() {
