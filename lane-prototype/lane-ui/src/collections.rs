@@ -1,18 +1,24 @@
+use std::sync::Arc;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     rc::Rc,
-    sync::{LazyLock, Mutex, mpsc::{self, Receiver, TryRecvError}},
+    sync::{
+        LazyLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
-use std::sync::Arc;
 
 use lane_core::{
     account::{Pin, PinKind},
     catalog::{DetailKind, Details, SearchResult},
     client_track::Track,
 };
-use lane_platform::{account::{playlist_cover, playlist_description}, catalog::Catalog};
+use lane_platform::{
+    account::{playlist_cover, playlist_description},
+    catalog::{Catalog, MixSource},
+};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{App, Auth, CollectionRow, MainWindow, SidebarPin, State, publish_player};
@@ -34,38 +40,11 @@ struct CountryEntry {
     tracks: Vec<Track>,
 }
 
-static COUNTRY_CACHE: LazyLock<Mutex<Option<HashMap<String, CountryEntry>>>> =
-    LazyLock::new(|| Mutex::new(None));
-
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-
-fn load_country_cache() -> HashMap<String, CountryEntry> {
-    let dir = match crate::desktop::profile_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            eprintln!("Locate country chart cache: {error}");
-            return HashMap::new();
-        }
-    };
-    let path = dir.join("country-charts-v1.json");
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => bytes,
-        Ok(_) => {
-            eprintln!("Read country chart cache: file exceeds 4 MiB");
-            return HashMap::new();
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(error) => {
-            eprintln!("Read country chart cache: {error}");
-            return HashMap::new();
-        }
-    };
-    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-        eprintln!("Parse country chart cache: {error}");
-        HashMap::new()
-    })
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn valid_country_tracks(tracks: &[Track]) -> bool {
@@ -81,57 +60,88 @@ fn valid_country_tracks(tracks: &[Track]) -> bool {
     })
 }
 
-fn cached_country(id: &str) -> Option<Vec<Track>> {
-    let mut guard = match COUNTRY_CACHE.lock() {
-        Ok(guard) => guard,
-        Err(error) => {
-            eprintln!("Read country chart cache: lock is poisoned: {error}");
-            return None;
-        }
-    };
-    let cache = guard.get_or_insert_with(load_country_cache);
-    let entry = cache.get(id)?;
-    (now_secs().saturating_sub(entry.at) < COUNTRY_CACHE_TTL
-        && valid_country_tracks(&entry.tracks))
-    .then(|| entry.tracks.clone())
+impl CountryEntry {
+    fn fresh(&self, time: u64) -> bool {
+        time.checked_sub(self.at)
+            .is_some_and(|age| age < COUNTRY_CACHE_TTL)
+    }
 }
 
-fn store_country(id: &str, tracks: &[Track]) {
-    if !valid_country_tracks(tracks) {
-        return;
-    }
-    let Ok(mut guard) = COUNTRY_CACHE.lock() else {
-        eprintln!("Store country chart cache: cache lock is poisoned");
-        return;
-    };
-    let cache = guard.get_or_insert_with(load_country_cache);
-    let now = now_secs();
-    cache.retain(|_, entry| now.saturating_sub(entry.at) < COUNTRY_CACHE_TTL * 7);
-    cache.insert(id.to_owned(), CountryEntry { at: now, tracks: tracks.to_vec() });
-    let dir = match crate::desktop::profile_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            eprintln!("Locate country chart cache: {error}");
+enum CountryUpdate {
+    Cached(Vec<Track>, bool),
+    Network(Result<(Vec<Track>, MixSource), String>),
+}
+
+struct CountryRequest {
+    updates: Receiver<CountryUpdate>,
+    _active: Arc<()>,
+}
+
+// Keep slow provider lookups separate from the disk queue. Obsolete queued
+// requests are discarded before they can start a batch of catalog lookups.
+fn country_request(id: String, title: String, catalog: Option<Catalog>) -> CountryRequest {
+    type Work = Box<dyn FnOnce() + Send>;
+    static NETWORK: LazyLock<mpsc::SyncSender<Work>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::sync_channel::<Work>(8);
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    });
+    let (tx, updates) = mpsc::sync_channel(2);
+    let active = Arc::new(());
+    let current = Arc::downgrade(&active);
+    crate::trends::cache_job(move || {
+        if current.upgrade().is_none()
+            || id.len() != 2
+            || !id.bytes().all(|c| c.is_ascii_alphabetic())
+        {
             return;
         }
-    };
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        eprintln!("Create country chart cache directory: {error}");
-        return;
-    }
-    let bytes = match serde_json::to_vec(&*cache) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("Serialize country chart cache: {error}");
-            return;
+        // v1 had no provenance: it could contain search results or a timestamp
+        // advanced by a cache hit. Only store verified chart mixes in v2.
+        let path = crate::desktop::profile_dir()
+            .ok()
+            .map(|dir| dir.join(format!("country-{}-v2.json", id.to_ascii_uppercase())));
+        let entry = path
+            .as_deref()
+            .and_then(crate::trends::read_cache::<CountryEntry>)
+            .filter(|entry| entry.at <= now_secs() && valid_country_tracks(&entry.tracks));
+        if let Some(entry) = entry {
+            let fresh = entry.fresh(now_secs());
+            if tx.send(CountryUpdate::Cached(entry.tracks, fresh)).is_err() || fresh {
+                return;
+            }
         }
-    };
-    if bytes.len() > 4 * 1024 * 1024 {
-        eprintln!("Write country chart cache: file exceeds 4 MiB");
-        return;
-    }
-    if let Err(error) = std::fs::write(dir.join("country-charts-v1.json"), bytes) {
-        eprintln!("Write country chart cache: {error}");
+        let Some(catalog) = catalog else { return };
+        let _ = NETWORK.try_send(Box::new(move || {
+            if current.upgrade().is_none() {
+                return;
+            }
+            let name = title
+                .split_once(" · ")
+                .map_or(title.as_str(), |(_, name)| name);
+            let result = catalog.country_mix_with_source(&id, name);
+            if let Ok((tracks, MixSource::Chart)) = &result
+                && valid_country_tracks(tracks)
+                && let Some(path) = path
+            {
+                let entry = CountryEntry {
+                    at: now_secs(),
+                    tracks: tracks.clone(),
+                };
+                if let Err(error) = crate::trends::write_cache(&path, &entry) {
+                    eprintln!("Save country mix: {error}");
+                }
+            }
+            let _ = tx.send(CountryUpdate::Network(result));
+        }));
+    });
+    CountryRequest {
+        updates,
+        _active: active,
     }
 }
 
@@ -140,13 +150,40 @@ mod country_cache_tests {
     use super::*;
 
     #[test]
+    fn country_hits_do_not_slide_the_network_expiry() {
+        let entry = CountryEntry {
+            at: 100,
+            tracks: (0..30)
+                .map(|id| Track {
+                    id: id.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&entry).unwrap();
+        let saved: CountryEntry = serde_json::from_slice(&bytes).unwrap();
+        assert!(valid_country_tracks(&saved.tracks));
+        assert!(saved.fresh(100));
+        assert!(saved.fresh(99 + COUNTRY_CACHE_TTL));
+        assert!(!saved.fresh(100 + COUNTRY_CACHE_TTL));
+        assert!(!saved.fresh(99));
+        assert_eq!(saved.at, 100);
+    }
+
+    #[test]
     fn country_cache_rejects_partial_duplicate_and_unplayable_tracks() {
-        let tracks = || (0..lane_platform::catalog::COUNTRY_TRACKS).map(|index| Track {
-            id: index.to_string(),
-            ..Track::default()
-        }).collect::<Vec<_>>();
+        let tracks = || {
+            (0..lane_platform::catalog::COUNTRY_TRACKS)
+                .map(|index| Track {
+                    id: index.to_string(),
+                    ..Track::default()
+                })
+                .collect::<Vec<_>>()
+        };
         assert!(valid_country_tracks(&tracks()));
-        assert!(!valid_country_tracks(&tracks()[..lane_platform::catalog::COUNTRY_TRACKS - 1]));
+        assert!(!valid_country_tracks(
+            &tracks()[..lane_platform::catalog::COUNTRY_TRACKS - 1]
+        ));
 
         let mut duplicate = tracks();
         let first_id = duplicate[0].id.clone();
@@ -169,6 +206,7 @@ pub struct Collections {
     order: Vec<usize>,
     dates: Vec<Option<i64>>,
     pending: Option<Receiver<Result<Collection, String>>>,
+    country: Option<CountryRequest>,
     youtube_request: Option<Arc<()>>,
     pending_profile: Option<Receiver<Result<crate::profile::Loaded, String>>>,
 }
@@ -552,6 +590,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let app = ui.global::<App>();
     let collections = &mut state.collections;
     collections.pending = None;
+    collections.country = None;
     collections.youtube_request = None;
     collections.pending_profile = None;
     app.set_public_profile(Default::default());
@@ -593,16 +632,24 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
         });
         return;
     }
-    if target.kind == COUNTRY && let Some(tracks) = cached_country(&target.id) {
-        let title = target.title.to_string();
-        let subtitle = target.subtitle.to_string();
-        let cover_url = target.cover_url.to_string();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        state.collections.pending = Some(receiver);
-        let _ = sender.send(Ok(Collection {
-            playlist_id: None, title, subtitle, description: String::new(),
-            cover_url, tracks, related: Vec::new(),
-        }));
+    if target.kind == COUNTRY {
+        if state.catalog.is_none()
+            && target.id == "RU"
+            && app.get_trends_russia().row_count() == lane_platform::catalog::COUNTRY_TRACKS
+        {
+            local_detail(
+                ui,
+                state,
+                &target,
+                "This collection is unavailable offline.",
+            );
+            return;
+        }
+        state.collections.country = Some(country_request(
+            target.id.to_string(),
+            target.title.to_string(),
+            state.catalog.clone(),
+        ));
         return;
     }
     if target.kind == USER {
@@ -630,9 +677,6 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     std::thread::spawn(move || {
         let result = if let Some((access, request)) = youtube {
             access.tracks_until(&target_id, || request.upgrade().is_none()).map_err(str::to_owned)
-                .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
-        } else if target_kind == COUNTRY {
-            catalog.country_mix(&target_id, title.split_once(" · ").map_or(title.as_str(), |(_, name)| name))
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new() })
         } else if target_kind == ARTIST && target_id.is_empty() {
             catalog.artist_id_by_name(&title).and_then(|resolved| {
@@ -706,6 +750,64 @@ fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, erro
 }
 
 pub fn poll(ui: &MainWindow, state: &mut State) {
+    if let Some(request) = &state.collections.country {
+        let update = match request.updates.try_recv() {
+            Ok(update) => update,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                CountryUpdate::Network(Err("Country mix unavailable".into()))
+            }
+        };
+        if !matches!(update, CountryUpdate::Cached(_, false)) {
+            state.collections.country = None;
+        }
+        let app = ui.global::<App>();
+        if app.get_page() != 9 {
+            return;
+        }
+        let Some(target) = state
+            .collections
+            .current
+            .clone()
+            .filter(|row| row.kind == COUNTRY)
+        else {
+            return;
+        };
+        let (tracks, status) = match update {
+            CountryUpdate::Cached(tracks, true) => (tracks, ""),
+            CountryUpdate::Cached(tracks, false) => (tracks, "Saved mix · refreshing…"),
+            CountryUpdate::Network(Ok((tracks, MixSource::Chart))) => (tracks, ""),
+            CountryUpdate::Network(_) if !state.collections.indices.is_empty() => {
+                app.set_detail_status("Saved mix · update unavailable".into());
+                return;
+            }
+            CountryUpdate::Network(Ok((tracks, MixSource::Search))) => {
+                (tracks, "Fallback mix · includes search results")
+            }
+            CountryUpdate::Network(Ok((tracks, MixSource::Stale))) => {
+                (tracks, "Older provider chart")
+            }
+            CountryUpdate::Network(Err(error)) => {
+                local_detail(ui, state, &target, &error);
+                return;
+            }
+        };
+        finish(
+            ui,
+            state,
+            Ok(Collection {
+                playlist_id: None,
+                title: target.title.to_string(),
+                subtitle: target.subtitle.to_string(),
+                description: String::new(),
+                cover_url: target.cover_url.to_string(),
+                tracks,
+                related: Vec::new(),
+            }),
+        );
+        app.set_detail_status(status.into());
+        return;
+    }
     if let Some(receiver) = &state.collections.pending_profile {
         let result = match receiver.try_recv() {
             Ok(result) => result,
@@ -817,7 +919,7 @@ fn collection_action(ui: &MainWindow, state: &mut State, action: CollectionActio
         CollectionAction::Play => state.play_catalog(&indices, 0, &context),
         CollectionAction::Shuffle => {
             let tracks = indices.iter().filter_map(|&index| state.track(index).cloned()).collect();
-            state.desktop.shuffle_tracks(tracks, &context);
+            state.shuffle_selection(tracks, &context);
         }
         CollectionAction::Enqueue => state.enqueue(&indices, false),
     }
@@ -830,9 +932,6 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
     let app = ui.global::<App>();
     match result {
         Ok(mut collection) => {
-            if target.kind == COUNTRY {
-                store_country(&target.id, &collection.tracks);
-            }
             for track in &mut collection.tracks { state.recover_artwork(track); }
             state.collections.dates = collection.tracks.iter()
                 .map(|t| crate::track_search::timestamp(t.playlist_added_at.as_ref())).collect();
@@ -1085,6 +1184,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 load(&ui, &mut state, target);
             } else {
                 state.collections.pending = None;
+                state.collections.country = None;
                 state.collections.youtube_request = None;
                 state.collections.pending_profile = None;
                 ui.global::<App>().invoke_nav(state.collections.origin);
@@ -1117,7 +1217,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 -1 => state.play_catalog(&indices, 0, &context),
                 -2 => {
                     let tracks = indices.iter().filter_map(|&i| state.track(i).cloned()).collect();
-                    state.desktop.shuffle_tracks(tracks, &context);
+                    state.shuffle_selection(tracks, &context);
                 }
                 -3 => state.enqueue(&indices, false),
                 _ => if let Some(start) = start { state.play_catalog(&indices, start, &context); } else { return },
@@ -1200,7 +1300,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             match action {
                 1 => {
                     let tracks = indices.iter().filter_map(|&index| state.track(index).cloned()).collect();
-                    state.desktop.shuffle_tracks(tracks, "likes");
+                    state.shuffle_selection(tracks, "likes");
                 }
                 2 => state.enqueue(&indices, false),
                 3 => {

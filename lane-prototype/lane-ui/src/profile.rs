@@ -198,9 +198,9 @@ fn bio_parts(bio: &str) -> Vec<&str> {
             let Some(link) = line.get(offset..end) else { continue };
             let suffix = &line[end..];
             let after_link = suffix.chars().next().is_some_and(|c| {
-                !c.is_whitespace() && !")]>\",.!;:»?#".contains(c) && suffix != "/"
+                !c.is_whitespace() && !")]}>\",.!;:»?#".contains(c) && suffix != "/"
             });
-            if line[..offset].chars().next_back().is_some_and(|c| !c.is_whitespace() && !"([<\"«,;".contains(c))
+            if line[..offset].chars().next_back().is_some_and(|c| !c.is_whitespace() && !"([{<'\"«,;".contains(c))
                 || after_link {
                 continue;
             }
@@ -224,26 +224,44 @@ struct LinkPreview {
     avatar: Option<String>,
 }
 
+fn preview_tokens(bio: &str) -> Vec<String> {
+    if bio.encode_utf16().take(501).count() > 500 { return Vec::new(); }
+    let mut seen = std::collections::HashSet::new();
+    bio_parts(bio).into_iter().filter_map(bio_token)
+        .filter(|id| seen.insert(*id)).map(str::to_owned).collect()
+}
+
 fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
+    use std::sync::{Arc, Mutex};
     let app = ui.global::<App>();
     let weak = ui.as_weak();
-    let catalog = state.borrow().catalog.clone();
-    let (send, receive) = mpsc::channel();
+    let Some(catalog) = state.borrow().catalog.clone() else { return };
+    let (send, receive) = mpsc::sync_channel(2);
+    // Keep only the latest pending bio per view; repeated navigation must
+    // never spawn a thread per profile or queue an unbounded list of URLs.
+    let pending = Arc::new(Mutex::new([None, None]));
+    let jobs = pending.clone();
+    let (wake, requests) = mpsc::sync_channel::<bool>(2);
     app.on_resolve_bio(move |own, owner, bio| {
-        let Some(catalog) = catalog.clone() else { return };
-        if bio.len() > 2000 || !bio.contains(SHARE_PREFIX) { return; }
-        let weak = weak.clone();
         let Some(ui) = weak.upgrade() else { return };
         let viewer = ui.global::<App>().get_account_profile().owner.to_string();
-        let send = send.clone();
-        let owner = owner.to_string();
-        let bio = bio.to_string();
-        std::thread::spawn(move || {
+        let tokens = preview_tokens(&bio);
+        let mut jobs = pending.lock().unwrap();
+        let slot = &mut jobs[own as usize];
+        let notify = slot.is_none();
+        *slot = Some((viewer, owner.to_string(), bio.to_string(), tokens));
+        if notify { let _ = wake.try_send(own); }
+    });
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        while let Ok(own) = requests.recv() {
+            let Some((viewer, owner, bio, tokens)) = jobs.lock().unwrap()[own as usize].take() else { continue };
+            if tokens.is_empty() { continue; }
             let cache = crate::desktop::profile_dir().ok().filter(|_| !viewer.is_empty())
                 .map(|root| lane_platform::artwork_cache::ArtworkCache::new(&root, &viewer));
             let mut profiles = std::collections::HashMap::new();
-            for token in bio_parts(&bio).into_iter().filter_map(bio_token) {
-                if profiles.len() == 12 { break; }
+            for token in &tokens {
+                if jobs.lock().unwrap()[own as usize].is_some() { break; }
                 profiles.entry(token.to_owned()).or_insert_with(|| {
                     let key = format!("bio:{token}");
                     if let Some(cache) = &cache
@@ -255,16 +273,18 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
                     let p = catalog.shared_profile(token)?;
                     let preview = LinkPreview { backend: p.backend, username: p.social.username,
                         title: p.display_name, avatar: p.avatar_url };
-                    if let Some(cache) = &cache && let Ok(bytes) = serde_json::to_vec(&preview) {
+                    if let Some(cache) = &cache
+                        && preview.avatar.as_deref().is_none_or(|url| !url.contains(['?', '#', '@']))
+                        && let Ok(bytes) = serde_json::to_vec(&preview) {
                         let _ = cache.store(&key, &bytes);
                     }
                     Some(preview)
                 });
             }
-            if send.send((viewer, own, owner, bio, profiles)).is_ok() {
-                let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_bio_ready());
-            }
-        });
+            if jobs.lock().unwrap()[own as usize].is_some() { continue; }
+            if send.send((viewer, own, owner, bio, profiles)).is_err() { break; }
+            let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_bio_ready());
+        }
     });
     let state = state.clone();
     let weak = ui.as_weak();
@@ -275,6 +295,7 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
             if app.get_account_profile().owner != viewer.as_str() { continue; }
             let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner != owner.as_str() || card.bio != bio.as_str() { continue; }
+            if profiles.values().all(Option::is_none) { continue; }
             let lines = bio_parts(&bio).into_iter().map(|line| {
                 if let Some(Some(profile)) = bio_token(line).and_then(|id| profiles.get(id)) {
                     let username = &profile.username;
@@ -458,6 +479,9 @@ mod tests {
         assert_eq!(bio_parts(&bio), [format!("{link}/extra"), link.clone()]);
         assert_eq!(bio_token(&format!("{link}/extra")), None);
         let uppercase_prefix = format!("{}{}", SHARE_PREFIX.to_ascii_uppercase(), token);
+        assert_eq!(preview_tokens(&format!("{uppercase_prefix}?x=1 #{token}")), [token]);
+        assert_eq!(preview_tokens(&format!("{uppercase_prefix}#ok {link}")), [token]);
+        assert!(preview_tokens(&format!("{} {link}", "🙂".repeat(250))).is_empty());
         assert_eq!(bio_token(&uppercase_prefix), Some(token));
         assert_eq!(bio_parts(&format!("{link}?from=profile {link}/")), [link.as_str(), "?from=profile", link.as_str(), "/"]);
         assert_eq!(bio_token(&link.replace("lane-app.site", "example.invalid")), None);

@@ -177,6 +177,36 @@
         "name": "Fixture Track 0025",
         "artistName": "Fixture Artist 25",
         "artworkUrl100": "https://example.invalid/home-cover-0/100x100bb.png"
+      },
+      {
+        "id": "russia-25",
+        "name": "Fixture Track 0026",
+        "artistName": "Fixture Artist 26",
+        "artworkUrl100": "https://example.invalid/home-cover-0/100x100bb.png"
+      },
+      {
+        "id": "russia-26",
+        "name": "Fixture Track 0027",
+        "artistName": "Fixture Artist 27",
+        "artworkUrl100": "https://example.invalid/home-cover-1/100x100bb.png"
+      },
+      {
+        "id": "russia-27",
+        "name": "Fixture Track 0028",
+        "artistName": "Fixture Artist 28",
+        "artworkUrl100": "https://example.invalid/home-cover-2/100x100bb.png"
+      },
+      {
+        "id": "russia-28",
+        "name": "Fixture Track 0029",
+        "artistName": "Fixture Artist 29",
+        "artworkUrl100": "https://example.invalid/home-cover-3/100x100bb.png"
+      },
+      {
+        "id": "russia-29",
+        "name": "Fixture Track 0030",
+        "artistName": "Fixture Artist 30",
+        "artworkUrl100": "https://example.invalid/home-cover-4/100x100bb.png"
       }
     ],
     "world": [
@@ -251,6 +281,114 @@
         "name": "Fixture Track 0024",
         "artistName": "Fixture Artist 24",
         "artworkUrl100": "https://example.invalid/home-cover-23/100x100bb.png"
+      },
+      {
+        "id": "world-12",
+        "name": "Fixture Track 0025",
+        "artistName": "Fixture Artist 25",
+        "artworkUrl100": "https://example.invalid/home-cover-24/100x100bb.png"
+      },
+      {
+        "id": "world-13",
+        "name": "Fixture Track 0026",
+        "artistName": "Fixture Artist 26",
+        "artworkUrl100": "https://example.invalid/home-cover-0/100x100bb.png"
+      },
+      {
+        "id": "world-14",
+        "name": "Fixture Track 0027",
+        "artistName": "Fixture Artist 27",
+        "artworkUrl100": "https://example.invalid/home-cover-1/100x100bb.png"
+      },
+      {
+        "id": "world-15",
+        "name": "Fixture Track 0028",
+        "artistName": "Fixture Artist 28",
+        "artworkUrl100": "https://example.invalid/home-cover-2/100x100bb.png"
+      },
+      {
+        "id": "world-16",
+        "name": "Fixture Track 0029",
+        "artistName": "Fixture Artist 29",
+        "artworkUrl100": "https://example.invalid/home-cover-3/100x100bb.png"
+      },
+      {
+        "id": "world-17",
+        "name": "Fixture Track 0030",
+        "artistName": "Fixture Artist 30",
+        "artworkUrl100": "https://example.invalid/home-cover-4/100x100bb.png"
+      },
+      {
+        "id": "world-18",
+        "name": "Fixture Track 0031",
+        "artistName": "Fixture Artist 31",
+        "artworkUrl100": "https://example.invalid/home-cover-5/100x100bb.png"
+      },
+      {
+        "id": "world-19",
+        "name": "Fixture Track 0032",
+        "artistName": "Fixture Artist 32",
+        "artworkUrl100": "https://example.invalid/home-cover-6/100x100bb.png"
+      },
+      {
+        "id": "world-20",
+        "name": "Fixture Track 0033",
+        "artistName": "Fixture Artist 33",
+        "artworkUrl100": "https://example.invalid/home-cover-7/100x100bb.png"
+      },
+      {
+        "id": "world-21",
+        "name": "Fixture Track 0034",
+        "artistName": "Fixture Artist 34",
+        "artworkUrl100": "https://example.invalid/home-cover-8/100x100bb.png"
+      },
+      {
+        "id": "world-22",
+        "name": "Fixture Track 0035",
+        "artistName": "Fixture Artist 35",
+        "artworkUrl100": "https://example.invalid/home-cover-9/100x100bb.png"
+      },
+      {
+        "id": "world-23",
+        "name": "Fixture Track 0036",
+        "artistName": "Fixture Artist 36",
+        "artworkUrl100": "https://example.invalid/home-cover-10/100x100bb.png"
+      },
+      {
+        "id": "world-24",
+        "name": "Fixture Track 0037",
+        "artistName": "Fixture Artist 37",
+        "artworkUrl100": "https://example.invalid/home-cover-11/100x100bb.png"
+      },
+      {
+        "id": "world-25",
+        "name": "Fixture Track 0038",
+        "artistName": "Fixture Artist 38",
+        "artworkUrl100": "https://example.invalid/home-cover-12/100x100bb.png"
+      },
+      {
+        "id": "world-26",
+        "name": "Fixture Track 0039",
+        "artistName": "Fixture Artist 39",
+        "artworkUrl100": "https://example.invalid/home-cover-13/100x100bb.png"
+      },
+      {
+        "id": "world-27",
+        "name": "Fixture Track 0040",
+        "artistName": "Fixture Artist 40",
+        "artworkUrl100": "https://example.invalid/home-cover-14/100x100bb.png"
+      },
+      {
+        "id": "world-28",
+        "name": "Fixture Track 0041",
+        "artistName": "Fixture Artist 41",
+        "artworkUrl100": "https://example.invalid/home-cover-15/100x100bb.png"
+      },
+      {
+        "id": "world-29",
+        "name": "Fixture Track 0042",
+        "artistName": "Fixture Artist 42",
+        "artworkUrl100": "https://example.invalid/home-cover-16/100x100bb.png"
       }
     ]
   },
@@ -432,6 +570,98 @@
     "russia-24": {
       "id": "fixture-0025",
       "durationMs": 230000
+    },
+    "russia-25": {
+      "id": "fixture-0026",
+      "durationMs": 240000
+    },
+    "russia-26": {
+      "id": "fixture-0027",
+      "durationMs": 120000
+    },
+    "russia-27": {
+      "id": "fixture-0028",
+      "durationMs": 130000
+    },
+    "russia-28": {
+      "id": "fixture-0029",
+      "durationMs": 140000
+    },
+    "russia-29": {
+      "id": "fixture-0030",
+      "durationMs": 150000
+    },
+    "world-12": {
+      "id": "fixture-0025",
+      "durationMs": 230000
+    },
+    "world-13": {
+      "id": "fixture-0026",
+      "durationMs": 240000
+    },
+    "world-14": {
+      "id": "fixture-0027",
+      "durationMs": 120000
+    },
+    "world-15": {
+      "id": "fixture-0028",
+      "durationMs": 130000
+    },
+    "world-16": {
+      "id": "fixture-0029",
+      "durationMs": 140000
+    },
+    "world-17": {
+      "id": "fixture-0030",
+      "durationMs": 150000
+    },
+    "world-18": {
+      "id": "fixture-0031",
+      "durationMs": 160000
+    },
+    "world-19": {
+      "id": "fixture-0032",
+      "durationMs": 170000
+    },
+    "world-20": {
+      "id": "fixture-0033",
+      "durationMs": 180000
+    },
+    "world-21": {
+      "id": "fixture-0034",
+      "durationMs": 190000
+    },
+    "world-22": {
+      "id": "fixture-0035",
+      "durationMs": 200000
+    },
+    "world-23": {
+      "id": "fixture-0036",
+      "durationMs": 210000
+    },
+    "world-24": {
+      "id": "fixture-0037",
+      "durationMs": 220000
+    },
+    "world-25": {
+      "id": "fixture-0038",
+      "durationMs": 230000
+    },
+    "world-26": {
+      "id": "fixture-0039",
+      "durationMs": 240000
+    },
+    "world-27": {
+      "id": "fixture-0040",
+      "durationMs": 120000
+    },
+    "world-28": {
+      "id": "fixture-0041",
+      "durationMs": 130000
+    },
+    "world-29": {
+      "id": "fixture-0042",
+      "durationMs": 140000
     }
   },
   "releases": [

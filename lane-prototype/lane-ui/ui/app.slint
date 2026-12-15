@@ -245,6 +245,7 @@ export global App {
     in property <bool> likes-ready;
     callback toggle-like(int);
     in-out property <bool> shuffle: false;
+    in-out property <bool> mirroring;
     in-out property <int> repeat: 0;
     in-out property <color> progress-tint: #ffffff1f;
     in property <color> light-progress-tint;
@@ -667,11 +668,11 @@ component TrackActions inherits VerticalLayout {
     }
     MenuItem {
         text: Language.t("Play next"); row-height: 30px; icon: @image-url("icons/next.svg");
-        enabled: root.available; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, true); }
+        enabled: root.available && !App.mirroring; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, true); }
     }
     MenuItem {
         text: Language.t("Add to queue"); row-height: 30px; icon: @image-url("icons/list-plus.svg");
-        enabled: root.available; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, false); }
+        enabled: root.available && !App.mirroring; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, false); }
     }
     MenuItem {
         text: Language.t(root.liked ? "Unlike" : "Like");
@@ -688,7 +689,7 @@ component TrackActions inherits VerticalLayout {
     }
     if root.removable: MenuItem {
         text: Language.t(root.queue ? "Remove from queue" : "Remove from playlist"); row-height: 30px; icon: @image-url("icons/clear.svg");
-        enabled: root.queue || !Auth.busy; clicked => { root.remove(); root.dismiss(); }
+        enabled: root.queue ? !App.mirroring : !Auth.busy; clicked => { root.remove(); root.dismiss(); }
     }
     if root.recent-key != "": MenuItem {
         text: Language.t("Remove"); row-height: 30px; icon: @image-url("icons/clear.svg");
@@ -5172,7 +5173,7 @@ component DevicePicker inherits Rectangle {
         content-width: self.width; content-height: rows.preferred-height;
         rows := VerticalLayout {
             width: parent.width;
-            if !Settings.connect-linked: Rectangle {
+            if !Settings.connect-linked && Settings.pairing-status == "": Rectangle {
                 height: max(59px, hint.preferred-height + 20px); border-radius: 12px; background: Theme.hover;
                 hint := Text {
                     x: 12px; width: parent.width - 24px; wrap: word-wrap;
@@ -5195,7 +5196,7 @@ component DevicePicker inherits Rectangle {
                 name: peer; phone: Settings.peer-phones[i]; playing: i == Settings.playing-peer;
                 clicked => { if !self.playing { Settings.transfer(i); } }
             }
-            if Settings.connect-linked && Settings.pairing-status != "": Rectangle {
+            if Settings.pairing-status != "": Rectangle {
                 height: message.preferred-height + 16px;
                 message := Text {
                     x: 12px; width: parent.width - 24px;
@@ -5416,8 +5417,8 @@ component LaneMiniPlayer inherits Rectangle {
     }
     if App.player-error != "": Rectangle {
         x: (parent.width - self.width) / 2; y: -35px;
-        width: 232px; height: 30px; border-radius: 8px; background: Theme.panel;
-        Text { text: App.player-error; overflow: elide; font-size: 12px; color: Theme.secondary; horizontal-alignment: center; vertical-alignment: center; }
+        width: min(parent.width - 16px, max(232px, message.preferred-width + 24px)); height: 30px; border-radius: 8px; background: Theme.panel;
+        message := Text { text: Language.t(App.player-error); overflow: elide; font-size: 12px; color: Theme.secondary; horizontal-alignment: center; vertical-alignment: center; }
     }
 }
 
@@ -6668,7 +6669,8 @@ export component MainWindow inherits Window {
             z: 3;
             TouchArea { clicked => { App.devices-open = false; } }
             DevicePicker {
-                x: min(parent.width - self.width - 10px, surface.x + surface.width - 109px - self.width / 2);
+                x: clamp(surface.x + surface.width - 109px - self.width / 2,
+                    surface.x + 8px, surface.x + surface.width - self.width - 8px);
                 y: root.player-top - self.height - 10px;
             }
         }

@@ -940,8 +940,7 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         };
         if tracks.is_empty() { return; }
         if action == 0 {
-            state.desktop.enqueue_tracks(tracks, false);
-            state.shown_queue_session = None;
+            state.enqueue_selection(tracks, false);
             publish_player(&ui, &mut state);
         } else {
             let auth = ui.global::<Auth>();
@@ -983,7 +982,7 @@ pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) 
         let mut state = shuffle_state.borrow_mut();
         let tracks = playable_playlist(&state.playlist_items, playlist_order(&ui, &state), |index| state.track(index)).map(|(_, track)| track).collect();
         let context = state.playlist_context.clone();
-        state.desktop.shuffle_tracks(tracks, &context);
+        state.shuffle_selection(tracks, &context);
         publish_player(&ui, &mut state);
     });
     let weak = ui.as_weak();
@@ -992,7 +991,7 @@ pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) 
         let Some(ui) = weak.upgrade() else { return };
         let mut state = queue_state.borrow_mut();
         let tracks = playable_playlist(&state.playlist_items, playlist_order(&ui, &state), |index| state.track(index)).map(|(_, track)| track).collect();
-        state.desktop.enqueue_tracks(tracks, false);
+        state.enqueue_selection(tracks, false);
         publish_player(&ui, &mut state);
     });
     let weak = ui.as_weak();

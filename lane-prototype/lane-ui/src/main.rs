@@ -230,6 +230,7 @@ struct State {
     has_server_mixes: bool,
     shown_index: Option<usize>,
     mirror: Option<connect::Mirror>,
+    remote_notice_until: Option<Instant>,
     effects_view: effects::ViewCache,
     lyrics_view: lyrics::View,
     backdrop: Option<backdrop::Renderer>,
@@ -341,6 +342,7 @@ impl State {
 
     fn clear_account(&mut self, ui: &MainWindow) {
         self.mirror = None;
+        self.remote_notice_until = None;
         connect::clear(&ui.global::<Settings>());
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         self.desktop.providers.set_owner(ui, None);
@@ -704,12 +706,34 @@ impl State {
     }
 
     fn play_selection(&mut self, tracks: Vec<Track>, start: usize, context: &str) {
-        if let Some(remote) = &mut self.mirror && remote.load(&tracks, start) { return; }
+        if let Some(remote) = &mut self.mirror {
+            if !remote.load(&tracks, start) { self.remote_unavailable(); }
+            return;
+        }
         self.desktop.play_tracks(tracks, start, context);
+    }
+
+    fn shuffle_selection(&mut self, mut tracks: Vec<Track>, context: &str) {
+        if self.mirror.is_some() {
+            fastrand::shuffle(&mut tracks);
+            self.play_selection(tracks, 0, context);
+        } else {
+            self.desktop.shuffle_tracks(tracks, context);
+        }
+    }
+
+    fn remote_unavailable(&mut self) {
+        self.remote_notice_until = Some(Instant::now() + Duration::from_secs(3));
     }
 
     fn enqueue(&mut self, indices: &[usize], play_next: bool) {
         let tracks = indices.iter().filter_map(|&index| self.track(index).cloned()).collect();
+        self.enqueue_selection(tracks, play_next);
+    }
+
+    fn enqueue_selection(&mut self, tracks: Vec<Track>, play_next: bool) {
+        // RemoteAction has no append/insert. A load would replace the peer's queue.
+        if self.mirror.is_some() { return self.remote_unavailable(); }
         self.desktop.enqueue_tracks(tracks, play_next);
         self.shown_queue_session = None;
     }
@@ -814,8 +838,12 @@ impl State {
             return;
         };
         self.register_tracks(tracks.clone());
-        self.desktop.play_vibe(profile, tracks);
-        self.sync_vibe_likes();
+        if self.mirror.is_some() {
+            self.play_selection(tracks, 0, "my-vibe");
+        } else {
+            self.desktop.play_vibe(profile, tracks);
+            self.sync_vibe_likes();
+        }
         app.set_vibe_message("".into());
         publish_player(ui, self);
     }
@@ -1185,6 +1213,7 @@ fn audio_smoke(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>>
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    settings::default_device_name();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     if matches!(args.as_slice(), [flag] if flag == "--provider-window") {
@@ -1353,6 +1382,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         has_server_mixes: false,
         shown_index: None,
         mirror: None,
+        remote_notice_until: None,
         effects_view: effects::ViewCache::default(),
         lyrics_view: lyrics::View::default(),
         backdrop: None,
@@ -1633,6 +1663,16 @@ fn print_window_final(stats: &Rc<RefCell<FrameStats>>, label: &str) {
     stats.borrow_mut().print_window(label);
 }
 
+fn playback_message(error: &str) -> &'static str {
+    if error.contains("LOGIN_REQUIRED") {
+        "Sign in to keep YouTube playback working"
+    } else if error.contains("429") || error.contains("rate limited") {
+        "Rate limited. Try again later."
+    } else {
+        "Cannot play this track. Try again."
+    }
+}
+
 fn publish_player(ui: &MainWindow, state: &mut State) {
     if state.mirror.is_some() && matches!(state.desktop.player.status, Status::Playing | Status::Loading) {
         state.mirror = None;
@@ -1650,6 +1690,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     let player = &state.desktop.player;
     let queue = player.queue();
     let remote = state.mirror.as_ref();
+    app.set_mirroring(remote.is_some());
     let current = remote.map(|r| &r.queue[0]).or_else(|| queue.current());
     let index = current.and_then(|track| state.index_of(&track.id));
     let artwork_changed = index != state.shown_index;
@@ -1687,6 +1728,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         }
     }
     if let Some(remote) = remote {
+        app.set_shuffle(false);
+        app.set_repeat(0);
         if state.shown_queue_session.take().is_some() || remote.dirty.replace(false) {
             app.set_queue_context_position(-1);
             publish_queue_rows(&state.queue_model, remote.queue.iter().enumerate().map(|(i, track)| QueueRow {
@@ -1698,12 +1741,15 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_playing_context("connect".into());
         app.set_fullscreen_player(player.fullscreen);
         app.set_vibe_playing(false);
-        app.set_player_error("".into());
+        app.set_player_error(if state.remote_notice_until.is_some_and(|until| until > Instant::now()) {
+            "Unavailable on remote devices"
+        } else { "" }.into());
         app.set_youtube_retry_session("".into());
         remote.publish(&app);
         if artwork_changed { update_player_colors(ui, state, None); }
         return;
     }
+    state.remote_notice_until = None;
     if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled()
         || state.queue_model.row_count() != queue.entries().len() || app.get_queue_position() != queue.cursor() {
         state.shown_queue_session = Some(queue.session());
@@ -1761,7 +1807,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     } else if player.status == Status::Loading {
         "Loading audio…"
     } else {
-        player.error.as_deref().unwrap_or("")
+        player.error.as_deref().filter(|s| !s.is_empty()).map(playback_message).unwrap_or("")
     }.into());
     app.set_visual_quality(i32::from(player.preferences.fullscreen_visual_quality.min(3)));
     app.set_fullscreen_player(player.fullscreen && current.is_some());
@@ -2898,7 +2944,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let language = vibe_language::Language::from_key(&state.desktop.player.preferences.vibe_language);
             if state.vibe_launch.is_some() {
                 state.start_account_vibe(&ui);
-            } else if vibe_taste::Character::from_context(state.desktop.player.queue().context()) == Some(character)
+            } else if state.mirror.is_none() && vibe_taste::Character::from_context(state.desktop.player.queue().context()) == Some(character)
                 && vibe_taste::Mood::from_context(state.desktop.player.queue().context()) == mood
                 && vibe_language::Language::from_context(state.desktop.player.queue().context()) == language
                 && matches!(state.desktop.player.status, Status::Playing | Status::Paused)
@@ -2931,7 +2977,11 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     publish_player(&ui, &mut state);
                 } else if !state.library.tracks.is_empty() {
                     let len = state.library.len();
-                    state.desktop.select(fastrand::usize(..len), true, true);
+                    if state.mirror.is_some() {
+                        state.play_catalog(&[fastrand::usize(..len)], 0, "my-vibe");
+                    } else {
+                        state.desktop.select(fastrand::usize(..len), true, true);
+                    }
                     publish_player(&ui, &mut state);
                 }
             }
@@ -2993,8 +3043,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let state = state.clone();
         move || if let Some(ui) = weak.upgrade() {
             let mut state = state.borrow_mut();
-            if state.mirror.is_some() { return; }
-            state.desktop.toggle_shuffle();
+            if state.mirror.is_some() { state.remote_unavailable(); } else { state.desktop.toggle_shuffle(); }
             publish_player(&ui, &mut state);
         }
     });
@@ -3003,8 +3052,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let state = state.clone();
         move || if let Some(ui) = weak.upgrade() {
             let mut state = state.borrow_mut();
-            if state.mirror.is_some() { return; }
-            state.desktop.cycle_repeat();
+            if state.mirror.is_some() { state.remote_unavailable(); } else { state.desktop.cycle_repeat(); }
             publish_player(&ui, &mut state);
         }
     });
@@ -3022,9 +3070,12 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let weak = weak.clone();
         move |position| if let Some(ui) = weak.upgrade() {
             let mut state = state.borrow_mut();
-            if state.mirror.is_some() { return; }
-            state.desktop.remove_queue_position(position);
-            state.shown_queue_session = None;
+            if state.mirror.is_some() {
+                state.remote_unavailable();
+            } else {
+                state.desktop.remove_queue_position(position);
+                state.shown_queue_session = None;
+            }
             publish_player(&ui, &mut state);
         }
     });
@@ -3263,6 +3314,10 @@ fn install_timers(
             if state.desktop.needs_tick() {
                 state.desktop.tick(advance);
                 publish_player(&ui, &mut state);
+            }
+            if state.remote_notice_until.is_some_and(|until| until <= Instant::now()) {
+                state.remote_notice_until = None;
+                if state.mirror.is_some() { ui.global::<App>().set_player_error("".into()); }
             }
             if let Some(remote) = &state.mirror { remote.publish(&ui.global::<App>()); }
             lyrics::publish(&ui, &mut state);
