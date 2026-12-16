@@ -927,6 +927,14 @@ pub(super) struct OwnedPlaylistItem {
     added: Option<TrackDate>,
 }
 
+pub(super) struct LocalArtwork {
+    pub updated: String,
+    pub custom: i32,
+    pub slots: Vec<i32>,
+    pub count: Option<i32>,
+    pub spotify: bool,
+}
+
 pub(super) struct PlaylistPreview {
     updated: String,
     retry_at: Option<Instant>,
@@ -2043,10 +2051,10 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         Event::Playlists(owner, playlists, artwork) => {
             if app.get_account_profile().owner != owner.as_str() { return; }
             state.electron_art.clear();
-            for (id, (updated, image, urls)) in artwork {
-                let slot = image.map_or(0, |url| state.register_cover(&url));
+            for (id, electron_art::Selected { updated, image, urls, count, spotify }) in artwork {
+                let custom = image.map_or(0, |url| state.register_cover(&url));
                 let slots = urls.iter().map(|url| state.register_cover(url)).collect();
-                state.electron_art.insert(id, (updated, slot, slots));
+                state.electron_art.insert(id, LocalArtwork { updated, custom, slots, count, spotify });
             }
             // The original client uses a hidden carrier playlist for local-file likes.
             // Never render it as a normal playlist or offer it as a destination.

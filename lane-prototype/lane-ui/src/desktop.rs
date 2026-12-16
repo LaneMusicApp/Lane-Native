@@ -121,6 +121,8 @@ mod synthetic_fixture_tests {
         desktop.player.preferences.volume = 0.25;
         writer.save(desktop.session_snapshot(false), false).unwrap();
         desktop.player.preferences.volume = 0.75;
+        desktop.player.preferences.library_scroll[2] = 160;
+        desktop.player.preferences.library_scroll[6] = 480;
         desktop.player.preferences.profile_pins.push(crate::collections::to_pin(&crate::CollectionRow {
             kind: crate::collections::USER, id: "liner:fixture".into(), title: "Test listener".into(),
             ..Default::default()
@@ -132,6 +134,7 @@ mod synthetic_fixture_tests {
         assert!(session.sidebar_expanded);
         let preferences = PlayerState::restore(session.player).preferences;
         assert_eq!(preferences.volume, 0.75);
+        assert_eq!(preferences.library_scroll, [0, 0, 160, 0, 0, 0, 480, 0]);
         let target = crate::collections::from_pin(&preferences.profile_pins[0]);
         assert_eq!(target.kind, crate::collections::USER);
         assert_eq!(target.id, "liner:fixture");

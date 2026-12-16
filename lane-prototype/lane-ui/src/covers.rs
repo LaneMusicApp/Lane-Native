@@ -132,6 +132,9 @@ impl CoverCache {
         notify: impl Fn() + Clone + Send + 'static,
     ) -> Self {
         Self::with_fetch(budget_bytes, profile, move |url, validator| {
+            if url.starts_with("data:") {
+                return Catalog::inline_cover(url).map(|bytes| Some((bytes, String::new())));
+            }
             let catalog = catalog.as_ref().ok_or_else(|| "Catalog is offline".to_owned())?;
             lane_platform::artwork_cache::fetch_artwork(catalog, url, validator)
         }, notify)
@@ -557,6 +560,31 @@ fn round_corners(image: &mut image::RgbaImage, radius: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_playlist_art_decodes_without_network_or_catalog() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = CoverCache::new(1024 * 1024, true, None, move || { let _ = tx.send(()); });
+        let mut images = vec!["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_owned()];
+        // Optional isolated diagnostic. Only inline bytes are ever decoded.
+        if let Some(path) = std::env::var_os("LANE_TEST_INLINE_ART") {
+            let data: serde_json::Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+            images.extend(data["lane_playlist_covers_v1"].as_object().unwrap().values()
+                .filter_map(|v| v.as_str()).filter(|url| url.starts_with("data:image/")).map(str::to_owned));
+            assert!(images.len() > 1);
+        }
+        for (cover, url) in images.iter().enumerate() {
+            for size in [64, 192, 384] {
+                let key = CoverKey { cover, size, corner_radius: 8, blurred: false };
+                cache.get_or_request(key, || CoverSource::Remote(url.as_str().into()));
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(cache.poll().unwrap().0, key);
+                assert_eq!(cache.pixels(key).unwrap().width(), u32::from(size));
+            }
+        }
+        assert_eq!(cache.metrics.network_requests, 0);
+        println!("Offline inline artwork: {} images × 3 sizes", images.len());
+    }
 
     #[test]
     fn stale_artwork_paints_first_and_only_valid_changes_replace_it() {

@@ -265,7 +265,7 @@ struct State {
     account_commands: Option<std::sync::mpsc::Sender<account::Command>>,
     playlist_items: Vec<account::OwnedPlaylistItem>,
     playlist_previews: HashMap<String, account::PlaylistPreview>,
-    electron_art: HashMap<String, (String, i32, Vec<i32>)>,
+    electron_art: HashMap<String, account::LocalArtwork>,
     preview_pending: Option<String>,
     playlist_id: String,
     playlist_revision: f64,

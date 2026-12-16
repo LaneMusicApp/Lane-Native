@@ -66,6 +66,7 @@ export struct SidebarPin {
     title: string,
     cover: image,
     cover-slot: int,
+    fallback-slot: int,
     round: bool,
     id: string,
     kind: int,
@@ -118,7 +119,7 @@ export component ChromeButton inherits Rectangle {
         background: root.primary ? (Theme.light ? Theme.foreground : #f4f4f4) : root.enabled && !Shell.settings-open && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? (Theme.light ? Theme.panel : #292929) : root.rest;
         border-width: keys.has-focus && root.enabled ? 1px : 0px;
         border-color: Theme.secondary;
-        animate width, height { duration: root.nav ? 0ms : 100ms; easing: ease-out; }
+        animate width, height { duration: 100ms; easing: ease-out; }
         animate background { duration: 150ms; }
 
         property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : 0.7;
@@ -185,6 +186,20 @@ export component LaneSidebar inherits Rectangle {
     in property <bool> reorder-enabled;
     private property <int> drag-index: -1;
     private property <int> drop-index: -1;
+    private property <length> drag-y;
+    function update-drop() {
+        root.drop-index = clamp(floor((root.drag-y - pin-list.content-y + 5px) / 46px), 0, root.pins.length - 1);
+    }
+    Timer {
+        interval: 16ms;
+        running: root.drop-index >= 0 && root.drag-index >= 0
+            && (root.drag-y < 24px || root.drag-y > pin-list.height - 24px);
+        triggered => {
+            pin-list.content-y = clamp(pin-list.content-y + (root.drag-y < 24px ? 6px : -6px),
+                pin-list.height - pin-list.content-height, 0px);
+            root.update-drop();
+        }
+    }
     callback pin-menu(int, length, length);
     pure callback pin-art(int, bool) -> image;
     function track-tooltip(active: bool, label: string, center: length) {
@@ -300,14 +315,19 @@ export component LaneSidebar inherits Rectangle {
                 border-radius: pin.round ? 18px : 8px;
                 clip: true;
                 background: Theme.hover;
-                Image {
+                pin-image := Image {
                     width: parent.width;
                     height: parent.height;
-                    source: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round)
-                        : pin.provider != "" ? Shell.provider-cover(pin.provider) : pin.cover;
+                    property <image> original: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round) : pin.cover;
+                    property <image> fallback: pin.fallback-slot > 0 && pin.fallback-slot != pin.cover-slot
+                        ? root.pin-art(pin.fallback-slot, pin.round) : pin.cover;
+                    source: self.original.width > 0 ? self.original : pin.provider != ""
+                        ? Shell.provider-cover(pin.provider) : self.fallback;
+                    opacity: self.source.width > 0 ? 1 : 0;
+                    animate opacity { duration: 200ms; easing: ease-out; }
                     image-fit: cover;
                 }
-                if pin.cover-slot <= 0 && pin.cover.width == 0 && pin.provider == "": Image {
+                if pin-image.source.width == 0: Image {
                     width: 18px; height: 18px;
                     source: pin.round ? @image-url("icons/artists.svg") : @image-url("icons/playlists.svg");
                     colorize: Theme.tertiary;
@@ -342,7 +362,8 @@ export component LaneSidebar inherits Rectangle {
                 moved => {
                     if root.drag-index == i && abs(self.mouse-y - self.pressed-y) > 5px {
                         self.moved-pin = true;
-                        root.drop-index = clamp(i + round((self.mouse-y - self.pressed-y) / 46px), 0, root.pins.length - 1);
+                        root.drag-y = self.mouse-y + pin-list.content-y + parent.y;
+                        root.update-drop();
                         tooltip-delay.stop();
                         root.tooltip-visible = false;
                     }

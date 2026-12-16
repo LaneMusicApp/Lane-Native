@@ -25,7 +25,7 @@ const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
 
-fn yandex_full_cover(url: &str) -> Option<String> {
+pub(crate) fn yandex_full_cover(url: &str) -> Option<String> {
     static SIZE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^https://avatars(?:\.mds)?\.yandex\.(?:net|ru)/get-music-content/[^?#]+/([0-9]+)x([0-9]+)([?#].*)?$").unwrap()
     });
@@ -1015,7 +1015,8 @@ impl Catalog {
         self.fetch_cover(url)
     }
 
-    fn fetch_cover(&self, url: &str) -> Result<Vec<u8>, String> {
+    /// Local playlist artwork also works without a configured catalog.
+    pub fn inline_cover(url: &str) -> Result<Vec<u8>, String> {
         use base64::{Engine, engine::general_purpose};
         if let Some((kind, data)) = url.split_once(',')
             && matches!(kind, "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64")
@@ -1025,6 +1026,11 @@ impl Catalog {
                 .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(data))
                 .map_err(|_| "Invalid playlist cover".into());
         }
+        Err("Invalid playlist cover".into())
+    }
+
+    fn fetch_cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        if url.starts_with("data:") { return Self::inline_cover(url); }
         let url = Url::parse(url).map_err(|_| "Invalid cover URL")?;
         if !matches!(url.scheme(), "https" | "http") {
             return Err("Unsupported cover URL".into());

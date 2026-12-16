@@ -771,6 +771,10 @@ fn loopback_relay_reports_first_failure_and_rejects_html_streams() {
         (200, 429, "", Health::RateLimited),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // GET and POST race. If the first request returns 429, closing the
+        // listener can reset its queued sibling before the worker reads 429.
+        // Keep the socket bound until the first status has been observed.
+        let listening = listener.try_clone().unwrap();
         let relay = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let mut subscription = None;
@@ -831,6 +835,7 @@ fn loopback_relay_reports_first_failure_and_rejects_html_streams() {
         assert!(
             matches!(events.recv_timeout(Duration::from_secs(8)), Ok(Event::Status(h)) if h == expected)
         );
+        drop(listening);
         drop(send);
         worker.join().unwrap();
         server.join().unwrap();

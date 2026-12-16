@@ -199,6 +199,8 @@ mod country_cache_tests {
 #[derive(Default)]
 pub struct Collections {
     tab_queries: [SharedString; 4],
+    cached_count: Option<i32>,
+    cached_scan: Option<Receiver<Option<i32>>>,
     current: Option<CollectionRow>,
     previous: Vec<CollectionRow>,
     origin: i32,
@@ -316,11 +318,15 @@ pub(super) fn refresh_pin_art(ui: &MainWindow, state: &mut State) {
             .then(|| state.playlists.iter().enumerate().find(|(_, p)| p.id == pin.id))
             .flatten().map(|(i, p)| owned_playlist(state, p, i));
         let mut slot = state.register_cover(&tile.cover_url);
+        let mut fallback_slot = 0;
         if let Some(row) = &owned {
+            fallback_slot = row.fallback_slot.max(0);
+            if fallback_slot == 0 { fallback_slot = row.artwork.row_data(0).unwrap_or(slot); }
             if row.cover_slot > 0 || !row.provider.is_empty() { slot = row.cover_slot; }
             else if let Some(first) = row.artwork.row_data(0) { slot = first; }
         }
         SidebarPin {
+            fallback_slot,
             provider: owned.as_ref().map(|r| r.provider.clone()).unwrap_or_default(),
             title: owned.map(|r| r.title).unwrap_or_else(|| pin.title.clone().into()),
             cover: slint::Image::default(),
@@ -355,13 +361,18 @@ pub fn owned_playlist(state: &State, playlist: &lane_core::catalog::UserPlaylist
         tile.has_count = preview.count.is_some();
         tile.count = preview.count.unwrap_or_default() as i32;
     }
-    if let Some((updated, slot, slots)) = state.electron_art.get(&playlist.id)
-        && updated == &playlist.updated_at {
-        if *slot > 0 {
+    if let Some(art) = state.electron_art.get(&playlist.id)
+        && art.updated == playlist.updated_at {
+        if tile.provider.is_empty() && art.spotify { tile.provider = "spotify".into(); }
+        if art.custom > 0 {
             tile.fallback_slot = tile.cover_slot;
-            tile.cover_slot = *slot;
+            tile.cover_slot = art.custom;
         }
-        if tile.artwork.row_count() == 0 { tile.artwork = model(slots.clone()); }
+        if !tile.has_count && let Some(count) = art.count {
+            tile.has_count = true;
+            tile.count = count;
+        }
+        if tile.artwork.row_count() == 0 { tile.artwork = model(art.slots.clone()); }
     }
     tile
 }
@@ -505,7 +516,12 @@ fn playlist_local_tracks(description: &str) -> Vec<Track> {
 fn all_library_rows(state: &State) -> Vec<CollectionRow> {
     let mut rows = vec![row(0, "likes", "Liked Songs", "", ""), row(LOCAL, "local", "My tracks", "On this device", "")];
     if state.desktop.audio_cache.is_some() && state.desktop.player.preferences.show_cached_collection {
-        rows.push(row(CACHED, "cached", "Cached songs", "", ""));
+        let mut cached = row(CACHED, "cached", "Cached songs", "", "");
+        if let Some(count) = state.collections.cached_count {
+            cached.has_count = true;
+            cached.count = count;
+        }
+        rows.push(cached);
     }
     let mut seen = HashSet::new();
     for (index, playlist) in state.playlists.iter().enumerate() {
@@ -536,12 +552,10 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
             0 => 0, LOCAL => 1, CACHED => 2,
             PLAYLIST if state.youtube_playlists.iter().any(|tile| tile.id == row.id) => 3,
             OWNED => {
-                let playlist = &state.playlists[row.position as usize];
-                let source = lane_platform::account::playlist_source(playlist.description.as_deref().unwrap_or_default());
-                let title = playlist.title.to_lowercase();
-                match source {
-                    Some("yandex") => 4,
-                    Some("spotify") if title.contains("liked songs") || title.contains("likes songs") => 5,
+                let title = row.title.to_lowercase();
+                match row.provider.as_str() {
+                    "yandex" => 4,
+                    "spotify" if title.contains("liked songs") || title.contains("likes songs") => 5,
                     _ => 6,
                 }
             }
@@ -565,6 +579,18 @@ pub fn search_library_rows(state: &State, query: &crate::track_search::Query, li
 }
 
 pub fn enter_library(ui: &MainWindow, state: &mut State) {
+    // Count unique playable tracks, not cache files (one track can have
+    // several qualities). The receiver is dropped on account changes.
+    if state.desktop.player.preferences.show_cached_collection
+        && state.collections.cached_scan.is_none()
+        && let Some(cache) = state.desktop.audio_cache.clone()
+    {
+        let (send, receive) = mpsc::sync_channel(1);
+        state.collections.cached_scan = Some(receive);
+        std::thread::spawn(move || {
+            let _ = send.send(cache.tracks().ok().map(|tracks| tracks.len() as i32));
+        });
+    }
     state.collections.tab_queries = Default::default();
     ui.global::<App>().set_library_query("".into());
     crate::settings::restore_library(ui, state);
@@ -578,10 +604,9 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
     let prefs = &state.desktop.player.preferences;
     rows.retain(|row| {
         if row.kind == OWNED && (prefs.hide_yandex_imports || prefs.hide_spotify_imports) {
-            let description = state.playlists[row.position as usize].description.as_deref().unwrap_or_default();
-            match lane_platform::account::playlist_source(description) {
-                Some("yandex") if prefs.hide_yandex_imports => return false,
-                Some("spotify") if prefs.hide_spotify_imports => return false,
+            match row.provider.as_str() {
+                "yandex" if prefs.hide_yandex_imports => return false,
+                "spotify" if prefs.hide_spotify_imports => return false,
                 _ => {}
             }
         }
@@ -784,6 +809,17 @@ fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, erro
 }
 
 pub fn poll(ui: &MainWindow, state: &mut State) {
+    if let Some(scan) = &state.collections.cached_scan {
+        match scan.try_recv() {
+            Ok(count) => {
+                state.collections.cached_scan = None;
+                state.collections.cached_count = count;
+                if ui.global::<App>().get_page() == 3 { library_rows(ui, state); }
+            }
+            Err(TryRecvError::Disconnected) => state.collections.cached_scan = None,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
     if let Some(request) = &state.collections.country {
         let update = match request.updates.try_recv() {
             Ok(update) => update,
@@ -1277,6 +1313,19 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 _ => if let Some(start) = start { state.play_catalog(&indices, start, &context); } else { return },
             }
             publish_player(&ui, &mut state);
+        }
+    });
+    app.on_library_position({
+        let state = state.clone();
+        move |key| state.borrow().desktop.player.preferences.library_scroll
+            .get(key as usize).copied().unwrap_or_default() as f32
+    });
+    app.on_remember_library_position({
+        let state = state.clone();
+        move |key, offset| {
+            if let Some(position) = state.borrow_mut().desktop.player.preferences.library_scroll.get_mut(key as usize) {
+                *position = offset.round() as u32;
+            }
         }
     });
     app.on_select_library_tab({

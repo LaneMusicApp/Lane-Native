@@ -588,14 +588,21 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 assert!(app.get_quality_open());
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_quality_open() && app.get_fullscreen_player());
+                click(window, width - 112., 16.);
+                assert!(app.get_devices_open());
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_devices_open() && app.get_fullscreen_player());
             }
-            8 if playing && position >= 7000 && position < 10000 => {
+            // The audio thread may have consumed the first post-seek PCM
+            // before the UI has observed the Loading → Playing transition.
+            8 if playing && (7000..10000).contains(&position)
+                && state.borrow().desktop.player.status == lane_core::player_state::Status::Playing => {
                 click(window, 20.0, 18.0);
                 assert!(!app.get_fullscreen_player());
                 crate::connect::exercise_transport(&ui, &mut state.borrow_mut());
             }
             9 if !playing && position.abs_diff(3000) < 120 => {
-                println!("PLAYER_TOOLS_SMOKE_OK shuffle=true repeat=true eq=true queue=true fullscreen_seek=true quality_escape=true");
+                println!("PLAYER_TOOLS_SMOKE_OK shuffle=true repeat=true eq=true queue=true fullscreen_seek=true quality_escape=true devices_escape=true");
                 println!("CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true");
                 println!("AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true");
                 let _ = slint::quit_event_loop();
@@ -2342,6 +2349,64 @@ mod menu_tests {
     }
 
     #[test]
+    fn library_restores_list_after_data_arrives_and_ignores_filtered_scroll() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter.clone()))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(3);
+        app.set_library_tab(2);
+        app.set_library_list(true);
+        app.on_has_query(|s| !s.trim().is_empty());
+        let saved = Rc::new(Cell::new(480.0));
+        let requested = Rc::new(Cell::new(-1));
+        app.on_library_position({
+            let saved = saved.clone();
+            let requested = requested.clone();
+            move |key| { requested.set(key); if key == 6 { saved.get() } else { 0. } }
+        });
+        app.on_remember_library_position({
+            let saved = saved.clone();
+            move |key, y| { assert_eq!(key, 6); saved.set(y); }
+        });
+        ui.show().unwrap();
+        let draw = || {
+            slint::platform::update_timers_and_animations();
+            adapter.draw_if_needed(|renderer| {
+                let mut pixels = vec![slint::Rgb8Pixel::default(); 1200 * 780];
+                renderer.render(&mut pixels, 1200);
+            });
+        };
+        draw();
+        std::thread::sleep(Duration::from_millis(55));
+        draw();
+        app.set_library_rows(slint::ModelRc::new(slint::VecModel::from((0..60).map(|id|
+            crate::CollectionRow { kind: crate::collections::ALBUM, title: format!("Album {id}").into(), ..Default::default() }
+        ).collect::<Vec<_>>())));
+        draw();
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(55));
+            draw();
+        }
+        assert_eq!(requested.get(), 6, "album list was not queried");
+        assert!((app.get_library_offset() + 480.).abs() < 2., "offset {}", app.get_library_offset());
+        let wheel = || ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(225., 280.), delta_x: 0., delta_y: -120.,
+        });
+        wheel();
+        draw();
+        let unfiltered = saved.get();
+        assert!(unfiltered > 480.);
+        app.set_library_query("album".into());
+        wheel();
+        draw();
+        assert_eq!(saved.get(), unfiltered);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn sidebar_drag_reorders_without_opening_and_create_button_targets_playlists() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -2488,7 +2553,15 @@ mod menu_tests {
         app.on_remove_queue_row({ let removed = removed.clone(); move |position| removed.set(position) });
         ui.show().unwrap();
         slint::platform::update_timers_and_animations();
+        let _ = ui.get_player_top();
+        std::thread::sleep(Duration::from_millis(230));
+        slint::platform::update_timers_and_animations();
         let player_y = ui.get_player_top() + 32.0;
+        assert!((player_y - 736.).abs() <= 8., "mini player must settle within the window");
+        app.set_now_index(1);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_player_top() + 32., player_y, "next track replayed the entrance");
+        app.set_now_index(0);
         let main_left = 1200.0 - ui.get_content_width() - 6.0;
         let center = main_left + ui.get_content_width() / 2.0;
         click(ui.window(), center, player_y);
@@ -2643,6 +2716,7 @@ mod menu_tests {
         assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
         assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
         app.set_lyrics_provider("LRCLIB".into());
+        app.set_lyrics_flow_index(0);
         app.set_lyrics_providers(slint::ModelRc::new(slint::VecModel::from(vec![
             "LRCLIB".into(), "My lyrics".into(),
         ])));
@@ -2670,8 +2744,12 @@ mod menu_tests {
         click(ui.window(), 620.0, 17.0);
         click(ui.window(), 620.0, 145.0);
         assert_eq!(selected_source.get(), 1, "second discovered source must be clickable");
+        app.set_lyrics_synced(false);
+        app.set_lyrics_provider_index(1);
+        app.set_lyrics_provider("My lyrics".into());
         click(ui.window(), 620.0, 17.0);
         click(ui.window(), 620.0, 65.0);
+        assert_eq!(selected_source.get(), 0, "Flow must switch back to a timed source");
         assert!(app.get_lyrics_flow() && !app.get_lyrics_picker(), "switch back to Lane Flow");
         click(ui.window(), 20.0, 18.0);
         assert!(!app.get_fullscreen_player(), "fullscreen back");

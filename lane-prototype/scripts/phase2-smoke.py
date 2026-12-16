@@ -98,7 +98,8 @@ with (out / "weston.log").open("w") as stream, subprocess.Popen(
             for size in ["1200x780", "1100x705"]:
                 for scenario in ["settings-peers-screenshot", "idle", "local-imported-screenshot"]:
                     run(scenario, scenario + size, size, 3500, True)
-            for scenario in ["home-smoke", "global-search-smoke", "playlist-search-smoke", "local-smoke", "settings-smoke"]:
+            for scenario in ["visible-smoke", "likes-smoke", "home-smoke", "global-search-smoke",
+                             "playlist-search-smoke", "local-smoke", "settings-smoke"]:
                 run(scenario, scenario)
         if "scroll" in sys.argv:
             run("scroll", "scroll", duration=60000)

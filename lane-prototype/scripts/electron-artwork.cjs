@@ -11,9 +11,15 @@ function project(key, value) {
   for (const [id, item] of Object.entries(value)) {
     if (!item || !id) continue;
     if (key === keys[0] && typeof item === "string") rows[id] = item;
-    if (key === keys[1] && typeof item.coverUrl === "string") rows[id] = { coverUrl: item.coverUrl };
+    if (key === keys[1]) {
+      const source = ["spotify", "yandex", "youtube", "soundcloud"].includes(item.source) ? item.source : undefined;
+      const coverUrl = typeof item.coverUrl === "string" ? item.coverUrl : undefined;
+      if (source || coverUrl) rows[id] = { source, coverUrl };
+    }
     if (key === keys[2] && Array.isArray(item.coverUrls) && typeof item.updatedAt === "string") {
-      rows[id] = { updatedAt: item.updatedAt, coverUrls: item.coverUrls.filter(x => typeof x === "string").slice(0, 4) };
+      const trackCount = Number.isSafeInteger(item.trackCount) && item.trackCount >= 0 && item.trackCount <= 2147483647
+        ? item.trackCount : undefined;
+      rows[id] = { updatedAt: item.updatedAt, trackCount, coverUrls: item.coverUrls.filter(x => typeof x === "string").slice(0, 4) };
     }
   }
   return rows;

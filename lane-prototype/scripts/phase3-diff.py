@@ -96,6 +96,26 @@ def report(root):
         for image in [path, after]:
             url = html.escape(str(image.relative_to(root)))
             gallery.append(f'<a href="{url}"><img loading="lazy" src="{url}"></a>')
+    motion = root / "motion"
+    if motion.is_dir():
+        gallery.append("<h2>Серии кадров 1200×780</h2>"
+                       "<p>Время относительно клика, в Native отдельный запуск на каждый кадр. "
+                       "Не использовать как измерение FPS.</p>")
+        for key, title in [("open", "Открытие"), ("close", "Закрытие"),
+                           ("next", "Следующий трек"), ("tab", "Смена вкладки")]:
+            frames = sorted(motion.glob(f"{key}-*-1200x780.png"), key=lambda p: int(p.stem.split("-")[1]))
+            if not frames:
+                continue
+            gallery.append(f"<h3>{title}</h3>")
+            for folder, label in [("electron-motion", "Electron"), ("before-motion", "Native до"), ("motion", "Native после")]:
+                row = [root / folder / frame.name for frame in frames]
+                if not all(image.is_file() for image in row):
+                    continue
+                gallery.append(f"<h4>{label}</h4>")
+                for image in row:
+                    url = html.escape(str(image.relative_to(root)))
+                    ms = int(image.stem.split("-")[1])
+                    gallery.append(f'<a href="{url}"><img loading="lazy" src="{url}" title="{ms} мс"></a>')
     (root / "index.html").write_text("".join(gallery), encoding="utf-8")
 
 
