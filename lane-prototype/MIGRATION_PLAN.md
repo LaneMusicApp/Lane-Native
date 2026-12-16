@@ -7,6 +7,15 @@ Lane, уменьшив потребление ресурсов, не измен�
 
 ### Phase 2 — 16 декабря, после `ab25796`
 
+Продолжение с чистого `fbcb045` (ещё шесть коммитов). Сначала проверены
+предыдущие 18 разделов и `git worktree list`. Launcher → main `7026d5a`.
+
+* P0 SoundCloud: пустой URI EXT-X-MAP разрешался в адрес самого плейлиста.
+  Теперь пустые и незакрытые ссылки отклоняются до загрузки. На Linux
+  `ALSA_CONFIG_PATH=<pcm.!default { type null }> cargo test --locked -p lane-platform -j 2 actual_output_transport -- --ignored --nocapture`
+  2/2 SYNTHETIC VERIFIED, не физический вывод. `python3 scripts/check-desktop-handoff.py --self-test` 6/6, 4 подмены отклонены.
+  ADB без подключённых устройств. Samsung, Electron ↔ Native и разрешённый аккаунт LIVE NOT VERIFIED.
+
 * P0 IMPLEMENTED: lane-import-player --verify и --rollback только для неизменённого явного экспорта плеера; архив без перезаписи. Полный профиль и установка BLOCKED. Self-test handoff: 6 feeds, 4 подмены отклонены.
 
 * P0 IMPLEMENTED: SoundCloud HLS публикует завершённые фрагменты по порядку, один повтор оборванного тела в исходном бюджете, без повтора 429. Реальный источник LIVE NOT VERIFIED.

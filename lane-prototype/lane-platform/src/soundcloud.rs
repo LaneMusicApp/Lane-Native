@@ -530,7 +530,10 @@ fn parse_hls(text: &str, base: &Url) -> Result<HlsPlaylist, String> {
                 .filter(|d| !d.is_zero() && *d <= Duration::from_secs(3600));
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             if map || !parts.is_empty() { return Err("SoundCloud HLS changes initialization segments".into()); }
-            let uri = attrs.split("URI=\"").nth(1).and_then(|value| value.split('"').next()).ok_or("Invalid HLS initialization segment")?;
+            // An empty reference would resolve back to the playlist itself.
+            let uri = attrs.split_once("URI=\"").and_then(|(_, value)| value.split_once('"'))
+                .map(|(uri, _)| uri.trim()).filter(|uri| !uri.is_empty())
+                .ok_or("Invalid HLS initialization segment")?;
             parts.push(hls_url(base, uri)?);
             map = true;
         } else if !line.starts_with('#') {
@@ -728,6 +731,15 @@ mod tests {
     fn item(protocol: &str, mime: &str, snipped: bool) -> serde_json::Value {
         json!({"url":"https://api-v2.soundcloud.com/media/test","snipped":snipped,
                "format":{"protocol":protocol,"mime_type":mime}})
+    }
+
+    #[test]
+    fn hls_rejects_empty_or_unterminated_initialization_uri() {
+        let base = Url::parse("https://playback.media-streaming.soundcloud.cloud/audio/test.m3u8").unwrap();
+        for uri in ["\"\"", "\"   \"", "\"init.mp4"] {
+            let list = format!("#EXTM3U\n#EXT-X-MAP:URI={uri}\n#EXTINF:1,\na.m4s\n#EXT-X-ENDLIST");
+            assert_eq!(parse_hls(&list, &base).err().as_deref(), Some("Invalid HLS initialization segment"));
+        }
     }
 
     #[test]
