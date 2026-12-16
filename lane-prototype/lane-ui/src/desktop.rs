@@ -650,6 +650,12 @@ impl Desktop {
         if let Some(profile) = &self.vibe_profile { profile.update_likes(ids, tracks); }
     }
 
+    pub fn sync_vibe_votes(&self) {
+        if let Some(profile) = &self.vibe_profile {
+            profile.set_exclusions(crate::vibe_session::Exclusions::from_preferences(&self.player.preferences));
+        }
+    }
+
     pub fn has_vibe_profile(&self) -> bool { self.vibe_profile.is_some() }
 
     pub fn skip(&mut self, next: bool, auto_end: bool) {

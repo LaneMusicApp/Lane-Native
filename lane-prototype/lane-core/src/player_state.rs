@@ -157,6 +157,8 @@ pub struct Preferences {
     pub remember_library_layout: bool,
     pub library_category: i32,
     pub library_list_layout: bool,
+    pub less_recommendation_tracks: std::collections::HashSet<String>,
+    pub less_recommendation_artists: std::collections::HashSet<String>,
     pub hidden_recommendation_tracks: std::collections::HashSet<String>,
     pub hidden_recommendation_artists: std::collections::HashSet<String>,
 }
@@ -221,6 +223,8 @@ impl Default for Preferences {
             remember_library_layout: false,
             library_category: 0,
             library_list_layout: false,
+            less_recommendation_tracks: Default::default(),
+            less_recommendation_artists: Default::default(),
             hidden_recommendation_tracks: Default::default(),
             hidden_recommendation_artists: Default::default(),
         }

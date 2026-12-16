@@ -64,6 +64,7 @@ impl Character {
 
 #[derive(Clone, Debug, Default)]
 pub struct Taste {
+    less_tracks: HashSet<String>,
     artists: HashMap<String, f64>,
     known: HashSet<String>,
     seeds: Vec<(Track, f64)>,
@@ -120,12 +121,26 @@ impl Taste {
         }
         taste.seeds.retain(|(_, weight)| *weight > 0.0);
         taste.seeds.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // A large library for one artist must not dilute another artist's
+        // early-skip signal. Normalize positive evidence separately, once.
+        let top = taste.artists.values().copied().fold(1.0, f64::max);
+        for weight in taste.artists.values_mut() {
+            *weight = if *weight < 0.0 { (*weight / 2.0).max(-1.0) } else { *weight / top };
+        }
         taste
     }
 
+    pub fn downrank(&mut self, tracks: &HashSet<String>, artists: &HashSet<String>) {
+        self.less_tracks.clone_from(tracks);
+        for artist in artists { self.artists.insert(artist.clone(), -1.0); }
+        self.seeds.retain(|(t, _)| !tracks.contains(&t.id));
+        for (track, weight) in &mut self.seeds {
+            if artists.contains(&artist_key(track)) { *weight *= 0.1; }
+        }
+    }
+
     pub fn affinity(&self, track: &Track) -> f64 {
-        let top = self.artists.values().copied().fold(1.0, f64::max);
-        (self.artists.get(&artist_key(track)).copied().unwrap_or_default() / top).clamp(-1.0, 1.0)
+        self.artists.get(&artist_key(track)).copied().unwrap_or_default()
     }
 
     pub fn seeds(&self, popular: &[Track], character: Character, use_pool: bool, avoid: &HashSet<String>, rng: &mut fastrand::Rng) -> Vec<Track> {
@@ -161,21 +176,41 @@ impl Taste {
         let mut familiar = Vec::new();
         for track in candidates {
             if !is_vibe_track(&track) || exclude.contains(&track.id) || !seen.insert(track.id.clone()) { continue; }
-            if character == Character::Unfamiliar && (self.known.contains(&track.id) || self.affinity(&track) > 0.0) { continue; }
-            let score = self.affinity(&track) * 0.6 + (if mood_ids.contains(&track.id) { 0.8 } else { 0.0 }) + rng.f64() * 0.7;
+            let artist = artist_key(&track);
+            let affinity = self.artists.get(&artist).copied().unwrap_or_default();
+            if character == Character::Unfamiliar && (self.known.contains(&track.id) || affinity > 0.0) { continue; }
+            let score = affinity * 0.6 - (if self.less_tracks.contains(&track.id) { 2.0 } else { 0.0 }) + (if mood_ids.contains(&track.id) { 0.8 } else { 0.0 }) + rng.f64() * 0.7;
             let pool = if self.known.contains(&track.id) { &mut familiar } else { &mut fresh };
-            pool.push((track, score));
+            pool.push((track, score, artist));
         }
         fresh.sort_by(|a, b| b.1.total_cmp(&a.1));
         familiar.sort_by(|a, b| b.1.total_cmp(&a.1));
         let slots = ((count as f64 * (if language_filtered && character != Character::Favorite && character != Character::Unfamiliar { 0.2 } else if character == Character::Default && !mood_ids.is_empty() { 0.1 } else { character.familiar_share() })).round() as usize).min(familiar.len());
-        let mut picked: Vec<_> = fresh.into_iter().take(count.saturating_sub(slots)).map(|(track, _)| track).collect();
-        picked.extend(familiar.into_iter().take(count.saturating_sub(picked.len())).map(|(track, _)| track));
-        let mut out = Vec::<Track>::with_capacity(picked.len());
-        while !picked.is_empty() {
-            let last = out.last().map(artist_key).unwrap_or_default();
-            let index = picked.iter().position(|track| artist_key(track) != last).unwrap_or(0);
-            let mut track = picked.remove(index);
+        // Space familiar tracks throughout the batch. Look beyond the score
+        // cutoff for a different artist before accepting a consecutive repeat.
+        let total = count.min(fresh.len() + familiar.len());
+        let familiar_count = slots.max(total.saturating_sub(fresh.len()));
+        let mut remaining = familiar_count;
+        let mut out = Vec::with_capacity(total);
+        let mut last = String::new();
+        for i in 1..=total {
+            let due = i * familiar_count / total > familiar_count - remaining;
+            let fresh_index = fresh.iter().position(|t| t.2 != last);
+            let familiar_index = familiar.iter().position(|t| t.2 != last);
+            let take_familiar = match (fresh_index, familiar_index) {
+                _ if remaining == 0 => false,
+                _ if remaining == total - i + 1 => true,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                _ => due,
+            };
+            let (mut track, _, artist) = if take_familiar {
+                remaining -= 1;
+                familiar.remove(familiar_index.unwrap_or(0))
+            } else {
+                fresh.remove(fresh_index.unwrap_or(0))
+            };
+            last = artist;
             track.recommended = Some(true);
             out.push(track);
         }
@@ -189,6 +224,22 @@ mod tests {
     fn song(id: &str, artist: &str) -> Track {
         Track { id: id.into(), title: id.into(), artists: artist.into(), duration_ms: 180_000.0,
             music_video_type: Some("MUSIC_VIDEO_TYPE_ATV".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn explicit_votes_demote_without_hiding_and_preserve_unrelated_seeds() {
+        let a = song("a", "One");
+        let b = song("b", "Two");
+        let c = song("c", "Three");
+        let mut taste = Taste::build(&[a.clone(), b.clone(), c.clone()], &[], &[], &[]);
+        taste.downrank(&HashSet::from([a.id.clone()]), &HashSet::from([artist_key(&b)]));
+        assert_eq!(taste.affinity(&b), -1.0);
+        assert!(!taste.seeds.iter().any(|(t, _)| t.id == a.id));
+        assert!(taste.seeds.iter().any(|(t, _)| t.id == c.id));
+        let ranked = taste.select(vec![a,b,c], Character::Default, 3, &HashSet::new(), &HashSet::new(), false, &mut fastrand::Rng::with_seed(19));
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].id, "c");
+        assert_eq!(ranked[2].id, "a");
     }
 
     #[test]
@@ -220,6 +271,30 @@ mod tests {
         assert!(batch.iter().all(|track| track.id != "video" && track.id != "new1" && track.recommended == Some(true)));
         let unseen = taste.select(candidates, Character::Unfamiliar, 20, &excluded, &HashSet::new(), false, &mut rng);
         assert!(unseen.iter().all(|track| taste.affinity(track) <= 0.0 && !taste.known.contains(&track.id)));
+    }
+
+    #[test]
+    fn heavy_listener_skips_still_demote_other_songs_by_the_same_artist() {
+        let likes = vec![song("favorite", "Favorite"); 200];
+        let taste = Taste::build(&likes, &[], &[], &[song("skip", "Skipped")]);
+        let mut rng = fastrand::Rng::with_seed(19);
+        let mut neutral_wins = 0;
+        for _ in 0..100 {
+            let batch = taste.select(vec![song("other", "Skipped"), song("new", "Neutral")],
+                Character::Default, 1, &HashSet::new(), &HashSet::new(), false, &mut rng);
+            neutral_wins += usize::from(batch[0].id == "new");
+        }
+        assert!(neutral_wins >= 90);
+    }
+
+    #[test]
+    fn diverse_candidates_beyond_cutoff_break_up_a_dominant_artist() {
+        let taste = Taste::build(&[song("like", "A")], &[], &[], &[]);
+        let candidates = vec![song("a1", "A"), song("a2", "A"), song("a3", "A"), song("b", "B")];
+        let mood = HashSet::from(["a1".into(), "a2".into(), "a3".into()]);
+        let batch = taste.select(candidates, Character::Default, 3, &HashSet::new(), &mood,
+            false, &mut fastrand::Rng::with_seed(33));
+        assert_eq!(batch[1].id, "b");
     }
 
     #[test]

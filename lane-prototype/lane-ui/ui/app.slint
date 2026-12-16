@@ -379,11 +379,25 @@ export global App {
     in-out property <bool> picking-selection;
     in-out property <[bool]> selected-rows;
     in-out property <int> selected-count;
+    in property <bool> less-track;
+    in property <bool> less-artist;
+    callback vibe-feedback(int, int);
+    in-out property <int> selection-scope: -1;
+    in-out property <int> selection-anchor: -1;
+    in-out property <[int]> collection-positions;
     callback start-selection();
+    public function pick(position: int, extend: bool, checked: bool) {
+        if !self.selecting { self.start-selection(); }
+        if self.selecting {
+            if extend && self.selection-anchor >= 0 { self.select-range(self.selection-anchor, position, true); }
+            else { self.selection-anchor = position; self.select-range(position, position, checked); }
+        }
+    }
     callback select-range(int, int, bool);
     callback apply-selection(int, int);
     public function end-selection() {
         self.selecting = false;
+        self.selection-scope = -1; self.selection-anchor = -1;
         self.picking-selection = false;
         self.selected-rows = [];
         self.selected-count = 0;
@@ -403,7 +417,9 @@ export global App {
     in property <string> local-remove-title;
     in property <bool> local-busy;
     in property <string> local-status;
-    callback import-local();
+    callback import-local(bool);
+    callback cancel-local-import();
+    in property <bool> local-importing;
     callback play-local();
     callback shuffle-local();
     callback queue-local();
@@ -645,6 +661,7 @@ component EditableArtwork inherits PlaylistArtwork {
 
 component TrackActions inherits VerticalLayout {
     in property <bool> mix;
+    in property <int> select-position: -1;
     in property <string> recent-key;
     in property <int> index;
     in property <bool> remove-like;
@@ -693,6 +710,10 @@ component TrackActions inherits VerticalLayout {
         enabled: root.available && Auth.enabled && !Auth.busy;
         clicked => { let index = root.index; root.show-page-action(); App.playlist-picker-track = index; }
     }
+    if root.select-position >= 0 && !App.mirroring && root.available: MenuItem {
+        text: Language.t("Select tracks"); row-height: 30px; icon: @image-url("icons/check.svg");
+        clicked => { let pos = root.select-position; root.dismiss(); App.pick(pos, false, true); }
+    }
     if root.removable: MenuItem {
         text: Language.t(root.queue ? "Remove from queue" : "Remove from playlist"); row-height: 30px; icon: @image-url("icons/clear.svg");
         enabled: root.queue ? !App.mirroring : !Auth.busy; clicked => { root.remove(); root.dismiss(); }
@@ -734,6 +755,14 @@ component TrackActions inherits VerticalLayout {
         clicked => { let index = root.index; root.show-page-action(); App.download-chart-track(index); }
     }
     if root.available && App.chart-can-share: MenuItem {
+        text: Language.t(App.less-track ? "Undo: Not interested" : "Not interested"); row-height: 30px; separator: true; icon: @image-url("icons/eye-off.svg");
+        clicked => { let index = root.index; root.dismiss(); App.vibe-feedback(index, 0); }
+    }
+    if root.available && App.chart-can-share && App.chart-has-artist: MenuItem {
+        text: Language.t(App.less-artist ? "Undo: Less from this artist" : "Less from this artist"); row-height: 30px; icon: @image-url("icons/user-minus.svg");
+        clicked => { let index = root.index; root.dismiss(); App.vibe-feedback(index, 1); }
+    }
+    if root.available && App.chart-can-share: MenuItem {
         text: Language.t(App.chart-track-hidden ? "Recommend track again" : "Don’t recommend track");
         row-height: 30px; separator: true; icon: @image-url("icons/eye-off.svg");
         clicked => { let index = root.index; root.dismiss(); App.toggle-chart-recommendation(index, false); }
@@ -747,6 +776,7 @@ component TrackActions inherits VerticalLayout {
 
 component TrackMenu inherits Rectangle {
     in property <bool> mix;
+    in property <int> select-position: -1;
     in property <string> recent-key;
     in property <int> index;
     in property <bool> remove-like;
@@ -784,7 +814,7 @@ component TrackMenu inherits Rectangle {
         width: root.menu-width;
         inset: 4px;
         TrackActions {
-            mix: root.mix; recent-key: root.recent-key;
+            mix: root.mix; recent-key: root.recent-key; select-position: root.select-position;
             index: root.index; remove-like: root.remove-like; local-actions: root.local-actions;
             available: root.available; removable: root.removable;
             dismiss => { actions.close(); }
@@ -822,7 +852,7 @@ component SelectionHit inherits Rectangle {
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.adding = !root.checked;
                 root.last = root.position;
-                App.select-range(root.last, root.last, root.adding);
+                App.pick(root.last, event.modifiers.shift, root.adding);
             }
         }
         moved => {
@@ -912,6 +942,10 @@ component TrackCard inherits Rectangle {
         }
         pointer-event(event) => {
             if event.kind == PointerEventKind.down { pending-play.stop(); }
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left
+                && (event.modifiers.control || event.modifiers.meta || event.modifiers.shift) && root.track.only-on-device == "" {
+                App.pick(root.position, event.modifiers.shift, true);
+            }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                 pending-play.stop();
                 options.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px);
@@ -919,7 +953,7 @@ component TrackCard inherits Rectangle {
         }
     }
     options := TrackMenu {
-        visible: !App.selecting;
+        visible: !App.selecting; select-position: root.position;
         opacity: !root.liked-actions || card-hit.has-hover || self.hovering ? 1 : 0;
         x: parent.width - self.width - 4px; y: 4px;
         index: root.track.index;
@@ -1042,6 +1076,7 @@ component TrackListRow inherits Rectangle {
     in property <bool> collection-row: false;
     in property <bool> mix-row: false;
     in property <bool> playlist-row: false;
+    in property <bool> selectable: root.playlist-row;
     in property <string> date-added;
     in property <int> position;
     in property <int> identity: root.track.index;
@@ -1180,9 +1215,13 @@ component TrackListRow inherits Rectangle {
             return reject;
         }
     }
+    hold := Timer {
+        interval: 550ms; running: false;
+        triggered => { self.stop(); if row-hit.pressed { App.pick(root.position, false, true); } }
+    }
     row-hit := TouchArea {
         property <int> track-index: root.track.index;
-        changed track-index => { play-single-click.stop(); }
+        changed track-index => { play-single-click.stop(); hold.stop(); }
         mouse-cursor: (root.history-row || root.local-actions || root.playlist-row) && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
             if root.track.only-on-device == "" {
@@ -1199,6 +1238,7 @@ component TrackListRow inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel { hold.stop(); }
             // TouchArea.moved only runs during a grab. Move events also cover
             // an unpressed pointer, which is what the smoke probe dispatches.
             if event.kind == PointerEventKind.move && root.search-smoke-row
@@ -1207,6 +1247,11 @@ component TrackListRow inherits Rectangle {
             }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.pointer-pressed();
+                if root.selectable && root.track.only-on-device == "" {
+                    if event.modifiers.control || event.modifiers.meta || event.modifiers.shift {
+                        play-single-click.stop(); App.pick(root.position, event.modifiers.shift, true);
+                    } else if event.touch-finger-id != 0 { hold.restart(); }
+                }
             }
             if root.track-actions && event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                 play-single-click.stop();
@@ -1224,7 +1269,7 @@ component TrackListRow inherits Rectangle {
         running: false;
         triggered => {
             self.stop();
-            if (!root.playlist-row || !App.selecting) && root.track.only-on-device == "" { root.activate(); }
+            if (!root.selectable || !App.selecting) && root.track.only-on-device == "" { root.activate(); }
         }
     }
     artist-hit := TouchArea {
@@ -1244,7 +1289,7 @@ component TrackListRow inherits Rectangle {
     }
     artist-hit-label := Text { visible: false; text: root.track.artists; font-size: 15px; font-weight: 350; }
     options := TrackMenu {
-        mix: root.mix-row; recent-key: root.recent-key;
+        mix: root.mix-row; recent-key: root.recent-key; select-position: root.selectable ? root.position : -1;
         visible: root.track-actions;
         x: parent.width - self.width - (root.history-row ? 8px : 6px); y: (parent.height - self.height) / 2;
         index: root.track.index;
@@ -1265,7 +1310,7 @@ component TrackListRow inherits Rectangle {
         enabled: self.visible && App.likes-ready && !Auth.busy && (!root.playlist-row || root.track.only-on-device == "");
         clicked => { App.toggle-like(root.track.index); }
     }
-    if root.playlist-row && App.selecting: SelectionHit {
+    if root.selectable && App.selecting && (root.search-smoke-row == (App.selection-scope == 11)): SelectionHit {
         position: root.position; identity: root.identity; available: root.track.only-on-device == "";
     }
     if root.like-label != "": ChromeButton {
@@ -4192,6 +4237,8 @@ component HomeCollection inherits Rectangle {
     property <bool> active: context != "" && App.playing-context == context && App.playing;
     property <[TrackRow]> tracks: daily ? App.mix-tracks : App.detail-tracks;
     property <[int]> positions: App.collection-matches(tracks, search.text);
+    changed positions => { if !root.daily { App.collection-positions = root.positions; App.selection-anchor = -1; } }
+    init => { if !root.daily { App.collection-positions = root.positions; } }
     property <bool> ready: tracks.length > 0;
     property <bool> added;
     changed context => { search.text = ""; root.added = false; list.content-y = 0px; }
@@ -4326,7 +4373,8 @@ component HomeCollection inherits Rectangle {
                 width: parent.width - self.x * 2; height: parent.height - self.y;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
-                for position in root.positions: TrackListRow {
+                for position[i] in root.positions: TrackListRow {
+                    position: i; identity: position; selectable: !root.daily;
                     track: root.tracks[position]; number: !root.mix && App.detail.kind == 2 ? position + 1 : 0;
                     current: self.track.index == App.now-index; song-card: true; track-actions: true;
                     comfortable-type: true; pointer-cursor: true; collection-row: true; mix-row: root.mix;
@@ -4495,6 +4543,7 @@ component RecentMenuButton inherits ChromeButton {
 }
 
 component SearchTrackRow inherits Rectangle {
+    in property <int> position: -1;
     in property <string> recent-key;
     in property <TrackRow> track;
     height: 64px;
@@ -4526,7 +4575,7 @@ component SearchTrackRow inherits Rectangle {
         track: root.track; number: 0;
         current: root.track.index == App.now-index;
         track-actions: true; song-card: true; pointer-cursor: true;
-        comfortable-type: true; search-smoke-row: true;
+        comfortable-type: true; search-smoke-row: true; selectable: root.position >= 0; position: root.position; identity: root.position;
         pointer-pressed => { if root.track.only-on-device == "" { keys.focus(); } }
     }
     ChromeButton {
@@ -4564,6 +4613,7 @@ component SearchResults inherits ListView {
             search-row: true;
         }
         if result.kind == SearchDisplayKind.Track: SearchTrackRow {
+            position: index;
             y: 0px;
             track: result.track;
         }
@@ -4785,7 +4835,14 @@ component LocalTracksPage inherits Rectangle {
                     ChromeButton {
                         width: 36px; height: 36px; radius: 10px; rest: Theme.hover;
                         label: Language.t("Upload files"); icon: @image-url("icons/upload.svg");
-                        enabled: !App.local-busy; clicked => { App.import-local(); }
+                        enabled: !App.local-busy; clicked => { App.import-local(false); }
+                    }
+                    ChromeButton {
+                        width: 36px; height: 36px; radius: 10px; rest: Theme.hover;
+                        label: Language.t(App.local-importing ? "Cancel" : "Import folder");
+                        icon: App.local-importing ? @image-url("icons/close.svg") : @image-url("icons/add.svg");
+                        enabled: App.local-importing || !App.local-busy;
+                        clicked => { if App.local-importing { App.cancel-local-import(); } else { App.import-local(true); } }
                     }
                 }
             }
@@ -4817,7 +4874,7 @@ component LocalTracksPage inherits Rectangle {
                 border-radius: 12px; border-width: 1px; border-color: Theme.hover;
                 background: import-hit.has-hover ? Theme.hover : transparent;
                 accessible-role: button; accessible-label: Language.t("Upload files");
-                accessible-action-default => { App.import-local(); }
+                accessible-action-default => { App.import-local(false); }
                 VerticalLayout {
                     alignment: center; cross-axis-alignment: center; spacing: 8px;
                     Image { width: 32px; height: 32px; source: @image-url("icons/upload.svg"); colorize: Theme.foreground; }
@@ -4827,7 +4884,7 @@ component LocalTracksPage inherits Rectangle {
                         color: Theme.tertiary; font-size: 13px; wrap: word-wrap; horizontal-alignment: center;
                     }
                 }
-                import-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.import-local(); } }
+                import-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.import-local(false); } }
             }
         }
         if App.local-count > 0 && App.local-tracks.length == 0: Text {
@@ -4839,7 +4896,8 @@ component LocalTracksPage inherits Rectangle {
             border-radius: 14px; background: Theme.light ? #00000008 : transparent;
             ListView {
                 x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
-                for row in App.local-tracks: TrackListRow {
+                for row[i] in App.local-tracks: TrackListRow {
+                    position: i; identity: i; selectable: true;
                     track: row; number: 0; current: row.index == App.now-index;
                     track-actions: true; local-actions: true; song-card: App.double-click-queues;
                 }
@@ -5318,7 +5376,7 @@ component CollectionDetail inherits Rectangle {
             content-y <=> App.scroll-offset;
             for position[i] in App.detail-matches: TrackListRow {
                 track: App.detail-tracks[position]; number: i + 1; current: self.track.index == App.now-index;
-                track-actions: true; song-card: true; playlist-row: root.playlist; position: i; identity: position;
+                track-actions: true; song-card: true; playlist-row: root.playlist; selectable: true; position: i; identity: position;
                 fallback: root.playlist ? root.fallback : 0;
                 playlist-marks: i < App.detail-marks.length ? App.detail-marks[i] : { title: [], artists: [], album: [] };
                 activate => { App.play-collection(position); }
@@ -5839,6 +5897,10 @@ export component MainWindow inherits Window {
     in property <[GridRow]> grid-model;
     in property <[TrackRow]> list-model;
     in property <[TrackRow]> search-model;
+    out property <[SearchDisplayRow]> displayed-results: Shell.search-open ? root.search-display-rows(root.search-model, App.search-collections, App.search-active-filter, Language.selected, App.search-prefix) : [];
+    changed displayed-results => { if App.selection-scope == 11 { App.end-selection(); } }
+    property <[TrackRow]> local-snapshot: App.local-tracks;
+    changed local-snapshot => { if App.selection-scope == 10 { App.end-selection(); } }
     in property <string> search-status: "No tracks found in your library";
     pure callback search-display-rows([TrackRow], [CollectionRow], int, int, SearchPrefix) -> [SearchDisplayRow];
     in property <[TrackRow]> history-model;
@@ -6573,63 +6635,6 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if App.selecting: Rectangle {
-                    z: 4; width: min(parent.width - 24px, App.page == 8 ? 566px : 456px);
-                    height: 46px; y: parent.height - self.height - 12px;
-                    border-radius: 14px; background: Theme.elevated;
-                    border-width: 1px; border-color: Theme.border;
-                    TouchArea {}
-                    HorizontalLayout {
-                        padding: 7px; spacing: 6px;
-                        Text {
-                            text: Language.track-count(Language.selected, App.selected-count);
-                            color: Theme.secondary; font-size: 13px; vertical-alignment: center;
-                            horizontal-alignment: center; overflow: elide;
-                        }
-                        if App.page == 8: AccountButton {
-                            width: 96px; label: Language.t("Remove"); enabled: App.selected-count > 0 && root.playlist-editable && !Auth.busy;
-                            clicked => { App.apply-selection(2, -1); }
-                        }
-                        AccountButton {
-                            width: 130px; label: Language.t("Add to queue"); enabled: App.selected-count > 0;
-                            clicked => { App.apply-selection(0, -1); }
-                        }
-                        AccountButton {
-                            width: 146px; primary: true; label: Language.t("Add to playlist");
-                            enabled: App.selected-count > 0 && Auth.enabled && !Auth.busy;
-                            clicked => { App.picking-selection = true; }
-                        }
-                        ChromeButton {
-                            width: 32px; label: Language.t("Cancel"); icon: @image-url("icons/close.svg");
-                            clicked => { App.end-selection(); }
-                        }
-                    }
-                }
-                if App.playlist-picker-track >= 0 || App.picking-selection: Rectangle {
-                    z: 5; background: #000a;
-                    TouchArea { clicked => { App.playlist-picker-track = -1; App.picking-selection = false; } }
-                    Rectangle {
-                        width: min(360px, parent.width); height: min(380px, parent.height);
-                        background: Theme.elevated; border-radius: 12px;
-                        TouchArea { }
-                        VerticalLayout {
-                            padding: 16px; spacing: 8px;
-                            Text { text: "Add to playlist"; color: Theme.foreground; font-size: 20px; }
-                            AccountButton { label: Language.t("Create playlist"); enabled: !Auth.busy; clicked => { App.nav(7); } }
-                            ListView {
-                                for title[position] in root.playlists: Button {
-                                    height: 36px; text: title; enabled: !Auth.busy;
-                                    clicked => {
-                                        if App.picking-selection { App.apply-selection(1, position); }
-                                        else { root.add-track-to-playlist(App.playlist-picker-track, position); }
-                                        App.playlist-picker-track = -1;
-                                    }
-                                }
-                            }
-                            Button { text: Language.t("Cancel"); clicked => { App.playlist-picker-track = -1; App.picking-selection = false; } }
-                        }
-                    }
-                }
                 if App.page == 5: HistoryPage { }
                 if App.page == 6: Rectangle {
                     if App.active-mix >= 0: HomeCollection { daily: true; }
@@ -6837,9 +6842,80 @@ export component MainWindow inherits Window {
             }
             if App.search-collections.length + root.search-model.length > 0: SearchResults {
                 x: 15px; y: 57px; width: parent.width - 30px; height: max(0px, parent.height - self.y - 8px);
-                rows: root.search-display-rows(root.search-model, App.search-collections, App.search-active-filter, Language.selected, App.search-prefix);
+                rows: root.displayed-results;
                 query: search-input.text;
                 active-filter: App.search-active-filter;
+            }
+        }
+        if App.selecting && !Auth.locked: Rectangle {
+            z: 4; width: min(surface.width - 24px, 684px); x: surface.x + (surface.width - self.width) / 2;
+            height: 46px; y: surface.y + surface.height - self.height - 12px;
+            border-radius: 14px; background: Theme.elevated;
+            border-width: 1px; border-color: Theme.border;
+            TouchArea {}
+            HorizontalLayout {
+                padding: 7px; spacing: 6px;
+                Text {
+                    text: Language.track-count(Language.selected, App.selected-count);
+                    color: Theme.secondary; font-size: 13px; vertical-alignment: center;
+                    horizontal-alignment: center; overflow: elide;
+                }
+                AccountButton {
+                    width: 110px; label: Language.t("All loaded");
+                    clicked => { App.select-range(0, 2147483646, true); }
+                }
+                ChromeButton {
+                    width: 30px; label: Language.t("Like"); icon: @image-url("icons/liked.svg");
+                    enabled: App.selected-count > 0 && App.likes-ready && !Auth.busy;
+                    clicked => { App.apply-selection(3, -1); }
+                }
+                ChromeButton {
+                    width: 30px; label: Language.t("Unlike"); icon: @image-url("icons/heart.svg");
+                    enabled: App.selected-count > 0 && App.likes-ready && !Auth.busy;
+                    clicked => { App.apply-selection(4, -1); }
+                }
+                if App.selection-scope == 8: AccountButton {
+                    width: 80px; label: Language.t("Remove"); enabled: App.selected-count > 0 && root.playlist-editable && !Auth.busy;
+                    clicked => { App.apply-selection(2, -1); }
+                }
+                AccountButton {
+                    width: 112px; label: Language.t("Add to queue"); enabled: App.selected-count > 0;
+                    clicked => { App.apply-selection(0, -1); }
+                }
+                AccountButton {
+                    width: 130px; primary: true; label: Language.t("Add to playlist");
+                    enabled: App.selected-count > 0 && Auth.enabled && !Auth.busy;
+                    clicked => { App.picking-selection = true; }
+                }
+                ChromeButton {
+                    width: 32px; label: Language.t("Cancel"); icon: @image-url("icons/close.svg");
+                    clicked => { App.end-selection(); }
+                }
+            }
+        }
+        if App.playlist-picker-track >= 0 || App.picking-selection: Rectangle {
+            z: 5; background: #000a;
+            TouchArea { clicked => { App.playlist-picker-track = -1; App.picking-selection = false; } }
+            Rectangle {
+                width: min(360px, parent.width); height: min(380px, parent.height);
+                background: Theme.elevated; border-radius: 12px;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 16px; spacing: 8px;
+                    Text { text: "Add to playlist"; color: Theme.foreground; font-size: 20px; }
+                    AccountButton { label: Language.t("Create playlist"); enabled: !Auth.busy; clicked => { App.nav(7); } }
+                    ListView {
+                        for title[position] in root.playlists: Button {
+                            height: 36px; text: title; enabled: !Auth.busy;
+                            clicked => {
+                                if App.picking-selection { App.apply-selection(1, position); }
+                                else { root.add-track-to-playlist(App.playlist-picker-track, position); }
+                                App.playlist-picker-track = -1;
+                            }
+                        }
+                    }
+                    Button { text: Language.t("Cancel"); clicked => { App.playlist-picker-track = -1; App.picking-selection = false; } }
+                }
             }
         }
         fullscreen-player := FullscreenPlayer {
@@ -7292,13 +7368,14 @@ export component MainWindow inherits Window {
             }
         }
     }
-    property <bool> search-open: Shell.search-open;
+    out property <bool> search-open: Shell.search-open;
     Timer {
         interval: 60s;
         running: !Shell.search-open && App.search-text != "";
         triggered => { Shell.search("", false); }
     }
     changed search-open => {
+        if App.selecting { App.end-selection(); }
         if self.search-open { search-input.focus(); }
         else { shortcuts.focus(); }
     }

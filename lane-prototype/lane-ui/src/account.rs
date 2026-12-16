@@ -70,6 +70,7 @@ pub(crate) enum Command {
     SaveCollection(SearchResult, bool),
     AddPlaylistTrack(String, Box<Track>),
     RemovePlaylistItem(String, String),
+    BulkLikes { owner: String, liked: bool, remaining: Vec<Track>, local: Option<Vec<Track>> },
     Selection { owner: String, id: String, remaining: Vec<PlaylistChange> },
     MovePlaylistItem(String, String, Option<String>, f64),
     Privacy(Privacy),
@@ -99,6 +100,7 @@ enum Event {
     Likes(Vec<Arc<Track>>, bool),
     LikesFailed(&'static str, bool),
     LikesCurrent,
+    BulkLikes(Vec<Arc<Track>>, Option<Vec<Track>>, Option<&'static str>),
     LocalLikes(Vec<Track>),
     History(lane_core::account::Page<HistoryItem>, crate::history::PageMode, bool),
     HistoryFailed(&'static str),
@@ -645,6 +647,31 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         } else { client.remove_playlist_item(&id, &item) };
                         after_playlist_write(&mut client, id, write)
                     }
+                    Command::BulkLikes { owner, liked, mut remaining, mut local } => {
+                        if owner != account_owner || !client.has_session() { continue; }
+                        let Some(track) = remaining.pop() else { continue };
+                        // As for playlist batches, yield to logout between writes and publish
+                        // one confirmed snapshot, including successes before a partial failure.
+                        let result = if track.id.starts_with("local:") {
+                            let entry = if liked { local_entry(&track.id).map(Some).map_err(|_| Error::InvalidResponse) } else { Ok(None) };
+                            entry.and_then(|entry| client.set_local_like(&track.id, entry))
+                                .map(|entries| local = Some(resolve_local_entries(entries)))
+                        } else {
+                            client.set_liked(&track, liked).map(|()| {
+                                let date = liked.then(|| TrackDate::Number(std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0));
+                                library.confirm_like(track, date);
+                            })
+                        };
+                        if result.is_ok() && !remaining.is_empty() {
+                            batch = Some(Command::BulkLikes { owner, liked, remaining, local });
+                            continue;
+                        }
+                        match result {
+                            Err(error) if !client.has_session() => Err(error),
+                            result => Ok(Event::BulkLikes(library.visible().to_vec(), local, result.err().map(|e| e.message()))),
+                        }
+                    }
                     Command::Selection { owner, id, mut remaining } => {
                         if owner != account_owner || !client.has_session() { continue; }
                         let Some(change) = remaining.pop() else { continue };
@@ -970,12 +997,18 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         let state = select_state.borrow();
-        let size = match app.get_page() {
+        if state.mirror.is_some() { return; }
+        let scope = if ui.get_search_open() { 11 } else { app.get_page() };
+        let size = match scope {
             1 => state.track_cover_slots.row_count(),
             8 => state.playlist_items.len(),
             9 => app.get_detail_tracks().row_count(),
+            10 => app.get_local_tracks().row_count(),
+            11 => ui.get_displayed_results().row_count(),
             _ => return,
         };
+        app.set_selection_scope(scope);
+        app.set_selection_anchor(-1);
         app.set_selected_rows(model(vec![false; size]));
         app.set_selected_count(0);
         app.set_selecting(true);
@@ -987,22 +1020,31 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         if !app.get_selecting() { return; }
         let selected = app.get_selected_rows();
         let mut count = app.get_selected_count();
-        let rows = match app.get_page() {
+        let scope = app.get_selection_scope();
+        let rows = match scope {
             1 => ui.get_list_model(),
             8 => ui.get_playlist_tracks(),
             9 => app.get_detail_tracks(),
+            10 => app.get_local_tracks(),
+            11 => ModelRc::default(),
             _ => return,
         };
-        for i in from.min(to).max(0)..=from.max(to).min(rows.row_count() as i32 - 1) {
-            let position = match app.get_page() {
+        let results = ui.get_displayed_results();
+        let length = if scope == 11 { results.row_count() } else { rows.row_count() };
+        for i in from.min(to).max(0)..=from.max(to).min(length as i32 - 1) {
+            let position = match scope {
                 8 => ui.get_playlist_matches().row_data(i as usize),
+                9 if app.get_collection_page() => app.get_collection_positions().row_data(i as usize),
                 9 => app.get_detail_matches().row_data(i as usize),
                 _ => Some(i),
             };
             let Some(pos) = position else { continue };
-            let Some(row) = rows.row_data(pos as usize) else { continue };
+            let row = if scope == 11 {
+                results.row_data(pos as usize).filter(|r| r.kind == crate::SearchDisplayKind::Track).map(|r| r.track)
+            } else { rows.row_data(pos as usize) };
+            let Some(row) = row else { continue };
             if !row.only_on_device.is_empty() { continue; }
-            let key = if app.get_page() == 1 { row.index } else { pos } as usize;
+            let key = if scope == 1 { row.index } else { pos } as usize;
             if selected.row_data(key) == Some(!checked) {
                 selected.set_row_data(key, checked);
                 count += if checked { 1 } else { -1 };
@@ -1020,7 +1062,8 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let chosen = |i| selected.row_data(i) == Some(true);
         // Search can hide selected rows. Project the selection over the full
         // sorted snapshot, keeping occurrence metadata for queue entries.
-        let tracks: Vec<Track> = match app.get_page() {
+        if state.mirror.is_some() { return; }
+        let tracks: Vec<Track> = match app.get_selection_scope() {
             1 => {
                 let mut indices: Vec<_> = state.liked_rows().filter(|&i| chosen(i)).collect();
                 track_search::sort(&mut indices, app.get_liked_sort(), |i| state.track(i),
@@ -1034,6 +1077,11 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 playable_playlist(&state.playlist_items, order, |i| state.track(i))
                     .map(|(_, track)| track).collect()
             }
+            10 => app.get_local_tracks().iter().enumerate().filter(|(pos, _)| chosen(*pos))
+                .filter_map(|(_, row)| state.track(row.index as usize)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
+            11 => ui.get_displayed_results().iter().enumerate()
+                .filter(|(pos, row)| chosen(*pos) && row.kind == crate::SearchDisplayKind::Track)
+                .filter_map(|(_, row)| state.track(row.track.index as usize)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
             9 => state.collections.ordered_indices(|pos| chosen(pos))
                 .filter_map(|i| state.track(i)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
             _ => return,
@@ -1046,6 +1094,20 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let auth = ui.global::<Auth>();
             if auth.get_busy() || auth.get_locked() { return; }
             let (Some(commands), Some(owner)) = (&state.account_commands, state.desktop.account_owner()) else { return };
+            if matches!(action, 3 | 4) {
+                if !app.get_likes_ready() { return; }
+                let liked = action == 3;
+                let mut seen = std::collections::HashSet::new();
+                let mut remaining: Vec<_> = tracks.into_iter()
+                    .filter(|track| state.liked_ids.contains(&track.id) != liked && seen.insert(track.id.clone()))
+                    .map(|mut track| { track.playlist_item_id = None; track.playlist_added_at = None; track }).collect();
+                remaining.reverse();
+                if !remaining.is_empty() {
+                    begin(&auth, commands, Command::BulkLikes { owner: owner.into(), liked, remaining, local: None }, "Updating liked songs…");
+                }
+                app.invoke_end_selection();
+                return;
+            }
             let (id, mut remaining): (_, Vec<_>) = if action == 1 {
                 let Some(target) = state.playlists.get(destination as usize) else { return };
                 let mut seen = std::collections::HashSet::new();
@@ -1055,7 +1117,7 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
                         track.playlist_added_at = None;
                         PlaylistChange::Add(track)
                     }).collect())
-            } else if action == 2 && app.get_page() == 8 && ui.get_playlist_editable() {
+            } else if action == 2 && app.get_selection_scope() == 8 && ui.get_playlist_editable() {
                 (state.playlist_id.clone(), tracks.into_iter().filter_map(|t| t.playlist_item_id)
                     .map(PlaylistChange::Remove).collect())
             } else { return };
@@ -1812,6 +1874,13 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         Event::LikesCurrent => {
             app.set_likes_ready(true);
             app.set_likes_error("".into());
+        }
+        Event::BulkLikes(likes, local, error) => {
+            if let Some(tracks) = local { state.local_likes = tracks; }
+            publish_likes(ui, state, &likes);
+            auth.set_busy(false);
+            app.set_likes_error(error.unwrap_or_default().into());
+            auth.set_message(error.unwrap_or_default().into());
         }
         Event::LocalLikes(tracks) => {
             state.local_likes = tracks;

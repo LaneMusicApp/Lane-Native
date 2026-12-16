@@ -746,7 +746,7 @@ impl State {
 
     fn sync_vibe_likes(&self) {
         if !self.desktop.has_vibe_profile() { return; }
-        let tracks = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:")).take(300).cloned().collect();
+        let tracks = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:") && vibe_taste::is_vibe_track(track)).take(300).cloned().collect();
         if self.liked_indices.is_some() {
             self.desktop.sync_vibe_likes(&self.liked_ids, tracks);
         } else {
@@ -756,10 +756,12 @@ impl State {
     }
 
     fn vibe_profile(&self, character: vibe_taste::Character, mood: vibe_taste::Mood, language: vibe_language::Language) -> vibe_session::Profile {
-        let liked = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:")).take(300).cloned().collect();
+        let liked = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:") && vibe_taste::is_vibe_track(track)).take(300).cloned().collect();
         let history = self.history_recent.iter().filter_map(|&index| self.track(index as usize).cloned()).collect();
         let popular = self.popular.iter().chain(&self.trending).take(40).filter_map(|&index| self.track(index).cloned()).collect();
-        vibe_session::Profile::new(liked, history, popular, character, mood, language)
+        let profile = vibe_session::Profile::new(liked, history, popular, character, mood, language);
+        profile.set_exclusions(vibe_session::Exclusions::from_preferences(&self.desktop.player.preferences));
+        profile
     }
 
     fn start_account_vibe(&mut self, ui: &MainWindow) {
@@ -840,6 +842,7 @@ impl State {
             return;
         }
         let result = result.map(|(profile, mut tracks)| {
+            profile.set_exclusions(vibe_session::Exclusions::from_preferences(&self.desktop.player.preferences));
             tracks.retain(|track| self.desktop.player.preferences.can_recommend(track));
             (profile, tracks)
         });
@@ -2536,7 +2539,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if let Some(ui) = weak.upgrade() {
                 let app = ui.global::<App>();
                 let shell = ui.global::<Shell>();
-                if app.get_page() == 10 && page != 10 && page != 2 {
+                if app.get_page() == 10 && !matches!(page, 2 | 7 | 10) {
                     app.set_local_remove_index(-1);
                     app.set_local_dragging(false);
                     app.set_local_search_open(false);
@@ -2722,6 +2725,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)) else { return };
             let prefs = &state.desktop.player.preferences;
             let artist = lane_core::player_state::Preferences::primary_recommendation_artist(track);
+            app.set_less_track(prefs.less_recommendation_tracks.contains(&track.id));
+            app.set_less_artist(prefs.less_recommendation_artists.contains(&vibe_taste::artist_key(track)));
             app.set_chart_track_hidden(prefs.hidden_recommendation_tracks.contains(&track.id));
             app.set_chart_artist_hidden(prefs.hidden_recommendation_artists.contains(&artist));
             app.set_chart_has_artist(!artist.is_empty());
@@ -2742,6 +2747,20 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             } else {
                 state.desktop.player.preferences.toggle_recommendation_track(&track.id);
             }
+            state.desktop.sync_vibe_votes();
+        });
+    }
+    {
+        let state = state.clone();
+        ui.global::<App>().on_vibe_feedback(move |index, action| {
+            let mut state = state.borrow_mut();
+            let Some(track) = state.track(index as usize) else { return };
+            let key = if action == 0 { track.id.clone() } else { vibe_taste::artist_key(track) };
+            if key.is_empty() { return; }
+            let prefs = &mut state.desktop.player.preferences;
+            let votes = if action == 0 { &mut prefs.less_recommendation_tracks } else { &mut prefs.less_recommendation_artists };
+            if !votes.remove(&key) { votes.insert(key); }
+            state.desktop.sync_vibe_votes();
         });
     }
     {
