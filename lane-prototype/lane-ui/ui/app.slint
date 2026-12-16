@@ -5817,6 +5817,7 @@ component AudioPopover inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    callback audio-ready();
     property <int> discussion-track: App.now-index;
     changed discussion-track => { if Comments.active { Comments.refresh(); } }
     property <bool> discussion-visible: (App.fullscreen-player ? App.fullscreen-queue-open : Shell.queue-open) && !Auth.locked;

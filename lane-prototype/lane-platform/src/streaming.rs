@@ -40,6 +40,7 @@ pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
 
 struct Shared {
     opened_at: std::time::Instant,
+    first_output_us: AtomicU64,
     last_output: AtomicU64,
     playing: AtomicBool,
     volume: AtomicU32,
@@ -57,7 +58,11 @@ struct Shared {
 
 impl Shared {
     fn consumed_pcm(&self) {
-        self.last_output.store(self.opened_at.elapsed().as_millis() as u64 + 1, Ordering::Release);
+        let elapsed = self.opened_at.elapsed();
+        if self.first_output_us.load(Ordering::Relaxed) == 0 {
+            self.first_output_us.store(elapsed.as_micros() as u64 + 1, Ordering::Release);
+        }
+        self.last_output.store(elapsed.as_millis() as u64 + 1, Ordering::Release);
     }
 
     fn recent_pcm(&self) -> bool {
@@ -68,6 +73,7 @@ impl Shared {
     fn new() -> Self {
         Self {
             opened_at: std::time::Instant::now(),
+            first_output_us: AtomicU64::new(0),
             last_output: AtomicU64::new(0),
             playing: AtomicBool::new(true),
             volume: AtomicU32::new(0.8f32.to_bits()),
@@ -396,6 +402,13 @@ impl StreamingPlayer {
 
     /// CPAL consumed queued PCM, or the external pipe accepted a write.
     /// Neither is a measurement at the physical speaker.
+    /// First non-empty callback (CPAL) or successful pipe submission. This
+    /// precedes the UI's next tick and does not measure speaker latency.
+    pub fn first_output_at(&self) -> Option<std::time::Instant> {
+        let us = self.shared.first_output_us.load(Ordering::Acquire).checked_sub(1)?;
+        Some(self.shared.opened_at + Duration::from_micros(us))
+    }
+
     pub fn output_active(&self) -> bool {
         !self.is_seeking() && self.shared.recent_pcm()
     }
@@ -1254,11 +1267,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!player.is_playing());
         assert_eq!(player.submitted_ms(), 0, "preparation must be silent");
+        assert!(player.first_output_at().is_none());
         assert_eq!(player.position(), Duration::from_secs(1));
+        let started = std::time::Instant::now();
         player.play_file(&file).expect("open actual desktop audio output");
         assert!(player.is_playing());
         wait_for(&player, || player.submitted_ms() >= 400);
         assert!(player.position() >= Duration::from_millis(400));
+        wait_for(&player, || player.first_output_at().is_some());
+        let first = player.first_output_at().unwrap();
+        assert!(first >= started && first <= std::time::Instant::now());
         player.pause();
         std::thread::sleep(Duration::from_millis(200));
         let paused = player.position();
@@ -1269,9 +1287,17 @@ mod tests {
         assert_eq!(player.position(), player.duration() / 2);
         player.play();
         wait_for(&player, || player.position() > player.duration() / 2 + Duration::from_millis(250));
+        for fraction in [0.25, 0.9] {
+            let target = player.duration().mul_f32(fraction);
+            player.seek(fraction).unwrap();
+            wait_for(&player, || !player.is_seeking() && player.output_active()
+                && player.position().abs_diff(target) < Duration::from_millis(700));
+            assert_eq!(player.first_output_at(), Some(first));
+        }
         player.play_file(&file).expect("switch source on actual audio output");
         wait_for(&player, || player.submitted_ms() >= 400);
         assert!(player.position() < Duration::from_secs(3), "old playback session leaked into next track");
+        wait_for(&player, || player.first_output_at().is_some_and(|at| at > first));
         player.set_rate(1.5, 3.0, false);
         player.play_file(&file).expect("start rate-processed audio");
         wait_for(&player, || player.submitted_ms() >= 400);

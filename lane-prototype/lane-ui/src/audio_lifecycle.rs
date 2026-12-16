@@ -48,18 +48,32 @@ impl Pending {
 }
 
 enum Job {
-    Open { slot: Arc<Mutex<Slot>>, source: Source, config: Config, position: u64, session: u64, queued: Instant },
+    Open { slot: Arc<Mutex<Slot>>, source: Source, config: Config, position: u64, session: u64, queued: Instant, wake: Wake },
     Retire(Ready),
 }
-pub struct Lifecycle { send: mpsc::Sender<Job> }
+#[derive(Default, Clone)]
+pub struct Wake(Option<slint::Weak<crate::MainWindow>>);
+impl Wake {
+    pub fn notify(&self) {
+        if let Some(ui) = &self.0 {
+            // Only signal readiness. Ownership, session and cancellation
+            // checks stay on the UI thread, exactly as for the fallback tick.
+            let _ = ui.upgrade_in_event_loop(|ui| ui.invoke_audio_ready());
+        }
+    }
+}
+pub struct Lifecycle { send: mpsc::Sender<Job>, pub wake: Wake }
 impl Lifecycle {
+    pub fn listen(&mut self, ui: slint::Weak<crate::MainWindow>) {
+        self.wake = Wake(Some(ui));
+    }
     pub fn new() -> Self {
         let (send, receive) = mpsc::channel::<Job>();
         thread::Builder::new().name("lane-audio-lifecycle".into()).spawn(move || {
             while let Ok(job) = receive.recv() {
                 match job {
                     Job::Retire(ready) => { drop(ready.audio); drop(ready.file); }
-                    Job::Open { slot, source, config, position, session, queued } => {
+                    Job::Open { slot, source, config, position, session, queued, wake } => {
                         if matches!(*slot.lock().unwrap_or_else(|e| e.into_inner()), Slot::Cancelled) { continue; }
                         lane_platform::catalog::playback_debug(format_args!("stage=lifecycle_wait session={session} elapsed_s={:.3}", queued.elapsed().as_secs_f64()));
                         let started = Instant::now();
@@ -76,7 +90,11 @@ impl Lifecycle {
                         });
                         lane_platform::catalog::playback_debug(format_args!("stage=lifecycle_prepare session={session} elapsed_s={:.3} success={}", started.elapsed().as_secs_f64(), result.is_ok()));
                         let mut target = slot.lock().unwrap_or_else(|e| e.into_inner());
-                        if matches!(*target, Slot::Pending) { *target = Slot::Done(result); }
+                        if matches!(*target, Slot::Pending) {
+                            *target = Slot::Done(result);
+                            drop(target);
+                            wake.notify();
+                        }
                         else {
                             // Drop the lock before potentially blocking driver teardown.
                             drop(target);
@@ -86,11 +104,11 @@ impl Lifecycle {
                 }
             }
         }).expect("start audio lifecycle worker");
-        Self { send }
+        Self { send, wake: Wake::default() }
     }
     pub fn open(&self, source: Source, prefs: &Preferences, session: u64, position_ms: f64, new_history: bool) -> Pending {
         let slot = Arc::new(Mutex::new(Slot::Pending));
-        if self.send.send(Job::Open { slot: slot.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64, session, queued: Instant::now() }).is_err() {
+        if self.send.send(Job::Open { slot: slot.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64, session, queued: Instant::now(), wake: self.wake.clone() }).is_err() {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Slot::Done(Err("Audio lifecycle worker stopped".into()));
         }
         Pending { slot, session, position_ms, new_history }

@@ -2234,6 +2234,15 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 }
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
+    state.borrow_mut().desktop.listen_for_audio(ui.as_weak());
+    ui.on_audio_ready({
+        let state = Rc::downgrade(&state);
+        move || {
+            if let Some(state) = state.upgrade() && let Ok(mut state) = state.try_borrow_mut() {
+                state.desktop.accept_ready_audio();
+            }
+        }
+    });
     ui.global::<App>().on_backdrop_tick({
         let weak = ui.as_weak();
         let state = state.clone();

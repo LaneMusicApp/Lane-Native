@@ -864,6 +864,15 @@ impl Desktop {
         }
     }
 
+    pub fn listen_for_audio(&mut self, ui: slint::Weak<crate::MainWindow>) {
+        self.audio_lifecycle.listen(ui);
+    }
+
+    pub fn accept_ready_audio(&mut self) {
+        self.poll_audio_download();
+        self.poll_audio_open();
+    }
+
     pub fn tick(&mut self, advance: bool) {
         if self.output_monitor.changed(self.audio.is_some() && self.player.status == Status::Playing
             && self.player.preferences.pause_on_device_change)
@@ -873,8 +882,7 @@ impl Desktop {
             // resume, but open a fresh output stream when playback restarts.
             self.reopen_output = true;
         }
-        self.poll_audio_download();
-        self.poll_audio_open();
+        self.accept_ready_audio();
         if self.player.status == Status::Playing && self.audio.as_ref()
             .is_some_and(|audio| audio.is_playing() && !audio.output_active()) {
             self.player.set_status(Status::Loading, None);
@@ -887,7 +895,10 @@ impl Desktop {
                 if audio.output_active() || (audio.finished() && audio.submitted_ms() > 0) {
                     let session = self.player.queue().session();
                     if let Some((_, requested)) = self.play_requested.take().filter(|(id, _)| *id == session) {
-                        playback_debug(format_args!("stage=startup_pcm session={session} elapsed_s={:.3}", requested.elapsed().as_secs_f64()));
+                        if let Some(at) = audio.first_output_at() {
+                            playback_debug(format_args!("stage=startup_pcm session={session} elapsed_s={:.6} observed_lag_us={}",
+                                at.saturating_duration_since(requested).as_secs_f64(), at.elapsed().as_micros()));
+                        }
                     }
                     self.player.set_status(Status::Playing, None);
                     playback_debug(format_args!("stage=playing session={} duration_ms={:.0}", self.player.queue().session(), self.player.duration_ms));
@@ -1315,6 +1326,7 @@ impl Desktop {
         // Capture at scheduling time: a clear/limit change before the worker
         // starts must invalidate this request too.
         let generation = cache.as_ref().map(AudioCache::generation);
+        let wake = self.audio_lifecycle.wake.clone();
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
@@ -1415,7 +1427,9 @@ impl Desktop {
                     }
                     // Device preparation may start as soon as the validated
                     // file is available; disk cache copying is not on its path.
-                    if sender.send(Ok(audio.clone())).is_ok() && !audio.is_streaming()
+                    if sender.send(Ok(audio.clone())).is_err() { return; }
+                    wake.notify();
+                    if !audio.is_streaming()
                         && let (Some(cache), Some(generation)) = (cache, generation)
                         && !flag.load(Ordering::Relaxed) {
                         if let Some(retrieved_quality) = store_quality {
@@ -1427,7 +1441,7 @@ impl Desktop {
                 }
                 Err(error) => {
                     playback_debug(format_args!("stage=fetch_failed session={session} track={id:?} elapsed_ms={} error={error}", started.elapsed().as_millis()));
-                    let _ = sender.send(Err(error));
+                    if sender.send(Err(error)).is_ok() { wake.notify(); }
                 }
             }
         }).map_err(|error| format!("Start audio download: {error}"))?;
