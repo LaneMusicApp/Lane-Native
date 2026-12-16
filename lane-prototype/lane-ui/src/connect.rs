@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod mirror;
+mod theme;
+use theme::Theme;
 pub(crate) use mirror::Mirror;
 
 struct Peer {
@@ -40,18 +42,8 @@ struct Session {
     device_name: String,
     outbox: RefCell<std::collections::VecDeque<Value>>,
     departed: Vec<(String, u64)>,
-    theme: (bool, String, String),
-    version: u64,
+    theme: Theme,
     pending: Option<(String, u64, u64)>,
-}
-
-fn theme(state: &State) -> (bool, String, String) {
-    let prefs = &state.desktop.player.preferences;
-    (
-        prefs.sync_theme,
-        prefs.theme_preset.clone(),
-        prefs.custom_color.clone(),
-    )
 }
 
 fn wire(track: &Track) -> Option<Value> {
@@ -147,8 +139,7 @@ impl Session {
             last_session: None,
             was_active: false,
             last_state: None,
-            theme: theme(state),
-            version: now(),
+            theme: Theme::from(&state.desktop.player.preferences),
             pending: None,
         }
     }
@@ -376,9 +367,7 @@ impl Session {
             "hello" => {
                 if value["requestState"] != false {
                     self.broadcast(&settings, state, true);
-                    if self.theme.0 {
-                        self.send_theme(&settings);
-                    }
+                    self.send_theme(&settings);
                 }
             }
             "bye" => {
@@ -453,6 +442,7 @@ impl Session {
                         && old.id == id
                     {
                         remote.commands = std::mem::take(&mut old.commands);
+                        remote.overloaded = old.overloaded;
                         remote.unmuted = old.unmuted;
                     }
                     let missing = remote
@@ -471,34 +461,11 @@ impl Session {
                 }
             }
             "theme-settings" => {
-                let incoming = &value["settings"];
-                let version = incoming["themeVersion"].as_u64().unwrap_or(0);
-                if !self.theme.0 || version <= self.version || version > now() + 60_000 {
-                    return;
-                }
                 let prefs = &mut state.desktop.player.preferences;
-                if incoming["syncEnabled"] == false {
-                    prefs.sync_theme = false;
-                } else if incoming["syncEnabled"] == true
-                    && let Some(preset) = incoming["preset"].as_str()
-                    && crate::settings::theme_index(preset).is_some()
-                {
-                    if preset == "custom"
-                        && let Some(color) = incoming["customColor"].as_str()
-                        && color.len() == 7
-                        && color.starts_with('#')
-                        && color[1..].bytes().all(|c| c.is_ascii_hexdigit())
-                    {
-                        prefs.custom_color = color.to_owned();
-                    }
-                    prefs.theme_preset = preset.to_owned();
-                } else {
-                    return;
-                }
+                if !theme::merge(prefs, &value["settings"]) { return; }
+                self.theme = Theme::from(&*prefs);
                 crate::settings::publish(ui, prefs);
                 state.save_playback_preferences(ui);
-                self.theme = theme(state);
-                self.version = version;
             }
             "takeover" if addressed => {
                 let Some(tracks) = value["queue"].as_array().filter(|q| q.len() <= 8) else {
@@ -632,8 +599,9 @@ impl Session {
     }
 
     fn send_theme(&self, settings: &Settings) {
-        self.send(settings, json!({"t":"theme-settings","settings":{"syncEnabled":self.theme.0,
-            "preferenceVersion":self.version,"themeVersion":self.version,"preset":self.theme.1,"customColor":self.theme.2}}));
+        if self.theme.preference_version > 0 {
+            self.send(settings, json!({"t":"theme-settings","settings":self.theme}));
+        }
     }
 
     fn select(&mut self, settings: &Settings, state: &State, index: i32) {
@@ -657,6 +625,9 @@ impl Session {
     }
 
     fn flush(&self, settings: &Settings, remote: &mut Mirror) {
+        if std::mem::take(&mut remote.overloaded) {
+            settings.set_pairing_status("Couldn’t complete this step. Try again.".into());
+        }
         while let Some(action) = remote.commands.first() {
             if !self.send(settings, json!({"t":"cmd","to":remote.id,"action":action})) {
                 settings.set_pairing_status(
@@ -692,6 +663,7 @@ fn detach(ui: &MainWindow, state: &mut State) {
 }
 
 pub(super) fn clear(settings: &Settings) {
+    settings.set_connect_channel("".into());
     settings.set_connect_linked(false);
     settings.set_peer_phones(ModelRc::default());
     settings.set_playing_peer(-1);
@@ -845,6 +817,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             detach(&ui, &mut state.borrow_mut());
             clear(&settings);
             settings.set_pairing_code(code.into());
+            settings.set_connect_channel(session.link.fingerprint.as_str().into());
             settings.set_pairing_status("Connecting…".into());
             *active.borrow_mut() = Some(session);
         }
@@ -886,6 +859,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             if auto && active.is_none() && now() >= retry_at && owner.is_some() {
                 match Session::open(&state, None, None, &settings) {
                     Ok(session) => {
+                        settings.set_connect_channel(session.link.fingerprint.as_str().into());
                         *active = Some(session);
                         settings.set_connect_linked(false);
                         settings.set_pairing_status("Connecting…".into());
@@ -944,9 +918,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                 session.device_name = name.to_string();
                 session.send(&settings, json!({"t":"hello","requestState":true}));
                 session.broadcast(&settings, &state.borrow(), true);
-                if session.theme.0 { session.send_theme(&settings); }
+                session.send_theme(&settings);
             }
-            if let Some(remote) = &mut state.borrow_mut().mirror { session.flush(&settings, remote); }
+            if let Some(remote) = &mut state.borrow_mut().mirror {
+                session.flush(&settings, remote);
+                if remote.needs_snapshot(session.probe) {
+                    session.probe(&settings);
+                }
+            }
         }
         let old = session.peers.len();
         session.peers.retain(|p| now().saturating_sub(p.seen) < 150_000);
@@ -978,12 +957,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
         if online {
             session.broadcast(&settings, &state, false);
         }
-        let current = theme(&state);
-        if current != session.theme {
-            let send = session.theme.0 || current.0;
-            session.theme = current;
-            session.version = now();
-            if send { session.send_theme(&settings); }
+        let prefs = &state.desktop.player.preferences;
+        if !session.theme.matches(prefs) {
+            session.theme = Theme::from(prefs);
+            if online { session.send_theme(&settings); }
         }
     });
     timer

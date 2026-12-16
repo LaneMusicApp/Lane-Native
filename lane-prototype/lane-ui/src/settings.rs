@@ -1498,7 +1498,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     OptionId::Prompt => &mut prefs.youtube_prompt,
                     OptionId::SyncLibrary => &mut prefs.youtube_library,
                     OptionId::AlsoLike => &mut prefs.yandex_also_like,
-                    OptionId::SyncTheme => &mut prefs.sync_theme,
+                    OptionId::SyncTheme => {
+                        if prefs.sync_theme != value {
+                            let now = lane_platform::connect::now();
+                            prefs.theme_preference_version = now.max(prefs.theme_preference_version.saturating_add(1));
+                            if value {
+                                prefs.theme_version = now.max(prefs.theme_version.saturating_add(1));
+                            }
+                        }
+                        &mut prefs.sync_theme
+                    }
                     OptionId::ConnectAccount => &mut prefs.connect_account,
                     OptionId::DownloadLikes => &mut prefs.download_likes,
                     OptionId::Presence => &mut prefs.discord.enabled,
@@ -1897,6 +1906,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let prefs = &mut state.desktop.player.preferences;
             if prefs.theme_preset == id { return; }
             prefs.theme_preset = id.into();
+            prefs.theme_version = lane_platform::connect::now().max(prefs.theme_version.saturating_add(1));
             publish(&ui, prefs);
             state.save_playback_preferences(&ui);
         }
@@ -1921,7 +1931,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             };
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
-            prefs.custom_color = format!("#{color:06x}");
+            let color = format!("#{color:06x}");
+            if prefs.custom_color == color { return true; }
+            prefs.custom_color = color;
+            prefs.theme_version = lane_platform::connect::now().max(prefs.theme_version.saturating_add(1));
             publish(&ui, prefs);
             state.save_playback_preferences(&ui);
             true

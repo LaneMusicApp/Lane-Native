@@ -5402,9 +5402,9 @@ component DevicePicker inherits Rectangle {
             }
             for peer[i] in Settings.peers: DeviceRow {
                 name: peer; phone: Settings.peer-phones[i]; playing: i == Settings.playing-peer;
-                clicked => { if !self.playing { Settings.transfer(i); } }
+                clicked => { if !self.playing { Settings.transfer(i); } App.devices-open = false; }
             }
-            if Settings.pairing-status != "": Rectangle {
+            if Settings.pairing-status != "" && Settings.pairing-status != "Connected": Rectangle {
                 height: message.preferred-height + 16px;
                 message := Text {
                     x: 12px; width: parent.width - 24px;

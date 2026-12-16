@@ -7,8 +7,10 @@ pub(crate) struct Mirror {
     pub(super) id: String,
     pub(super) epoch: u64,
     pub(super) commands: Vec<Value>,
+    pub(super) overloaded: bool,
     pub(crate) queue: Vec<Track>,
     pub(crate) dirty: Cell<bool>,
+    received: std::time::Instant,
     at: u64,
     position_ms: f64,
     playing: bool,
@@ -29,7 +31,8 @@ impl Mirror {
         }
         let time = now();
         Some(Self {
-            id: id.into(), epoch, queue, dirty: Cell::new(true), commands: vec![],
+            id: id.into(), epoch, queue, dirty: Cell::new(true), commands: vec![], overloaded: false,
+            received: std::time::Instant::now(),
             at: data["at"].as_u64().unwrap_or(time).clamp(time.saturating_sub(5000), time),
             position_ms: data["positionMs"].as_f64().unwrap_or_default().max(0.0),
             playing: data["status"] == "playing", loading: data["status"] == "loading",
@@ -38,6 +41,13 @@ impl Mirror {
             rate: data["rate"].as_f64().unwrap_or(1.).clamp(0.25, 4.) as f32,
             pitch: data["pitch"].as_f64().unwrap_or(0.).clamp(-24., 24.) as f32,
         })
+    }
+
+    // Local seek/rate updates change `at` but are not proof of peer activity.
+    pub(super) fn needs_snapshot(&self, last_probe: Option<std::time::Instant>) -> bool {
+        let stale = std::time::Duration::from_secs(if self.loading { 5 } else { 50 });
+        self.received.elapsed() >= stale
+            && last_probe.is_none_or(|t| t.elapsed() >= stale.max(std::time::Duration::from_secs(10)))
     }
 
     pub(crate) fn position(&self) -> f64 {
@@ -59,36 +69,50 @@ impl Mirror {
         app.set_pitch_semitones(self.pitch);
     }
 
-    fn push(&mut self, action: Value) {
-        // Collapse slider drags between relay flushes without dropping discrete skips.
-        if matches!(action["type"].as_str(), Some("seek" | "volume" | "rate" | "pitch")) {
-            self.commands.retain(|a| a["type"] != action["type"]);
+    fn reserve(&mut self, kind: &str) -> bool {
+        // A skip/load changes the meaning of a seek; coalesce only within
+        // the trailing batch of slider commands.
+        let slider = |s: &str| matches!(s, "seek" | "volume" | "rate" | "pitch");
+        if slider(kind) {
+            let start = self.commands.iter().rposition(|a| !slider(a["type"].as_str().unwrap_or("")))
+                .map_or(0, |i| i + 1);
+            if let Some(i) = self.commands[start..].iter().position(|a| a["type"] == kind) {
+                self.commands.remove(start + i);
+            }
         }
-        if self.commands.len() < 32 { self.commands.push(action); }
+        if self.commands.len() >= 32 {
+            self.overloaded = true;
+            return false;
+        }
+        true
     }
 
     pub(crate) fn toggle(&mut self) {
+        if !self.reserve("toggle") { return; }
         self.position_ms = self.position();
         self.at = now();
         self.playing = !(self.playing || self.loading);
         self.loading = false;
-        self.push(json!({"type": if self.playing { "play" } else { "pause" }}));
+        self.commands.push(json!({"type": if self.playing { "play" } else { "pause" }}));
     }
 
     pub(crate) fn skip(&mut self, next: bool) {
-        self.push(json!({"type": if next { "next" } else { "prev" }}));
+        if !self.reserve("skip") { return; }
+        self.commands.push(json!({"type": if next { "next" } else { "prev" }}));
     }
 
     pub(crate) fn seek(&mut self, fraction: f32) {
+        if !self.reserve("seek") { return; }
         self.position_ms = fraction.clamp(0., 1.) as f64 * self.queue[0].duration_ms;
         self.at = now();
-        self.push(json!({"type":"seek","positionMs":self.position_ms}));
+        self.commands.push(json!({"type":"seek","positionMs":self.position_ms}));
     }
 
     pub(crate) fn volume(&mut self, value: f32) {
+        if !self.reserve("volume") { return; }
         if self.volume > 0. { self.unmuted = self.volume; }
         self.volume = value.clamp(0., 1.);
-        self.push(json!({"type":"volume","volume":self.volume}));
+        self.commands.push(json!({"type":"volume","volume":self.volume}));
     }
 
     pub(crate) fn mute(&mut self) {
@@ -96,21 +120,23 @@ impl Mirror {
     }
 
     pub(crate) fn rate(&mut self, value: f32) {
+        if !self.reserve("rate") { return; }
         self.position_ms = self.position();
         self.at = now();
         self.rate = value;
-        self.push(json!({"type":"rate","rate":value}));
+        self.commands.push(json!({"type":"rate","rate":value}));
     }
 
     pub(crate) fn pitch(&mut self, value: f32) {
+        if !self.reserve("pitch") { return; }
         self.pitch = value;
-        self.push(json!({"type":"pitch","semitones":value}));
+        self.commands.push(json!({"type":"pitch","semitones":value}));
     }
 
     pub(crate) fn load(&mut self, tracks: &[Track], start: usize) -> bool {
-        if tracks.get(start).and_then(wire).is_none() { return false; }
+        if tracks.get(start).and_then(wire).is_none() || !self.reserve("load") { return false; }
         let queue: Vec<_> = tracks.iter().skip(start).take(8).filter_map(wire).collect();
-        self.push(json!({"type":"load","queue":queue,"index":0,"context":null}));
+        self.commands.push(json!({"type":"load","queue":queue,"index":0,"context":null}));
         true
     }
 
@@ -123,9 +149,33 @@ impl Mirror {
 
     pub(crate) fn reorder(&mut self, from: i32, to: i32) {
         if from <= 0 || to <= 0 || from.max(to) as usize >= self.queue.len() { return; }
+        if !self.reserve("reorder") { return; }
         let track = self.queue.remove(from as usize);
         self.queue.insert(to as usize, track);
         self.dirty.set(true);
-        self.push(json!({"type":"reorder","fromIndex":from-1,"toIndex":to-1}));
+        self.commands.push(json!({"type":"reorder","fromIndex":from-1,"toIndex":to-1}));
     }
+}
+
+#[test]
+fn delayed_snapshot_and_command_backpressure_preserve_transport_order() {
+    use std::time::{Duration, Instant};
+    let data = json!({"track":{"id":"fixture:1","title":"Test","artists":"A","durationMs":12000},
+                      "status":"loading"});
+    let mut m = Mirror::snapshot("fixture", 1, &data).unwrap();
+    assert!(!m.needs_snapshot(None));
+    m.received -= Duration::from_secs(6);
+    m.seek(0.25);
+    m.skip(true);
+    m.seek(0.5);
+    m.seek(0.75);
+    assert!(m.needs_snapshot(None));
+    assert!(!m.needs_snapshot(Some(Instant::now())));
+    assert_eq!(m.commands.len(), 3);
+    assert_eq!(m.commands[0]["positionMs"], 3000.);
+    assert_eq!(m.commands[2]["positionMs"], 9000.);
+    for _ in 3..32 { m.skip(true); }
+    m.toggle();
+    assert!(m.loading && m.overloaded);
+    assert_eq!(m.commands.len(), 32);
 }

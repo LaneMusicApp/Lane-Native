@@ -1589,7 +1589,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "settings-youtube-screenshot" => Some(SettingsPage::Youtube),
         "settings-spotify-screenshot" => Some(SettingsPage::Spotify),
         "settings-yandex-screenshot" => Some(SettingsPage::Yandex),
-        "settings-connect-screenshot" => Some(SettingsPage::Connect),
+        "settings-connect-screenshot" | "settings-peers-screenshot" => Some(SettingsPage::Connect),
         "settings-discord-screenshot" => Some(SettingsPage::Discord),
         "settings-profile-screenshot" => Some(SettingsPage::Profile),
         "settings-storage-screenshot" => Some(SettingsPage::Storage),
@@ -1598,6 +1598,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } {
         ui.global::<App>().invoke_nav(4);
         ui.global::<Settings>().invoke_select_page(page);
+        if options.scenario == "settings-peers-screenshot" && !account_enabled {
+            let settings = ui.global::<Settings>();
+            settings.set_connect_channel("abcdef".into());
+            settings.set_device_name("PC (Fedora Linux)".into());
+            settings.set_connect_linked(true);
+            settings.set_peer_phones(ModelRc::new(VecModel::from(vec![true])));
+            settings.set_peers(ModelRc::new(VecModel::from(vec!["Phone (A17)".into()])));
+            settings.set_playing_peer(0);
+        }
     }
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));

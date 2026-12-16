@@ -253,6 +253,7 @@ fn response(
 }
 
 pub struct Link {
+    pub fingerprint: String,
     pub send: mpsc::SyncSender<Value>,
     pub events: mpsc::Receiver<Event>,
     closed: Arc<AtomicBool>,
@@ -264,6 +265,7 @@ impl Link {
         let (_, events) = mpsc::sync_channel(1);
         (
             Self {
+                fingerprint: String::new(),
                 send,
                 events,
                 closed: Arc::default(),
@@ -540,6 +542,8 @@ pub fn start_account(owner: &str) -> std::io::Result<Link> {
 }
 
 fn start_link(keys: Keys) -> std::io::Result<Link> {
+    // Same short display hint as Electron's topic.slice(5, 11).
+    let fingerprint = keys.topic[5..11].to_owned();
     let keys = Arc::new(keys);
     let (send, input) = mpsc::sync_channel::<Value>(6);
     let (output, events) = mpsc::sync_channel(32);
@@ -592,6 +596,7 @@ fn start_link(keys: Keys) -> std::io::Result<Link> {
             }
         })?;
     Ok(Link {
+        fingerprint,
         send,
         events,
         closed,
