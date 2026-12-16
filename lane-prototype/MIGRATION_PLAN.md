@@ -10,6 +10,14 @@ Lane, уменьшив потребление ресурсов, не измен�
 Продолжение с чистого `fbcb045` (ещё шесть коммитов). Сначала проверены
 предыдущие 18 разделов и `git worktree list`. Launcher → main `7026d5a`.
 
+* P1 World: раньше частичные успехи терялись при рестарте, а после полного
+  ответа сбрасывались все индивидуальные TTL. Теперь `world_parts` отдельно
+  от последнего полного снимка, проверяются рынок, возраст, размер и уникальность.
+  `cargo test --locked -p lane-ui -j 2 trends::tests` 6/6 UNIT VERIFIED:
+  после BR 500 и сериализации запрошен только BR, TTL от старейшего успеха.
+  `cargo test --locked -p lane-platform -j 2 catalog::live_ -- --ignored --nocapture`
+  поиск 24/25 LIVE VERIFIED, weekly/all-time 20/20, Apple HTTP 500 (1 failed).
+
 * P0 SoundCloud: пустой URI EXT-X-MAP разрешался в адрес самого плейлиста.
   Теперь пустые и незакрытые ссылки отклоняются до загрузки. На Linux
   `ALSA_CONFIG_PATH=<pcm.!default { type null }> cargo test --locked -p lane-platform -j 2 actual_output_transport -- --ignored --nocapture`
