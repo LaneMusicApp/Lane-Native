@@ -675,9 +675,11 @@ component ConnectDeviceRow inherits Rectangle {
     private property <bool> local: peer-index < 0;
     private property <bool> active: Settings.connect-linked && peer-index == Settings.playing-peer;
     height: 48px; border-radius: 10px;
-    background: active ? #ffffff12 : hit.has-hover || keys.has-focus ? Theme.hover : transparent;
+    background: active ? Theme.ink.transparentize(0.93) : hit.has-hover || keys.has-focus ? Theme.hover : transparent;
     animate background { duration: 150ms; }
     accessible-role: button;
+    accessible-checkable: true;
+    accessible-checked: root.active;
     accessible-label: device-name + (active ? ", " + Language.t("Playing") : local ? ", " + Language.t("This device") : "");
     accessible-action-default => { root.choose(); }
     function choose() {
@@ -685,9 +687,9 @@ component ConnectDeviceRow inherits Rectangle {
     }
     Rectangle {
         x: 8px; width: 32px; height: 32px; border-radius: 9px;
-        background: root.active ? #ffffff17 : #ffffff0d;
+        background: Theme.ink.transparentize(root.active ? 0.91 : 0.95);
         Image {
-            width: 17px; height: 17px;
+            width: 15px; height: 15px;
             source: root.phone ? @image-url("icons/phone.svg") : @image-url("icons/monitor.svg");
             colorize: root.active ? Theme.foreground : Theme.secondary;
         }
@@ -701,13 +703,13 @@ component ConnectDeviceRow inherits Rectangle {
         x: parent.width - self.width - 8px; height: 26px; border-radius: 13px;
         width: root.active || root.local ? min(parent.width * 0.45, label.preferred-width + (root.active ? 30px : 18px)) : 0px;
         visible: root.active || root.local;
-        background: root.active ? #ffffff14 : #ffffff0d;
-        if root.active: Rectangle { x: 9px; width: 6px; height: 6px; border-radius: 3px; background: #34d399; }
+        background: Theme.ink.transparentize(root.active ? 0.92 : 0.95);
+        if root.active: Rectangle { x: 9px; width: 6px; height: 6px; border-radius: 3px; background: #00d492; }
         label := Text {
             x: root.active ? 21px : 9px; width: max(0px, parent.width - self.x - 9px);
             text: Language.t(root.active ? "Playing" : "This device");
             color: root.active ? Theme.secondary : Theme.tertiary;
-            font-size: 11px; font-weight: 500; overflow: elide;
+            font-size: 11px; font-weight: root.active ? 500 : 400; overflow: elide;
         }
     }
     keys := FocusScope {
@@ -743,10 +745,10 @@ component ConnectSettings inherits VerticalLayout {
             title: Language.t("Device name"); description: Language.t("How this device shows up on your other devices.");
             font-family: Settings.shortcut-font;
             Rectangle {
-                width: 206px; height: 36px; border-radius: 10px; background: Theme.hover;
+                width: 220px; height: 36px; border-radius: 10px; background: Theme.hover;
                 TextInput {
                     x: 12px; width: parent.width - 24px; height: parent.height;
-                    text: Settings.device-name; font-size: 13px; color: Theme.foreground;
+                    text: Settings.device-name; font-size: 14px; color: Theme.foreground;
                     single-line: true; vertical-alignment: center; accessible-label: Language.t("Device name");
                     accepted => { Settings.rename-device(self.text); self.text = Settings.device-name; }
                     changed has-focus => {
@@ -759,7 +761,7 @@ component ConnectSettings inherits VerticalLayout {
     VerticalLayout {
         spacing: 8px;
         SectionHeading { text: Language.t("Online now"); }
-        SettingCard {
+        VerticalLayout {
             VerticalLayout {
                 padding: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 3px;
                 if Settings.connect-channel != "": ConnectDeviceRow { device-name: Settings.device-name; }
@@ -769,11 +771,11 @@ component ConnectSettings inherits VerticalLayout {
                 if Settings.connect-channel != "": Rectangle {
                     height: 21px;
                     Rectangle {
-                        x: 8px; width: 6px; height: 6px; border-radius: 3px;
-                        background: Settings.connect-linked ? #34d399 : Theme.tertiary;
+                        x: 8px; y: 9px; width: 6px; height: 6px; border-radius: 3px;
+                        background: Settings.connect-linked ? #00d492 : Theme.tertiary;
                     }
                     Text {
-                        x: 20px; width: parent.width - 28px;
+                        x: 20px; y: 4px; height: 17px; vertical-alignment: center; width: parent.width - 28px;
                         text: Language.t("Channel") + " " + Settings.connect-channel;
                         color: Theme.tertiary; font-size: 11px; font-family: Settings.shortcut-font;
                     }
@@ -790,10 +792,10 @@ component ConnectSettings inherits VerticalLayout {
         SectionHeading { text: Language.t("Pair by code"); }
         SettingCard {
             VerticalLayout {
-                padding: 14px; spacing: 12px;
+                padding: 16px; padding-top: 10px; padding-bottom: 10px; spacing: 10px;
                 Text {
                     text: Language.t("If the devices don't find each other on their own: create a code on one and enter it on the other.");
-                    color: Theme.tertiary; font-size: 12px; wrap: word-wrap;
+                    color: Theme.tertiary; font-size: 12.5px; wrap: word-wrap;
                 }
                 if Settings.pairing-code == "": HorizontalLayout {
                     spacing: 8px;
@@ -807,7 +809,7 @@ component ConnectSettings inherits VerticalLayout {
                         code := TextInput {
                             x: 12px; width: parent.width - 24px; height: 38px; single-line: true; font-size: 13px;
                             vertical-alignment: center; color: Theme.foreground; accessible-label: Language.t("Pairing code");
-                            accepted => { Settings.pair(self.text); }
+                            accepted => { if self.text != "" { Settings.pair(self.text); } }
                         }
                     }
                     SettingButton {

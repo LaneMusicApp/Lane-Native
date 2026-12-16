@@ -4,11 +4,12 @@ use lane_platform::connect::{self, Event, Health, Identity, Link, now};
 use serde_json::{Value, json};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
 mod mirror;
+mod replay;
 mod theme;
 use theme::Theme;
 pub(crate) use mirror::Mirror;
@@ -18,7 +19,6 @@ struct Peer {
     name: String,
     seen: u64,
     last_message: u64,
-    last_seq: u64,
     phone: bool,
 }
 
@@ -29,6 +29,7 @@ struct Session {
     id: String,
     peers: Vec<Peer>,
     heartbeat: u64,
+    last_sent: Cell<u64>,
     seq: u64,
     epoch: u64,
     clock: u64,
@@ -37,6 +38,8 @@ struct Session {
     last_state: Option<Value>,
     health: Health,
     started: Instant,
+    restart_at: Option<Instant>,
+    replay: replay::History,
     probe: Option<Instant>,
     identity: Option<Rc<Identity>>,
     device_name: String,
@@ -131,8 +134,11 @@ impl Session {
             peers: vec![],
             health: Health::Connecting,
             started: Instant::now(),
+            restart_at: None,
+            replay: Default::default(),
             probe: None,
             heartbeat: 0,
+            last_sent: Cell::new(0),
             seq: 0,
             epoch: 0,
             clock: 0,
@@ -166,7 +172,9 @@ impl Session {
     }
 
     fn send(&self, settings: &Settings, mut payload: Value) -> bool {
-        let time = now();
+        // A single UI tick can flush two deliberate, identical skips. Give
+        // each frame a distinct timestamp without changing the v1 envelope.
+        let time = now().max(self.last_sent.get().saturating_add(1));
         payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":"desktop","lastSeen":time});
         payload["clock"] = json!(time.max(self.clock));
         if !connect::fit_message(&mut payload) {
@@ -175,6 +183,7 @@ impl Session {
         if self.outbox.borrow().len() >= 32 {
             return false;
         }
+        self.last_sent.set(time);
         self.outbox.borrow_mut().push_back(payload);
         self.drain_outbox();
         true
@@ -320,32 +329,29 @@ impl Session {
         {
             return;
         }
-        let seq = if is_state {
-            value["state"]["seq"].as_u64().unwrap_or(0)
-        } else {
-            0
-        };
+        let addressed = value["to"] == self.id;
+        if !self.replay.accept(id, sent, addressed, &value) {
+            return;
+        }
         if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
             if sent < peer.last_message {
-                return;
+                // A heartbeat on the faster relay can overtake a snapshot.
+                // Apply the snapshot without rolling back the device name.
+                if !is_state {
+                    return;
+                }
+            } else {
+                peer.phone = from["kind"] == "phone";
+                peer.seen = now();
+                peer.last_message = sent;
+                peer.name = name.chars().take(40).collect();
             }
-            if is_state && peer.last_seq > 0 && seq <= peer.last_seq {
-                return;
-            }
-            if seq > 0 {
-                peer.last_seq = seq;
-            }
-            peer.phone = from["kind"] == "phone";
-            peer.seen = now();
-            peer.last_message = sent;
-            peer.name = name.chars().take(40).collect();
         } else if self.peers.len() < 32 {
             self.peers.push(Peer {
                 id: id.into(),
                 name: name.chars().take(40).collect(),
                 seen: now(),
                 last_message: sent,
-                last_seq: seq,
                 phone: from["kind"] == "phone",
             });
         } else {
@@ -358,7 +364,6 @@ impl Session {
                 .unwrap_or(0),
         );
         self.refresh_epoch(state);
-        let addressed = value["to"] == self.id;
         let playing = matches!(
             state.desktop.player.status,
             Status::Playing | Status::Loading
@@ -372,6 +377,7 @@ impl Session {
             }
             "bye" => {
                 self.peers.retain(|p| p.id != id);
+                self.replay.forget_state(id);
                 if self.departed.len() == 32 {
                     self.departed.remove(0);
                 }
@@ -644,7 +650,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         if self.identity.is_some() {
             // Never read a replacement account's preferences for the old channel.
-            let time = now();
+            let time = now().max(self.last_sent.get().saturating_add(1));
             let _ = self
                 .link
                 .send
@@ -713,7 +719,15 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let snapshot = json!({"t":"state","from":peer,"state":{
         "track":track,"queue":[track,wire(state.desktop.player.queue().current().unwrap())],
         "positionMs":6000,"volume":0.75,"status":"playing","seq":6,"epoch":now()+2000}});
+    // A faster presence relay overtakes the snapshot after reconnection.
+    session.peers.clear();
+    let mut heartbeat = peer.clone();
+    heartbeat["lastSeen"] = json!(peer["lastSeen"].as_u64().unwrap() + 1);
+    heartbeat["name"] = json!("Renamed");
+    session.receive(ui, state, json!({"t":"hello","from":heartbeat,"requestState":false}));
     session.receive(ui, state, snapshot.clone());
+    assert_eq!(session.peers.len(), 1);
+    assert_eq!(session.peers[0].name, "Renamed");
     assert_eq!(app.get_now_title(), "Remote track");
     assert!(app.get_playing());
     assert_eq!(state.mirror.as_ref().unwrap().queue.len(), 2);
@@ -756,7 +770,7 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let request = replies.try_recv().unwrap();
     assert_eq!(request["to"], "fixture");
     assert_eq!(request["action"], json!({"type":"transfer","to":local}));
-    session.receive(ui, state, json!({"t":"bye","from":peer}));
+    session.receive(ui, state, json!({"t":"bye","from":heartbeat}));
     assert!(state.mirror.is_none());
     session.receive(ui, state, json!({"t":"hello","from":peer}));
     assert!(
@@ -872,6 +886,35 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             }
         }
         let Some(session) = active.as_mut() else { return };
+        // A stopped worker is different from a transient relay outage. Reopen
+        // the original channel only after the owner/lock checks above.
+        if let Some(deadline) = session.restart_at {
+            if Instant::now() < deadline {
+                return;
+            }
+            let link = if session.automatic {
+                let Some(owner) = session.owner.as_deref() else { return };
+                connect::start_account(owner)
+            } else {
+                let code = settings.get_pairing_code();
+                if code.is_empty() {
+                    active.take();
+                    clear(&settings);
+                    return;
+                }
+                connect::start(code.as_str())
+            };
+            let Ok(link) = link else {
+                session.restart_at = Some(Instant::now() + Duration::from_secs(30));
+                return;
+            };
+            session.link = link;
+            session.restart_at = None;
+            session.health = Health::Connecting;
+            session.started = Instant::now();
+            session.probe = None;
+            settings.set_pairing_status("Connecting…".into());
+        }
         let mut changed = false;
         session.drain_outbox();
         let mut sync = false;
@@ -880,11 +923,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    active.take();
+                    session.restart_at = Some(Instant::now() + Duration::from_secs(6));
+                    session.health = Health::Offline;
+                    session.pending = None;
+                    session.peers.clear();
+                    session.outbox.get_mut().clear();
                     detach(&ui, &mut state.borrow_mut());
-                    clear(&settings);
+                    settings.set_connect_linked(false);
+                    settings.set_peer_phones(ModelRc::default());
+                    settings.set_peers(ModelRc::default());
                     settings.set_pairing_status("Offline · Retrying…".into());
-                    retry_at = now() + 6_000;
                     return;
                 }
             };
