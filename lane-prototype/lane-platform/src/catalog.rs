@@ -569,7 +569,7 @@ impl Catalog {
         }
         let response = self.client.get(format!("https://lane-app.site/v1/public/shares/{token}"))
             .send().ok()?.error_for_status().ok()?;
-        let share: Share = serde_json::from_reader(response.take(2 * 1024 * 1024)).ok()?;
+        let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024))).ok()?;
         let mut profile = share.profile;
         if share.id != token || share.kind != "profile" || !matches!(profile.backend.as_str(), "liner" | "hyprr")
             || profile.social.id.is_empty() || !valid_profile_query(&profile.social.username, true)
@@ -595,7 +595,7 @@ impl Catalog {
         let response = request.send().map_err(|_| "Public profile unavailable".to_owned())?;
         if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
         if !response.status().is_success() { return Err(format!("Public profile: HTTP {}", response.status().as_u16())); }
-        let share: Share = serde_json::from_reader(response.take(2 * 1024 * 1024))
+        let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024)))
             .map_err(|_| "Invalid public profile response".to_owned())?;
         if share.kind != "profile" { return Ok(None); }
         Ok(share.profile.filter(|profile| !profile.social.id.is_empty() && valid_profile_query(&profile.social.username, true)
@@ -1821,7 +1821,11 @@ fn json<T: DeserializeOwned>(request: RequestBuilder, service: &str) -> Result<T
         request.header(reqwest::header::ACCEPT, "application/json"),
         service,
     )?;
-    serde_json::from_reader(response.take(2 * 1024 * 1024)).map_err(|error| {
+    // serde_json's reader requests individual bytes. Buffer below the
+    // parser so a large chart/search body doesn't re-enter reqwest's
+    // blocking runtime for every byte within the same request deadline.
+    let reader = std::io::BufReader::new(response.take(2 * 1024 * 1024));
+    serde_json::from_reader(reader).map_err(|error| {
         eprintln!("{service} response: {error}");
         format!("{service}: invalid catalog response")
     })

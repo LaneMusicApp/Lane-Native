@@ -154,11 +154,19 @@ impl Profile {
             });
         }
         drop(sender);
-        let deadline = Instant::now() + Duration::from_millis(4500);
+        let soft_deadline = Instant::now() + Duration::from_millis(4500);
+        // With no history or likes, abandoning all four in-flight requests
+        // at 4.5 s makes a slow catalog indistinguishable from an empty one.
+        // Wait only for the first usable pool, never start additional jobs.
+        let cold_deadline = soft_deadline + Duration::from_millis(7500);
         let mut pool = Vec::new();
         let mut seen = HashSet::new();
         while pool.len() < 60 && !self.language_cache.cancelled.load(Ordering::Relaxed) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+            let deadline = if cold && pool.is_empty() { cold_deadline } else { soft_deadline };
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                if pool.is_empty() { self.language_cache.unavailable.store(true, Ordering::Relaxed); }
+                break;
+            };
             let tracks = match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(Ok(tracks)) => tracks,
                 Ok(Err(_)) => { self.language_cache.unavailable.store(true, Ordering::Relaxed); continue; }
@@ -171,7 +179,6 @@ impl Profile {
                 break;
             }
         }
-        if pool.is_empty() && Instant::now() >= deadline { self.language_cache.unavailable.store(true, Ordering::Relaxed); }
         cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         pool.truncate(60);
         if !pool.is_empty() && let Ok(mut cache) = self.mood_pool.lock() { *cache = Some((Instant::now(), pool.clone())); }
