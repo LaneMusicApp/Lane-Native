@@ -144,19 +144,36 @@ impl Taste {
     }
 
     pub fn seeds(&self, popular: &[Track], character: Character, use_pool: bool, avoid: &HashSet<String>, rng: &mut fastrand::Rng) -> Vec<Track> {
-        let mut pool: Vec<_> = if use_pool || character == Character::Popular || self.seeds.is_empty() {
-            popular.iter().filter(|track| is_vibe_track(track)).map(|track| (track.clone(), 0.25 + 4.0 * self.affinity(track).max(0.0))).collect()
+        let from_pool = !popular.is_empty() && (use_pool || character == Character::Popular || self.seeds.is_empty());
+        let mut pool: Vec<_> = if from_pool {
+            popular.iter().filter(|track| is_vibe_track(track) && !self.less_tracks.contains(&track.id))
+                .map(|track| {
+                    let affinity = self.affinity(track);
+                    let weight = if affinity < 0.0 { 0.025 } else { 0.25 + 4.0 * affinity };
+                    (track.clone(), weight)
+                }).collect()
         } else {
             self.seeds.iter().filter(|(track, _)| is_vibe_track(track)).take(250).cloned().collect()
         };
-        if pool.is_empty() {
-            pool.extend(self.seeds.iter().filter(|(track, _)| is_vibe_track(track)).take(250).cloned());
-        }
         let mut seen = HashSet::new();
         pool.retain(|(track, _)| seen.insert(track.id.clone()));
         for (track, weight) in &mut pool { if avoid.contains(&track.id) { *weight *= 0.1; } }
         let mut out = Vec::new();
         let mut artists = HashSet::new();
+        // Reserve a personal match before the other draws so the four radio
+        // requests stay distinct even when the pool has just one known song.
+        if from_pool {
+            let personal: HashSet<_> = self.seeds.iter().map(|(track, _)| &track.id).collect();
+            let matches: Vec<_> = pool.iter().enumerate()
+                .filter(|(_, (track, _))| !avoid.contains(&track.id)
+                    && personal.contains(&track.id) && self.affinity(track) > 0.0)
+                .map(|(index, _)| index).collect();
+            if !matches.is_empty() {
+                let (track, _) = pool.remove(matches[rng.usize(..matches.len())]);
+                artists.insert(artist_key(&track));
+                out.push(track);
+            }
+        }
         while out.len() < 4 && !pool.is_empty() {
             let total: f64 = pool.iter().map(|(_, weight)| weight.max(0.0001)).sum();
             let mut r = rng.f64() * total;
@@ -312,6 +329,23 @@ mod tests {
         assert_eq!(Character::from_context(Some(&context)), Some(Character::Favorite));
         assert_eq!(Mood::from_context(Some(&context)), Mood::Calm);
         assert_eq!(Mood::from_context(Some("my-vibe")), Mood::Any);
+    }
+
+    #[test]
+    fn pooled_seeds_keep_a_personal_match_without_reusing_a_recent_or_demoted_like() {
+        let likes = vec![song("recent", "A"), song("less", "B"), song("match", "C")];
+        let mut taste = Taste::build(&likes, &[], &[], &[]);
+        taste.downrank(&HashSet::from(["less".into()]), &HashSet::new());
+        let mut pool = likes;
+        pool.extend((0..50).map(|i| song(&format!("new{i}"), &format!("Artist {i}"))));
+        let avoid = HashSet::from(["recent".into()]);
+        let mut rng = fastrand::Rng::with_seed(73);
+        for _ in 0..20 {
+            let seeds = taste.seeds(&pool, Character::Default, true, &avoid, &mut rng);
+            assert!(seeds.iter().any(|t| t.id == "match"));
+            assert!(seeds.iter().all(|t| t.id != "less"));
+            assert_eq!(seeds.iter().map(|t| &t.id).collect::<HashSet<_>>().len(), 4);
+        }
     }
 
     #[test]

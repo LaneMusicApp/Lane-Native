@@ -10,6 +10,18 @@ Lane, уменьшив потребление ресурсов, не измен�
 Продолжение с чистого `fbcb045` (ещё шесть коммитов). Сначала проверены
 предыдущие 18 разделов и `git worktree list`. Launcher → main `7026d5a`.
 
+* P1 My Vibe IMPLEMENTED: сравнение `vibeTaste.ts`/`vibeController.ts` показало,
+  что при mood-пуле терялись лайки вне выдачи и знакомый seed мог не попасть
+  в четыре запроса. Теперь отдельная выборка до 30 любимых, персональное
+  совпадение при наличии, учёт негативных оценок, fallback холодного профиля.
+  Синтетические профили не доказывают причину различий конкретных аккаунтов.
+  `cargo test --locked -p lane-ui -j 2 public_instrumental_cold_start -- --ignored --nocapture`
+  15 кандидатов за 1739 мс, partial_errors=true; не подтверждение отсутствия вокала.
+* P1 rendering: в старом release SHA256 `566052d9abeb6878eef917ebdad03fc1d1e09e64e12d178494bd11d2d4fe378f`
+  63,6% замеренного времени **рендера Vibe**, не UI целиком, на strands.
+  Для bloom и двух silk теперь одна геометрия и границы, без изменения частоты.
+  Weston software GL 1850 tracks 12 s baseline idle/cycles p95 28,60/44,16 мс.
+
 * P0 migration UNIT VERIFIED `cargo test --locked -p lane-storage -j 2` 15/15.
   Проверяются структура SQLite и длина по страницам, symlink даже с конечным
   разделителем, повреждённая квитанция, прерванные переименования и rollback.

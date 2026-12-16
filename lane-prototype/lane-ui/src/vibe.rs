@@ -509,7 +509,7 @@ impl VibeRenderer {
                     GradientStop::new(1.0, color(hi, 0.0)),
                 ]);
             }
-            let points = Self::strand(cx, cy, r * 1.02, self.time + 0.6, b);
+            let points = Self::strand_path(cx, cy, r * 1.02, self.time + 0.6, b);
             Self::stroke_lit(&mut self.glow, &mut self.scratch, &self.soft_angles, &points, r * 0.34, self.time, main, hi, 1.0, 1.0, soft_transform);
             if self.pulse > 0.02 {
                 let wave = Self::strand_path(cx, cy, r * (1.1 + (1.0 - self.pulse) * 0.6), self.time, 0.0);
@@ -545,7 +545,9 @@ impl VibeRenderer {
             let oy = cy + (self.time * 0.38 + i as f32 * 1.3).cos() * r * 0.025;
             let fade = 1.0 - spread * 0.72;
             let thick = if i % 3 == 0 { 1.6 } else { 1.0 };
-            let points = Self::strand(ox, oy, strand_r, t, b);
+            // Width and raster scale vary, but bloom and both silk passes
+            // share the same closed quadratic path and control bounds.
+            let points = Self::strand_path(ox, oy, strand_r, t, b);
             if self.mode.bloom_direct() {
                 // Optimized composite: add the soft glow strand straight into
                 // the frame image instead of routing it through a blurred
@@ -684,7 +686,7 @@ impl VibeRenderer {
         target: &mut Pixmap,
         mask: &mut Pixmap,
         angles: &[u16],
-        points: &[(f32, f32)],
+        path: &tiny_skia::Path,
         width: f32,
         time: f32,
         from: Rgb,
@@ -693,29 +695,13 @@ impl VibeRenderer {
         alpha: f32,
         transform: Transform,
     ) {
-        let n = points.len();
-        if n < 3 { return; }
-        let mut builder = PathBuilder::new();
-        let start = midpoint(points[n - 1], points[0]);
-        builder.move_to(start.0, start.1);
-        for i in 0..n {
-            let control = points[i];
-            let end = midpoint(points[i], points[(i + 1) % n]);
-            builder.quad_to(control.0, control.1, end.0, end.1);
-        }
-        builder.close();
-        let Some(path) = builder.finish() else { return };
-
         // Only visit the stroke's bounding rectangle, and calculate the
         // angular shade only on pixels actually covered by the rasterizer.
         let sx = transform.sx;
         let sy = transform.sy;
         let pad = width / 2.0 + 3.0 / sx.min(sy);
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for &(x, y) in points {
-            x0 = x0.min(x); y0 = y0.min(y);
-            x1 = x1.max(x); y1 = y1.max(y);
-        }
+        let bounds = path.bounds();
+        let (x0, y0, x1, y1) = (bounds.left(), bounds.top(), bounds.right(), bounds.bottom());
         let tw = target.width() as usize;
         let th = target.height() as usize;
         let left = (((x0 - pad) * sx).floor() as usize).min(tw);
@@ -734,7 +720,7 @@ impl VibeRenderer {
         let mut paint = Paint::default();
         paint.set_color(Color::WHITE);
         paint.anti_alias = true;
-        mask.stroke_path(&path, &paint, &Stroke {
+        mask.stroke_path(path, &paint, &Stroke {
             width, line_join: LineJoin::Round, ..Stroke::default()
         }, transform, None);
 
@@ -1286,7 +1272,7 @@ mod tests {
         let mut old_mask = clean.clone();
         old_mask.fill(Color::WHITE);
         let angles = conic_angles(120, 120, 1.0, 60.0, 60.0);
-        let points = VibeRenderer::strand(60.0, 60.0, 25.0, 0.0, 0.0);
+        let points = VibeRenderer::strand_path(60.0, 60.0, 25.0, 0.0, 0.0);
         for (target, scratch) in [(&mut clean, &mut mask), (&mut dirty, &mut old_mask)] {
             VibeRenderer::stroke_lit(target, scratch, &angles, &points, 12.0,
                 0.0, WHITE, WHITE, 1.0, 0.5, Transform::identity());
@@ -1298,7 +1284,7 @@ mod tests {
     fn conic_closed_stroke_never_accumulates_at_arc_joins() {
         let mut target = Pixmap::new(100, 100).unwrap();
         let mut mask = target.clone();
-        let points = VibeRenderer::strand(50.0, 50.0, 25.0, 0.0, 0.0);
+        let points = VibeRenderer::strand_path(50.0, 50.0, 25.0, 0.0, 0.0);
         let angles = conic_angles(100, 100, 1.0, 50.0, 50.0);
         VibeRenderer::stroke_lit(&mut target, &mut mask, &angles, &points, 12.0,
             0.0, WHITE, WHITE, 1.0, 0.5, Transform::identity());

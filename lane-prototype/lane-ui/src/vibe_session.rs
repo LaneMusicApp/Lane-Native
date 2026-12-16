@@ -199,7 +199,7 @@ impl Profile {
     }
 
     fn mood_pool(&self, catalog: &Catalog, cold: bool) -> Vec<Track> {
-        let character = if cold && self.character == Character::Default { Character::Popular } else { self.character };
+        let character = if cold { Character::Popular } else { self.character };
         let queries = pool_queries(character, self.mood, self.language);
         if queries.is_empty() { return Vec::new(); }
         if let Ok(cache) = self.mood_pool.lock() && let Some((at, pool)) = cache.as_ref()
@@ -307,11 +307,15 @@ impl Profile {
         candidates.retain(allowed);
         if self.character == Character::Popular && mood_pool.is_empty() { candidates.extend(popular.iter().cloned()); }
         candidates.extend(mood_pool.iter().cloned());
-        if self.character == Character::Favorite {
-            candidates.extend(feedback.liked_tracks.iter().filter(|track| mood_ids.is_empty() || mood_ids.contains(&track.id)).cloned());
-        }
-        if candidates.is_empty() && first && self.character != Character::Unfamiliar && self.language.any() {
+        if candidates.is_empty() && self.mood == Mood::Any && self.character != Character::Unfamiliar && self.language.any() {
             candidates.extend(feedback.liked_tracks.iter().chain(&history).chain(&popular).cloned());
+        }
+        if self.character == Character::Favorite {
+            // Mood is a ranking bonus; the language check still applies to every like.
+            let mut favorites: Vec<_> = feedback.liked_tracks.iter()
+                .filter(|track| !exclude.contains(&track.id) && !mood_ids.contains(&track.id)).collect();
+            rng.shuffle(&mut favorites);
+            candidates.extend(favorites.into_iter().take(30).cloned());
         }
         let language_pool = if self.language.instrumental() { HashSet::new() } else { mood_ids.clone() };
         let mut candidates = self.language_cache.filter(candidates, self.language, &feedback.liked_tracks, &language_pool, exclude, first);
@@ -364,6 +368,36 @@ mod tests {
         assert!(!hidden.allows(&duet));
         assert!(!hidden.toggle_artist(&artist));
         assert!(hidden.allows(&duet));
+    }
+
+    #[test]
+    fn cold_favorite_and_unfamiliar_can_start_from_the_popular_pool() {
+        let catalog = Catalog::new().unwrap();
+        for character in [Character::Favorite, Character::Unfamiliar] {
+            let profile = Profile::new(vec![], vec![], vec![], character, Mood::Any, Language::default());
+            *profile.mood_pool.lock().unwrap() = Some((Instant::now(), vec![synthetic("hit", "A")]));
+            let batch = profile.initial_batch(&catalog, &HashSet::new());
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].id, "hit");
+        }
+    }
+
+    #[test]
+    fn favorite_mood_blends_each_profiles_own_likes_with_the_same_fresh_pool() {
+        let catalog = Catalog::new().unwrap();
+        let pool: Vec<_> = (0..20).map(|i| synthetic(&format!("fresh{i}"), &format!("New {i}"))).collect();
+        for owner in ["alpha", "beta"] {
+            let likes: Vec<_> = (0..14).map(|i| synthetic(&format!("{owner}{i}"), &format!("Liked {i}"))).collect();
+            let profile = Profile::new(likes.clone(), vec![], vec![], Character::Favorite, Mood::Happy, Language::default());
+            *profile.mood_pool.lock().unwrap() = Some((Instant::now(), pool.clone()));
+            let mut hidden = Exclusions::default();
+            hidden.toggle_track(&likes[0]);
+            profile.set_exclusions(hidden);
+            let batch = profile.initial_batch(&catalog, &HashSet::from([likes[1].id.clone()]));
+            assert_eq!(batch.len(), 20);
+            assert_eq!(batch.iter().filter(|t| t.id.starts_with(owner)).count(), 12);
+            assert!(batch.iter().all(|t| t.id != likes[0].id && t.id != likes[1].id));
+        }
     }
 
     #[test]
