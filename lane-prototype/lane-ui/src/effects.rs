@@ -126,6 +126,7 @@ pub(crate) struct ViewCache {
     reverb: Option<(bool, f32)>,
     rate: Option<(RateConfig, bool)>,
     custom: Vec<Value>,
+    custom_gains: Vec<[f32; 10]>,
 }
 
 pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCache) {
@@ -160,7 +161,17 @@ pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCach
         app.set_reverb_level(reverb.1);
         cache.reverb = Some(reverb);
     }
-    if changed || cache.custom != prefs.eq_custom_presets {
+    // Most drag steps move between two non-preset curves. Keep the Slint
+    // repeaters intact unless an active badge or the preset list changes.
+    let active_changed = |curve: &[f32; 10]| {
+        (cache.enabled && cache.gains.as_ref() == Some(curve))
+            != (prefs.is_eq_enabled && gains == *curve)
+    };
+    let custom_changed = cache.custom != prefs.eq_custom_presets;
+    if cache.gains.is_none() || custom_changed || (changed && (
+        PRESETS.iter().any(|p| active_changed(&p.gains))
+            || cache.custom_gains.iter().any(active_changed)
+    )) {
         let custom = custom_presets(&prefs.eq_custom_presets);
         let group = |presets: Vec<EqPreset>| EqPresetGroup { presets: ModelRc::new(VecModel::from(presets)) };
         let mut groups: Vec<_> = (0..3).map(|category| {
@@ -172,7 +183,10 @@ pub(crate) fn publish(ui: &MainWindow, prefs: &Preferences, cache: &mut ViewCach
             id: p.id.as_str().into(), name: p.name.as_str().into(), active: prefs.is_eq_enabled && gains == p.gains, custom: true,
         }).collect()));
         app.set_eq_preset_groups(ModelRc::new(VecModel::from(groups)));
-        cache.custom.clone_from(&prefs.eq_custom_presets);
+        if custom_changed {
+            cache.custom.clone_from(&prefs.eq_custom_presets);
+            cache.custom_gains = custom.iter().map(|p| p.gains).collect();
+        }
     }
     cache.gains = Some(gains);
     cache.enabled = prefs.is_eq_enabled;

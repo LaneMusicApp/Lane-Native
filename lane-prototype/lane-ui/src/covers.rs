@@ -6,7 +6,7 @@
 //! small number of decode requests can be queued, so fast scrolling cannot
 //! produce an unbounded backlog.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -41,8 +41,9 @@ struct CoverMetrics {
     peak_pending: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CoverKey {
+    // Keep cover first: all resolutions of a slot form one ordered range.
     pub cover: usize,
     pub size: u16,
     pub corner_radius: u16,
@@ -106,7 +107,7 @@ pub struct CoverCache {
     memory_owner: Option<ArtworkCache>,
     budget: usize,
     used: usize,
-    entries: HashMap<CoverKey, Entry>,
+    entries: BTreeMap<CoverKey, Entry>,
     lru: VecDeque<CoverKey>,
     pending: HashSet<CoverKey>,
     requested: usize,
@@ -228,7 +229,7 @@ impl CoverCache {
             used: 0,
             peak_used: 0,
             queue_full: false,
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             lru: VecDeque::new(),
             pending: HashSet::new(),
             requested: 0,
@@ -280,8 +281,12 @@ impl CoverCache {
             }
         }
         // Keep the existing thumbnail visible while another resolution loads.
-        self.entries.iter().filter(|(other, _)| other.cover == key.cover
-            && other.blurred == key.blurred && (other.corner_radius == 0) == (key.corner_radius == 0))
+        // A pending binding can be evaluated repeatedly during scrolling.
+        // Search only this slot, even when the cache holds thousands of covers.
+        let first = CoverKey { size: 0, corner_radius: 0, blurred: false, ..key };
+        self.entries.range(first..).take_while(|(other, _)| other.cover == key.cover)
+            .filter(|(other, _)| other.blurred == key.blurred
+                && (other.corner_radius == 0) == (key.corner_radius == 0))
             .min_by_key(|(other, _)| other.size.abs_diff(key.size))
             .map(|(_, entry)| entry.image.clone()).unwrap_or_default()
     }
@@ -298,7 +303,8 @@ impl CoverCache {
     }
 
     fn touch(&mut self, key: CoverKey) {
-        if let Some(position) = self.lru.iter().position(|entry| *entry == key) {
+        if self.lru.back() == Some(&key) { return; }
+        if let Some(position) = self.lru.iter().rposition(|entry| *entry == key) {
             self.lru.remove(position);
         }
         self.lru.push_back(key);
@@ -385,7 +391,8 @@ impl CoverCache {
         self.entries.insert(key, Entry { image, bytes, check_at });
         self.used += bytes;
         self.peak_used = self.peak_used.max(self.used);
-        self.touch(key);
+        // New entries are absent from the LRU; refreshes were removed above.
+        self.lru.push_back(key);
         if let Some(covers) = self.decoded_covers.as_mut() {
             covers.insert(key.cover);
         }
