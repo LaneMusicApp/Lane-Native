@@ -24,6 +24,25 @@ const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
+
+fn yandex_full_cover(url: &str) -> Option<String> {
+    static SIZE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^https://avatars(?:\.mds)?\.yandex\.(?:net|ru)/get-music-content/[^?#]+/([0-9]+)x([0-9]+)([?#].*)?$").unwrap()
+    });
+    let m = SIZE.captures(url)?;
+    if m[1] != m[2] || m[1].parse::<u32>().ok()? >= 600 { return None; }
+    Some(format!("{}600x600{}", &url[..m.get(1)?.start()], &url[m.get(2)?.end()..]))
+}
+
+#[test]
+fn upgrades_only_small_square_yandex_artwork() {
+    let base = "https://avatars.mds.yandex.net/get-music-content/42/foo/";
+    assert_eq!(yandex_full_cover(&format!("{base}100x100?a=1")), Some(format!("{base}600x600?a=1")));
+    for suffix in ["900x900", "100x200", "100x100/other"] {
+        assert!(yandex_full_cover(&format!("{base}{suffix}")).is_none());
+    }
+    assert!(yandex_full_cover("https://cdn.invalid/get-music-content/a/50x50").is_none());
+}
 pub const COUNTRY_TRACKS: usize = 30;
 
 #[derive(Debug)]
@@ -988,6 +1007,15 @@ impl Catalog {
     }
 
     pub fn cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        if let Some(full) = yandex_full_cover(url)
+            && let Ok(bytes) = self.fetch_cover(&full)
+        {
+            return Ok(bytes);
+        }
+        self.fetch_cover(url)
+    }
+
+    fn fetch_cover(&self, url: &str) -> Result<Vec<u8>, String> {
         use base64::{Engine, engine::general_purpose};
         if let Some((kind, data)) = url.split_once(',')
             && matches!(kind, "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64")

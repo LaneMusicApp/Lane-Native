@@ -2,6 +2,10 @@ import { Palette } from "std-widgets.slint";
 import { Language } from "language.slint";
 
 export global Shell {
+    public pure function provider-cover(source: string) -> image {
+        return source == "spotify" ? @image-url("icons/spotify-playlist-cover.svg")
+            : source == "yandex" ? @image-url("icons/yandex-playlist-cover.svg") : @image-url("");
+    }
     in-out property <length> window-width;
     in-out property <length> window-height;
     in-out property <bool> expanded: false;
@@ -58,11 +62,13 @@ export global Theme {
 
 // A pinned playlist / artist in the side menu (SidebarPins.tsx).
 export struct SidebarPin {
+    provider: string,
     title: string,
     cover: image,
     cover-slot: int,
     round: bool,
-    active: bool,
+    id: string,
+    kind: int,
 }
 
 export component ChromeButton inherits Rectangle {
@@ -173,6 +179,12 @@ export component LaneSidebar inherits Rectangle {
     callback navigate(int);
     callback drag(bool);
     callback open-pin(int);
+    callback move-pin(int, int);
+    in property <string> current-id;
+    in property <int> current-kind;
+    in property <bool> reorder-enabled;
+    private property <int> drag-index: -1;
+    private property <int> drop-index: -1;
     callback pin-menu(int, length, length);
     pure callback pin-art(int, bool) -> image;
     function track-tooltip(active: bool, label: string, center: length) {
@@ -257,16 +269,23 @@ export component LaneSidebar inherits Rectangle {
         background: Theme.border;
     }
     pin-list := Flickable {
+        interactive: root.drag-index < 0;
         x: 11px; y: 285px; width: parent.width - 22px; height: max(0px, parent.height - 345px);
         content-height: max(self.height, root.pins.length * 46px - 10px);
         content-width: self.width;
         for pin[i] in root.pins: Rectangle {
             x: 0px;
             y: i * 46px;
+            property <bool> dragging: root.drag-index == i && root.drop-index >= 0;
             width: pin-list.width;
             height: 36px;
             border-radius: 8px;
-            background: pin-hit.has-hover ? Theme.hover : transparent;
+            background: root.drop-index == i ? Theme.active : pin-hit.has-hover ? Theme.hover : transparent;
+            opacity: self.dragging ? 0.55 : 1;
+            if root.drop-index == i && root.drag-index != i: Rectangle {
+                height: 2px; y: i < root.drag-index ? 0px : parent.height - self.height;
+                background: Theme.accent;
+            }
             animate background { duration: 150ms; }
             accessible-role: button;
             accessible-label: pin.title;
@@ -275,23 +294,27 @@ export component LaneSidebar inherits Rectangle {
                 x: 0px;
                 width: 36px;
                 height: 36px;
+                property <bool> current: pin.id != "" && pin.id == root.current-id && pin.kind == root.current-kind;
+                opacity: self.current || pin-hit.has-hover ? 1 : 0.8;
+                animate opacity { duration: 150ms; }
                 border-radius: pin.round ? 18px : 8px;
                 clip: true;
                 background: Theme.hover;
                 Image {
                     width: parent.width;
                     height: parent.height;
-                    source: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round) : pin.cover;
+                    source: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round)
+                        : pin.provider != "" ? Shell.provider-cover(pin.provider) : pin.cover;
                     image-fit: cover;
                 }
-                if pin.cover-slot <= 0 && pin.cover.width == 0: Image {
+                if pin.cover-slot <= 0 && pin.cover.width == 0 && pin.provider == "": Image {
                     width: 18px; height: 18px;
                     source: pin.round ? @image-url("icons/artists.svg") : @image-url("icons/playlists.svg");
                     colorize: Theme.tertiary;
                 }
-                if pin.active: Rectangle {
+                if self.current: Rectangle {
                     border-width: 2px;
-                    border-color: #ff4d4d;
+                    border-color: Theme.accent;
                     border-radius: parent.border-radius;
                 }
             }
@@ -313,9 +336,30 @@ export component LaneSidebar inherits Rectangle {
                 root.track-tooltip(self.tooltip-active, pin.title, pin-list.y + pin-list.content-y + self.y + self.height / 2);
             }
             pin-hit := TouchArea {
+                property <bool> moved-pin;
                 mouse-cursor: MouseCursor.pointer;
-                clicked => { root.open-pin(i); }
+                clicked => { if !self.moved-pin { root.open-pin(i); } }
+                moved => {
+                    if root.drag-index == i && abs(self.mouse-y - self.pressed-y) > 5px {
+                        self.moved-pin = true;
+                        root.drop-index = clamp(i + round((self.mouse-y - self.pressed-y) / 46px), 0, root.pins.length - 1);
+                        tooltip-delay.stop();
+                        root.tooltip-visible = false;
+                    }
+                }
                 pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        self.moved-pin = false;
+                        if root.reorder-enabled { root.drag-index = i; }
+                    }
+                    if root.drag-index == i && (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        let dest = root.drop-index;
+                        root.drag-index = -1;
+                        root.drop-index = -1;
+                        if event.kind == PointerEventKind.up && root.reorder-enabled && dest >= 0 && dest != i {
+                            root.move-pin(i, dest);
+                        }
+                    }
                     if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                         tooltip-delay.stop();
                         root.tooltip-visible = false;

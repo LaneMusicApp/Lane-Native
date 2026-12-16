@@ -554,16 +554,48 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 assert_eq!(app.get_now_index(), 1);
             }
             6 if app.get_now_index() == 1 && playing && submitted >= 400 => {
+                let shuffle = app.get_shuffle();
+                click(window, width - 277.0, player_y);
+                assert_ne!(app.get_shuffle(), shuffle, "mini shuffle");
+                click(window, width - 277.0, player_y);
+                assert_eq!(app.get_shuffle(), shuffle);
+                let repeat = app.get_repeat();
+                for i in 1..=3 {
+                    click(window, width - 245.0, player_y);
+                    assert_eq!(app.get_repeat(), (repeat + i) % 3, "mini repeat");
+                }
+                click(window, width - 213.0, player_y);
+                assert!(app.get_effects_open(), "mini EQ");
+                click(window, 450., 320.);
+                assert!(!app.get_effects_open());
+                click(window, width - 42., player_y);
+                assert!(ui.global::<Shell>().get_queue_open());
+                click(window, width - 42., player_y);
+                assert!(!ui.global::<Shell>().get_queue_open());
                 click(window, width - 83.0, player_y);
                 assert!(app.get_fullscreen_player());
                 opened_at = Instant::now();
             }
             7 if opened_at.elapsed() > Duration::from_millis(350) && playing => {
+                let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+                let bounds: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
+                let x = bounds[0] + cover[0] + cover[2] + (bounds[2] * 0.04).clamp(24., 56.);
+                let y = bounds[1] + cover[1] + (cover[3] - 197.) / 2.;
+                let controls = (bounds[2] * 0.46).min(544.);
+                click(window, x + controls / 2., y + 66.);
+                assert!((app.get_progress() - 0.5).abs() < 0.03, "fullscreen seek");
+                click(window, width / 2., 17.);
+                assert!(app.get_quality_open());
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_quality_open() && app.get_fullscreen_player());
+            }
+            8 if playing && position >= 7000 && position < 10000 => {
                 click(window, 20.0, 18.0);
                 assert!(!app.get_fullscreen_player());
                 crate::connect::exercise_transport(&ui, &mut state.borrow_mut());
             }
-            8 if !playing && position.abs_diff(3000) < 120 => {
+            9 if !playing && position.abs_diff(3000) < 120 => {
+                println!("PLAYER_TOOLS_SMOKE_OK shuffle=true repeat=true eq=true queue=true fullscreen_seek=true quality_escape=true");
                 println!("CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true");
                 println!("AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true");
                 let _ = slint::quit_event_loop();
@@ -2306,6 +2338,38 @@ mod menu_tests {
         click(ui.window(), 500.0, 500.0);
         assert_eq!(app.get_daily_context_mix(), -1);
         assert_eq!(queued.get(), 1);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn sidebar_drag_reorders_without_opening_and_create_button_targets_playlists() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(3);
+        app.set_library_tab(1);
+        app.set_catalog_enabled(true);
+        ui.set_sidebar_pins(slint::ModelRc::new(slint::VecModel::from((0..3)
+            .map(|n| crate::SidebarPin { title: format!("Pin {n}").into(), ..Default::default() })
+            .collect::<Vec<_>>())));
+        let moved = Rc::new(Cell::new((-1, -1)));
+        ui.on_move_pin({ let moved = moved.clone(); move |a,b| moved.set((a,b)) });
+        let opened = Rc::new(Cell::new(-1));
+        ui.on_open_pin({ let opened = opened.clone(); move |n| opened.set(n) });
+        let nav = Rc::new(Cell::new(-1));
+        app.on_nav({ let nav = nav.clone(); move |n| nav.set(n) });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        drag(ui.window(), 34., 307., 399.);
+        assert_eq!(moved.get(), (0, 2));
+        assert_eq!(opened.get(), -1);
+        click(ui.window(), 34., 307.);
+        assert_eq!(opened.get(), 0);
+        click(ui.window(), 1148., 731.);
+        assert_eq!(nav.get(), 7);
         ui.hide().unwrap();
     }
 

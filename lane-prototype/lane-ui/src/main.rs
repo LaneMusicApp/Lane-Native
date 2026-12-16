@@ -101,11 +101,12 @@ fn sidebar_pins(assets: &std::path::Path) -> Vec<SidebarPin> {
             }
         };
         Some(SidebarPin {
+            provider: Default::default(),
             title: (*title).into(),
             cover,
             cover_slot: 0,
             round: false,
-            active: false,
+            ..Default::default()
         })
     })
     .collect()
@@ -264,6 +265,7 @@ struct State {
     account_commands: Option<std::sync::mpsc::Sender<account::Command>>,
     playlist_items: Vec<account::OwnedPlaylistItem>,
     playlist_previews: HashMap<String, account::PlaylistPreview>,
+    electron_art: HashMap<String, (String, i32, Vec<i32>)>,
     preview_pending: Option<String>,
     playlist_id: String,
     playlist_revision: f64,
@@ -412,6 +414,7 @@ impl State {
         self.pins.clear();
         self.playlist_items.clear();
         self.playlist_previews.clear();
+        self.electron_art.clear();
         self.preview_pending = None;
         self.playlist_id.clear();
         self.playlist_revision = 0.0;
@@ -496,6 +499,7 @@ impl State {
         app.set_now_title("".into());
         app.set_now_artists("".into());
         app.set_now_credits(Default::default());
+        app.set_library_offset(0.0);
         app.set_now_liked(false);
         app.set_now_local(false);
         app.set_likes_ready(false);
@@ -1435,6 +1439,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         account_commands: None,
         playlist_items: Vec::new(),
         playlist_previews: HashMap::new(),
+        electron_art: HashMap::new(),
         preview_pending: None,
         playlist_id: String::new(),
         playlist_revision: 0.0,
@@ -1750,7 +1755,14 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_now_index(index.map_or(-1, |index| index as i32));
         app.set_now_title(current.map_or("", |track| track.title.as_str()).into());
         app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
-        app.set_now_credits(ModelRc::new(VecModel::from(current.map(collections::player_credits).unwrap_or_default())));
+        let mut credits = current.map(collections::player_credits).unwrap_or_default();
+        for credit in &mut credits {
+            if !credit.id.is_empty() && let Some(artist) = state.saved_artists.iter().cloned()
+                .chain(app.get_search_collections().iter()).find(|row| row.kind == collections::ARTIST && row.id == credit.id && row.cover_slot > 0) {
+                credit.cover_slot = artist.cover_slot;
+            }
+        }
+        app.set_now_credits(ModelRc::new(VecModel::from(credits)));
         app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
         app.set_now_local(current.is_some_and(|track| track.id.starts_with("local:")));
         app.set_now_liked(current.is_some_and(|track| if state.liked_indices.is_some() {

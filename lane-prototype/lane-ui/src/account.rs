@@ -21,6 +21,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 mod mixed;
+mod electron_art;
 mod signup;
 
 use crate::{
@@ -106,7 +107,7 @@ enum Event {
     History(lane_core::account::Page<HistoryItem>, crate::history::PageMode, bool),
     HistoryFailed(&'static str),
     Mixes(Vec<DailyMix>),
-    Playlists(Vec<UserPlaylist>),
+    Playlists(String, Vec<UserPlaylist>, electron_art::Artwork),
     PlaylistSaved(Playlist, bool),
     SavedCollections(DetailKind, Vec<(SearchResult, i64)>),
     CollectionSaved(SearchResult, bool),
@@ -809,9 +810,10 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 let _ = events.send(Event::LikesFailed(error.message(), false));
             }
         }
-        read_section!("Playlists", client.playlists(), |value| Some(
-            Event::Playlists(value)
-        ));
+        read_section!("Playlists", client.playlists(), |value: Vec<UserPlaylist>| {
+            let art = electron_art::read(&account_owner, &value);
+            Some(Event::Playlists(account_owner.clone(), value, art))
+        });
         read_section!("Saved playlists", client.saved_collections(DetailKind::Playlist), |value| Some(Event::SavedCollections(DetailKind::Playlist, value)));
         read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| Some(Event::SavedCollections(DetailKind::Album, value)));
         read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| Some(Event::SavedCollections(DetailKind::Artist, value)));
@@ -927,6 +929,7 @@ pub(super) struct OwnedPlaylistItem {
 
 pub(super) struct PlaylistPreview {
     updated: String,
+    retry_at: Option<Instant>,
     pub slots: Vec<i32>,
     pub count: Option<usize>,
 }
@@ -950,7 +953,8 @@ pub(super) fn request_preview(ui: &MainWindow, state: &mut State) {
     if app.get_page() != 3 || state.preview_pending.is_some() || auth.get_busy() || auth.get_locked() { return; }
     let (Some(commands), Some(owner)) = (&state.account_commands, state.desktop.account_owner()) else { return };
     for row in app.get_library_rows().iter().filter(|row| row.kind == collections::OWNED) {
-        if state.playlist_previews.contains_key(row.id.as_str()) { continue; }
+        if state.playlist_previews.get(row.id.as_str()).is_some_and(|p|
+            p.retry_at.is_none_or(|deadline| Instant::now() < deadline)) { continue; }
         let Some(p) = state.playlists.get(row.position as usize).filter(|p| p.id == row.id.as_str()) else { continue };
         if commands.send(Command::Preview(owner.into(), p.id.clone(), p.updated_at.clone())).is_ok() {
             state.preview_pending = Some(p.id.clone());
@@ -2026,14 +2030,24 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             if state.desktop.account_owner() != Some(&owner) || state.preview_pending.as_ref() != Some(&id) { return; }
             state.preview_pending = None;
             let Some(p) = state.playlists.iter().find(|p| p.id == id && p.updated_at == updated) else { return };
-            if state.playlist_previews.contains_key(&id) { return; }
+            if state.playlist_previews.get(&id).is_some_and(|p| p.count.is_some()) { return; }
             let local = read_local_entries(p.description.as_deref().unwrap_or_default()).unwrap_or_default().len();
             let count = result.as_ref().map(|(n, _)| n + local);
             let slots = result.into_iter().flat_map(|(_, urls)| urls).map(|url| state.register_cover(&url)).collect();
-            state.playlist_previews.insert(id, PlaylistPreview { updated, slots, count });
+            let retry_at = count.is_none().then(|| Instant::now() + Duration::from_secs(30));
+            let pinned = state.pins.iter().any(|pin| pin.id == id);
+            state.playlist_previews.insert(id, PlaylistPreview { updated, slots, count, retry_at });
+            if pinned { collections::refresh_pin_art(ui, state); }
             collections::library_rows(ui, state);
         }
-        Event::Playlists(playlists) => {
+        Event::Playlists(owner, playlists, artwork) => {
+            if app.get_account_profile().owner != owner.as_str() { return; }
+            state.electron_art.clear();
+            for (id, (updated, image, urls)) in artwork {
+                let slot = image.map_or(0, |url| state.register_cover(&url));
+                let slots = urls.iter().map(|url| state.register_cover(url)).collect();
+                state.electron_art.insert(id, (updated, slot, slots));
+            }
             // The original client uses a hidden carrier playlist for local-file likes.
             // Never render it as a normal playlist or offer it as a destination.
             if let Some(carrier) = playlists.iter().find(|playlist| playlist.title == LOCAL_LIKES_TITLE) {
@@ -2116,7 +2130,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let local = read_local_entries(playlist.description.as_deref().unwrap_or_default());
             let count = tracks.len() + local.as_ref().map_or(0, Vec::len);
             state.playlist_previews.insert(playlist.id.clone(), PlaylistPreview {
-                updated: playlist.updated_at.clone(), slots, count: Some(count),
+                updated: playlist.updated_at.clone(), slots, count: Some(count), retry_at: None,
             });
             if state.playlist_id != playlist.id {
                 update_playlist_summary(ui, state, playlist, false);
@@ -2409,6 +2423,7 @@ fn publish_playlists(ui: &MainWindow, state: &mut State) {
             .map(|playlist| playlist.title.as_str().into())
             .collect(),
     ));
+    if !state.pins.is_empty() { collections::refresh_pin_art(ui, state); }
     collections::library_rows(ui, state);
     crate::history::refresh_titles(ui, state);
 }

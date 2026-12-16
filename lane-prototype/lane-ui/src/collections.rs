@@ -301,23 +301,36 @@ pub fn is_pinned(state: &State, target: &CollectionRow) -> bool {
 pub fn publish_pins(ui: &MainWindow, state: &mut State, mut pins: Vec<Pin>) {
     pins.retain(|p| p.kind != PinKind::User);
     pins.extend(state.desktop.player.preferences.profile_pins.iter().filter(|p| p.kind == PinKind::User).cloned());
-    let current = state.collections.current.clone();
-    let rows: Vec<SidebarPin> = pins.iter().map(|pin| {
-        let tile = from_pin(pin);
-        SidebarPin {
-            title: pin.title.clone().into(),
-            cover: slint::Image::default(),
-            cover_slot: state.register_cover(&tile.cover_url),
-            round: matches!(pin.kind, PinKind::Artist | PinKind::User),
-            active: current.as_ref().is_some_and(|entry| entry.kind == tile.kind && entry.id == tile.id),
-        }
-    }).collect();
     state.pins = pins;
-    ui.set_sidebar_pins(ModelRc::new(VecModel::from(rows)));
+    refresh_pin_art(ui, state);
     let app = ui.global::<App>();
-    app.set_detail_pinned(current.as_ref().is_some_and(|entry| is_pinned(state, entry)));
+    app.set_detail_pinned(state.collections.current.as_ref().is_some_and(|entry| is_pinned(state, entry)));
     ui.set_playlist_pinned(is_pinned(state, &ui.get_playlist_pin()));
     library_rows(ui, state);
+}
+
+pub(super) fn refresh_pin_art(ui: &MainWindow, state: &mut State) {
+    let rows: Vec<SidebarPin> = state.pins.clone().iter().map(|pin| {
+        let tile = from_pin(pin);
+        let owned = (pin.kind == PinKind::Playlist && pin.href.starts_with("/library/playlist"))
+            .then(|| state.playlists.iter().enumerate().find(|(_, p)| p.id == pin.id))
+            .flatten().map(|(i, p)| owned_playlist(state, p, i));
+        let mut slot = state.register_cover(&tile.cover_url);
+        if let Some(row) = &owned {
+            if row.cover_slot > 0 || !row.provider.is_empty() { slot = row.cover_slot; }
+            else if let Some(first) = row.artwork.row_data(0) { slot = first; }
+        }
+        SidebarPin {
+            provider: owned.as_ref().map(|r| r.provider.clone()).unwrap_or_default(),
+            title: owned.map(|r| r.title).unwrap_or_else(|| pin.title.clone().into()),
+            cover: slint::Image::default(),
+            cover_slot: slot,
+            round: matches!(pin.kind, PinKind::Artist | PinKind::User),
+            id: tile.id,
+            kind: if pin.href.starts_with("/library/playlist") { OWNED } else { tile.kind },
+        }
+    }).collect();
+    ui.set_sidebar_pins(ModelRc::new(VecModel::from(rows)));
 }
 
 pub fn source_label(description: &str) -> &'static str {
@@ -332,11 +345,23 @@ pub fn owned_playlist(state: &State, playlist: &lane_core::catalog::UserPlaylist
     let cover = playlist_cover(playlist.description.as_deref().unwrap_or_default()).unwrap_or_default();
     let mut tile = row(OWNED, &playlist.id, &playlist.title, if playlist.is_public { "Public playlist" } else { "Your playlist" }, cover);
     tile.position = index as i32;
+    if let Some(source @ ("spotify" | "yandex")) =
+        lane_platform::account::playlist_source(playlist.description.as_deref().unwrap_or_default()) {
+        tile.provider = source.into();
+    }
     tile.cover_slot = state.cover_id(cover).map_or(0, |id| (id + 1) as i32);
     if let Some(preview) = state.playlist_previews.get(&playlist.id) {
         tile.artwork = model(preview.slots.clone());
         tile.has_count = preview.count.is_some();
         tile.count = preview.count.unwrap_or_default() as i32;
+    }
+    if let Some((updated, slot, slots)) = state.electron_art.get(&playlist.id)
+        && updated == &playlist.updated_at {
+        if *slot > 0 {
+            tile.fallback_slot = tile.cover_slot;
+            tile.cover_slot = *slot;
+        }
+        if tile.artwork.row_count() == 0 { tile.artwork = model(slots.clone()); }
     }
     tile
 }
@@ -360,7 +385,12 @@ fn toggle_pin(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     } else {
         pins.push(pin);
     }
-    if target.kind == USER {
+    save_pin_order(ui, state, pins, target.kind == USER);
+}
+
+fn save_pin_order(ui: &MainWindow, state: &mut State, mut pins: Vec<Pin>, profiles: bool) {
+    let app = ui.global::<App>();
+    if profiles {
         state.desktop.player.preferences.profile_pins = pins.iter()
             .filter(|p| p.kind == PinKind::User).cloned().collect();
         app.set_pin_status("".into());
@@ -407,7 +437,11 @@ pub fn search_rows(state: &mut State, results: Vec<SearchResult>) -> Vec<Collect
             SearchResult::Track { .. } => return None,
         };
         if let Some(cover) = cover {
-            let url = state.catalog.as_ref().map_or_else(|| cover.url.clone(), |catalog| catalog.media_url(&cover.url));
+            if let Some(fallback) = cover.fallback_url.filter(|s| !s.is_empty()) {
+                let url = state.catalog.as_ref().map_or_else(|| fallback.clone(), |catalog| catalog.profile_media_url(&fallback));
+                row.fallback_slot = state.register_cover(&url);
+            }
+            let url = state.catalog.as_ref().map_or_else(|| cover.url.clone(), |catalog| catalog.profile_media_url(&cover.url));
             row.cover_slot = state.register_cover(&url);
             row.cover_url = url.into();
         }
@@ -1114,6 +1148,25 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 target
             };
             ui.global::<App>().invoke_open_collection(target);
+        }
+    });
+    ui.on_move_pin({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |from, to| {
+            let Some(ui) = weak.upgrade() else { return };
+            let auth = ui.global::<Auth>();
+            if auth.get_busy() || auth.get_locked() || ui.global::<App>().get_pin_busy() { return; }
+            let mut state = state.borrow_mut();
+            let mut pins = state.pins.clone();
+            let (from, to) = (from as usize, to as usize);
+            if from == to || from >= pins.len() || to >= pins.len() { return; }
+            // Profile pins are a local suffix, never part of the server payload.
+            let profiles = pins[from].kind == PinKind::User;
+            if profiles != (pins[to].kind == PinKind::User) { return; }
+            let pin = pins.remove(from);
+            pins.insert(to, pin);
+            save_pin_order(&ui, &mut state, pins, profiles);
         }
     });
     ui.on_unpin({
