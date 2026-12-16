@@ -1,5 +1,5 @@
 //! Stage an explicit, owner-labelled Electron player export in a NEW profile.
-//! Only reopen a marked import read-only to check for an exact retry.
+//! Verify exact retries read-only; rollback preserves the whole profile.
 use lane_core::{
     player_state::{PlayerState, SavedPlayer},
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
@@ -90,14 +90,34 @@ fn verify_retry(
         return Err("destination is not an unchanged player import".into());
     }
     // SqliteStorage::open can initialize a database. Never do that on retry.
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Even a read-only SQLite connection may create sidecars in WAL mode.
+    let mut header = [0; 20];
+    fs::File::open(&path)?.read_exact(&mut header)?;
+    if header[18..] != [1, 1] {
+        return Err("unexpected SQLite journal format".into());
+    }
+    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = connection.transaction()?;
     let application: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let schema: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if application != i32::from_be_bytes(*b"LANE") || schema != 1 {
         return Err("unrecognized import database".into());
     }
+    let schema_ok: bool = db.query_row(
+        "SELECT count(*) = 1 AND max(type = 'table' AND name = 'snapshots') = 1
+         FROM sqlite_master",
+        [],
+        |row| row.get(0),
+    )?;
+    if !schema_ok
+        || db.query_row("PRAGMA integrity_check(1)", [], |row| {
+            row.get::<_, String>(0)
+        })? != "ok"
+    {
+        return Err("unexpected or damaged import database".into());
+    }
     let exact: bool = db.query_row(
-        "SELECT count(*) = 1 AND sum(kind = 0 AND owner = ?1 AND version = 1 AND bytes = ?2) = 1
+        "SELECT count(*) = 1 AND sum(kind = 0 AND owner COLLATE BINARY = ?1 AND version = 1 AND bytes = ?2) = 1
          FROM snapshots",
         rusqlite::params![owner, native],
         |row| row.get(0),
@@ -116,7 +136,17 @@ struct Export<'a> {
     liner_player_session_v2: &'a RawValue,
 }
 
+enum Action {
+    Import,
+    Verify,
+    Rollback,
+}
+
 fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+    run(source, destination, Action::Import)
+}
+
+fn run(source: &Path, destination: &Path, action: Action) -> Result<(), Box<dyn Error>> {
     if !destination.is_absolute()
         || destination.file_name().is_none_or(|name| {
             name.to_string_lossy()
@@ -210,16 +240,44 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     // This is a retry hint only; verify the owner and full stored bytes separately.
     let receipt = format!("{}:{:x}", bytes.len(), Sha256::digest(&bytes));
     let parent = destination.parent().ok_or("missing profile parent")?;
-    match destination.symlink_metadata() {
-        Ok(_) => {
-            verify_retry(destination, receipt.as_bytes(), &export.owner, &native)?;
+    let verify = |dir: &Path| verify_retry(dir, receipt.as_bytes(), &export.owner, &native);
+    let exists = match destination.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    match action {
+        Action::Verify => {
+            verify(destination)?;
+            println!("PLAYER_VERIFY_OK");
+            return Ok(());
+        }
+        Action::Rollback => {
+            let mut name = destination
+                .file_name()
+                .ok_or("missing profile name")?
+                .to_owned();
+            name.push(".lane-rollback");
+            let archive = parent.join(name);
+            if exists {
+                verify(destination)?;
+                publish(destination, &archive)?;
+            }
+            // Also covers interruption after rename but before acknowledgement.
+            verify(&archive)?;
+            #[cfg(unix)]
+            fs::File::open(parent)?.sync_all()?;
+            println!("PLAYER_ROLLBACK_OK");
+            return Ok(());
+        }
+        Action::Import if exists => {
+            verify(destination)?;
             #[cfg(unix)]
             fs::File::open(parent)?.sync_all()?;
             println!("PLAYER_IMPORT_OK unchanged");
             return Ok(());
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Action::Import => {}
     }
     let pending = pending_dir(parent)?;
     let profile = pending.path().join("lane-slint");
@@ -252,6 +310,7 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
         fs::File::open(&profile)?.sync_all()?;
         fs::File::open(pending.path())?.sync_all()?;
     }
+    verify(pending.path())?;
     commit(pending, destination)?;
     // A failure here leaves a verified, retryable import, never a partial one.
     #[cfg(unix)]
@@ -266,10 +325,20 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [source, destination] = args.as_slice() else {
-        return Err("usage: lane-import-player EXPORT.json NEW_ABSOLUTE_DATA_DIR".into());
-    };
-    stage(Path::new(source), Path::new(destination))
+    match args.as_slice() {
+        [source, destination] if source != "--verify" && source != "--rollback" => {
+            stage(Path::new(source), Path::new(destination))
+        }
+        [flag, source, destination] if flag == "--verify" => {
+            run(Path::new(source), Path::new(destination), Action::Verify)
+        }
+        [flag, source, destination] if flag == "--rollback" => {
+            run(Path::new(source), Path::new(destination), Action::Rollback)
+        }
+        _ => Err(
+            "usage: lane-import-player [--verify|--rollback] EXPORT.json ABSOLUTE_DATA_DIR".into(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +408,70 @@ mod tests {
         )
         .unwrap();
         source
+    }
+
+    #[test]
+    fn verify_never_creates_and_rollback_preserves_a_retryable_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        let archive = temp.path().join("preview.lane-rollback");
+        for action in [Action::Verify, Action::Rollback] {
+            assert!(run(&source, &destination, action).is_err());
+        }
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        stage(&source, &destination).unwrap();
+        let db = "lane-slint/snapshots.sqlite3";
+        let original = fs::read(destination.join(db)).unwrap();
+        run(&source, &destination, Action::Verify).unwrap();
+        for _ in 0..2 {
+            run(&source, &destination, Action::Rollback).unwrap();
+            assert!(!destination.exists());
+            assert_eq!(fs::read(archive.join(db)).unwrap(), original);
+        }
+        run(&source, &archive, Action::Verify).unwrap();
+        stage(&source, &destination).unwrap();
+        assert!(run(&source, &destination, Action::Rollback).is_err());
+        run(&source, &destination, Action::Verify).unwrap();
+        assert_eq!(fs::read(archive.join(db)).unwrap(), original);
+    }
+
+    #[test]
+    fn rollback_refuses_foreign_schema_sidecars_and_extra_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        stage(&source, &destination).unwrap();
+        let path = destination.join("lane-slint/snapshots.sqlite3");
+        let refuse = || {
+            let before = fs::read(&path).unwrap();
+            for action in [Action::Verify, Action::Rollback, Action::Import] {
+                assert!(run(&source, &destination, action).is_err());
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(!temp.path().join("preview.lane-rollback").exists());
+        };
+        let sidecar = path.with_extension("sqlite3-wal");
+        fs::write(&sidecar, b"fixture").unwrap();
+        refuse();
+        assert_eq!(fs::read(&sidecar).unwrap(), b"fixture");
+        fs::remove_file(sidecar).unwrap();
+        let original = fs::read(&path).unwrap();
+        for sql in [
+            "PRAGMA application_id = 123",
+            "PRAGMA user_version = 2",
+            "CREATE TABLE unrelated (id INTEGER)",
+            "UPDATE snapshots SET version = 2",
+        ] {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+            refuse();
+            fs::write(&path, &original).unwrap();
+        }
+        fs::write(&path, b"truncated").unwrap();
+        refuse();
     }
 
     #[test]
