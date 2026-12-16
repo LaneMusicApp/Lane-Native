@@ -4,6 +4,8 @@ use lane_core::{client_track::Track, player_state::PlayerState};
 use lane_platform::local_media::{self, LocalRecord};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use crate::{App, Auth, MainWindow, State, publish_player, track_search::Query};
+mod importer;
+use importer::{Batch, Progress};
 
 struct ResultSet {
     records: Vec<LocalRecord>,
@@ -17,16 +19,14 @@ struct Removal {
 }
 
 struct DropBatch {
-    paths: Vec<PathBuf>,
+    files: Batch,
     last_event: Instant,
-    truncated: bool,
 }
-
-const MAX_DROP_FILES: usize = 64;
 
 #[derive(Default)]
 pub struct View {
     pending: Option<Receiver<ResultSet>>,
+    progress: Option<Progress>,
     unlikes: VecDeque<Removal>,
     dropped: Option<DropBatch>,
     picking: bool,
@@ -46,27 +46,21 @@ impl View {
     }
 
     pub(crate) fn start(&mut self, root: PathBuf, paths: Vec<PathBuf>) {
-        self.start_import(root, paths, false);
+        self.start_import(root, paths.into_iter().collect());
     }
 
-    fn start_import(&mut self, root: PathBuf, paths: Vec<PathBuf>, truncated: bool) {
-        self.start_worker(root, move |root| {
-            let count = paths.len();
-            let imported = paths.into_iter().filter(|path| local_media::import(root, path).is_ok()).count();
-            let message = if count == 0 { String::new() } else {
-                let note = if truncated { " · Only the first 64 dropped files were processed" } else { "" };
-                format!("Imported {imported} of {count} files{note}")
-            };
-            (message, None)
-        });
+    fn start_import(&mut self, root: PathBuf, files: Batch) {
+        if self.pending.is_some() { return; }
+        let progress = files.progress();
+        self.progress = progress.clone();
+        self.start_worker(root, move |root| files.run(root, progress));
     }
 
-    fn start_worker(&mut self, root: PathBuf, work: impl FnOnce(&Path) -> (String, Option<Removal>) + Send + 'static) {
+    fn start_worker(&mut self, root: PathBuf, work: impl FnOnce(&Path) -> ResultSet + Send + 'static) {
         if self.pending.is_some() { return; }
         let (sender, receiver) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let (message, removed) = work(&root);
-            let _ = sender.send(ResultSet { records: local_media::records(&root), message, removed });
+            let _ = sender.send(work(&root));
         });
         self.pending = Some(receiver);
     }
@@ -97,13 +91,10 @@ pub(crate) fn drop_event(ui: &MainWindow, state: &mut State, event: &slint::wini
             app.set_local_dragging(false);
             let now = Instant::now();
             let batch = state.local_media.dropped.get_or_insert_with(|| DropBatch {
-                paths: Vec::new(), last_event: now, truncated: false,
+                files: Batch::default(), last_event: now,
             });
             batch.last_event = now;
-            if !batch.paths.contains(path) {
-                if batch.paths.len() < MAX_DROP_FILES { batch.paths.push(path.clone()); }
-                else { batch.truncated = true; }
-            }
+            batch.files.push(path.clone());
             true
         }
         _ => false,
@@ -122,6 +113,7 @@ pub(crate) fn discard_missing(player: &mut PlayerState) {
 pub fn tick(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<App>();
     let visible = app.get_page() == 10;
+    app.set_local_importing(state.local_media.progress.is_some());
     if visible && !state.local_media.was_visible && state.local_media.failed {
         state.local_media.loaded = false;
         state.local_media.failed = false;
@@ -129,13 +121,19 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
     if visible && !state.local_media.was_visible && state.local_media.loaded {
         refresh_rows(ui, state);
     }
-    if visible && state.local_media.pending.is_some() { app.set_local_busy(true); }
+    if visible && state.local_media.pending.is_some() {
+        app.set_local_busy(true);
+        if let Some(message) = state.local_media.progress.as_mut().and_then(Progress::update) {
+            app.set_local_status(message.into());
+        }
+    }
     state.local_media.was_visible = visible;
     let result = state.local_media.pending.as_ref().and_then(|pending| match pending.try_recv() {
         Ok(result) => Some(Ok(result)), Err(TryRecvError::Disconnected) => Some(Err(())), Err(TryRecvError::Empty) => None,
     });
     if let Some(result) = result {
         state.local_media.pending = None;
+        state.local_media.progress = None;
         app.set_local_busy(false);
         match result {
             Ok(result) => {
@@ -161,7 +159,7 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
         && state.local_media.dropped.as_ref().is_some_and(|batch| batch.last_event.elapsed() >= Duration::from_millis(100)) {
         let batch = state.local_media.dropped.take().expect("settled drop batch");
         if let Some(root) = root() {
-            state.local_media.start_import(root, batch.paths, batch.truncated);
+            state.local_media.start_import(root, batch.files);
             app.set_local_busy(true);
             app.set_local_status("Importing audio on this device…".into());
         } else {
@@ -244,10 +242,16 @@ fn sync_unlike(ui: &MainWindow, state: &mut State) {
 }
 pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
+    app.on_cancel_local_import({
+        let state = state.clone();
+        move || {
+            if let Some(p) = &state.borrow().local_media.progress { p.cancel(); }
+        }
+    });
     app.on_import_local({
         let weak = ui.as_weak();
         let state = state.clone();
-        move || {
+        move |folder| {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -260,7 +264,8 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     view.picking = true;
                 }
                 app.set_local_dragging(false);
-                let paths = rfd::FileDialog::new().add_filter("Audio", local_media::EXTENSIONS).pick_files();
+                let paths = if folder { rfd::FileDialog::new().pick_folder().map(|p| vec![p]) }
+                    else { rfd::FileDialog::new().add_filter("Audio", local_media::EXTENSIONS).pick_files() };
                 let mut state = state.borrow_mut();
                 state.local_media.picking = false;
                 let Some(paths) = paths else { return };
@@ -346,18 +351,21 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let removal = Removal { id: track.id.clone(), owner: state.desktop.account_owner().map(str::to_owned) };
             app.set_local_busy(true);
             app.set_local_status("Removing the imported copy…".into());
-            state.local_media.start_worker(root, move |root| match local_media::remove(root, &removal.id) {
-                Ok(cleaned) => {
-                    let lyrics_cleared = removal.owner.as_deref().is_none_or(|owner| crate::lyrics::clear_local_track(owner, &removal.id).is_ok());
-                    let message = match (cleaned, lyrics_cleared) {
-                        (true, true) => "Removed from My tracks.",
-                        (false, true) => "Removed from My tracks. Some imported files could not be deleted.",
-                        (true, false) => "Removed from My tracks. Custom lyrics could not be cleared.",
-                        (false, false) => "Removed from My tracks. Some imported files and custom lyrics could not be cleared.",
-                    };
-                    (message.into(), Some(removal))
-                }
-                Err(error) => (format!("Could not remove track: {error}"), None),
+            state.local_media.start_worker(root, move |root| {
+                let (message, removed) = match local_media::remove(root, &removal.id) {
+                    Ok(cleaned) => {
+                        let lyrics_cleared = removal.owner.as_deref().is_none_or(|owner| crate::lyrics::clear_local_track(owner, &removal.id).is_ok());
+                        let message = match (cleaned, lyrics_cleared) {
+                            (true, true) => "Removed from My tracks.",
+                            (false, true) => "Removed from My tracks. Some imported files could not be deleted.",
+                            (true, false) => "Removed from My tracks. Custom lyrics could not be cleared.",
+                            (false, false) => "Removed from My tracks. Some imported files and custom lyrics could not be cleared.",
+                        };
+                        (message.into(), Some(removal))
+                    }
+                    Err(error) => (format!("Could not remove track: {error}"), None),
+                };
+                ResultSet { records: local_media::records(root), message, removed }
             });
         }
     });
