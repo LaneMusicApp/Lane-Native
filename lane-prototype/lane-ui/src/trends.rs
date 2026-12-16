@@ -101,7 +101,13 @@ struct Feed {
     songs: Vec<AppleSong>,
     markets: usize,
     stale: bool,
+    oldest: Option<u64>,
+    retry: MarketResults,
 }
+
+// Only retained across incomplete World refreshes, never persisted as a
+// complete chart. Each market has its own network timestamp.
+type MarketResults = HashMap<&'static str, (u64, Vec<AppleSong>)>;
 
 fn key(value: &str) -> String {
     value
@@ -134,44 +140,85 @@ fn merge(charts: Vec<Vec<AppleSong>>) -> Vec<AppleSong> {
         .collect()
 }
 
-fn fetch(catalog: &Catalog, world: bool) -> Feed {
+fn fetch(catalog: &Catalog, world: bool, retry: MarketResults) -> Feed {
     if !world {
-        let Ok(mut feed) = catalog.apple_feed("ru", 50) else {
-            return Feed::default();
+        let mut feed = match catalog.apple_feed("ru", 50) {
+            Ok(feed) => feed,
+            Err(error) => {
+                eprintln!("chart market=ru error={error}");
+                return Feed::default();
+            }
         };
         feed.songs.truncate(COUNTRY_TRACKS);
         return Feed {
             songs: feed.songs,
             markets: 1,
             stale: feed.stale,
+            ..Feed::default()
         };
     }
+    fetch_world(retry, |country| {
+        catalog.apple_feed(country, 100).map(|feed| (feed.songs, feed.stale))
+    })
+}
+
+fn fetch_world(
+    mut retry: MarketResults,
+    load: impl Fn(&str) -> Result<(Vec<AppleSong>, bool), String> + Sync,
+) -> Feed {
+    let time = now();
+    retry.retain(|_, (at, _)| time >= *at && time - *at < TTL.as_secs());
+    let missing: Vec<_> = MARKETS.into_iter().filter(|m| !retry.contains_key(m)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = mpsc::sync_channel(MARKETS.len());
+    // Let the first free worker move on instead of blocking the next four
+    // markets behind the slowest response of the previous batch.
+    std::thread::scope(|scope| {
+        for _ in 0..missing.len().min(4) {
+            scope.spawn(|| {
+                while let Some(&country) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    match load(country) {
+                        Ok((songs, stale)) if songs.len() >= COUNTRY_TRACKS => {
+                            let _ = tx.send((country, now(), songs, stale));
+                        }
+                        Ok(_) => eprintln!("chart market={country} error=incomplete"),
+                        Err(error) => eprintln!("chart market={country} error={error}"),
+                    }
+                }
+            });
+        }
+    });
+    drop(tx);
+    let mut fallback = HashMap::new();
+    for (country, at, songs, stale) in rx {
+        if stale {
+            fallback.insert(country, songs);
+        } else {
+            retry.insert(country, (at, songs));
+        }
+    }
+    // A cached result may expire while the missing markets are in flight.
+    let time = now();
+    retry.retain(|_, (at, _)| time >= *at && time - *at < TTL.as_secs());
+    let oldest = retry.values().map(|(at, _)| *at).min();
     let mut stale = false;
     let mut charts = Vec::new();
-    // Four concurrent requests maximum; preserve market order for equal ranks.
-    for batch in MARKETS.chunks(4) {
-        let result = std::thread::scope(|scope| {
-            let tasks: Vec<_> = batch
-                .iter()
-                .map(|country| scope.spawn(move || catalog.apple_feed(country, 100).ok()))
-                .collect();
-            tasks
-                .into_iter()
-                .map(|task| task.join().unwrap_or_default())
-                .collect::<Vec<_>>()
-        });
-        for feed in result.into_iter().flatten() {
-            stale |= feed.stale;
-            if feed.songs.len() >= COUNTRY_TRACKS {
-                charts.push(feed.songs);
-            }
+    for country in MARKETS {
+        if let Some((_, songs)) = retry.get(country) {
+            charts.push(songs.clone());
+        } else if let Some(songs) = fallback.remove(country) {
+            stale = true;
+            charts.push(songs);
         }
     }
     let count = charts.len();
+    if retry.len() == MARKETS.len() { retry.clear(); }
     Feed {
         songs: merge(charts),
         markets: count,
         stale,
+        oldest,
+        retry,
     }
 }
 
@@ -271,6 +318,7 @@ impl Cache {
 
 #[derive(Default)]
 struct Region {
+    retry: MarketResults,
     songs: Vec<AppleSong>,
     movement: Vec<i32>,
     refreshed: Option<u64>,
@@ -318,6 +366,7 @@ impl Region {
     }
     fn receive(&mut self, feed: Feed, cache: &mut Cache, i: usize, time: u64) -> bool {
         self.pending = None;
+        self.retry = feed.retry;
         let expected = if i == 0 { 1 } else { MARKETS.len() };
         let full = feed.markets == expected && complete(&feed.songs);
         if !full || feed.stale {
@@ -334,6 +383,7 @@ impl Region {
         }
         self.partial = false;
         self.failed = None;
+        let time = feed.oldest.unwrap_or(time);
         self.refreshed = Some(time);
         self.songs = feed.songs;
         self.movement = cache.snapshots[i].movement(day(), &self.songs);
@@ -519,10 +569,11 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     if app.get_page() == 0 {
         let r = &mut charts.regions[selected];
         if r.due(time) {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(1);
             let client = catalog.clone();
+            let retry = std::mem::take(&mut r.retry);
             std::thread::spawn(move || {
-                let _ = tx.send(fetch(&client, selected == 1));
+                let _ = tx.send(fetch(&client, selected == 1, retry));
             });
             r.pending = Some(rx);
         }
@@ -705,7 +756,7 @@ mod tests {
     fn live_public_top_thirty() {
         let catalog = Catalog::new().unwrap();
         for world in [false, true] {
-            let feed = fetch(&catalog, world);
+            let feed = fetch(&catalog, world, MarketResults::new());
             println!("CHART world={world} markets={} rows={} stale={}", feed.markets, feed.songs.len(), feed.stale);
             assert!(complete(&feed.songs));
             assert_eq!(feed.markets, if world { MARKETS.len() } else { 1 });
@@ -734,7 +785,33 @@ mod tests {
             songs: merge(vec![songs]),
             markets,
             stale: false,
+            ..Feed::default()
         }
+    }
+
+    #[test]
+    fn world_retries_only_missing_stale_or_expired_markets_without_renewing_hits() {
+        let first = fetch_world(MarketResults::new(), |country| {
+            if country == "gb" { return Err("HTTP 429".into()); }
+            Ok((fixture(country, 1).songs, country == "it"))
+        });
+        assert_eq!(first.markets, 9);
+        assert!(first.stale);
+        let mut region = Region::default();
+        let mut cache = Cache::default();
+        assert!(!region.receive(first, &mut cache, 1, now()));
+        assert!(cache.feeds[1].is_none());
+        let oldest = now() - 600;
+        region.retry.get_mut("us").unwrap().0 = oldest;
+        region.retry.get_mut("mx").unwrap().0 = now() - TTL.as_secs();
+        let second = fetch_world(std::mem::take(&mut region.retry), |country| {
+            assert!(matches!(country, "gb" | "it" | "mx"));
+            Ok((fixture(country, 1).songs, false))
+        });
+        assert!(region.receive(second, &mut cache, 1, now()));
+        assert!(region.retry.is_empty());
+        assert_eq!(cache.feeds[1].as_ref().unwrap().at, oldest);
+        assert!(region.expired(oldest + TTL.as_secs()));
     }
 
     #[test]
