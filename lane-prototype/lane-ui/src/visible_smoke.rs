@@ -1526,7 +1526,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     scroll_search_smoke(&ui, &mut search_scroll_attempts, false);
                     return;
                 };
-                double_click(ui.window(), 385.0, y);
+                click(ui.window(), 385.0, y);
+                assert_eq!(played_search_track.get(), 1, "play mode must start on first release");
+                click(ui.window(), 385.0, y);
             }
             25 => {
                 assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");

@@ -948,25 +948,31 @@ component TrackCard inherits Rectangle {
         running: false;
         triggered => {
             self.stop();
-            if !App.selecting && root.track.only-on-device == "" { root.activate(); }
+            if card-hit.deferred && !App.selecting && root.track.only-on-device == "" { root.activate(); }
         }
     }
     card-hit := TouchArea {
         enabled: !root.selecting;
+        property <bool> deferred;
         property <int> track-index: root.track.index;
         changed track-index => { pending-play.stop(); }
         clicked => {
-            if root.track.only-on-device == "" { pending-play.stop(); pending-play.start(); }
+            // Slint sends clicked on both releases before double-clicked.
+            // Only wait if the second release would change the action.
+            if !root.selecting && root.track.only-on-device == "" && !pending-play.running {
+                self.deferred = App.double-click-queues;
+                pending-play.start();
+                if !self.deferred { root.activate(); }
+            }
         }
         double-clicked => {
             pending-play.stop();
-            if root.track.only-on-device == "" {
-                if App.double-click-queues { App.enqueue-track(root.track.index, false); }
-                else { root.activate(); }
+            if !root.selecting && root.track.only-on-device == "" && self.deferred {
+                App.enqueue-track(root.track.index, false);
             }
         }
         pointer-event(event) => {
-            if event.kind == PointerEventKind.down { pending-play.stop(); }
+            if event.kind == PointerEventKind.down && self.deferred { pending-play.stop(); }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left
                 && (event.modifiers.control || event.modifiers.meta || event.modifiers.shift) && root.track.only-on-device == "" {
                 App.pick(root.position, event.modifiers.shift, true);
@@ -1253,22 +1259,26 @@ component TrackListRow inherits Rectangle {
         triggered => { self.stop(); if row-hit.pressed { App.pick(root.position, false, true); } }
     }
     row-hit := TouchArea {
+        property <bool> deferred;
         enabled: !root.selecting;
         property <int> track-index: root.track.index;
         changed track-index => { play-single-click.stop(); hold.stop(); }
         mouse-cursor: (root.history-row || root.local-actions || root.playlist-row) && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
-            if root.track.only-on-device == "" {
+            if !root.selecting && root.track.only-on-device == "" {
                 if root.history-row || root.local-actions || root.playlist-row || root.collection-row { row-keys.focus(); }
-                if root.song-card { play-single-click.stop(); play-single-click.start(); }
-                else { root.activate(); }
+                if !root.song-card { root.activate(); }
+                else if !play-single-click.running {
+                    self.deferred = App.double-click-queues;
+                    play-single-click.start();
+                    if !self.deferred { root.activate(); }
+                }
             }
         }
         double-clicked => {
             if root.song-card && root.track.only-on-device == "" {
                 play-single-click.stop();
-                if App.double-click-queues { App.enqueue-track(root.track.index, false); }
-                else { root.activate(); }
+                if !root.selecting && self.deferred { App.enqueue-track(root.track.index, false); }
             }
         }
         pointer-event(event) => {
@@ -1303,7 +1313,7 @@ component TrackListRow inherits Rectangle {
         running: false;
         triggered => {
             self.stop();
-            if (!root.selectable || !App.selecting) && root.track.only-on-device == "" { root.activate(); }
+            if row-hit.deferred && (!root.selectable || !App.selecting) && root.track.only-on-device == "" { root.activate(); }
         }
     }
     artist-hit := TouchArea {
