@@ -40,6 +40,93 @@ Lane, уменьшив потребление ресурсов, не измен�
 | 17 | UNIT VERIFIED (`cargo test --locked -p lane-storage -j 2`, 11). `lane-storage/src/bin/lane-import-player.rs`, Cargo.toml/lock: вместо отказа при любом повторе — проверка SHA-256, владельца, версии и снимка read-only; публикация без замены чужой папки. | P0: только явный экспорт плеера. Остальные данные и keyring, ENOSPC, принудительное завершение и полный rollback не приняты. |
 | 18 | BLOCKED: нет разрешения на push и CI на новом SHA. | P0: Linux/Windows/macOS; P2: отдельные Android и iOS. |
 
+#### Результаты 16 декабря, код `ed5fa7021fda4d8a466cc68fcc40d04189381799`
+
+Финальный checkpoint добавляет отчёт и два синтетических сравнения; SHA ветки
+определяется `git rev-parse HEAD`. Публикации и переключения launcher не было.
+`lane-native --which` → `/home/lufkins/Downloads/Lane-Native/lane-prototype/target/release/lane-native`.
+
+* **UNIT VERIFIED**: `cargo test --locked --workspace -j 2` — 306 passed,
+  0 failed, 9 ignored. `cargo build --locked --release -p lane-ui -j 2` —
+  успешно на Linux. `git diff --check` чистый. Ранее падал
+  `player_buttons_and_fullscreen_queue_are_clickable`: закрытие при нажатии
+  скрывало незавершённый handoff. В `4115a53` сохранён popup до подтверждения,
+  повторное нажатие активной строки закрывает его. Тест не ослаблялся.
+  Liquid Glass с телефона отображается как Dark без замены wire preset.
+* **Connect LIVE NOT VERIFIED**. `streaming_cooldown_preserves_commands_and_coalesces_state`
+  с `--ignored --nocapture`: loopback 31,51 с, один GET, четыре POST (один
+  429), повтор и доставка без дубликата, 7,43 мс от отправки до очереди.
+  Смена устройства с настоящим аккаунтом, A17 и физическим звуком недоступна.
+  **SYNTHETIC SMOKE VERIFIED**: `audio-transport-smoke` (включает Connect) 5/5;
+  `home-smoke`, `global-search-smoke`, `playlist-search-smoke`, `local-smoke`,
+  `settings-smoke` и `settings-peers-screenshot` (последние два в обоих размерах).
+  На снимках [1200×780](../docs/connect-comparison-1200x780.png) и
+  [1100×705](../docs/connect-comparison-1100x705.png) сверху React ConnectTab
+  из `lanes-app-main`, отрисованный в изолированном Electron с подменой store,
+  снизу Native, DPI 1. Вырезана область карточек. Строки 582×48 с промежутком
+  3 px; отличаются подложка, значки, шрифты бейджей и отступ канала. Не A/B всей
+  Settings: в Native есть дополнительный переключатель автоподключения.
+* **Чарты UNIT VERIFIED / LIVE FAILED**. `93bc6b8`, `8b5cea3`, `U/trends.rs`:
+  раньше recovery искал только `.tmp`, writer создавал `.<pid>.tmp`; теперь
+  ограниченный поиск с приоритетом целого файла. Вместо повторения всех рынков
+  при отказе сохраняются свежие части в памяти, до четырёх одновременных запросов,
+  TTL от самой старой успешной части. Тест 429 + stale + expiry не перезаписывает
+  последний полный снимок. `live_public_top_thirty` на сети: были таймауты RU,
+  stale и неполные ответы; последний RU 30 fresh, World 30 из 9/10, BR HTTP 500.
+  Условие 10/10 не ослаблялось. Следующий шаг — наблюдать повтор только BR через
+  5 минут в той же сессии и проверить сохранение после перезапуска.
+* **LIVE VERIFIED только публичные метаданные**: `catalog::live_home_catalog_smoke`
+  weekly/all-time 20/20, Apple RU 50; `catalog::live_music_search_smoke` 24/25
+  песен на латинице/кириллице. До `ed5fa70` холодный No vocals два раза не дождался
+  ответов за 4,5 с. `U/vibe_session.rs` даёт только пустому холодному пулу до
+  12 с без дополнительных запросов; `P/catalog.rs` буферизует чтение JSON под
+  лимитом 2 MiB. `public_instrumental_cold_start`: 20 кандидатов за 3782 мс,
+  partial_errors=false. Не установлено, что все записи без вокала.
+* **SYNTHETIC SMOKE VERIFIED**: `cargo test --locked -p lane-platform actual_output_transport -j 2 -- --ignored --nocapture`
+  с ALSA null — 2/2 (включая loopback HTTP/cache, seek 25/50/90%, pause, rate,
+  смену трека). `live_keyring_roundtrip`, `live_account_contract` не запускались:
+  нет выделенного keyring и разрешённого тестового аккаунта.
+* **Обновление SYNTHETIC SMOKE VERIFIED / установка BLOCKED**. `68c806d`,
+  `python3 scripts/check-desktop-handoff.py --self-test`: 6 feeds, отвергнуты
+  все 4 подмены. Сверены `package.json` 1.8.20 на `1e19a93`, `electron/main.ts`,
+  `bundle-manager.ts` и проверка из `misty-eagle`. Раздельные каталоги rollback
+  и candidate, сверка имён/размеров/SHA-512, bundle ID и Mach-O двух архитектур,
+  отдельная Ed25519-подпись инвентаря стенда. Это дополнительная проверка,
+  не замена системной подписи или совместимый установщик. Production channel,
+  version и ключи не менялись.
+
+#### Замеры Linux 16 декабря
+
+Один компьютер, Weston headless, software GL, scale 1, 1200×780. До — имеющийся
+release `eager-wizard` на старте (`ac05011`, SHA самого файла не аттестован);
+после — собранный `ed5fa70`. Свежие временные профили. Для PCM 5 запусков,
+WAV 8 kHz mono, ALSA null, debug monotonic от `fixture_play`/`fixture_next`
+до `first_pcm` после успешной записи. p95 nearest-rank при n=5 равен max.
+Для памяти — пики дерева процессов по psutil каждые 200 мс, CPU средний
+в % одного ядра, одна минута на сценарий. Сборка и системная нагрузка
+не контролировались; между сериями перезапущен compositor. Это наблюдения,
+не статистическое доказательство ускорения или регрессии.
+
+| Сценарий | До | После |
+|---|---:|---:|
+| Play → PCM, p50 / p95 / max, мс | 781,7 / 786,8 / 786,8 | 622,0 / 638,7 / 638,7 |
+| Next → PCM, p50 / p95 / max, мс | 203,6 / 253,6 / 253,6 | 68,8 / 76,1 / 76,1 |
+| Старт ≤1,5 с, ошибки | 10/10, 0 | 10/10, 0 |
+| Play → callback CPAL, p50 / max, мс | нет отсчёта | 622,0 / 638,8 |
+| Idle Home с видимой волной RSS/PSS/USS MiB; CPU | 217,1/158,5/148,5; 794% | 217,0/192,6/184,7; 784,8% |
+| Idle кадры/с; p95 мс | 21,0; 54,47 | 20,5; 53,66 |
+| Cycles 2100 треков RSS/PSS/USS MiB; CPU | 235,9/177,3/167,3; 492,3% | 236,1/211,7/203,8; 477,1% |
+| Cycles кадры/с с паузами; p95 мс | 11,7; 84,60 | 11,3; 85,95 |
+| Hits memory / local; peak pending; failures | 4133/2860; 13; 0 | 3953/2895; 13; 0 |
+| HTTP/disk hits при cycles | 0/0 | 0/0 |
+| GPU, dropped frames, Electron process tree, реальные YT/SC PCM | нет данных | нет данных |
+
+Cycles — 2100 идентификаторов обложек на 25 синтетических локальных файлах,
+16 MiB decoded cache, без sidebar-pins в тестовом каталоге; offline HTTP/disk,
+304, замена при неизменном URL, битый файл и смена владельца проверены отдельными
+unit-тестами. Рост PSS/USS при близком RSS и высокая загрузка software GL требуют
+отдельного профилирования. Нельзя переносить эти цифры на аппаратный renderer.
+
 ### Desktop 15 декабря 2026 — P0 после `7026d5a`
 
 Эталон: Electron `1e19a93473fb5aef3caf917372c2ab8d98a489cc` (Git, без запуска
