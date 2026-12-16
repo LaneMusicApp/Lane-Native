@@ -1,5 +1,5 @@
 //! Stage an explicit, owner-labelled Electron player export in a NEW profile.
-//! Never read browser storage, the keyring or an existing native database.
+//! Only reopen a marked import read-only to check for an exact retry.
 use lane_core::{
     player_state::{PlayerState, SavedPlayer},
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
@@ -7,9 +7,106 @@ use lane_core::{
 use lane_storage::{SqliteStorage, decode_legacy_player};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::{error::Error, fs, io::Read, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+};
 
 const MAX_EXPORT: u64 = 32 * 1024 * 1024;
+const RECEIPT: &str = ".lane-player-import-v1";
+const DATABASE: &str = "snapshots.sqlite3";
+
+// Ordinary Unix rename can silently replace an existing empty directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = wide(from);
+    let to = wide(to);
+    // SAFETY: both paths are NUL-terminated and live for the call. MoveFileW
+    // requires an absent destination, unlike a replace-enabled rename.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn publish(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn pending_dir(parent: &Path) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix(".lane-import-").tempdir_in(parent)
+}
+
+fn commit(pending: tempfile::TempDir, destination: &Path) -> io::Result<()> {
+    publish(pending.path(), destination)?;
+    let _ = pending.keep();
+    Ok(())
+}
+
+fn verify_retry(
+    destination: &Path,
+    receipt: &[u8],
+    owner: &str,
+    native: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    use rusqlite::{Connection, OpenFlags};
+    let marker = destination.join(RECEIPT);
+    let profile = destination.join("lane-slint");
+    let path = profile.join(DATABASE);
+    if !destination.symlink_metadata()?.is_dir()
+        || !marker.symlink_metadata()?.is_file()
+        || fs::read_dir(destination)?.count() != 2
+        || marker.metadata()?.len() != receipt.len() as u64
+        || fs::read(marker)? != receipt
+        || !profile.symlink_metadata()?.is_dir()
+        || !path.symlink_metadata()?.is_file()
+        || fs::read_dir(profile)?.count() != 1
+    {
+        return Err("destination is not an unchanged player import".into());
+    }
+    // SqliteStorage::open can initialize a database. Never do that on retry.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let application: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let schema: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if application != i32::from_be_bytes(*b"LANE") || schema != 1 {
+        return Err("unrecognized import database".into());
+    }
+    let exact: bool = db.query_row(
+        "SELECT count(*) = 1 AND sum(kind = 0 AND owner = ?1 AND version = 1 AND bytes = ?2) = 1
+         FROM snapshots",
+        rusqlite::params![owner, native],
+        |row| row.get(0),
+    )?;
+    if !exact {
+        return Err("destination snapshot differs from import".into());
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +117,13 @@ struct Export<'a> {
 }
 
 fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
-    if !destination.is_absolute() {
+    if !destination.is_absolute()
+        || destination.file_name().is_none_or(|name| {
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(".lane-import-")
+        })
+    {
         return Err("use a new absolute profile directory".into());
     }
     let mut bytes = Vec::new();
@@ -34,7 +137,7 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     let Some(("hyprr" | "liner", id)) = export.owner.split_once(':') else {
         return Err("a backend-qualified account owner is required".into());
     };
-    if id.trim().is_empty() || id.trim() != id {
+    if id.trim().is_empty() || id.trim() != id || id.chars().any(char::is_control) {
         return Err("invalid account owner".into());
     }
     let envelope = export.liner_player_session_v2.get().as_bytes();
@@ -45,37 +148,42 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
         .ok_or("missing player state")?;
     // Only keys written by playerStore.partialize. In particular a player
     // export cannot enable native-only integrations or install shortcuts.
+    let resume = state.get("defaultPlaybackContext").and_then(|v| v.as_str()) == Some("resume");
     state.retain(|key, _| {
-        matches!(
-            key.as_str(),
-            "queue"
-                | "currentIndex"
-                | "currentTrack"
-                | "playbackContext"
-                | "playbackContextCover"
-                | "playbackMode"
-                | "positionMs"
-                | "durationMs"
-                | "repeat"
-                | "shuffle"
-                | "volume"
-                | "audioQuality"
-                | "miniPlayerStyle"
-                | "accentVariant"
-                | "pauseOnDeviceChange"
-                | "autoplaySimilar"
-                | "trackDoubleClickBehavior"
-                | "defaultPlaybackContext"
-                | "playbackRate"
-                | "pitchSemitones"
-                | "isPitchLinked"
-                | "keepSpeedAcrossTracks"
-                | "isReverbEnabled"
-                | "reverbLevel"
-                | "isEqEnabled"
-                | "eqGains"
-                | "eqCustomPresets"
-        )
+        (resume
+            && matches!(
+                key.as_str(),
+                "queue"
+                    | "currentIndex"
+                    | "currentTrack"
+                    | "playbackContext"
+                    | "playbackContextCover"
+                    | "playbackMode"
+                    | "positionMs"
+                    | "durationMs"
+            ))
+            || matches!(
+                key.as_str(),
+                "repeat"
+                    | "shuffle"
+                    | "volume"
+                    | "audioQuality"
+                    | "miniPlayerStyle"
+                    | "accentVariant"
+                    | "pauseOnDeviceChange"
+                    | "autoplaySimilar"
+                    | "trackDoubleClickBehavior"
+                    | "defaultPlaybackContext"
+                    | "playbackRate"
+                    | "pitchSemitones"
+                    | "isPitchLinked"
+                    | "keepSpeedAcrossTracks"
+                    | "isReverbEnabled"
+                    | "reverbLevel"
+                    | "isEqEnabled"
+                    | "eqGains"
+                    | "eqCustomPresets"
+            )
     });
     if state.is_empty()
         || !(0.0..=1.0).contains(&saved.preferences.volume)
@@ -98,25 +206,25 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     let key = SnapshotKey::AccountPlayer {
         owner: &export.owner,
     };
-    let mut dir = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        dir.mode(0o700);
-    }
-    // Stage on the destination volume. An interrupted write or an out-of-space
-    // error must not reserve the requested profile name before verification.
-    if destination.try_exists()? {
-        return Err("destination already exists".into());
-    }
+    // Distinguish changes even to discarded fields without retaining the export.
+    // This is a retry hint only; verify the owner and full stored bytes separately.
+    let receipt = format!("{}:{:x}", bytes.len(), Sha256::digest(&bytes));
     let parent = destination.parent().ok_or("missing profile parent")?;
-    let pending = tempfile::Builder::new().prefix(".lane-import-").tempdir_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(pending.path(), fs::Permissions::from_mode(0o700))?;
+    match destination.symlink_metadata() {
+        Ok(_) => {
+            verify_retry(destination, receipt.as_bytes(), &export.owner, &native)?;
+            #[cfg(unix)]
+            fs::File::open(parent)?.sync_all()?;
+            println!("PLAYER_IMPORT_OK unchanged");
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    let path = pending.path().join("snapshots.sqlite3");
+    let pending = pending_dir(parent)?;
+    let profile = pending.path().join("lane-slint");
+    fs::create_dir(&profile)?;
+    let path = profile.join(DATABASE);
     {
         let mut db = SqliteStorage::open(&path)?;
         if db.save(key, None, &native)? != SaveResult::Saved(1) {
@@ -126,18 +234,28 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     {
         let db = SqliteStorage::open(&path)?;
         let restored = db.load(key)?.ok_or("missing staged snapshot")?;
-        if restored.bytes != native || db.load(SnapshotKey::Player)?.is_some() {
+        if restored.version != 1
+            || restored.bytes != native
+            || db.load(SnapshotKey::Player)?.is_some()
+        {
             return Err("staged snapshot verification failed".into());
         }
     }
     fs::File::options().write(true).open(&path)?.sync_all()?;
-    dir.create(destination)?;
-    if let Err(error) = fs::rename(pending.path(), destination.join("lane-slint")) {
-        // Only remove the empty directory created by this invocation.
-        let _ = fs::remove_dir(destination);
-        return Err(error.into());
+    {
+        let mut marker = fs::File::create_new(pending.path().join(RECEIPT))?;
+        marker.write_all(receipt.as_bytes())?;
+        marker.sync_all()?;
     }
-    let _ = pending.keep();
+    #[cfg(unix)]
+    {
+        fs::File::open(&profile)?.sync_all()?;
+        fs::File::open(pending.path())?.sync_all()?;
+    }
+    commit(pending, destination)?;
+    // A failure here leaves a verified, retryable import, never a partial one.
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     println!(
         "PLAYER_IMPORT_OK tracks={} status={:?}",
         expected.queue().entries().len(),
@@ -158,6 +276,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use lane_core::player_state::Status;
+    use std::path::PathBuf;
 
     #[test]
     fn staged_player_reopens_paused_for_one_owner_without_overwriting() {
@@ -173,13 +292,30 @@ mod tests {
         let bytes = serde_json::to_vec(&data).unwrap();
         fs::write(&source, &bytes).unwrap();
         stage(&source, &destination).unwrap();
-        assert!(stage(&source, &destination).is_err());
+        let path = destination.join("lane-slint/snapshots.sqlite3");
+        let original = fs::read(&path).unwrap();
+        stage(&source, &destination).unwrap();
         assert_eq!(fs::read(&source).unwrap(), bytes);
+        for (field, value) in [
+            ("volume", serde_json::json!(0.7)),
+            ("connectAccount", serde_json::json!(false)),
+        ] {
+            let mut changed = data.clone();
+            changed["liner_player_session_v2"]["state"][field] = value;
+            fs::write(&source, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(stage(&source, &destination).is_err());
+        }
+        let mut changed = data;
+        changed["owner"] = "liner:fixture".into();
+        fs::write(&source, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(stage(&source, &destination).is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
         let db = SqliteStorage::open(destination.join("lane-slint/snapshots.sqlite3")).unwrap();
         let key = SnapshotKey::AccountPlayer {
             owner: "hyprr:fixture",
         };
         let row = db.load(key).unwrap().unwrap();
+        assert_eq!(row.version, 1);
         let player = PlayerState::restore(serde_json::from_slice(&row.bytes).unwrap());
         assert_eq!(player.status, Status::Paused);
         assert_eq!(player.position_ms, 12000.);
@@ -192,5 +328,121 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    fn fixture(parent: &Path) -> PathBuf {
+        let source = parent.join("export.json");
+        fs::write(
+            &source,
+            r#"{"owner":"liner:fixture","liner_player_session_v2":{
+            "state":{"volume":0.5,"defaultPlaybackContext":"empty","queue":[],"positionMs":10}}}"#,
+        )
+        .unwrap();
+        source
+    }
+
+    #[test]
+    fn invalid_owner_and_local_tracks_fail_before_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+        for owner in ["fixture", "hyprr:", "liner: fixture", "hyprr:a\0b"] {
+            data["owner"] = owner.into();
+            fs::write(&source, serde_json::to_vec(&data).unwrap()).unwrap();
+            assert!(stage(&source, &destination).is_err());
+        }
+        data["owner"] = "liner:fixture".into();
+        data["liner_player_session_v2"]["state"]["queue"] = serde_json::json!([{
+            "id":"local:fixture","title":"Synthetic","artists":"Fixture","coverUrl":"",
+            "durationMs":60000,"playCount":0
+        }]);
+        fs::write(&source, serde_json::to_vec(&data).unwrap()).unwrap();
+        let err = stage(&source, &destination).unwrap_err();
+        assert!(err.to_string().contains("local tracks"));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn abandoned_stage_is_ignored_and_advanced_snapshot_is_never_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        let abandoned = pending_dir(temp.path()).unwrap().keep();
+        let partial = abandoned.join("partial");
+        fs::write(&partial, b"interrupted").unwrap();
+        stage(&source, &destination).unwrap();
+        assert_eq!(fs::read(partial).unwrap(), b"interrupted");
+        let path = destination.join("lane-slint/snapshots.sqlite3");
+        {
+            let mut db = SqliteStorage::open(&path).unwrap();
+            let key = SnapshotKey::AccountPlayer {
+                owner: "liner:fixture",
+            };
+            let row = db.load(key).unwrap().unwrap();
+            let state: serde_json::Value = serde_json::from_slice(&row.bytes).unwrap();
+            assert_eq!(
+                state,
+                serde_json::json!({"volume":0.5,"defaultPlaybackContext":"empty"})
+            );
+            assert_eq!(
+                db.save(key, Some(1), &row.bytes).unwrap(),
+                SaveResult::Saved(2)
+            );
+        }
+        let newer = fs::read(&path).unwrap();
+        assert!(stage(&source, &destination).is_err());
+        assert_eq!(fs::read(path).unwrap(), newer);
+    }
+
+    #[test]
+    fn competing_empty_directory_blocks_publication_and_rolls_back_only_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        let pending = pending_dir(temp.path()).unwrap();
+        let path = pending.path().to_owned();
+        fs::write(path.join("partial"), b"incomplete").unwrap();
+        fs::create_dir(&destination).unwrap();
+        assert!(commit(pending, &destination).is_err());
+        assert!(!path.exists());
+        assert!(stage(&source, &destination).is_err());
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        fs::remove_dir(&destination).unwrap();
+        stage(&source, &destination).unwrap();
+    }
+
+    #[test]
+    fn matching_receipt_does_not_authorize_another_owner_or_changed_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        stage(&source, &destination).unwrap();
+        let path = destination.join("lane-slint/snapshots.sqlite3");
+        for update in [
+            "UPDATE snapshots SET owner = 'hyprr:fixture'",
+            "UPDATE snapshots SET owner = 'liner:fixture', bytes = x'7b7d'",
+        ] {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(update, [])
+                .unwrap();
+            let before = fs::read(&path).unwrap();
+            assert!(stage(&source, &destination).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn marked_profile_with_missing_database_is_not_reinitialized() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        stage(&source, &destination).unwrap();
+        let path = destination.join("lane-slint/snapshots.sqlite3");
+        fs::remove_file(&path).unwrap();
+        assert!(stage(&source, &destination).is_err());
+        assert!(!path.exists());
     }
 }
