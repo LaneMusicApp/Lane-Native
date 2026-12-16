@@ -4,9 +4,9 @@
 
 # Oryva Native
 
-Experimental native Rust/Slint client for Oryva (formerly our independent Lane project). This development snapshot is not a production release.
+Experimental native Rust/Slint client for Oryva. This development snapshot is not a production release.
 
-Oryva is an independent project and is not affiliated with Lane (sklane.com). During the transition, repository URLs, technical identifiers and existing release links remain unchanged.
+Oryva is an independent project and is not affiliated with Lane (sklane.com). Existing release links and technical identifiers remain valid during the transition.
 
 Build and test instructions: [lane-prototype/README.md](lane-prototype/README.md).
 Migration and acceptance gates: [lane-prototype/MIGRATION_PLAN.md](lane-prototype/MIGRATION_PLAN.md).

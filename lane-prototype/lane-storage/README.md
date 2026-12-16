@@ -1,4 +1,4 @@
-# Lane SQLite storage
+# Oryva SQLite storage
 
 `lane-storage` implements `lane_core::storage::SnapshotStorage`. It links the
 system SQLite library (tested on Linux); SQLite is not a dependency of Core or
@@ -6,7 +6,7 @@ the current UI. Supply the database path from a platform adapter and perform
 blocking calls on a worker.
 
 Schema 1 stores one player snapshot and one liked-song snapshot per owner.
-The database has a Lane application identifier and versioned, transactional
+The database has a legacy application identifier and versioned, transactional
 schema initialization. Newer schemas and unrelated databases are rejected.
 Writes use the version returned by `load`; a stale writer receives `Conflict`
 and must decide whether to reload or discard its update.
@@ -20,7 +20,7 @@ is idempotent; different existing data is not overwritten. Use
 
 ## Explicit player profile
 
-With Lane closed, use a private parent directory and keep the original export
+With Oryva closed, use a private parent directory and keep the original export
 outside it. For an export such as
 `{"owner":"liner:fixture","liner_player_session_v2":{"version":0,"state":{"volume":0.5}}}`:
 
