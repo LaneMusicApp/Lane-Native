@@ -256,6 +256,7 @@ pub struct VibeRenderer {
     width: u32,
     height: u32,
     logical_width: f32,
+    sidebar_bleed: f32,
     logical_height: f32,
     quality: f32,
     time: f32,
@@ -301,6 +302,7 @@ impl VibeRenderer {
             width: 4,
             height: 4,
             logical_width: 916.0,
+            sidebar_bleed: 0.0,
             logical_height: 470.0,
             quality: 1.0,
             time: 0.0,
@@ -340,11 +342,17 @@ impl VibeRenderer {
     }
 
     fn resize_with_quality(&mut self, logical_width: f32, logical_height: f32, quality: f32) -> bool {
+        self.resize_stage(logical_width, logical_height, quality, 0.0)
+    }
+
+    fn resize_stage(&mut self, logical_width: f32, logical_height: f32, quality: f32, bleed: f32) -> bool {
         let logical_width = logical_width.round().max(1.0);
         let logical_height = logical_height.round().max(1.0);
-        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height && self.quality == quality {
+        let bleed = bleed.round().clamp(0.0, logical_width - 1.0);
+        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height && self.quality == quality && self.sidebar_bleed == bleed {
             return false;
         }
+        self.sidebar_bleed = bleed;
         self.logical_width = logical_width;
         self.logical_height = logical_height;
         self.quality = quality;
@@ -365,7 +373,7 @@ impl VibeRenderer {
         self.bloom = Pixmap::new(soft_width, soft_height).unwrap();
         self.scratch = Pixmap::new(soft_width, soft_height).unwrap();
         self.stroke_mask = Pixmap::new(self.width, self.height).unwrap();
-        let cx = logical_width / 2.0;
+        let cx = (logical_width + bleed) / 2.0;
         let cy = BLEED + (logical_height - BLEED).max(1.0) / 2.0;
         self.silk_angles = conic_angles(self.width, self.height, self.width as f32 / logical_width, cx, cy);
         self.soft_angles = conic_angles(soft_width, soft_height, soft_width as f32 / logical_width, cx, cy);
@@ -393,7 +401,7 @@ impl VibeRenderer {
 
     pub fn tick(&mut self, dt: f32, playing: bool, levels: Option<(f32, f32)>) -> bool {
         self.playing = playing;
-        let dt = dt.clamp(0.0, 0.1);
+        let dt = dt.clamp(0.0, 0.05);
         self.seconds += dt;
         self.accumulator += dt;
         if self.accumulator < self.frame_interval {
@@ -467,11 +475,13 @@ impl VibeRenderer {
         let soft_transform = Transform::from_scale(soft_scale, soft_scale);
         let w = self.logical_width;
         let h = self.logical_height;
-        let cx = w / 2.0;
+        // MyVibeHero: the canvases extend under the sidebar, but the control
+        // group (and consequently the ring) stays centred in the content.
+        let cx = (w + self.sidebar_bleed) / 2.0;
         let hero_height = (h - BLEED).max(1.0);
         let cy = BLEED + hero_height / 2.0;
         let cap = if hero_height > HERO_HEIGHT + 50.0 { 440.0 } else { 280.0 };
-        let radius = (w * 0.4).min(hero_height * 0.42).min(cap);
+        let radius = ((w - self.sidebar_bleed) * 0.4).min(hero_height * 0.42).min(cap);
         let b = self.bass * self.motion + self.pulse * 0.9;
         let r = radius * (1.0 + self.pulse * 0.07);
         let [hi, main, deep] = self.palette;
@@ -708,13 +718,40 @@ impl VibeRenderer {
         let right = (((x1 + pad) * sx).ceil() as usize).min(tw);
         let top = (((y0 - pad) * sy).floor() as usize).min(th);
         let bottom = (((y1 + pad) * sy).ceil() as usize).min(th);
-        // A stroke only reads this rectangle. Clear just those rows rather
-        // than rewriting the entire full-resolution mask for each strand.
         if left >= right || top >= bottom { return; }
+        // Each quadratic lies inside the hull of its three points. Bound the
+        // padded hulls per horizontal band, separately for the two halves of
+        // the ring. This skips the empty centre without approximating curves
+        // or changing coverage. strand_path emits move + 72 quads + close.
+        const BAND: usize = 8;
+        let middle = (left + right) / 2;
+        let mut bands = vec![[middle..left, right..middle]; (bottom - top).div_ceil(BAND)];
+        debug_assert_eq!(path.points().len(), 1 + 2 * CURVE_POINTS);
+        for quad in path.points().windows(3).step_by(2) {
+            let [a, b, c] = quad else { unreachable!() };
+            let x0 = (((a.x.min(b.x).min(c.x) - pad) * sx).floor() as usize).clamp(left, right);
+            let x1 = (((a.x.max(b.x).max(c.x) + pad) * sx).ceil() as usize).clamp(left, right);
+            let y0 = (((a.y.min(b.y).min(c.y) - pad) * sy).floor() as usize).clamp(top, bottom);
+            let y1 = (((a.y.max(b.y).max(c.y) + pad) * sy).ceil() as usize).clamp(top, bottom);
+            for [l, r] in &mut bands[(y0-top)/BAND..(y1-top).div_ceil(BAND)] {
+                if x0 < middle {
+                    l.start = l.start.min(x0);
+                    l.end = l.end.max(x1.min(middle));
+                }
+                if x1 > middle {
+                    r.start = r.start.min(x0.max(middle));
+                    r.end = r.end.max(x1);
+                }
+            }
+        }
+        let spans = || (top..bottom).flat_map(|y| {
+            bands[(y-top)/BAND].iter().filter(|s| !s.is_empty())
+                .map(move |s| (y * tw + s.start, y * tw + s.end))
+        });
         {
             let pixels = mask.data_mut();
-            for y in top..bottom {
-                pixels[(y * tw + left) * 4..(y * tw + right) * 4].fill(0);
+            for (start, end) in spans() {
+                pixels[start*4..end*4].fill(0);
             }
         }
         let mut paint = Paint::default();
@@ -732,9 +769,7 @@ impl VibeRenderer {
         });
         let mask_pixels = mask.data();
         let dst = target.data_mut();
-        for y in top..bottom {
-            let start = y * tw + left;
-            let end = y * tw + right;
+        for (start, end) in spans() {
             // Rings occupy a thin fraction of their bounding rectangle. Test
             // eight transparent pixels together before doing any shading.
             // The cleared, premultiplied white mask is zero iff coverage is zero.
@@ -891,17 +926,16 @@ fn conic_angles(width: u32, height: u32, scale: f32, cx: f32, cy: f32) -> Vec<u1
     result
 }
 
-/// Preserve the original 72%-to-bottom range while smoothing the abrupt
-/// derivative at the start of the fade (the bright horizontal shelf).
+/// CSS mask-image: linear-gradient(black 72%, transparent 100%).
 fn mask_bottom(layer: &mut Pixmap) {
     let h = layer.height() as f32;
     let stride = layer.width() as usize * 4;
     for (y, row) in layer.data_mut().chunks_exact_mut(stride).enumerate() {
-        let t = ((1.0 - (y as f32 + 0.5) / h) / 0.28).clamp(0.0, 1.0);
-        let fade = t * t * (3.0 - 2.0 * t);
+        let fade = ((1.0 - (y as f32 + 0.5) / h) / 0.28).clamp(0.0, 1.0);
         if fade < 1.0 {
+            let weight = (fade * 65536.0).round() as u32;
             for channel in row {
-                *channel = (*channel as f32 * fade).round() as u8;
+                *channel = ((*channel as u32 * weight + 32768) >> 16) as u8;
             }
         }
     }
@@ -955,7 +989,7 @@ pub struct VibeView {
     generation: u64,
     visible: bool,
     in_flight: bool,
-    dimensions: (f32, f32),
+    dimensions: (f32, f32, f32),
     mode: VibeRenderMode,
     palette: Option<[Rgb; 3]>,
     pulse: u64,
@@ -963,6 +997,7 @@ pub struct VibeView {
 
 struct FrameRequest {
     generation: u64,
+    bleed: f32,
     width: f32, height: f32, playing: bool, playback_active: bool, levels: Option<(f32, f32)>,
     mood: crate::vibe_taste::Mood,
     palette: Option<[Rgb; 3]>, pulse: u64, mode: VibeRenderMode,
@@ -1038,7 +1073,7 @@ impl VibeView {
                 if pulse != req.pulse { pulse = req.pulse; renderer.trigger_like(); }
                 let adaptive = matches!(req.mode, VibeRenderMode::Retimed | VibeRenderMode::Layered);
                 let scale = if adaptive { quality.scale() } else { 1.0 };
-                let resized = renderer.resize_with_quality(req.width, req.height, scale);
+                let resized = renderer.resize_stage(req.width, req.height, scale, req.bleed);
                 let updated = renderer.tick(dt, req.playing, req.levels);
                 let image = (updated || resized || resumed).then(|| (renderer.render_live(resized || resumed), renderer.phase()));
                 if image.is_some() && !resized && adaptive {
@@ -1056,7 +1091,7 @@ impl VibeView {
                 if out.send(FrameResult { generation: req.generation, image }).is_err() { break; }
             }
         }).expect("start Vibe renderer");
-        Self { request, frames, generation: 0, visible: false, in_flight: false, dimensions: (0.0, 0.0),
+        Self { request, frames, generation: 0, visible: false, in_flight: false, dimensions: (0.0, 0.0, 0.0),
             mode: VibeRenderMode::from_env(), palette: None, pulse: 0 }
     }
     pub fn set_visible(&mut self, visible: bool) {
@@ -1084,9 +1119,10 @@ impl VibeView {
         self.generation = self.generation.wrapping_add(1);
         self.mode
     }
-    pub fn frame(&mut self, width: f32, height: f32, playing: bool, playback_active: bool, levels: Option<(f32, f32)>, mood: crate::vibe_taste::Mood) -> Option<VibeFrame> {
-        if self.dimensions != (width, height) {
-            self.dimensions = (width, height);
+    pub fn frame(&mut self, stage: (f32, f32, f32), playing: bool, playback_active: bool, levels: Option<(f32, f32)>, mood: crate::vibe_taste::Mood) -> Option<VibeFrame> {
+        let (width, height, bleed) = stage;
+        if self.dimensions != stage {
+            self.dimensions = stage;
             self.generation = self.generation.wrapping_add(1);
         }
         let mut current = None;
@@ -1105,7 +1141,7 @@ impl VibeView {
             }
         }
         if self.visible && !self.in_flight {
-            let request = FrameRequest { generation: self.generation, width, height, playing,
+            let request = FrameRequest { generation: self.generation, width, height, bleed, playing,
                 playback_active, levels, mood, palette: self.palette, pulse: self.pulse, mode: self.mode };
             if self.request.try_send(request).is_ok() { self.in_flight = true; }
         }
@@ -1262,6 +1298,23 @@ mod tests {
         assert_eq!(quality.scale(), 0.85);
         for _ in 0..30 { quality.observe(5.0); }
         assert_eq!(quality.scale(), 1.0);
+    }
+
+    #[test]
+    fn banded_strokes_cover_the_full_raster_even_at_clipped_edges() {
+        for (cx, cy, scale, width) in [(230., 192., 1., 1.4), (360., 90., 0.72, 3.2), (60., 80., 0.4, 57.)] {
+            let mut target = Pixmap::new(460, 384).unwrap();
+            let mut mask = target.clone();
+            let angles = conic_angles(460, 384, scale, cx, cy);
+            let path = VibeRenderer::strand_path(cx, cy, 180., 4.02, 1.2);
+            VibeRenderer::stroke_lit(&mut target, &mut mask, &angles, &path, width,
+                4.02, WHITE, WHITE, 1., 1., Transform::from_scale(scale, scale));
+            for (raw, lit) in mask.pixels().iter().zip(target.pixels()) {
+                // The darkest conic stop is 0.12. Any coverage >= 5
+                // must therefore contribute at least one alpha unit.
+                assert!(raw.alpha() < 5 || lit.alpha() > 0);
+            }
+        }
     }
 
     #[test]

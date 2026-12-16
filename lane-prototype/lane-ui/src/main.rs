@@ -1121,12 +1121,14 @@ impl FrameStats {
         let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
         let percentile = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
         println!(
-            "FRAME_STATS label={label} n={} mean={mean:.2} p50={:.2} p95={:.2} p99={:.2} max={:.2}",
+            "FRAME_STATS label={label} n={} mean={mean:.2} p50={:.2} p95={:.2} p99={:.2} max={:.2} over_budget={} missed_60hz_est={}",
             sorted.len(),
             percentile(0.50),
             percentile(0.95),
             percentile(0.99),
-            sorted.last().copied().unwrap_or(0.0)
+            sorted.last().copied().unwrap_or(0.0),
+            sorted.iter().filter(|&&ms| ms > 1000.0 / 60.0).count(),
+            sorted.iter().map(|ms| ((ms * 0.06).round() as u64).saturating_sub(1)).sum::<u64>()
         );
     }
 }
@@ -1307,7 +1309,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let audio_fixture = std::env::var_os("LANE_UI_AUDIO_FILE").map(PathBuf::from)
-        .or_else(|| matches!(options.scenario.as_str(), "playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
+        .or_else(|| matches!(options.scenario.as_str(), "playback" | "vibe-playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
             .then(|| options.assets.join("data/lane-fixture.wav")));
     let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
@@ -1599,8 +1601,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "settings-about-screenshot" => Some(SettingsPage::About),
         _ => None,
     } {
-        ui.global::<App>().invoke_nav(4);
-        ui.global::<Settings>().invoke_select_page(page);
+        // Opening Settings suspends the hero. Let the fixture paint behind
+        // the glass first, as it does when navigating from Home.
+        let weak = ui.as_weak();
+        let open = move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<App>().invoke_nav(4);
+                ui.global::<Settings>().invoke_select_page(page);
+            }
+        };
+        if parity && options.scenario != "settings-peers-screenshot" {
+            Timer::single_shot(Duration::from_millis(500), open);
+        } else {
+            open();
+        }
         if options.scenario == "settings-peers-screenshot" && !account_enabled {
             let settings = ui.global::<Settings>();
             settings.set_connect_channel("abcdef".into());
@@ -1727,6 +1741,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     let remote = state.mirror.as_ref();
     app.set_mirroring(remote.is_some());
     let current = remote.map(|r| &r.queue[0]).or_else(|| queue.current());
+    ui.global::<Comments>().set_supported(state.desktop.account_owner().is_some()
+        && current.is_some_and(|track| lane_platform::account::comments::supported(&track.id)));
     let index = current.and_then(|track| state.index_of(&track.id));
     let artwork_changed = index != state.shown_index;
     if artwork_changed {
@@ -3340,7 +3356,7 @@ fn install_timers(
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
             let levels = state.desktop.audio.as_ref().filter(|_| playing).map(|audio| audio.vibe_levels());
-            if let Some(frame) = state.vibe.frame(width, height,
+            if let Some(frame) = state.vibe.frame((width, height, ui.get_vibe_bleed()),
                     playing, app.get_playing() || app.get_player_loading(), levels, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
                 if let Some(soft) = frame.soft { app.set_vibe_soft_image(soft); }
                 let [x, y, w, h] = frame.bounds;
@@ -3508,7 +3524,7 @@ fn install_timers(
         let mut hidden = false;
         let mut toggle = false;
         let mut playback_started = None;
-        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "hide" | "settings-profile") { 16 } else { 250 };
+        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "resize-sweep" | "hide" | "settings-profile") { 16 } else { 250 };
         timer.start(TimerMode::Repeated, Duration::from_millis(interval), move || {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
@@ -3547,6 +3563,12 @@ fn install_timers(
                         visible_smoke::player_pointer(&ui, &scenario);
                         phase = 2;
                     }
+                }
+                "vibe-playback" if phase == 0 => {
+                    let mut state = state.borrow_mut();
+                    state.play_catalog(&[0], 0, "my-vibe");
+                    publish_player(&ui, &mut state);
+                    phase = 1;
                 }
                 "playback" => {
                     if phase == 0 {
@@ -3696,6 +3718,12 @@ fn install_timers(
                         println!("NAV_SWITCH page={page} dispatch_us={}", started.elapsed().as_micros());
                         cycle += 1;
                     }
+                }
+                "resize-sweep" => {
+                    // Continuous drag within both desktop clients' supported
+                    // range. Keep Home mounted; `resize` also changes pages.
+                    let t = (1.0 - (phase_time * std::f32::consts::FRAC_PI_2).cos()) / 2.0;
+                    ui.window().set_size(slint::LogicalSize::new(1100.0 + 820.0 * t, 705.0 + 495.0 * t));
                 }
                 "resize" => {
                     if phase_time > 2.0 {

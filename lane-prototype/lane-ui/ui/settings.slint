@@ -941,7 +941,7 @@ component AudioQualitySelect inherits Rectangle {
         height: parent.height;
         label: Language.t(Settings.quality-modes[Settings.quality]);
         description: Language.t("Streaming Quality") + ": " + self.label;
-        font-family: Settings.shortcut-font; font-size: 13px;
+        font-family: Settings.shortcut-font; font-size: 12.5px;
         text-color: Theme.foreground;
         icon: choices.is-open ? @image-url("icons/up.svg") : @image-url("icons/down.svg"); icon-size: 12px;
         trailing-icon: true; left-aligned: true;
@@ -1357,7 +1357,7 @@ export component SettingsDialog inherits Rectangle {
     border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
     // The full-window backdrop already blurs the scene. Only legacy mode
     // adds a second blur pass under the dialog itself.
-    background: Theme.surface.transparentize(Settings.legacy-effects ? 0.50 : 0.08);
+    background: Theme.surface.transparentize(0.50);
     backdrop-blur: Settings.legacy-effects ? 28px : 0px;
     drop-shadow-color: #0000007a; drop-shadow-blur: Settings.legacy-effects ? 90px : 32px;
     drop-shadow-offset-y: Settings.legacy-effects ? 28px : 12px;
@@ -1944,19 +1944,6 @@ export component SettingsDialog inherits Rectangle {
                             }
                         }
                     }
-                    }
-                    if !Settings.legacy-effects: Rectangle {
-                        x: 0px; y: 0px; width: parent.width; height: parent.height;
-                        // Fade a single flat color instead of offscreen-rendering
-                        // the whole ScrollView subtree at fractional opacity.
-                        background: root.entering-page ? Theme.surface : transparent;
-                        states [
-                            entering when root.entering-page: { background: Theme.surface; }
-                            settled when !root.entering-page: {
-                                background: Theme.surface.transparentize(1.0);
-                                in { animate background { duration: 120ms; easing: ease-out; } }
-                            }
-                        ]
                     }
                 }
             }

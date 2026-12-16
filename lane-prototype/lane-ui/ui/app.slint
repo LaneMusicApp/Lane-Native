@@ -2189,6 +2189,7 @@ component LyricsEditor inherits Rectangle {
 
 export struct CommentRow { id: string, author: string, avatar: int, body: string, mine: bool, photo: bool }
 export global Comments {
+    in property <bool> supported;
     in-out property <bool> active;
     in property <bool> available;
     in property <bool> busy;
@@ -2288,6 +2289,10 @@ component QueuePanel inherits Rectangle {
     in property <[QueueRow]> queue-model;
     in property <bool> fullscreen: false;
     property <int> tab: 0;
+    property <bool> show-comments: Comments.supported;
+    changed show-comments => {
+        if !self.show-comments && self.tab == 2 { self.tab = 0; }
+    }
     property <int> dragging: -1;
     property <int> drop-position: -1;
     property <length> grab-distance;
@@ -2331,14 +2336,14 @@ component QueuePanel inherits Rectangle {
         x: 16px; y: 56px;
         width: parent.width - 32px; height: 35px;
         border-radius: 12px; background: Theme.elevated;
-        property <length> tab-width: (self.width - 16px) / 3;
+        property <length> tab-width: root.show-comments ? (self.width - 16px) / 3 : (self.width - 12px) / 2;
         Rectangle {
             x: 4px + root.tab * (tabs.tab-width + 4px);
             y: 4px; width: tabs.tab-width; height: 27px;
             border-radius: 8px; background: #ffffff14;
             animate x { duration: 230ms; easing: cubic-bezier(0.2, 0.85, 0.35, 1); }
         }
-        for label[index] in ["Queue", "Lyrics", "Comments"]: Rectangle {
+        for label[index] in (root.show-comments ? ["Queue", "Lyrics", "Comments"] : ["Queue", "Lyrics"]): Rectangle {
             x: 4px + index * (tabs.tab-width + 4px);
             y: 4px; width: tabs.tab-width; height: 27px;
             accessible-role: AccessibleRole.tab;
@@ -2985,12 +2990,12 @@ component VisibleVibeHero inherits Rectangle {
     callback toggle-expanded;
     background: Theme.surface;
     Rectangle {
-        x: root.bleed + (parent.width - root.bleed - self.width) / 2; y: -70px;
-        width: root.expanded ? parent.width - root.bleed : min(parent.width - root.bleed, 1200px); height: parent.height + 70px;
+        x: (parent.width - self.width) / 2; y: -70px;
+        width: root.expanded ? parent.width : min(parent.width, 1200px + root.bleed); height: parent.height + 70px;
         // Opacity is applied to the composed group, as for the original frame.
         opacity: App.hero-opacity;
         Image {
-            x: -root.bleed; y: 0px; width: parent.width + root.bleed; height: parent.height;
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
             source: App.vibe-soft-image; image-fit: fill;
         }
         Image {
@@ -5524,24 +5529,6 @@ component LaneMiniPlayer inherits Rectangle {
     function close-popovers() {
         App.volume-open = false; App.speed-open = false; App.effects-open = false;
     }
-    property <length> track-shift: 0px;
-    property <float> track-fade: 1;
-    property <int> track-steps: 0;
-    Timer {
-        interval: 16ms;
-        running: root.track-steps > 0;
-        triggered => {
-            root.track-steps -= 1;
-            root.track-shift = 18px * (root.track-steps / 12.0) * (root.track-steps / 12.0);
-            root.track-fade = 1 - 0.55 * (root.track-steps / 12.0);
-        }
-    }
-    property <int> track-version: App.now-index;
-    changed track-version => {
-        root.track-steps = 12;
-        root.track-shift = 18px;
-        root.track-fade = 0.45;
-    }
     property <float> scrub-ratio: clamp(scrub.mouse-x / root.width, 0, 1);
     property <bool> volume-open <=> App.volume-open;
     property <float> volume-level: sqrt(App.volume);
@@ -5582,7 +5569,7 @@ component LaneMiniPlayer inherits Rectangle {
     }
     CoverArt {
         x: 18px; y: 13.5px; width: 38px; height: 38px;
-        radius: 8px; track-index: App.now-index; opacity: root.track-fade;
+        radius: 8px; track-index: App.now-index;
         MiniButton {
             width: 38px; height: 38px; label: Language.t("Open fullscreen player");
             hover-background: transparent;
@@ -5596,10 +5583,9 @@ component LaneMiniPlayer inherits Rectangle {
         }
     }
     track-info := VerticalLayout {
-        x: 72px + root.track-shift; y: 0.5px; height: parent.height;
+        // Desktop MiniPlayer keeps the text and cover fixed on track changes.
+        x: 72px; y: 0.5px; height: parent.height;
         width: min(144px, max(0px, title.preferred-width, artist.natural-width + badges));
-        opacity: root.track-fade;
-        animate width { duration: 180ms; easing: ease-out; }
         property <length> badges: (App.now-local ? 20px : 0px) + (App.now-explicit ? 19px : 0px);
         spacing: 4px; alignment: center;
         title := Text {
@@ -6043,7 +6029,8 @@ export component MainWindow inherits Window {
         interval: 8ms;
         triggered => { App.vibe-tick(true); }
     }
-    out property <length> vibe-render-width: vibe-expanded ? surface.width : min(1200px, max(1px, surface.width - 10px));
+    out property <length> vibe-bleed: surface.home-bleed;
+    out property <length> vibe-render-width: vibe-bleed + (vibe-expanded ? surface.width : min(1200px, max(1px, surface.width - 10px)));
     out property <length> player-top: surface.y + surface.height + 6px;
     out property <length> picker-top;
     out property <[float]> window-controls-bounds: [window-controls.x / 1px, window-controls.y / 1px, window-controls.width / 1px, window-controls.height / 1px];
@@ -7348,7 +7335,7 @@ export component MainWindow inherits Window {
             Rectangle {
                 border-radius: parent.border-radius;
                 backdrop-blur: 10px;
-                background: Settings.legacy-effects ? #00000038 : #00000069;
+                background: #00000038;
                 opacity: parent.entered ? 1 : 0;
                 animate opacity { duration: 250ms; easing: ease-in-out; }
             }
