@@ -5,6 +5,41 @@ Lane, уменьшив потребление ресурсов, не измен�
 дизайн, привычные сценарии и каналы обновлений. Код старого Lane остаётся
 эталоном поведения и запасным рабочим клиентом до приёмки.
 
+### Desktop 16 декабря 2026 — `desktop-parity-dec16`, `eager-wizard`
+
+| База / рабочая копия | Состояние перед работой | Владелец изменений |
+|---|---|---|
+| `main` `7026d5a`, `swift-tiger` `bb709bf` | Обе чистые, вторая уже в первой. Launcher на release main. | Оставлены для отката |
+| `glowing-pixel` `38e47fd` | 11 diff + untracked artwork_cache.rs совпали по файлам с `3ebe99d` (включая `cmp` для untracked). | Сохранена |
+| `hidden-squid` `0d2ffd2` | Отдельная история, правка плана; взята только проверенная логика импорта. | Агент storage → `cba54d0` |
+| `eager-wizard` `ac05011` | Чистая, включает `7026d5a`, `ff84d5e`, `afa9d42`. | Агент artwork → `48b2ff0`; интегратор Connect, звук, общие Slint / main.rs → `29f3b62`, `f961ec1` |
+
+Проверены status и опережение HEAD всех worktree. `playful-harbor` с двумя
+старыми отдельными коммитами не объединялся. Эталоны `Lane-main` `e88f753`
+и `lanes-app-main` без Git. Вечерний аудит 14.12 в Downloads не найден.
+Ниже — дельта к таблице 15 декабря и 98 пунктам ниже. Статус относится к
+указанному сценарию; исторические результаты не переносятся на новый SHA.
+`U` = lane-ui/src, `P` = lane-platform/src, `S` = lane-ui/ui.
+
+| № | Состояние, причина и сделанное | TODO / критерий следующей проверки |
+|---|---|---|
+| 1 | IMPLEMENTED. В отличие от `themePreferences.ts`, версия сбрасывалась на время запуска, выключение игнорировалось. `lane-core/src/player_state.rs`, `U/{settings,connect,connect/theme}.rs`: два счётчика владельца, разрешение конфликтов без эха. `U/connect/mirror.rs`: запрос снимка после 5 с Loading / 50 с без состояния, разделение seek до/после skip, отказ при заполнении до оптимистического изменения. `P/connect.rs`, `S/{app,settings}.slint`, `U/main.rs`: короткий канал как в `connectService.ts`, карточки `ConnectTab.tsx`, закрытие popup. | P0 LIVE NOT VERIFIED: Fedora + A17 + Electron, оба порядка запуска, discovery, restart/crash, ручной код, смена владельца, передача, тема, потеря сети. ID аккаунта в legacy-протоколе не доказывает авторизацию устройства. Требуется серверное подтверждение доверия. v1 ≤8, хвост требует согласованного расширения. |
+| 2 | IMPLEMENTED ранее: TTL только от сети, stale, 30 и атомарный кеш (`U/trends.rs`, `U/collections.rs`). | P1: свежие RU/World, длительный offline restart, ошибки регионов и 429. |
+| 3 | IMPLEMENTED ранее: короткие Daily, минимум 5. | P1: A/B цвета и мозаики, дневная стабильность и радио. |
+| 4 | IMPLEMENTED. Предыдущий TTL отбрасывал старую обложку без сети, память не перепроверялась. `P/artwork_cache.rs`, `U/covers.rs`: показ последней валидной версии, условный запрос после часа, ETag/Last-Modified в том же атомарном файле, до двух refresh, отбрасывание ответов другого owner. | P1: реальный offline restart, разные DPI и 2000 уникальных сетевых изображений. |
+| 5 | IMPLEMENTED ранее: поиск и история с ревизиями. | P1: удаление после restart, People/SC/YouTube, страницы и быстрые смены категории. |
+| 6 | IMPLEMENTED ранее: блокировка локального редактирования при Mirror. | P1: A/B всех контекстов, share/download и negative feedback. |
+| 7 | IMPLEMENTED ранее: sticky grid, сортировка. | P1: импорты, реальные счётчики, pins и режимы списка. |
+| 8 | IMPLEMENTED ранее: Create/Import, повтор частичного импорта на `ac05011`. | P1: обрыв POST/PUT, clipboard, повтор после перезапуска, все провайдеры. |
+| 9–10 | IMPLEMENTED ранее: движение и ширина индикатора, fade sidebar. | P1: покадровое A/B прерываний, фильтры, шапка и pins. |
+| 11–12 | IMPLEMENTED ранее: FFT, фильтрация No vocals, Tune. | P1: палитра, фильтры на длинной сессии, refill и быстрый повтор анимации. |
+| 13 | IMPLEMENTED. Ожидание двух тиков по 250 мс после fetch/open. `U/{audio_lifecycle,desktop,main}.rs`, `S/app.slint`: события готовности с проверкой сессии; `P/streaming.rs`: момент первого потребления CPAL / записи pipe отдельно от наблюдения UI. | P0: реальные разрешённые источники hit/miss, HLS, сон, смена устройства, 30 минут. |
+| 14 | IMPLEMENTED ранее: bio, Flow, Discord, OAuth hooks. | P1: профиль под аккаунтом, Discord reconnect, OAuth revoke/refresh, lyrics A/B. |
+| 15 | См. Linux-замеры ниже. | P1: GPU, аппаратные 60/120/144 Гц, matched Electron whole-process baseline. |
+| 16 | BLOCKED: подписанный переход и rollback. | P0: инфраструктура тестового канала 1.8.x → 2.0.0; P1: GNOME portal. |
+| 17 | UNIT VERIFIED (`cargo test --locked -p lane-storage -j 2`, 11). `lane-storage/src/bin/lane-import-player.rs`, Cargo.toml/lock: вместо отказа при любом повторе — проверка SHA-256, владельца, версии и снимка read-only; публикация без замены чужой папки. | P0: только явный экспорт плеера. Остальные данные и keyring, ENOSPC, принудительное завершение и полный rollback не приняты. |
+| 18 | BLOCKED: нет разрешения на push и CI на новом SHA. | P0: Linux/Windows/macOS; P2: отдельные Android и iOS. |
+
 ### Desktop 15 декабря 2026 — P0 после `7026d5a`
 
 Эталон: Electron `1e19a93473fb5aef3caf917372c2ab8d98a489cc` (Git, без запуска
