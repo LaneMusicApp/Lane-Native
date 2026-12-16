@@ -36,6 +36,9 @@ pub(super) fn cache_job(job: impl FnOnce() + Send + 'static) -> bool {
 
 pub(super) fn read_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let read = |file: &Path| {
+        if !file.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
         let file = std::fs::File::open(file).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > CACHE_LIMIT {
@@ -48,7 +51,31 @@ pub(super) fn read_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<
         }
         serde_json::from_slice(&bytes).ok()
     };
-    read(path).or_else(|| read(&path.with_extension("tmp")))
+    if let Some(value) = read(path) {
+        return Some(value);
+    }
+    // A crash between sync_all and rename leaves <stem>.<pid>.tmp, not
+    // <stem>.tmp. Limit both directory scanning and JSON attempts; another
+    // instance may still own a candidate, so never rename/delete it here.
+    let prefix = format!("{}.", path.file_stem()?.to_str()?);
+    let mut candidates = Vec::new();
+    for entry in path.parent()?.read_dir().ok()?.take(256).flatten() {
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        if suffix != "tmp" && !suffix.strip_suffix(".tmp").is_some_and(|s| {
+            !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            continue;
+        }
+        if let Ok(meta) = entry.path().symlink_metadata()
+            && meta.is_file() && meta.len() <= CACHE_LIMIT
+            && let Ok(modified) = meta.modified()
+        {
+            candidates.push((modified, entry.path()));
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    candidates.iter().take(3).find_map(|(_, path)| read(path))
 }
 
 pub(super) fn write_cache(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
@@ -746,6 +773,13 @@ mod tests {
         assert!(read_cache::<Cache>(&file).is_some());
         std::fs::remove_file(file.with_extension("tmp")).unwrap();
         assert!(read_cache::<Cache>(&file).is_none());
+        let interrupted = file.with_extension("1234.tmp");
+        std::fs::write(&interrupted, serde_json::to_vec(&cache).unwrap()).unwrap();
+        std::fs::write(file.with_extension("1235.tmp"), b"{").unwrap();
+        let recovered = read_cache::<Cache>(&file).unwrap();
+        assert_eq!(recovered.feeds[1].as_ref().unwrap().at, 100);
+        assert!(read_cache::<Cache>(&dir.join("country-RU-v2.json")).is_none());
+        std::fs::remove_file(interrupted).unwrap();
         std::fs::File::create(&file)
             .unwrap()
             .set_len(CACHE_LIMIT + 1)
