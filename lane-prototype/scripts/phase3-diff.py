@@ -107,6 +107,9 @@ def report(root):
             if not frames:
                 continue
             gallery.append(f"<h3>{title}</h3>")
+            if key == "next" and (root / "electron-motion").is_dir():
+                gallery.append("<p>Перед сравнением проверьте номер трека: без аудиопотока "
+                               "Electron может автоматически пропустить следующий трек.</p>")
             for folder, label in [("electron-motion", "Electron"), ("before-motion", "Native до"), ("motion", "Native после")]:
                 row = [root / folder / frame.name for frame in frames]
                 if not all(image.is_file() for image in row):
