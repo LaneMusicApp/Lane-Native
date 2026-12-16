@@ -10,6 +10,42 @@ Lane, уменьшив потребление ресурсов, не измен�
 Продолжение с чистого `fbcb045` (ещё шесть коммитов). Сначала проверены
 предыдущие 18 разделов и `git worktree list`. Launcher → main `7026d5a`.
 
+#### Итог Linux, код `9d8322015a0690515d6bb3e4d687e5649eb211b3`
+
+Финальный коммит меняет только этот отчёт. Из `lane-prototype/`:
+
+```
+cargo test --locked --workspace -j 2
+cargo build --locked --release -p lane-ui -j 2
+TMPDIR=/tmp/opencode python3 scripts/phase2-smoke.py audio ui
+```
+
+333 passed, 0 failed, 9 ignored. Отдельно 6 ignored прошли, 1 live failed
+(Apple 500), 2 не запускались: live_account_contract и live_keyring_roundtrip.
+Release SHA256 `e15f8482d825dd6342e18375ef410fcd11ccee7c3fff54f2847a19d9de3389e2`,
+два предупреждения dead_code в vibe_session.rs. `git diff --check fbcb045 HEAD` OK.
+Логи и снимки стенда `/tmp/opencode/lane-phase2-akekt4a6`, предыдущий scroll
+`/tmp/opencode/lane-phase2-8xjwkd9e`. Синтетический WAV 8 kHz mono ALSA null,
+мс от pointer click до первого PCM, **без сетевой части**:
+Play [12,482; 12,960; 12,460; 13,713; 12,371], Next [35,863; 45,285; 37,420;
+41,788; 45,245]. n=5 p50/max 12,482/13,713 и 41,788/45,285. Не экстраполировать
+на сетевые провайдеры. Показатели прокрутки ниже относятся к `a677a62`.
+
+| Требование | Максимальная проверенная граница и остаток |
+|---|---|
+| 2 Playback | SYNTHETIC VERIFIED 5/5, плюс HTTP/cache loopback. YouTube/SC/fallback, VPN, сеть, реальный звук, эффекты и сетевой бюджет LIVE NOT VERIFIED. |
+| 3 Connect | SYNTHETIC VERIFIED 5/5, reconnect 429, replay UNIT VERIFIED. Доверие устройств, Android/Electron, handoff и темы между клиентами LIVE NOT VERIFIED. |
+| 4 Выбор | SYNTHETIC VERIFIED поиск, плейлист, локальные, очередь; IMPLEMENTED остальные поверхности и действия; server pagination BLOCKED. |
+| 5 Импорт | UNIT VERIFIED 1/237/1000/2000 WAV, папки, отмена, повторы; SYNTHETIC VERIFIED два файла после открытия. Управляемая копия для каждого нового файла; матрица форматов и режим ссылок не приняты. |
+| 6 Смешанные | UNIT VERIFIED порядок и owner, SYNTHETIC VERIFIED очередь с недоступной записью. Реальные записи и legacy лимит требуют приёмки. |
+| 7 My Vibe | UNIT VERIFIED профили, ограничения, голоса. Личная релевантность и адаптация на длительной истории LIVE NOT VERIFIED. |
+| 8 Offline | SYNTHETIC VERIFIED изолированный запуск и полное аудио; UNIT VERIFIED кеш, обложки, lyrics. Не приняты полный автономный профиль, длительный фон и явное закрепление. |
+| 9 Скорость | SYNTHETIC VERIFIED замеры ниже; 60 FPS и длительный PSS BLOCKED. |
+| 10 World | LIVE VERIFIED одиночный refresh, UNIT VERIFIED частичное восстановление. Длительные сетевые обложки не проверены. |
+| 11 Миграция | UNIT VERIFIED экспорт плеера, SYNTHETIC VERIFIED handoff. Полный профиль, подпись установщика, системный rollback BLOCKED. |
+| 12 A/B | SYNTHETIC VERIFIED только crop Connect. Остальные пары и анимации BLOCKED. |
+| 13–14 | Linux локально прошёл. Ветка не опубликована; CI Linux/Windows/macOS на конечном SHA BLOCKED до разрешения. P2 мобильная интеграция отдельно. |
+
 * P0 first PCM: Linux release `a677a62`, `scripts/phase2-smoke.py audio scroll`
   Play 564,812 мс p50, из них до request 522,512 и request→PCM 42,395
   (независимые медианы). Next 37,846 мс. Подтверждён `pending-play` 520 мс
