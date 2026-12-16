@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/LaneMusicApp/.github/main/profile/assets/banner.svg" width="100%" alt="Oryva Native">
+  <img src="https://raw.githubusercontent.com/OryvaMusicApp/.github/main/profile/assets/banner.svg" width="100%" alt="Oryva Native">
 </p>
 
 # Oryva Native
