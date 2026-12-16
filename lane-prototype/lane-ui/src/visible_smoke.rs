@@ -1698,6 +1698,11 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
                 drop(state);
                 let app = ui.global::<App>();
                 app.invoke_start_selection();
+                assert_eq!(app.get_selection_loaded_count(), 2);
+                assert_eq!(app.get_selection_collection_count(), 4);
+                app.invoke_select_collection();
+                assert_eq!(app.get_selected_count(), 4);
+                app.invoke_start_selection();
                 app.invoke_select_range(0, 2, true);
                 assert_eq!(app.get_selected_count(), 2, "skip the unavailable match");
                 ui.set_playlist_sort(6);
@@ -1988,6 +1993,11 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             app.invoke_filter_local();
             assert_eq!(app.get_local_tracks().row_count(), 1);
             assert_eq!(app.get_local_count(), 2);
+            app.invoke_start_selection();
+            assert_eq!(app.get_selection_loaded_count(), 1);
+            assert_eq!(app.get_selection_collection_count(), 2);
+            app.invoke_select_collection();
+            assert_eq!(app.get_selected_count(), 2);
             app.invoke_start_selection();
             app.invoke_select_range(0, i32::MAX, true);
             assert_eq!(app.get_selected_count(), 1);
