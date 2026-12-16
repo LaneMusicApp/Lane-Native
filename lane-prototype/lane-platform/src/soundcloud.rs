@@ -547,16 +547,30 @@ fn hls_response(client: &Client, url: Url, deadline: Instant, cancelled: &Atomic
     if !media_allowed(&url) { return Err("Unsafe SoundCloud HLS URL".into()); }
     let response = client.get(url).timeout(remaining(deadline, cancelled)?.min(Duration::from_secs(12))).send()
         .map_err(|_| "SoundCloud HLS request failed")?;
-    if !response.status().is_success() {
+    if response.status() != StatusCode::OK {
         return Err(format!("SoundCloud HLS HTTP {}", response.status().as_u16()));
     }
     Ok(response)
 }
 
-fn fetch_hls_part(client: &Client, url: Url, deadline: Instant, cancelled: &AtomicBool)
-    -> Result<(tempfile::NamedTempFile, u64), String> {
-    let mut response = hls_response(client, url, deadline, cancelled)?;
-    let expected = response.content_length();
+type HlsPart = (tempfile::NamedTempFile, u64);
+
+fn fetch_hls_part<R: Read>(deadline: Instant, cancelled: &AtomicBool,
+    mut request: impl FnMut() -> Result<(R, Option<u64>), String>) -> Result<HlsPart, String> {
+    // Retry only an interrupted body, from byte zero in a fresh staging file.
+    // Refusals, cancellation, limits and local I/O errors remain terminal.
+    for _ in 0..2 {
+        remaining(deadline, cancelled)?;
+        let (response, expected) = request()?;
+        if let Some(part) = stage_hls_part(response, expected, deadline, cancelled)? {
+            return Ok(part);
+        }
+    }
+    Err("Incomplete SoundCloud HLS segment".into())
+}
+
+fn stage_hls_part(mut response: impl Read, expected: Option<u64>, deadline: Instant,
+    cancelled: &AtomicBool) -> Result<Option<HlsPart>, String> {
     if expected.is_some_and(|size| size == 0 || size > MAX_HLS_SEGMENT) {
         return Err("SoundCloud HLS segment exceeds limit".into());
     }
@@ -565,15 +579,15 @@ fn fetch_hls_part(client: &Client, url: Url, deadline: Instant, cancelled: &Atom
     let mut size = 0u64;
     loop {
         remaining(deadline, cancelled)?;
-        let read = response.read(&mut buffer).map_err(|_| "SoundCloud HLS segment transfer failed")?;
+        let Ok(read) = response.read(&mut buffer) else { return Ok(None); };
         if read == 0 { break; }
         size += read as u64;
         if size > MAX_HLS_SEGMENT { return Err("SoundCloud HLS segment exceeds limit".into()); }
         part.write_all(&buffer[..read]).map_err(|_| "Cannot write HLS segment")?;
     }
-    if size == 0 || expected.is_some_and(|expected| expected != size) { return Err("Incomplete SoundCloud HLS segment".into()); }
+    if size == 0 || expected.is_some_and(|expected| expected != size) { return Ok(None); }
     part.as_file_mut().seek(SeekFrom::Start(0)).map_err(|_| "Cannot rewind HLS segment")?;
-    Ok((part, size))
+    Ok(Some((part, size)))
 }
 
 pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool, limit: Option<Instant>, progressive: bool)
@@ -609,28 +623,43 @@ pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &A
     Ok(crate::catalog::AudioFile(output, stream))
 }
 
-fn append_hls(client: &Client, media: &[Url], output: &mut std::fs::File, mut total: u64,
-    deadline: Instant, cancelled: &AtomicBool, mut publish: impl FnMut(u64) -> Result<(), String>) -> Result<u64, String> {
+fn append_hls(client: &Client, media: &[Url], output: &mut std::fs::File, total: u64,
+    deadline: Instant, cancelled: &AtomicBool, publish: impl FnMut(u64) -> Result<(), String>) -> Result<u64, String> {
+    assemble_hls(media, output, total, deadline, cancelled, publish, |url| {
+        fetch_hls_part(deadline, cancelled, || {
+            let response = hls_response(client, url.clone(), deadline, cancelled)?;
+            let expected = response.content_length();
+            Ok((response, expected))
+        })
+    })
+}
+
+fn assemble_hls(media: &[Url], output: &mut std::fs::File, mut total: u64,
+    deadline: Instant, cancelled: &AtomicBool, mut publish: impl FnMut(u64) -> Result<(), String>,
+    fetch: impl Fn(&Url) -> Result<HlsPart, String> + Sync) -> Result<u64, String> {
     // Bounded parallel fetches like desktop Electron, but use temporary
     // segment files rather than buffering an entire recording in memory.
     for batch in media.chunks(4) {
         remaining(deadline, cancelled)?;
-        let parts = std::thread::scope(|scope| {
+        let fetch = &fetch;
+        std::thread::scope(|scope| -> Result<(), String> {
             let jobs: Vec<_> = batch.iter().map(|url| {
-                scope.spawn(move || fetch_hls_part(client, url.clone(), deadline, cancelled))
+                scope.spawn(move || fetch(url))
             }).collect();
-            jobs.into_iter().map(|job| job.join().map_err(|_| "SoundCloud HLS worker failed".to_owned())?)
-                .collect::<Result<Vec<_>, String>>()
-        })?;
-        for (mut part, size) in parts {
-            total += size;
-            if total > MAX_HLS_BYTES { return Err("SoundCloud HLS audio exceeds limit".into()); }
-            if std::io::copy(part.as_file_mut(), output).map_err(|_| "Cannot assemble SoundCloud HLS audio")? != size {
-                return Err("Incomplete SoundCloud HLS assembly".into());
+            // Publish each contiguous prefix without waiting for later segments.
+            for job in jobs {
+                let (mut part, size) = job.join().map_err(|_| "SoundCloud HLS worker failed")??;
+                remaining(deadline, cancelled)?;
+                total += size;
+                if total > MAX_HLS_BYTES { return Err("SoundCloud HLS audio exceeds limit".into()); }
+                if std::io::copy(part.as_file_mut(), output).map_err(|_| "Cannot assemble SoundCloud HLS audio")? != size {
+                    return Err("Incomplete SoundCloud HLS assembly".into());
+                }
+                output.flush().map_err(|_| "Cannot flush SoundCloud HLS audio")?;
+                publish(total)?;
             }
-        }
-        output.flush().map_err(|_| "Cannot flush SoundCloud HLS audio")?;
-        publish(total)?;
+            Ok(())
+        })?;
     }
     Ok(total)
 }
@@ -639,6 +668,62 @@ fn append_hls(client: &Client, media: &[Url], output: &mut std::fs::File, mut to
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hls_restarts_truncated_body_once_without_splicing_or_retrying_refusals() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cancelled = AtomicBool::new(false);
+        let mut bodies = [b"bad".as_slice(), b"good"].into_iter();
+        let (mut part, size) = fetch_hls_part(deadline, &cancelled, || {
+            Ok((bodies.next().unwrap(), Some(4)))
+        }).unwrap();
+        let mut bytes = Vec::new();
+        part.read_to_end(&mut bytes).unwrap();
+        assert_eq!(size, 4);
+        assert_eq!(bytes, b"good");
+
+        let mut attempts = 0;
+        assert!(fetch_hls_part(deadline, &cancelled, || {
+            attempts += 1;
+            Ok((b"x".as_slice(), Some(4)))
+        }).is_err());
+        assert_eq!(attempts, 2);
+        attempts = 0;
+        assert!(fetch_hls_part::<&[u8]>(deadline, &cancelled, || {
+            attempts += 1;
+            Err("SoundCloud HLS HTTP 429".into())
+        }).is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn hls_publishes_contiguous_prefix_before_slow_failed_segment() {
+        let media = ["first", "slow", "last"].map(|name| {
+            Url::parse(&format!("https://example.invalid/{name}")).unwrap()
+        });
+        let mut output = tempfile::tempfile().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cancelled = AtomicBool::new(false);
+        let (send, receive) = std::sync::mpsc::channel();
+        let receive = Mutex::new(receive);
+        let result = assemble_hls(&media, &mut output, 0, deadline, &cancelled, |end| {
+            send.send(end).unwrap();
+            Ok(())
+        }, |url| {
+            if url.path() == "/slow" {
+                let end = receive.lock().unwrap().recv_timeout(Duration::from_secs(3))
+                    .map_err(|_| "prefix stalled")?;
+                assert_eq!(end, 6);
+                return Err("interrupted segment".into());
+            }
+            fetch_hls_part(deadline, &cancelled, || Ok((url.path().as_bytes(), None)))
+        });
+        assert_eq!(result.unwrap_err(), "interrupted segment");
+        output.rewind().unwrap();
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"/first");
+    }
 
     fn item(protocol: &str, mime: &str, snipped: bool) -> serde_json::Value {
         json!({"url":"https://api-v2.soundcloud.com/media/test","snipped":snipped,
