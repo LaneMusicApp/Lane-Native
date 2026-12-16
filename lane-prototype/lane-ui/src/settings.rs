@@ -1162,10 +1162,10 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
         _ => 5,
     });
     settings.set_volume_repeats(prefs.volume_shortcut_repeats);
-    let theme = THEMES
-        .iter()
-        .position(|&(id, _)| id == prefs.theme_preset)
-        .unwrap_or(0) as i32;
+    let theme = theme_index(match prefs.theme_preset.as_str() {
+        "liquid-glass" => "dark",
+        preset => preset,
+    }).unwrap_or(0);
     ui.global::<Theme>().set_preset(theme);
     let color = parse_color(&prefs.custom_color).unwrap_or(0x9288ad);
     ui.global::<Theme>()

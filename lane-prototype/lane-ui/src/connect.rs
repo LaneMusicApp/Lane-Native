@@ -944,6 +944,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                     Health::RateLimited => "Rate limited · Retrying…",
                     _ => "Offline · Retrying…",
                 }
+            } else if session.pending.is_some() {
+                "Transferring…"
             } else if session.peers.is_empty() {
                 if session.automatic { "No other devices online. Open Lane on another device signed in to this account." }
                 else { "Use the same code on all your devices. Anyone with the code can control your playback, so keep it to yourself." }

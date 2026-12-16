@@ -44,7 +44,7 @@ pub(super) fn merge(p: &mut Preferences, value: &Value) -> bool {
         return false;
     };
     if other.preference_version.max(other.theme_version) > super::now() + 60_000
-        || crate::settings::theme_index(&other.preset).is_none()
+        || (other.preset != "liquid-glass" && crate::settings::theme_index(&other.preset).is_none())
     {
         return false;
     }
@@ -70,6 +70,8 @@ pub(super) fn merge(p: &mut Preferences, value: &Value) -> bool {
                 "#9288ad".into()
             };
         }
+        // Desktop displays the mobile-only glass preset as Dark. Preserve
+        // the actual wire value so reconnect does not change the phone.
         p.theme_preset = other.preset;
         p.theme_version = other.theme_version;
     }
@@ -103,4 +105,9 @@ fn theme_clocks_survive_restart_and_resolve_independently() {
     assert_eq!(prefs.theme_preset, "light");
     message["preferenceVersion"] = json!(u64::MAX);
     assert!(!merge(&mut prefs, &message));
+    message["preferenceVersion"] = json!(12);
+    message["themeVersion"] = json!(31);
+    message["preset"] = json!("liquid-glass");
+    assert!(merge(&mut prefs, &message));
+    assert_eq!(Theme::from(&prefs).preset, "liquid-glass");
 }
