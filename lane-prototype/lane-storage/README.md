@@ -32,12 +32,20 @@ lane-import-player --rollback EXPORT.json ABSOLUTE_DATA_DIR
 
 The CLI stages a filtered native account snapshot in a new directory.
 Verification never creates a profile. Retries require the identical export,
-receipt, owner, initial snapshot and a healthy, isolated database. Rollback
-renames that directory to `ABSOLUTE_DATA_DIR.lane-rollback` without replacing
+receipt, owner, initial snapshot and a healthy, isolated database with the
+original schema and no trailing data. Use the directory itself, not a symlink.
+Rollback renames it to `ABSOLUTE_DATA_DIR.lane-rollback` without replacing
 anything. Repeating rollback with the original directory absent verifies the
 archive. To re-stage, repeat the import; retain the archive separately before
 another rollback. Changed or active profiles require separate handling.
 This only reverses profile staging, not installation or account migration.
+
+If interrupted, repeat the **same command** with the same export and destination.
+Before publication, an abandoned `.lane-import-*` directory may remain; a retry
+stages afresh and leaves that directory alone. After either rename, a retry
+checks the published profile or rollback archive before reporting success.
+If rollback was interrupted, retry `--rollback` before importing again: a new
+import would recreate the destination and block rollback to the occupied archive.
 
 This schema is for user snapshots. It does not duplicate the artwork,
 downloads or audio caches. Full IndexedDB migration and a native writer

@@ -18,6 +18,15 @@ use std::{
 const MAX_EXPORT: u64 = 32 * 1024 * 1024;
 const RECEIPT: &str = ".lane-player-import-v1";
 const DATABASE: &str = "snapshots.sqlite3";
+// Pin the schema emitted by SqliteStorage for v1. A table with the same name
+// and row can still have extra columns, missing constraints or a different key.
+const SNAPSHOTS_V1: &str = "CREATE TABLE snapshots (
+    kind INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (kind, owner)
+) WITHOUT ROWID";
 
 // Ordinary Unix rename can silently replace an existing empty directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -96,20 +105,24 @@ fn verify_retry(
     if header[18..] != [1, 1] {
         return Err("unexpected SQLite journal format".into());
     }
-    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let db = connection.transaction()?;
     let application: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let schema: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if application != i32::from_be_bytes(*b"LANE") || schema != 1 {
         return Err("unrecognized import database".into());
     }
-    let schema_ok: bool = db.query_row(
-        "SELECT count(*) = 1 AND max(type = 'table' AND name = 'snapshots') = 1
-         FROM sqlite_master",
+    let ddl: String = db.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'snapshots'
+         AND (SELECT count(*) FROM sqlite_master) = 1",
         [],
         |row| row.get(0),
     )?;
-    if !schema_ok
+    // integrity_check only covers pages SQLite considers part of the database.
+    let pages: u32 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let size: u32 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    if !ddl.split_whitespace().eq(SNAPSHOTS_V1.split_whitespace())
+        || u64::from(pages) * u64::from(size) != path.metadata()?.len()
         || db.query_row("PRAGMA integrity_check(1)", [], |row| {
             row.get::<_, String>(0)
         })? != "ok"
@@ -147,15 +160,20 @@ fn stage(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn run(source: &Path, destination: &Path, action: Action) -> Result<(), Box<dyn Error>> {
+    let name = destination.file_name().ok_or("missing profile name")?;
     if !destination.is_absolute()
-        || destination.file_name().is_none_or(|name| {
-            name.to_string_lossy()
-                .to_ascii_lowercase()
-                .starts_with(".lane-import-")
-        })
+        || name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(".lane-import-")
     {
         return Err("use a new absolute profile directory".into());
     }
+    // A trailing separator or "/." can make symlink_metadata follow a
+    // directory link. Inspect and rename the same bare final component.
+    let parent = destination.parent().ok_or("missing profile parent")?;
+    let normalized = parent.join(name);
+    let destination = normalized.as_path();
     let mut bytes = Vec::new();
     fs::File::open(source)?
         .take(MAX_EXPORT + 1)
@@ -239,7 +257,6 @@ fn run(source: &Path, destination: &Path, action: Action) -> Result<(), Box<dyn 
     // Distinguish changes even to discarded fields without retaining the export.
     // This is a retry hint only; verify the owner and full stored bytes separately.
     let receipt = format!("{}:{:x}", bytes.len(), Sha256::digest(&bytes));
-    let parent = destination.parent().ok_or("missing profile parent")?;
     let verify = |dir: &Path| verify_retry(dir, receipt.as_bytes(), &export.owner, &native);
     let exists = match destination.symlink_metadata() {
         Ok(_) => true,
@@ -253,10 +270,7 @@ fn run(source: &Path, destination: &Path, action: Action) -> Result<(), Box<dyn 
             return Ok(());
         }
         Action::Rollback => {
-            let mut name = destination
-                .file_name()
-                .ok_or("missing profile name")?
-                .to_owned();
+            let mut name = name.to_owned();
             name.push(".lane-rollback");
             let archive = parent.join(name);
             if exists {
@@ -461,6 +475,10 @@ mod tests {
             "PRAGMA application_id = 123",
             "PRAGMA user_version = 2",
             "CREATE TABLE unrelated (id INTEGER)",
+            "ALTER TABLE snapshots ADD COLUMN unrelated TEXT DEFAULT 'fixture'",
+            "CREATE TABLE replacement AS SELECT * FROM snapshots;
+             DROP TABLE snapshots;
+             ALTER TABLE replacement RENAME TO snapshots",
             "UPDATE snapshots SET version = 2",
         ] {
             rusqlite::Connection::open(&path)
@@ -470,8 +488,64 @@ mod tests {
             refuse();
             fs::write(&path, &original).unwrap();
         }
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"unexpected tail")
+            .unwrap();
+        refuse();
         fs::write(&path, b"truncated").unwrap();
         refuse();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn trailing_separator_does_not_hide_a_profile_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let profile = temp.path().join("real");
+        stage(&source, &profile).unwrap();
+        let link = temp.path().join("preview");
+        std::os::unix::fs::symlink(&profile, &link).unwrap();
+        for path in [link.join(""), link.join(".")] {
+            for action in [Action::Import, Action::Verify, Action::Rollback] {
+                assert!(run(&source, &path, action).is_err());
+            }
+        }
+        assert!(link.is_symlink());
+        assert!(!temp.path().join("preview.lane-rollback").exists());
+        run(&source, &profile, Action::Verify).unwrap();
+    }
+
+    #[test]
+    fn interrupted_renames_require_a_complete_profile_before_acknowledgement() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = fixture(temp.path());
+        let destination = temp.path().join("preview");
+        let archive = temp.path().join("preview.lane-rollback");
+        // Stop immediately after publication, before the caller acknowledges it.
+        let staged = temp.path().join("staged");
+        stage(&source, &staged).unwrap();
+        let receipt = fs::read(staged.join(RECEIPT)).unwrap();
+        let db = "lane-slint/snapshots.sqlite3";
+        let original = fs::read(staged.join(db)).unwrap();
+        publish(&staged, &destination).unwrap();
+        stage(&source, &destination).unwrap();
+        assert_eq!(fs::read(destination.join(db)).unwrap(), original);
+
+        // Stop at the same boundary during rollback. A missing destination
+        // alone must never acknowledge a damaged archive or recreate a profile.
+        publish(&destination, &archive).unwrap();
+        let marker = archive.join(RECEIPT);
+        fs::write(&marker, &receipt[..receipt.len() / 2]).unwrap();
+        assert!(run(&source, &destination, Action::Rollback).is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&marker).unwrap(), &receipt[..receipt.len() / 2]);
+        fs::write(marker, receipt).unwrap();
+        run(&source, &destination, Action::Rollback).unwrap();
+        assert!(!destination.exists());
+        assert_eq!(fs::read(archive.join(db)).unwrap(), original);
     }
 
     #[test]

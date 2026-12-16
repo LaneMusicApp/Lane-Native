@@ -10,6 +10,15 @@ Lane, уменьшив потребление ресурсов, не измен�
 Продолжение с чистого `fbcb045` (ещё шесть коммитов). Сначала проверены
 предыдущие 18 разделов и `git worktree list`. Launcher → main `7026d5a`.
 
+* P0 migration UNIT VERIFIED `cargo test --locked -p lane-storage -j 2` 15/15.
+  Проверяются структура SQLite и длина по страницам, symlink даже с конечным
+  разделителем, повреждённая квитанция, прерванные переименования и rollback.
+  Проверка ограничена экспортом плеера, не профилем 1.8.x целиком.
+* Connect `cargo test --locked -p lane-platform -j 2 streaming_cooldown_preserves_commands_and_coalesces_state -- --ignored --nocapture`
+  SYNTHETIC VERIFIED GET=1 POST=4 429=1 31,30 с, доставка 0,478 мс.
+* `cargo test --locked -p lane-ui -j 2 live_public_top_thirty -- --ignored --nocapture`
+  LIVE VERIFIED RU 30/30, World 30/30 10/10 stale=false. Независимый от HTTP 500 запрос.
+
 * P1 World: раньше частичные успехи терялись при рестарте, а после полного
   ответа сбрасывались все индивидуальные TTL. Теперь `world_parts` отдельно
   от последнего полного снимка, проверяются рынок, возраст, размер и уникальность.
