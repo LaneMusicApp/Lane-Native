@@ -39,9 +39,13 @@ const EXPIRED_READ: u32 = 4;
 pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
 
 struct Shared {
+    opened_at: std::time::Instant,
+    first_output_us: AtomicU64,
+    last_output: AtomicU64,
     playing: AtomicBool,
     volume: AtomicU32,
-    vibe_levels: AtomicU32,
+    vibe_window: Mutex<crate::vibe_spectrum::Window>,
+    spectrum: Mutex<crate::vibe_spectrum::Spectrum>,
     effects: Mutex<PcmEffectsConfig>,
     rate: Mutex<RateConfig>,
     seek_ms: AtomicU64,
@@ -53,11 +57,28 @@ struct Shared {
 }
 
 impl Shared {
+    fn consumed_pcm(&self) {
+        let elapsed = self.opened_at.elapsed();
+        if self.first_output_us.load(Ordering::Relaxed) == 0 {
+            self.first_output_us.store(elapsed.as_micros() as u64 + 1, Ordering::Release);
+        }
+        self.last_output.store(elapsed.as_millis() as u64 + 1, Ordering::Release);
+    }
+
+    fn recent_pcm(&self) -> bool {
+        let last = self.last_output.load(Ordering::Acquire);
+        last != 0 && (self.opened_at.elapsed().as_millis() as u64 + 1).saturating_sub(last) < 750
+    }
+
     fn new() -> Self {
         Self {
+            opened_at: std::time::Instant::now(),
+            first_output_us: AtomicU64::new(0),
+            last_output: AtomicU64::new(0),
             playing: AtomicBool::new(true),
             volume: AtomicU32::new(0.8f32.to_bits()),
-            vibe_levels: AtomicU32::new(0.0f32.to_bits()),
+            vibe_window: Mutex::default(),
+            spectrum: Mutex::default(),
             effects: Mutex::new(PcmEffectsConfig::default()),
             rate: Mutex::new(RateConfig::default()),
             seek_ms: AtomicU64::new(SEEK_NONE),
@@ -252,7 +273,6 @@ impl StreamingPlayer {
         shared.playing.store(playing, Ordering::SeqCst);
         shared.position_ms.store(start_ms, Ordering::SeqCst);
         shared.submitted_ms.store(0, Ordering::SeqCst);
-        shared.vibe_levels.store(0, Ordering::Relaxed);
         shared.seek_ms.store(if start_ms == 0 { SEEK_NONE } else { start_ms }, Ordering::SeqCst);
         shared.outcome.store(ACTIVE, Ordering::SeqCst);
         let thread = std::thread::Builder::new()
@@ -380,11 +400,26 @@ impl StreamingPlayer {
 
     pub fn submitted_ms(&self) -> u64 { self.shared.submitted_ms.load(Ordering::Relaxed) }
 
+    /// CPAL consumed queued PCM, or the external pipe accepted a write.
+    /// Neither is a measurement at the physical speaker.
+    /// First non-empty callback (CPAL) or successful pipe submission. This
+    /// precedes the UI's next tick and does not measure speaker latency.
+    pub fn first_output_at(&self) -> Option<std::time::Instant> {
+        let us = self.shared.first_output_us.load(Ordering::Acquire).checked_sub(1)?;
+        Some(self.shared.opened_at + Duration::from_micros(us))
+    }
+
+    pub fn output_active(&self) -> bool {
+        !self.is_seeking() && self.shared.recent_pcm()
+    }
+
     pub fn is_seeking(&self) -> bool { self.shared.seeking.load(Ordering::Relaxed) }
 
     pub fn vibe_levels(&self) -> (f32, f32) {
-        let levels = self.shared.vibe_levels.load(Ordering::Relaxed);
-        ((levels & 65535) as f32 / 65535.0, (levels >> 16) as f32 / 65535.0)
+        if !self.is_playing() || self.is_seeking() { return (0., 0.); }
+        let Ok(window) = self.shared.vibe_window.try_lock() else { return (0., 0.); };
+        let Ok(mut spectrum) = self.shared.spectrum.try_lock() else { return (0., 0.); };
+        spectrum.levels(&window)
     }
 
     pub fn duration(&self) -> Duration {
@@ -508,10 +543,15 @@ impl OutputSink {
     fn write_pcm(&mut self, samples: &[i16], shared: &Shared) -> Result<bool, String> {
         match self {
             #[cfg(test)]
-            Self::Test(samples_out) => { samples_out.lock().unwrap().extend_from_slice(samples); Ok(true) }
+            Self::Test(samples_out) => {
+                samples_out.lock().unwrap().extend_from_slice(samples);
+                shared.consumed_pcm();
+                Ok(true)
+            }
             Self::Pipe { stdin, .. } => {
                 stdin.as_mut().ok_or("audio pipe closed")?.write_all(bytemuck_i16(samples))
                     .map_err(|error| format!("write PCM: {error}"))?;
+                shared.consumed_pcm();
                 Ok(true)
             }
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -696,11 +736,7 @@ fn decode_loop(
     let mut rate = RateConfig::default();
     let mut stretched = Vec::new();
     let mut pause_started: Option<std::time::Instant> = None;
-    let mut lowpass = 0.0_f32;
-    let mut wide = 0.0_f32;
-    let wide_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 8000.0 / sample_rate.max(1) as f32).exp();
     let mut effects = PcmEffects::new(sample_rate.max(1) as f32);
-    let alpha = 1.0 - (-2.0 * std::f32::consts::PI * 160.0 / sample_rate.max(1) as f32).exp();
 
     loop {
         if shared.stop.load(Ordering::SeqCst) {
@@ -709,6 +745,7 @@ fn decode_loop(
         let seek = shared.seek_ms.swap(SEEK_NONE, Ordering::SeqCst);
         if seek != SEEK_NONE {
             if output_started { output.reset(shared)?; }
+            shared.last_output.store(0, Ordering::Release);
             let seek_start = std::time::Instant::now();
             let fast = match remote_seek.as_ref() {
                 Some(remote) => match indexed_seek(remote, seek, track_id, sample_rate) {
@@ -751,10 +788,9 @@ fn decode_loop(
                 seek_target_ts = Some(target_ts);
                 seek_started = Some(seek_start);
                 decoder.reset();
-                lowpass = 0.0;
-                wide = 0.0;
                 effects = PcmEffects::new(sample_rate.max(1) as f32);
-                shared.vibe_levels.store(0, Ordering::Relaxed);
+                if let Ok(mut window) = shared.vibe_window.try_lock() { *window = Default::default(); }
+                if let Ok(mut spectrum) = shared.spectrum.try_lock() { spectrum.reset(); }
                 written_frames = seek * sample_rate / 1000;
                 if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
                     shared.position_ms.store(seek, Ordering::SeqCst);
@@ -807,6 +843,10 @@ fn decode_loop(
                 if output.drain(shared)? { break; }
                 continue;
             }
+            // A new seek supersedes a failed packet read. Reposition the
+            // demuxer rather than retrying a partially consumed packet.
+            Err(SymphoniaError::IoError(_)) if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE
+                && remote_seek.as_ref().is_some_and(|remote| !remote.0.terminal_read()) => continue,
             Err(error) => return Err(format!("read packet: {error}")),
         };
         if packet.track_id() != track_id {
@@ -853,18 +893,6 @@ fn decode_loop(
                     continue;
                 }
                 effects.process(samples, channels);
-                let mut energy = 0.0_f32;
-                let mut broadband = 0.0_f32;
-                for frame in samples.chunks_exact(channels) {
-                    let mono = frame.iter().map(|&s| f32::from(s) / 32768.0).sum::<f32>() / channels as f32;
-                    lowpass += alpha * (mono - lowpass);
-                    energy += lowpass * lowpass;
-                    wide += wide_alpha * (mono - wide);
-                    broadband += wide * wide;
-                }
-                // Publish both RMS bands from the same decoder block in one atomic write.
-                let rms = |sum: f32| (((sum / output_frames as f32).sqrt() * 3.0).min(1.0) * 65535.0) as u32;
-                shared.vibe_levels.store(rms(energy) | (rms(broadband) << 16), Ordering::Relaxed);
                 if (volume - 1.0).abs() > f32::EPSILON {
                     for sample in samples.iter_mut() {
                         *sample = (*sample as f32 * volume) as i16;
@@ -873,6 +901,9 @@ fn decode_loop(
                 if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { continue; }
                 output_started = true;
                 if !output.write(samples, shared)? { continue; }
+                if let Ok(mut window) = shared.vibe_window.try_lock() {
+                    window.push(samples, channels, sample_rate as u32);
+                }
                 if let Some(seek_start) = seek_started.take() {
                     if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
                         shared.seeking.store(false, Ordering::SeqCst);
@@ -1119,6 +1150,19 @@ mod tests {
 
 
     #[test]
+    fn queued_samples_are_not_device_consumption() {
+        let mut shared = Shared::new();
+        shared.submitted_ms.store(100, Ordering::Relaxed);
+        assert!(!shared.recent_pcm());
+        shared.consumed_pcm();
+        assert!(shared.recent_pcm());
+        shared.opened_at -= Duration::from_secs(1);
+        assert!(!shared.recent_pcm());
+        shared.consumed_pcm();
+        assert!(shared.recent_pcm());
+    }
+
+    #[test]
     fn preflight_requires_decodable_pcm_not_just_a_mime_type() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lane-ui/assets/data/lane-fixture.wav");
         validate_audio_file(&fixture).unwrap();
@@ -1223,11 +1267,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!player.is_playing());
         assert_eq!(player.submitted_ms(), 0, "preparation must be silent");
+        assert!(player.first_output_at().is_none());
         assert_eq!(player.position(), Duration::from_secs(1));
+        let started = std::time::Instant::now();
         player.play_file(&file).expect("open actual desktop audio output");
         assert!(player.is_playing());
         wait_for(&player, || player.submitted_ms() >= 400);
         assert!(player.position() >= Duration::from_millis(400));
+        wait_for(&player, || player.first_output_at().is_some());
+        let first = player.first_output_at().unwrap();
+        assert!(first >= started && first <= std::time::Instant::now());
         player.pause();
         std::thread::sleep(Duration::from_millis(200));
         let paused = player.position();
@@ -1238,9 +1287,17 @@ mod tests {
         assert_eq!(player.position(), player.duration() / 2);
         player.play();
         wait_for(&player, || player.position() > player.duration() / 2 + Duration::from_millis(250));
+        for fraction in [0.25, 0.9] {
+            let target = player.duration().mul_f32(fraction);
+            player.seek(fraction).unwrap();
+            wait_for(&player, || !player.is_seeking() && player.output_active()
+                && player.position().abs_diff(target) < Duration::from_millis(700));
+            assert_eq!(player.first_output_at(), Some(first));
+        }
         player.play_file(&file).expect("switch source on actual audio output");
         wait_for(&player, || player.submitted_ms() >= 400);
         assert!(player.position() < Duration::from_secs(3), "old playback session leaked into next track");
+        wait_for(&player, || player.first_output_at().is_some_and(|at| at > first));
         player.set_rate(1.5, 3.0, false);
         player.play_file(&file).expect("start rate-processed audio");
         wait_for(&player, || player.submitted_ms() >= 400);

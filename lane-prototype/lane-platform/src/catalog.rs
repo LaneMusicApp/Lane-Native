@@ -24,6 +24,25 @@ const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
+
+pub(crate) fn yandex_full_cover(url: &str) -> Option<String> {
+    static SIZE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^https://avatars(?:\.mds)?\.yandex\.(?:net|ru)/get-music-content/[^?#]+/([0-9]+)x([0-9]+)([?#].*)?$").unwrap()
+    });
+    let m = SIZE.captures(url)?;
+    if m[1] != m[2] || m[1].parse::<u32>().ok()? >= 600 { return None; }
+    Some(format!("{}600x600{}", &url[..m.get(1)?.start()], &url[m.get(2)?.end()..]))
+}
+
+#[test]
+fn upgrades_only_small_square_yandex_artwork() {
+    let base = "https://avatars.mds.yandex.net/get-music-content/42/foo/";
+    assert_eq!(yandex_full_cover(&format!("{base}100x100?a=1")), Some(format!("{base}600x600?a=1")));
+    for suffix in ["900x900", "100x200", "100x100/other"] {
+        assert!(yandex_full_cover(&format!("{base}{suffix}")).is_none());
+    }
+    assert!(yandex_full_cover("https://cdn.invalid/get-music-content/a/50x50").is_none());
+}
 pub const COUNTRY_TRACKS: usize = 30;
 
 #[derive(Debug)]
@@ -484,26 +503,38 @@ impl Catalog {
     /// The original My Vibe pool searches Lane's catalog (not arbitrary
     /// videos) and grows from at most two playlists per query.
     pub fn vibe_song_search(&self, query: &str) -> Vec<Track> {
-        self.search_lane(query, "track").unwrap_or_default().into_iter().filter_map(|item| match item {
+        self.try_vibe_song_search(query).unwrap_or_default()
+    }
+
+    pub fn try_vibe_song_search(&self, query: &str) -> Result<Vec<Track>, String> {
+        // The legacy /v1/search may return HTTP 200 with no rows. Use the
+        // same typed Music catalog as Search, including its provider metadata.
+        Ok(self.search_catalog(query, "track")?.into_iter().filter_map(|item| match item {
             catalog::SearchResult::Track { track, .. } => Some(self.lane_track(track)),
             _ => None,
-        }).take(30).collect()
+        }).take(30).collect())
     }
 
     pub fn vibe_playlist_search(&self, query: &str) -> Vec<Track> {
-        let ids = self.search_lane(query, "playlist").unwrap_or_default().into_iter().filter_map(|item| match item {
+        self.try_vibe_playlist_search(query).unwrap_or_default()
+    }
+
+    pub fn try_vibe_playlist_search(&self, query: &str) -> Result<Vec<Track>, String> {
+        let ids = self.search_catalog(query, "playlist")?.into_iter().filter_map(|item| match item {
             catalog::SearchResult::Playlist(playlist) => Some(playlist.id),
             _ => None,
         }).take(2).collect::<Vec<_>>();
         std::thread::scope(|scope| {
             let jobs: Vec<_> = ids.iter().map(|id| scope.spawn(move || {
                 match self.details(catalog::DetailKind::Playlist, id) {
-                    Ok(catalog::Details::Playlist(details)) => details.tracks.into_iter().take(30)
-                        .map(|track| self.lane_track(track.track)).collect::<Vec<_>>(),
-                    _ => Vec::new(),
+                    Ok(catalog::Details::Playlist(details)) => Some(details.tracks.into_iter().take(30)
+                        .map(|track| self.lane_track(track.track)).collect::<Vec<_>>()),
+                    _ => None,
                 }
             })).collect();
-            jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
+            let lists: Vec<_> = jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect();
+            if !ids.is_empty() && lists.is_empty() { return Err("Vibe playlists unavailable".into()); }
+            Ok(lists.into_iter().flatten().collect())
         })
     }
 
@@ -557,7 +588,7 @@ impl Catalog {
         }
         let response = self.client.get(format!("https://lane-app.site/v1/public/shares/{token}"))
             .send().ok()?.error_for_status().ok()?;
-        let share: Share = serde_json::from_reader(response.take(2 * 1024 * 1024)).ok()?;
+        let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024))).ok()?;
         let mut profile = share.profile;
         if share.id != token || share.kind != "profile" || !matches!(profile.backend.as_str(), "liner" | "hyprr")
             || profile.social.id.is_empty() || !valid_profile_query(&profile.social.username, true)
@@ -583,7 +614,7 @@ impl Catalog {
         let response = request.send().map_err(|_| "Public profile unavailable".to_owned())?;
         if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
         if !response.status().is_success() { return Err(format!("Public profile: HTTP {}", response.status().as_u16())); }
-        let share: Share = serde_json::from_reader(response.take(2 * 1024 * 1024))
+        let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024)))
             .map_err(|_| "Invalid public profile response".to_owned())?;
         if share.kind != "profile" { return Ok(None); }
         Ok(share.profile.filter(|profile| !profile.social.id.is_empty() && valid_profile_query(&profile.social.username, true)
@@ -976,6 +1007,16 @@ impl Catalog {
     }
 
     pub fn cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        if let Some(full) = yandex_full_cover(url)
+            && let Ok(bytes) = self.fetch_cover(&full)
+        {
+            return Ok(bytes);
+        }
+        self.fetch_cover(url)
+    }
+
+    /// Local playlist artwork also works without a configured catalog.
+    pub fn inline_cover(url: &str) -> Result<Vec<u8>, String> {
         use base64::{Engine, engine::general_purpose};
         if let Some((kind, data)) = url.split_once(',')
             && matches!(kind, "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64")
@@ -985,6 +1026,11 @@ impl Catalog {
                 .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(data))
                 .map_err(|_| "Invalid playlist cover".into());
         }
+        Err("Invalid playlist cover".into())
+    }
+
+    fn fetch_cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        if url.starts_with("data:") { return Self::inline_cover(url); }
         let url = Url::parse(url).map_err(|_| "Invalid cover URL")?;
         if !matches!(url.scheme(), "https" | "http") {
             return Err("Unsupported cover URL".into());
@@ -1023,9 +1069,21 @@ impl Catalog {
             _ => return Err("Lane server audio codec is not supported by the native decoder".into()),
         };
         if codec.contains("opus") || mime.contains("webm") { return Err("Lane server audio codec is not supported by the native decoder".into()); }
-        let file = self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Lane server audio",
-            Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?;
-        let size = std::fs::metadata(file.path()).map_err(|_| "Could not inspect Lane server audio")?.len();
+        let file = match crate::remote_audio::RemoteAudio::probe_with_timeout(
+            self.youtube_direct.clone(), url.clone(), "Lane/1.8 (native)", Some(stream.size),
+            cancelled, Duration::from_secs(5)) {
+            Ok(remote) => AudioFile::streaming(remote, suffix)?,
+            Err(error) if error == "Remote audio source does not support verified byte ranges"
+                && !cancelled.load(Ordering::Relaxed) => {
+                self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Lane server audio",
+                    Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?
+            }
+            Err(error) => return Err(error),
+        };
+        let size = match &file.1 {
+            Some(AudioStream::Ranges(remote)) => remote.len(),
+            _ => std::fs::metadata(file.path()).map_err(|_| "Could not inspect Lane server audio")?.len(),
+        };
         if size != stream.size { return Err("Lane server audio size mismatch".into()); }
         let bitrate = if duration_ms.is_finite() && duration_ms > 0.0 { size as f64 * 8_000.0 / duration_ms } else { 128_000.0 };
         let quality = if suffix == ".flac" || suffix == ".wav" || bitrate >= 192_000.0 { AudioQuality::High }
@@ -1384,8 +1442,17 @@ impl Catalog {
         if let AudioSourceId::Audius(raw) = source {
             if prefetch { return Err("Audius deferred to foreground".into()); }
             playback_debug(format_args!("stage=provider track={id} source=Audius"));
-            let url = format!("{AUDIUS_API}/tracks/{raw}/stream");
-            let request = self.client.get(url).query(&[("app_name", "Lane")]);
+            let url = Url::parse(&format!("{AUDIUS_API}/tracks/{raw}/stream?app_name=Lane"))
+                .map_err(|_| "Invalid Audius stream endpoint")?;
+            if progressive {
+                match crate::remote_audio::RemoteAudio::probe(self.client.clone(), url.clone(),
+                    "Lane/1.8 (native)", None, cancelled_flag) {
+                    Ok(remote) => return AudioFile::streaming(remote, ".mp3").map(|audio| (audio, quality)),
+                    Err(error) if error == "Remote audio source does not support verified byte ranges" && !cancelled() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let request = self.client.get(url);
             return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
         }
         if let AudioSourceId::SoundCloud(raw) = source {
@@ -1416,7 +1483,7 @@ impl Catalog {
                             playback_debug(format_args!("stage=sc_stream_ready track={id} bytes={}", remote.len()));
                             return AudioFile::streaming(remote, suffix);
                         }
-                        Err(error) if is_rate_limited(&error) || cancelled() => return Err(error),
+                        Err(error) if error.contains("HTTP ") || cancelled() => return Err(error),
                         Err(error) => playback_debug(format_args!("stage=sc_stream_probe_failed track={id} error={error}")),
                     }
                 }
@@ -1788,7 +1855,11 @@ fn json<T: DeserializeOwned>(request: RequestBuilder, service: &str) -> Result<T
         request.header(reqwest::header::ACCEPT, "application/json"),
         service,
     )?;
-    serde_json::from_reader(response.take(2 * 1024 * 1024)).map_err(|error| {
+    // serde_json's reader requests individual bytes. Buffer below the
+    // parser so a large chart/search body doesn't re-enter reqwest's
+    // blocking runtime for every byte within the same request deadline.
+    let reader = std::io::BufReader::new(response.take(2 * 1024 * 1024));
+    serde_json::from_reader(reader).map_err(|error| {
         eprintln!("{service} response: {error}");
         format!("{service}: invalid catalog response")
     })

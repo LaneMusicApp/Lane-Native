@@ -116,6 +116,7 @@ export global Settings {
     in property <string> device-name;
     in property <string> pairing-code;
     in property <string> pairing-status;
+    in property <string> connect-channel;
     in property <[string]> peers;
     in property <[bool]> peer-phones;
     in property <bool> connect-linked;
@@ -667,6 +668,59 @@ component DiscordSettings inherits VerticalLayout {
     }
 }
 
+component ConnectDeviceRow inherits Rectangle {
+    in property <int> peer-index: -1;
+    in property <string> device-name;
+    in property <bool> phone;
+    private property <bool> local: peer-index < 0;
+    private property <bool> active: Settings.connect-linked && peer-index == Settings.playing-peer;
+    height: 48px; border-radius: 10px;
+    background: active ? Theme.ink.transparentize(0.93) : hit.has-hover || keys.has-focus ? Theme.hover : transparent;
+    animate background { duration: 150ms; }
+    accessible-role: button;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-label: device-name + (active ? ", " + Language.t("Playing") : local ? ", " + Language.t("This device") : "");
+    accessible-action-default => { root.choose(); }
+    function choose() {
+        if Settings.connect-linked && !root.active { Settings.transfer(root.peer-index); }
+    }
+    Rectangle {
+        x: 8px; width: 32px; height: 32px; border-radius: 9px;
+        background: Theme.ink.transparentize(root.active ? 0.91 : 0.95);
+        Image {
+            width: 15px; height: 15px;
+            source: root.phone ? @image-url("icons/phone.svg") : @image-url("icons/monitor.svg");
+            colorize: root.active ? Theme.foreground : Theme.secondary;
+        }
+    }
+    Text {
+        x: 50px; width: parent.width - 68px - badge.width;
+        text: root.device-name; font-size: 13.5px; font-weight: 500;
+        color: Theme.foreground; overflow: elide;
+    }
+    badge := Rectangle {
+        x: parent.width - self.width - 8px; height: 26px; border-radius: 13px;
+        width: root.active || root.local ? min(parent.width * 0.45, label.preferred-width + (root.active ? 30px : 18px)) : 0px;
+        visible: root.active || root.local;
+        background: Theme.ink.transparentize(root.active ? 0.92 : 0.95);
+        if root.active: Rectangle { x: 9px; width: 6px; height: 6px; border-radius: 3px; background: #00d492; }
+        label := Text {
+            x: root.active ? 21px : 9px; width: max(0px, parent.width - self.x - 9px);
+            text: Language.t(root.active ? "Playing" : "This device");
+            color: root.active ? Theme.secondary : Theme.tertiary;
+            font-size: 11px; font-weight: root.active ? 500 : 400; overflow: elide;
+        }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.choose(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
 component ConnectSettings inherits VerticalLayout {
     spacing: 16px;
     SettingCard {
@@ -691,10 +745,10 @@ component ConnectSettings inherits VerticalLayout {
             title: Language.t("Device name"); description: Language.t("How this device shows up on your other devices.");
             font-family: Settings.shortcut-font;
             Rectangle {
-                width: 206px; height: 36px; border-radius: 10px; background: Theme.hover;
+                width: 220px; height: 36px; border-radius: 10px; background: Theme.hover;
                 TextInput {
                     x: 12px; width: parent.width - 24px; height: parent.height;
-                    text: Settings.device-name; font-size: 13px; color: Theme.foreground;
+                    text: Settings.device-name; font-size: 14px; color: Theme.foreground;
                     single-line: true; vertical-alignment: center; accessible-label: Language.t("Device name");
                     accepted => { Settings.rename-device(self.text); self.text = Settings.device-name; }
                     changed has-focus => {
@@ -707,25 +761,26 @@ component ConnectSettings inherits VerticalLayout {
     VerticalLayout {
         spacing: 8px;
         SectionHeading { text: Language.t("Online now"); }
-        SettingCard {
+        VerticalLayout {
             VerticalLayout {
-                padding: 8px; spacing: 8px;
-                Rectangle {
-                    height: 48px; background: Theme.hover; border-radius: 12px;
-                    Image { x: 14px; width: 18px; height: 18px; source: @image-url("icons/monitor.svg"); colorize: Theme.foreground; }
-                    Text { x: 46px; width: parent.width - 190px; text: Settings.device-name; color: Settings.connect-linked && Settings.playing-peer < 0 ? Theme.accent : Theme.foreground; font-size: 13px; overflow: elide; }
-                    Text { x: parent.width - 138px; width: 126px; horizontal-alignment: right; text: Language.t(Settings.playing-peer >= 0 ? "Tap to play here" : "This device"); color: Theme.secondary; font-size: 12px; overflow: elide; }
-                    if Settings.playing-peer >= 0: ChromeButton {
-                        width: parent.width; height: parent.height; label: Language.t("This device");
-                        clicked => { Settings.transfer(-1); }
+                padding: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 3px;
+                if Settings.connect-channel != "": ConnectDeviceRow { device-name: Settings.device-name; }
+                for peer[index] in Settings.peers: ConnectDeviceRow {
+                    peer-index: index; device-name: peer; phone: Settings.peer-phones[index];
+                }
+                if Settings.connect-channel != "": Rectangle {
+                    height: 21px;
+                    Rectangle {
+                        x: 8px; y: 9px; width: 6px; height: 6px; border-radius: 3px;
+                        background: Settings.connect-linked ? #00d492 : Theme.tertiary;
+                    }
+                    Text {
+                        x: 20px; y: 4px; height: 17px; vertical-alignment: center; width: parent.width - 28px;
+                        text: Language.t("Channel") + " " + Settings.connect-channel;
+                        color: Theme.tertiary; font-size: 11px; font-family: Settings.shortcut-font;
                     }
                 }
-                for peer[index] in Settings.peers: SettingButton {
-                    label: peer; description: Language.t(index == Settings.playing-peer ? "Playing" : "Tap to play here");
-                    height: 42px; left-aligned: true; icon: Settings.peer-phones[index] ? @image-url("icons/phone.svg") : @image-url("icons/monitor.svg");
-                    clicked => { if index != Settings.playing-peer { Settings.transfer(index); } }
-                }
-                if Settings.peers.length == 0 || Settings.pairing-status != "": Text {
+                if Settings.peers.length == 0 || (Settings.pairing-status != "" && Settings.pairing-status != "Connected"): Text {
                     text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status : "Sign in to the same account on your devices to switch playback between them.");
                     wrap: word-wrap; color: Theme.tertiary; font-size: 12px; min-height: 28px;
                 }
@@ -737,10 +792,10 @@ component ConnectSettings inherits VerticalLayout {
         SectionHeading { text: Language.t("Pair by code"); }
         SettingCard {
             VerticalLayout {
-                padding: 14px; spacing: 12px;
+                padding: 16px; padding-top: 10px; padding-bottom: 10px; spacing: 10px;
                 Text {
                     text: Language.t("If the devices don't find each other on their own: create a code on one and enter it on the other.");
-                    color: Theme.tertiary; font-size: 12px; wrap: word-wrap;
+                    color: Theme.tertiary; font-size: 12.5px; wrap: word-wrap;
                 }
                 if Settings.pairing-code == "": HorizontalLayout {
                     spacing: 8px;
@@ -754,7 +809,7 @@ component ConnectSettings inherits VerticalLayout {
                         code := TextInput {
                             x: 12px; width: parent.width - 24px; height: 38px; single-line: true; font-size: 13px;
                             vertical-alignment: center; color: Theme.foreground; accessible-label: Language.t("Pairing code");
-                            accepted => { Settings.pair(self.text); }
+                            accepted => { if self.text != "" { Settings.pair(self.text); } }
                         }
                     }
                     SettingButton {
@@ -886,7 +941,7 @@ component AudioQualitySelect inherits Rectangle {
         height: parent.height;
         label: Language.t(Settings.quality-modes[Settings.quality]);
         description: Language.t("Streaming Quality") + ": " + self.label;
-        font-family: Settings.shortcut-font; font-size: 13px;
+        font-family: Settings.shortcut-font; font-size: 12.5px;
         text-color: Theme.foreground;
         icon: choices.is-open ? @image-url("icons/up.svg") : @image-url("icons/down.svg"); icon-size: 12px;
         trailing-icon: true; left-aligned: true;
@@ -1302,7 +1357,7 @@ export component SettingsDialog inherits Rectangle {
     border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
     // The full-window backdrop already blurs the scene. Only legacy mode
     // adds a second blur pass under the dialog itself.
-    background: Theme.surface.transparentize(Settings.legacy-effects ? 0.50 : 0.08);
+    background: Theme.surface.transparentize(0.50);
     backdrop-blur: Settings.legacy-effects ? 28px : 0px;
     drop-shadow-color: #0000007a; drop-shadow-blur: Settings.legacy-effects ? 90px : 32px;
     drop-shadow-offset-y: Settings.legacy-effects ? 28px : 12px;
@@ -1889,19 +1944,6 @@ export component SettingsDialog inherits Rectangle {
                             }
                         }
                     }
-                    }
-                    if !Settings.legacy-effects: Rectangle {
-                        x: 0px; y: 0px; width: parent.width; height: parent.height;
-                        // Fade a single flat color instead of offscreen-rendering
-                        // the whole ScrollView subtree at fractional opacity.
-                        background: root.entering-page ? Theme.surface : transparent;
-                        states [
-                            entering when root.entering-page: { background: Theme.surface; }
-                            settled when !root.entering-page: {
-                                background: Theme.surface.transparentize(1.0);
-                                in { animate background { duration: 120ms; easing: ease-out; } }
-                            }
-                        ]
                     }
                 }
             }

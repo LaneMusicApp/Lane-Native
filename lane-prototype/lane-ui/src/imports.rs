@@ -8,11 +8,41 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const INVALID: &str = "Expected a track CSV from Exportify";
 
 pub(crate) enum Write {
-    Create(String),
-    Tag(String, &'static str),
+    Begin(ImportPlan),
+    Finish(String, ImportPlan),
     Reconcile(String, Box<Track>),
     Add(String, Box<Track>),
     Like(Box<Track>),
+}
+
+pub(crate) struct ImportPlan {
+    pub title: String,
+    pub ids: Vec<String>,
+    pub source: &'static str,
+    pub lookup_only: bool,
+}
+
+impl ImportPlan {
+    // Only the private, unfinished playlist carries this correlation label.
+    // No provider credentials or track list are written to its description.
+    pub fn pending_label(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in [self.source, &self.title].into_iter().chain(self.ids.iter().map(String::as_str)) {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        format!("Lane import in progress · {:.32}", format!("{:x}", hash.finalize()))
+    }
+
+    pub fn tag(&self) -> String { format!("\u{2063}lane-source:{}", self.source) }
+}
+
+#[derive(Default)]
+pub(crate) struct Checkpoint {
+    pub id: String,
+    pub added: usize,
+    pub finished: bool,
 }
 
 enum YoutubeUpdate {
@@ -303,7 +333,8 @@ struct Review {
 #[derive(Default)]
 struct SaveProgress {
     id: Option<String>,
-    tagged: bool,
+    create_attempted: bool,
+    finished: bool,
     uncertain: bool,
     added: usize,
     liked: usize,
@@ -311,18 +342,24 @@ struct SaveProgress {
 }
 
 impl Review {
-    fn save(&mut self, also_like: bool, mut write: impl FnMut(Write) -> Result<String, &'static str>,
+    fn save(&mut self, also_like: bool, mut write: impl FnMut(Write) -> Result<Checkpoint, &'static str>,
             mut progress: impl FnMut(usize) -> Result<(), &'static str>) -> Result<(), &'static str> {
         let p = &mut self.progress;
+        let plan = |lookup_only| ImportPlan {
+            title: self.title.clone(),
+            ids: self.tracks.iter().map(|t| t.id.clone()).collect(),
+            source: if self.yandex { "yandex" } else { "spotify" },
+            lookup_only,
+        };
         let also_like = *p.also_like.get_or_insert(also_like);
         if p.id.is_none() {
-            p.id = Some(write(Write::Create(self.title.clone()))?);
+            let lookup_only = std::mem::replace(&mut p.create_attempted, true);
+            let checkpoint = write(Write::Begin(plan(lookup_only)))?;
+            p.id = Some(checkpoint.id);
+            p.added = checkpoint.added;
+            p.finished = checkpoint.finished;
         }
         let id = p.id.as_ref().unwrap();
-        if !p.tagged {
-            write(Write::Tag(id.clone(), if self.yandex { "yandex" } else { "spotify" }))?;
-            p.tagged = true;
-        }
         // Keep separate checkpoints: a failed like never repeats an accepted add.
         while p.added < self.tracks.len() || (also_like && p.liked < p.added) {
             progress(p.added)?;
@@ -338,6 +375,10 @@ impl Review {
                 p.uncertain = false;
                 p.added += 1;
             }
+        }
+        if !p.finished {
+            write(Write::Finish(id.clone(), plan(true)))?;
+            p.finished = true;
         }
         Ok(())
     }
@@ -576,7 +617,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     }
                     let outcome = match (result, p.id.clone()) {
                         (Ok(()), Some(id)) => ResultState::Saved(id, message),
-                        (Err(error), Some(_)) => ResultState::Partial(review, format!("{} · {message}", crate::locale::lookup(locale, error))),
+                        (Err(error), _) => ResultState::Partial(review, format!("{} · {message}", crate::locale::lookup(locale, error))),
                         _ => ResultState::Done(result.err().unwrap_or("Import failed").into()),
                     };
                     let _ = send.send(outcome);
@@ -873,21 +914,49 @@ fn import_resume_reconciles_ambiguous_add_and_retries_only_the_failed_like() {
         total: 1, yandex: true, progress: SaveProgress::default(),
     };
     assert_eq!(review.save(true, |op| match op {
-        Write::Create(_) | Write::Tag(_, _) => Ok("playlist".into()),
+        Write::Begin(_) => Ok(Checkpoint { id: "playlist".into(), ..Default::default() }),
         Write::Add(_, _) => Err("Timeout"),
         _ => panic!("unexpected write"),
     }, |_| Ok(())), Err("Timeout"));
     assert_eq!(review.save(false, |op| match op {
-        Write::Reconcile(id, _) if id == "playlist" => Ok(id),
+        Write::Reconcile(id, _) if id == "playlist" => Ok(Checkpoint::default()),
         Write::Like(_) => Err("Rate limited"),
         _ => panic!("unexpected repeat"),
     }, |_| Ok(())), Err("Rate limited"));
     assert_eq!((review.progress.added, review.progress.liked), (1, 0));
     review.save(false, |op| {
-        assert!(matches!(op, Write::Like(_)));
-        Ok(String::new())
+        assert!(matches!(op, Write::Like(_) | Write::Finish(_, _)));
+        Ok(Checkpoint::default())
     }, |_| Ok(())).unwrap();
     assert_eq!((review.progress.added, review.progress.liked), (1, 1));
+}
+
+#[test]
+fn import_lost_create_reply_rechecks_the_same_operation_and_resumes_prefix() {
+    let mut review = Review {
+        title: "Test".into(), tracks: ["one","two"].map(|id| Track { id: id.into(), ..Default::default() }).into(),
+        total: 2, yandex: true, progress: SaveProgress::default(),
+    };
+    let mut label = String::new();
+    assert_eq!(review.save(false, |op| {
+        let Write::Begin(plan) = op else { panic!("unexpected write") };
+        assert!(!plan.lookup_only);
+        label = plan.pending_label();
+        Err("Timeout")
+    }, |_| Ok(())), Err("Timeout"));
+    let mut added = Vec::new();
+    review.save(false, |op| match op {
+        Write::Begin(plan) => {
+            assert!(plan.lookup_only);
+            assert_eq!(plan.pending_label(), label);
+            Ok(Checkpoint { id: "existing".into(), added: 1, finished: false })
+        }
+        Write::Add(id, track) if id == "existing" => { added.push(track.id); Ok(Checkpoint::default()) }
+        Write::Finish(id, plan) if id == "existing" && plan.pending_label() == label => Ok(Checkpoint::default()),
+        _ => panic!("unexpected repeated step"),
+    }, |_| Ok(())).unwrap();
+    assert_eq!(added, ["two"]);
+    assert!(review.progress.finished);
 }
 
 #[test]

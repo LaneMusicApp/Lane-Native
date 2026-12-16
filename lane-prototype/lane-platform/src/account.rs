@@ -1148,6 +1148,20 @@ impl AccountClient {
     }
 }
 
+fn saved_artwork(snapshot: &Value, base: &Url) -> Option<Cover> {
+    let cover = &snapshot["cover"];
+    let path = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| media_url(base, s));
+    let mut fallback = path(&cover["fallbackUrl"]);
+    let url = path(&cover["url"]).or_else(|| path(cover))
+        .or_else(|| path(&snapshot["coverUrl"])).or_else(|| path(&snapshot["imageUrl"]))
+        .or_else(|| path(&snapshot["avatarUrl"])).or_else(|| fallback.take())?;
+    Some(Cover {
+        url, fallback_url: fallback,
+        width: cover["width"].as_f64().unwrap_or_default(),
+        height: cover["height"].as_f64().unwrap_or_default(),
+    })
+}
+
 fn saved_collection(kind: DetailKind, entry: &Value, url: &Url) -> Option<SearchResult> {
     let key = match kind {
         DetailKind::Album => "album", DetailKind::Artist => "artist",
@@ -1156,12 +1170,7 @@ fn saved_collection(kind: DetailKind, entry: &Value, url: &Url) -> Option<Search
     let snapshot = entry.get(key).filter(|value| value.is_object()).unwrap_or(entry);
     let id = snapshot.get("id")?.as_str().filter(|id| !id.is_empty())?.to_owned();
     let title = snapshot.get("title").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or(&id);
-    let cover = snapshot.get("cover").and_then(|cover| Some(Cover {
-        url: media_url(url, cover.get("url")?.as_str()?),
-        width: cover.get("width").and_then(Value::as_f64).unwrap_or_default(),
-        height: cover.get("height").and_then(Value::as_f64).unwrap_or_default(),
-        fallback_url: cover.get("fallbackUrl").and_then(Value::as_str).map(|path| media_url(url, path)),
-    }));
+    let cover = saved_artwork(snapshot, url);
     Some(match kind {
         DetailKind::Album => SearchResult::Album(Album {
             id: id.clone(), title: title.into(), cover,
@@ -1182,12 +1191,7 @@ fn saved_playlist(entry: &Value, url: &Url) -> Option<Playlist> {
     let id = snapshot.get("id")?.as_str().filter(|id| !id.is_empty())?;
     let title = snapshot.get("title").and_then(Value::as_str).filter(|title| !title.is_empty()).unwrap_or(id);
     let author = snapshot.get("author").and_then(Value::as_str).map(str::to_owned);
-    let cover = snapshot.get("cover").and_then(|cover| Some(lane_core::catalog::Cover {
-        url: media_url(url, cover.get("url")?.as_str()?),
-        width: cover.get("width").and_then(Value::as_f64).unwrap_or_default(),
-        height: cover.get("height").and_then(Value::as_f64).unwrap_or_default(),
-        fallback_url: None,
-    }));
+    let cover = saved_artwork(snapshot, url);
     Some(Playlist { id: id.into(), title: title.into(), author, cover })
 }
 
@@ -1330,6 +1334,8 @@ fn resolve_cover(base: &Url, track: &mut AccountTrack) {
 }
 
 fn media_url(base: &Url, path: &str) -> String {
+    if path.starts_with("data:image/") { return path.to_owned(); }
+    if path.starts_with("//") { return format!("https:{path}"); }
     if path.is_empty() || path.starts_with("https://") || path.starts_with("http://") {
         return path.to_owned();
     }
@@ -1552,6 +1558,14 @@ mod tests {
         let artist = saved_collection(DetailKind::Artist, &json!({"artist":{"id":"b","title":"Band"}}), &url).unwrap();
         assert!(matches!(artist, SearchResult::Artist(artist) if artist.name == "Band"));
         assert!(saved_collection(DetailKind::Album, &json!({"title":"missing ID"}), &url).is_none());
+        let art = saved_artwork(&json!({"cover":{"url":" ","fallbackUrl":"/fallback.jpg"}}), &url).unwrap();
+        assert_eq!(art.url, format!("{}/fallback.jpg", url.origin().ascii_serialization()));
+        assert!(art.fallback_url.is_none());
+        let item = saved_playlist(&json!({"playlist":{"id":"p","cover":{"url":"//cdn.invalid/a","fallbackUrl":"/b"}}}), &url).unwrap();
+        let art = item.cover.unwrap();
+        assert_eq!(art.url, "https://cdn.invalid/a");
+        assert!(art.fallback_url.unwrap().ends_with("/b"));
+        assert_eq!(saved_artwork(&json!({"avatarUrl":"data:image/png;base64,AAAA"}), &url).unwrap().url, "data:image/png;base64,AAAA");
     }
 
     #[test]

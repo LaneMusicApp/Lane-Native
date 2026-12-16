@@ -20,6 +20,8 @@ use lane_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
+mod mixed;
+mod electron_art;
 mod signup;
 
 use crate::{
@@ -36,7 +38,7 @@ pub(crate) enum Command {
     RefreshHistory,
     FlushPlayback,
     Logout,
-    Playlist(String),
+    Playlist(String, String),
     Preview(String, String, String),
     SetLiked(Box<Track>, bool),
     CreatePlaylist { owner: String, title: String, description: String, cover: Option<Vec<u8>> },
@@ -59,19 +61,20 @@ pub(crate) enum Command {
     ImportStep {
         owner: String,
         step: crate::imports::Write,
-        result: mpsc::SyncSender<Result<String, &'static str>>,
+        result: mpsc::SyncSender<Result<crate::imports::Checkpoint, &'static str>>,
     },
     EditPlaylist(String, String, String, bool),
-    DeletePlaylist(String),
+    DeletePlaylist(String, String),
     PlaylistCover(String, Option<std::path::PathBuf>),
     SharePlaylist(String, String),
     ShareCatalog(String, String, String, String, String),
     SavePlaylist(Playlist, bool),
     SaveCollection(SearchResult, bool),
-    AddPlaylistTrack(String, Box<Track>),
-    RemovePlaylistItem(String, String),
+    AddPlaylistTrack(String, String, Box<Track>),
+    RemovePlaylistItem(String, String, String),
+    BulkLikes { owner: String, liked: bool, remaining: Vec<Track>, local: Option<Vec<Track>> },
     Selection { owner: String, id: String, remaining: Vec<PlaylistChange> },
-    MovePlaylistItem(String, String, Option<String>, f64),
+    MovePlaylistItem(String, String, mixed::Move, f64),
     Privacy(Privacy),
     UpdateProfile(serde_json::Value),
     SaveMusic(String, serde_json::Value),
@@ -99,15 +102,16 @@ enum Event {
     Likes(Vec<Arc<Track>>, bool),
     LikesFailed(&'static str, bool),
     LikesCurrent,
+    BulkLikes(Vec<Arc<Track>>, Option<Vec<Track>>, Option<&'static str>),
     LocalLikes(Vec<Track>),
     History(lane_core::account::Page<HistoryItem>, crate::history::PageMode, bool),
     HistoryFailed(&'static str),
     Mixes(Vec<DailyMix>),
-    Playlists(Vec<UserPlaylist>),
+    Playlists(String, Vec<UserPlaylist>, electron_art::Artwork),
     PlaylistSaved(Playlist, bool),
     SavedCollections(DetailKind, Vec<(SearchResult, i64)>),
     CollectionSaved(SearchResult, bool),
-    Playlist(UserPlaylistDetails),
+    Playlist(String, UserPlaylistDetails, std::io::Result<Vec<mixed::Placement>>),
     Preview(String, String, String, Option<(usize, Vec<String>)>),
     PlaylistCreated(UserPlaylist, bool),
     PlaylistDeleted(String, Option<Vec<Pin>>, Option<&'static str>),
@@ -198,6 +202,68 @@ fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Op
         mode = PageMode::Older;
     }
     Ok(())
+}
+
+fn import_step(client: &mut AccountClient, step: crate::imports::Write)
+    -> Result<crate::imports::Checkpoint, &'static str> {
+    use crate::imports::{Checkpoint, Write};
+    let message = |error: Error| error.message();
+    let ordered_ids = |mut page: UserPlaylistDetails| {
+        page.items.sort_by(|a,b| a.position.total_cmp(&b.position));
+        page.items.into_iter().map(|item| Track::from(item.track).id).collect::<Vec<_>>()
+    };
+    match step {
+        Write::Begin(plan) => {
+            let pending = plan.pending_label();
+            let tag = plan.tag();
+            let lists = client.playlists().map_err(message)?;
+            // Only reuse an exact, private import from the current account.
+            // A title alone never identifies the destination.
+            let eligible = |p: &&UserPlaylist| !p.is_public && p.title == plan.title;
+            let mut unfinished = lists.iter().filter(eligible)
+                .filter(|p| p.description.as_deref() == Some(pending.as_str()));
+            if let Some(p) = unfinished.next() {
+                if unfinished.next().is_some() { return Err("Multiple unfinished imports. Check your library."); }
+                let page = client.playlist(&p.id).map_err(message)?;
+                if page.playlist.is_public || page.playlist.description.as_deref() != Some(pending.as_str()) {
+                    return Err("Imported playlist changed. Check your library.");
+                }
+                let existing = ordered_ids(page);
+                if !plan.ids.starts_with(&existing) { return Err("Imported playlist changed. Check your library."); }
+                return Ok(Checkpoint { id: p.id.clone(), added: existing.len(), finished: false });
+            }
+            for (index, p) in lists.iter().filter(eligible)
+                .filter(|p| p.description.as_deref() == Some(tag.as_str())).enumerate() {
+                if index == 4 { return Err("Multiple matching imports. Check your library."); }
+                if ordered_ids(client.playlist(&p.id).map_err(message)?) == plan.ids {
+                    return Ok(Checkpoint { id: p.id.clone(), added: plan.ids.len(), finished: true });
+                }
+            }
+            if plan.lookup_only { return Err("Playlist creation not confirmed. Check your library before restarting import."); }
+            let playlist = client.create_playlist_with_description(&plan.title, &pending).map_err(message)?;
+            return Ok(Checkpoint { id: playlist.id, ..Default::default() });
+        }
+        Write::Finish(id, plan) => {
+            let page = client.playlist(&id).map_err(message)?;
+            let description = page.playlist.description.as_deref().unwrap_or_default();
+            let tag = plan.tag();
+            let finalized = description == tag;
+            if page.playlist.is_public || (!finalized && description != plan.pending_label()) || ordered_ids(page) != plan.ids {
+                return Err("Imported playlist changed. Check your library.");
+            }
+            if finalized { return Ok(Checkpoint::default()); }
+            client.update_playlist(&id, serde_json::json!({"description":tag})).map_err(message)?;
+        }
+        Write::Reconcile(id, track) => {
+            let playlist = client.playlist(&id).map_err(message)?;
+            if !playlist.items.into_iter().any(|item| Track::from(item.track).id == track.id) {
+                client.add_playlist_track(&id, &track).map_err(message)?;
+            }
+        }
+        Write::Add(id, track) => { client.add_playlist_track(&id, &track).map_err(message)?; }
+        Write::Like(track) => { client.set_liked(&track, true).map_err(message)?; }
+    }
+    Ok(Checkpoint::default())
 }
 
 fn run_worker(commands: Receiver<Command>, events: Events) {
@@ -409,22 +475,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     let _ = result.send(Err("Account changed"));
                     continue;
                 }
-                let write = match step {
-                    crate::imports::Write::Create(title) => client.create_playlist(&title).map(|p| p.id),
-                    crate::imports::Write::Tag(id, source) => client.update_playlist(&id, serde_json::json!({
-                            "description":format!("\u{2063}lane-source:{source}")
-                        })).map(|playlist| playlist.id),
-                    crate::imports::Write::Reconcile(id, track) => client.playlist(&id).and_then(|playlist| {
-                        if playlist.items.into_iter().any(|item| Track::from(item.track).id == track.id) {
-                            Ok(id)
-                        } else {
-                            client.add_playlist_track(&id, &track).map(|_| id)
-                        }
-                    }),
-                    crate::imports::Write::Add(id, track) => client.add_playlist_track(&id, &track).map(|_| id),
-                    crate::imports::Write::Like(track) => client.set_liked(&track, true).map(|_| String::new()),
-                };
-                let _ = result.send(write.map_err(|error| error.message()));
+                let _ = result.send(import_step(&mut client, step));
                 if !client.has_session() {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));
@@ -506,7 +557,11 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         .map(|(following, count)| Event::Followed(owner, following, count)),
                     Command::ShareProfile(own, owner, title) => client.share_profile(&owner, &title)
                         .map(|url| Event::ProfileShared(own, owner, url)),
-                    Command::Playlist(id) => client.playlist(&id).map(Event::Playlist),
+                    Command::Playlist(owner, ..) | Command::DeletePlaylist(owner, ..)
+                    | Command::AddPlaylistTrack(owner, ..) | Command::RemovePlaylistItem(owner, ..)
+                    | Command::MovePlaylistItem(owner, ..)
+                        if owner.is_empty() || owner != account_owner || !client.has_session() => continue,
+                    Command::Playlist(_, id) => client.playlist(&id).map(|d| playlist_event(&account_owner, d)),
                     Command::SetLiked(track, liked) if track.id.starts_with("local:") => {
                         let entry = if liked {
                             match local_entry(&track.id) {
@@ -553,10 +608,10 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     }
                     Command::EditPlaylist(id, title, description, public) => {
                         let write = client.edit_playlist(&id, &title, &description, public).map(drop);
-                        after_playlist_write(&mut client, id, write)
+                        after_playlist_write(&mut client, &account_owner, id, write)
                     }
-                    Command::DeletePlaylist(id) => {
-                        delete_playlist(&mut client, id, &account_id)
+                    Command::DeletePlaylist(_, id) => {
+                        delete_playlist(&mut client, id, &account_id, &account_owner)
                     }
                     Command::PlaylistCover(id, path) => {
                         let jpeg = match path.as_deref().map(encode_artwork).transpose() {
@@ -567,7 +622,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                             }
                         };
                         let write = client.change_playlist_cover(&id, jpeg.as_deref()).map(drop);
-                        after_playlist_write(&mut client, id, write)
+                        after_playlist_write(&mut client, &account_owner, id, write)
                     }
                     Command::ShareCatalog(kind, id, title, subtitle, cover) => client.share_catalog_entity(&kind, &id, &title, &subtitle, &cover)
                         .map(Event::CatalogShared),
@@ -577,7 +632,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         .map(|()| Event::CollectionSaved(snapshot, saved)),
                     Command::SavePlaylist(snapshot, saved) => client.set_saved_playlist(&snapshot, saved)
                         .map(|()| Event::PlaylistSaved(snapshot, saved)),
-                    Command::AddPlaylistTrack(id, track) if track.id.starts_with("local:") => {
+                    Command::AddPlaylistTrack(_, id, track) if track.id.starts_with("local:") => {
                         let entry = match local_entry(&track.id) {
                             Ok(entry) => entry,
                             Err(_) => {
@@ -586,17 +641,42 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                             }
                         };
                         let write = client.set_local_playlist_track(&id, &track.id, Some(entry));
-                        after_playlist_write(&mut client, id, write)
+                        after_playlist_write(&mut client, &account_owner, id, write)
                     }
-                    Command::AddPlaylistTrack(id, track) => {
+                    Command::AddPlaylistTrack(_, id, track) => {
                         let write = client.add_playlist_track(&id, &track).map(drop);
-                        after_playlist_write(&mut client, id, write)
+                        after_playlist_write(&mut client, &account_owner, id, write)
                     }
-                    Command::RemovePlaylistItem(id, item) => {
+                    Command::RemovePlaylistItem(_, id, item) => {
                         let write = if let Some(track_id) = item.strip_prefix(LOCAL_ITEM_PREFIX) {
                             client.set_local_playlist_track(&id, track_id, None)
                         } else { client.remove_playlist_item(&id, &item) };
-                        after_playlist_write(&mut client, id, write)
+                        after_playlist_write(&mut client, &account_owner, id, write)
+                    }
+                    Command::BulkLikes { owner, liked, mut remaining, mut local } => {
+                        if owner != account_owner || !client.has_session() { continue; }
+                        let Some(track) = remaining.pop() else { continue };
+                        // As for playlist batches, yield to logout between writes and publish
+                        // one confirmed snapshot, including successes before a partial failure.
+                        let result = if track.id.starts_with("local:") {
+                            let entry = if liked { local_entry(&track.id).map(Some).map_err(|_| Error::InvalidResponse) } else { Ok(None) };
+                            entry.and_then(|entry| client.set_local_like(&track.id, entry))
+                                .map(|entries| local = Some(resolve_local_entries(entries)))
+                        } else {
+                            client.set_liked(&track, liked).map(|()| {
+                                let date = liked.then(|| TrackDate::Number(std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0));
+                                library.confirm_like(track, date);
+                            })
+                        };
+                        if result.is_ok() && !remaining.is_empty() {
+                            batch = Some(Command::BulkLikes { owner, liked, remaining, local });
+                            continue;
+                        }
+                        match result {
+                            Err(error) if !client.has_session() => Err(error),
+                            result => Ok(Event::BulkLikes(library.visible().to_vec(), local, result.err().map(|e| e.message()))),
+                        }
                     }
                     Command::Selection { owner, id, mut remaining } => {
                         if owner != account_owner || !client.has_session() { continue; }
@@ -621,18 +701,26 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                             batch = Some(Command::Selection { owner, id, remaining });
                             continue;
                         }
-                        after_playlist_write(&mut client, id, write)
+                        after_playlist_write(&mut client, &account_owner, id, write)
                     }
-                    Command::MovePlaylistItem(id, item, before, revision) if !item.starts_with(LOCAL_ITEM_PREFIX) && !before.as_deref().is_some_and(|id| id.starts_with(LOCAL_ITEM_PREFIX)) => {
-                        match client.move_playlist_item(&id, &item, before.as_deref(), revision) {
-                            Ok(details) => Ok(Event::Playlist(details)),
+                    Command::MovePlaylistItem(owner, id, movement, revision) => {
+                        let response = match &movement.catalog {
+                            Some((item, before)) => client.move_playlist_item(&id, item, before.as_deref(), revision),
+                            None => client.playlist(&id),
+                        };
+                        match response {
+                            Ok(details) if movement.catalog.is_none() && details.playlist.revision != revision =>
+                                Ok(Event::PlaylistStale(id, "Playlist changed. Reload before reordering.")),
+                            Ok(details) => match mixed::save(&owner, &id, movement, &details) {
+                                Ok(()) => Ok(playlist_event(&owner, details)),
+                                Err(message) => Ok(Event::PlaylistStale(id, message)),
+                            },
                             Err(error) if client.has_session() => {
                                 Ok(Event::PlaylistStale(id, error.message()))
                             }
                             Err(error) => Err(error),
                         }
                     }
-                    Command::MovePlaylistItem(_, _, _, _) => Ok(Event::Failed("Local file rows cannot be moved with catalog rows", false)),
                     _ => unreachable!("not a library operation"),
                 };
                 let event = match result {
@@ -722,9 +810,10 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 let _ = events.send(Event::LikesFailed(error.message(), false));
             }
         }
-        read_section!("Playlists", client.playlists(), |value| Some(
-            Event::Playlists(value)
-        ));
+        read_section!("Playlists", client.playlists(), |value: Vec<UserPlaylist>| {
+            let art = electron_art::read(&account_owner, &value);
+            Some(Event::Playlists(account_owner.clone(), value, art))
+        });
         read_section!("Saved playlists", client.saved_collections(DetailKind::Playlist), |value| Some(Event::SavedCollections(DetailKind::Playlist, value)));
         read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| Some(Event::SavedCollections(DetailKind::Album, value)));
         read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| Some(Event::SavedCollections(DetailKind::Artist, value)));
@@ -769,8 +858,14 @@ fn resolve_local_entries(entries: Vec<LocalEntry>) -> Vec<Track> {
     entries.iter().map(|entry| lane_platform::local_media::resolve_entry(root.as_deref(), entry)).collect()
 }
 
+fn playlist_event(owner: &str, details: UserPlaylistDetails) -> Event {
+    let order = mixed::load(owner, &details);
+    Event::Playlist(owner.into(), details, order)
+}
+
 fn after_playlist_write(
     client: &mut AccountClient,
+    owner: &str,
     id: String,
     write: Result<(), Error>,
 ) -> Result<Event, Error> {
@@ -782,7 +877,7 @@ fn after_playlist_write(
         };
     }
     match client.playlist(&id) {
-        Ok(details) => Ok(Event::Playlist(details)),
+        Ok(details) => Ok(playlist_event(owner, details)),
         Err(_) if client.has_session() => Ok(Event::PlaylistStale(
             id,
             "The change was saved. Reload the playlist to see its current contents.",
@@ -791,7 +886,7 @@ fn after_playlist_write(
     }
 }
 
-fn delete_playlist(client: &mut AccountClient, id: String, account_id: &str) -> Result<Event, Error> {
+fn delete_playlist(client: &mut AccountClient, id: String, account_id: &str, owner: &str) -> Result<Event, Error> {
     if let Err(error) = client.delete_playlist(&id) {
         let absent = client.has_session() && client.playlists().is_ok_and(|list| {
             !list.iter().any(|entry| entry.id == id)
@@ -803,6 +898,9 @@ fn delete_playlist(client: &mut AccountClient, id: String, account_id: &str) -> 
         Ok(()) | Err(Error::Http { status: 404, .. }) => None,
         Err(_) => Some("Playlist deleted. Its saved reference could not be removed."),
     };
+    if mixed::forget(owner, &id).is_err() {
+        message.get_or_insert("Playlist deleted. Could not clear local positions.");
+    }
     let pins = client.pins(account_id).and_then(|mut pins| {
         let count = pins.len();
         pins.retain(|pin| pin.kind != lane_core::account::PinKind::Playlist || pin.id != id);
@@ -829,8 +927,17 @@ pub(super) struct OwnedPlaylistItem {
     added: Option<TrackDate>,
 }
 
+pub(super) struct LocalArtwork {
+    pub updated: String,
+    pub custom: i32,
+    pub slots: Vec<i32>,
+    pub count: Option<i32>,
+    pub spotify: bool,
+}
+
 pub(super) struct PlaylistPreview {
     updated: String,
+    retry_at: Option<Instant>,
     pub slots: Vec<i32>,
     pub count: Option<usize>,
 }
@@ -854,7 +961,8 @@ pub(super) fn request_preview(ui: &MainWindow, state: &mut State) {
     if app.get_page() != 3 || state.preview_pending.is_some() || auth.get_busy() || auth.get_locked() { return; }
     let (Some(commands), Some(owner)) = (&state.account_commands, state.desktop.account_owner()) else { return };
     for row in app.get_library_rows().iter().filter(|row| row.kind == collections::OWNED) {
-        if state.playlist_previews.contains_key(row.id.as_str()) { continue; }
+        if state.playlist_previews.get(row.id.as_str()).is_some_and(|p|
+            p.retry_at.is_none_or(|deadline| Instant::now() < deadline)) { continue; }
         let Some(p) = state.playlists.get(row.position as usize).filter(|p| p.id == row.id.as_str()) else { continue };
         if commands.send(Command::Preview(owner.into(), p.id.clone(), p.updated_at.clone())).is_ok() {
             state.preview_pending = Some(p.id.clone());
@@ -913,6 +1021,48 @@ pub(super) fn refresh_track_hearts(ui: &MainWindow, state: &State) {
     }
 }
 
+// Only report the materialized snapshot. Provider search has no guaranteed
+// total and its headers must never be selectable.
+fn selectable_keys(ui: &MainWindow, state: &State, whole: bool) -> Vec<usize> {
+    let app = ui.global::<App>();
+    let scope = app.get_selection_scope();
+    if scope == 1 && whole {
+        return state.liked_rows().filter(|&i| state.track(i)
+            .is_some_and(|track| track.only_on_device.is_none())).collect();
+    }
+    if scope == 10 && whole {
+        return state.local_media.indices.iter().copied().filter(|&i| state.track(i)
+            .is_some_and(|track| track.only_on_device.is_none())).collect();
+    }
+    if scope == 11 {
+        return ui.get_displayed_results().iter().enumerate()
+            .filter(|(_, row)| row.kind == crate::SearchDisplayKind::Track && row.track.only_on_device.is_empty())
+            .map(|(i, _)| i).collect();
+    }
+    let rows = match scope {
+        1 => ui.get_list_model(),
+        8 => ui.get_playlist_tracks(),
+        9 => app.get_detail_tracks(),
+        10 => app.get_local_tracks(),
+        _ => return vec![],
+    };
+    let positions = match scope {
+        8 if !whole => Some(ui.get_playlist_matches()),
+        9 if !whole && app.get_collection_page() => Some(app.get_collection_positions()),
+        9 if !whole => Some(app.get_detail_matches()),
+        _ => None,
+    };
+    let length = positions.as_ref().map_or_else(|| rows.row_count(), Model::row_count);
+    (0..length).filter_map(|i| {
+        let pos = match &positions {
+            Some(order) => usize::try_from(order.row_data(i)?).ok()?,
+            None => i,
+        };
+        let row = rows.row_data(pos)?;
+        row.only_on_device.is_empty().then_some(if matches!(scope, 1 | 10) { row.index as usize } else { pos })
+    }).collect()
+}
+
 // A like has a stable account track index. An owned playlist has distinct
 // occurrences, keyed by stored position until the next confirmed snapshot.
 fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
@@ -923,15 +1073,47 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         let state = select_state.borrow();
-        let size = match app.get_page() {
+        if state.mirror.is_some() { return; }
+        let scope = if ui.get_search_open() { 11 } else { app.get_page() };
+        let size = match scope {
             1 => state.track_cover_slots.row_count(),
             8 => state.playlist_items.len(),
             9 => app.get_detail_tracks().row_count(),
+            10 => state.track_cover_slots.row_count(),
+            11 => ui.get_displayed_results().row_count(),
             _ => return,
         };
+        app.set_selection_scope(scope);
+        app.set_selection_anchor(-1);
         app.set_selected_rows(model(vec![false; size]));
         app.set_selected_count(0);
         app.set_selecting(true);
+        app.set_selection_loaded_count(selectable_keys(&ui, &state, false).len() as i32);
+        app.set_selection_collection_count(selectable_keys(&ui, &state, true).len() as i32);
+    });
+    let weak = ui.as_weak();
+    let select_state = state.clone();
+    app.on_refresh_selection_count(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        if !app.get_selecting() { return; }
+        let Ok(state) = select_state.try_borrow() else { return };
+        app.set_selection_loaded_count(selectable_keys(&ui, &state, false).len() as i32);
+        app.set_selection_collection_count(selectable_keys(&ui, &state, true).len() as i32);
+    });
+    let weak = ui.as_weak();
+    let select_state = state.clone();
+    app.on_select_collection(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        let state = select_state.borrow();
+        if !app.get_selecting() || state.mirror.is_some() { return; }
+        let mut flags = vec![false; app.get_selected_rows().row_count()];
+        for key in selectable_keys(&ui, &state, true) {
+            if let Some(flag) = flags.get_mut(key) { *flag = true; }
+        }
+        app.set_selected_count(flags.iter().filter(|&&checked| checked).count() as i32);
+        app.set_selected_rows(model(flags));
     });
     let weak = ui.as_weak();
     app.on_select_range(move |from, to, checked| {
@@ -940,22 +1122,31 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         if !app.get_selecting() { return; }
         let selected = app.get_selected_rows();
         let mut count = app.get_selected_count();
-        let rows = match app.get_page() {
+        let scope = app.get_selection_scope();
+        let rows = match scope {
             1 => ui.get_list_model(),
             8 => ui.get_playlist_tracks(),
             9 => app.get_detail_tracks(),
+            10 => app.get_local_tracks(),
+            11 => ModelRc::default(),
             _ => return,
         };
-        for i in from.min(to).max(0)..=from.max(to).min(rows.row_count() as i32 - 1) {
-            let position = match app.get_page() {
+        let results = ui.get_displayed_results();
+        let length = if scope == 11 { results.row_count() } else { rows.row_count() };
+        for i in from.min(to).max(0)..=from.max(to).min(length as i32 - 1) {
+            let position = match scope {
                 8 => ui.get_playlist_matches().row_data(i as usize),
+                9 if app.get_collection_page() => app.get_collection_positions().row_data(i as usize),
                 9 => app.get_detail_matches().row_data(i as usize),
                 _ => Some(i),
             };
             let Some(pos) = position else { continue };
-            let Some(row) = rows.row_data(pos as usize) else { continue };
+            let row = if scope == 11 {
+                results.row_data(pos as usize).filter(|r| r.kind == crate::SearchDisplayKind::Track).map(|r| r.track)
+            } else { rows.row_data(pos as usize) };
+            let Some(row) = row else { continue };
             if !row.only_on_device.is_empty() { continue; }
-            let key = if app.get_page() == 1 { row.index } else { pos } as usize;
+            let key = if matches!(scope, 1 | 10) { row.index } else { pos } as usize;
             if selected.row_data(key) == Some(!checked) {
                 selected.set_row_data(key, checked);
                 count += if checked { 1 } else { -1 };
@@ -973,7 +1164,8 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let chosen = |i| selected.row_data(i) == Some(true);
         // Search can hide selected rows. Project the selection over the full
         // sorted snapshot, keeping occurrence metadata for queue entries.
-        let tracks: Vec<Track> = match app.get_page() {
+        if state.mirror.is_some() { return; }
+        let tracks: Vec<Track> = match app.get_selection_scope() {
             1 => {
                 let mut indices: Vec<_> = state.liked_rows().filter(|&i| chosen(i)).collect();
                 track_search::sort(&mut indices, app.get_liked_sort(), |i| state.track(i),
@@ -987,6 +1179,11 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 playable_playlist(&state.playlist_items, order, |i| state.track(i))
                     .map(|(_, track)| track).collect()
             }
+            10 => state.local_media.indices.iter().copied().filter(|&i| chosen(i))
+                .filter_map(|i| state.track(i)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
+            11 => ui.get_displayed_results().iter().enumerate()
+                .filter(|(pos, row)| chosen(*pos) && row.kind == crate::SearchDisplayKind::Track)
+                .filter_map(|(_, row)| state.track(row.track.index as usize)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
             9 => state.collections.ordered_indices(|pos| chosen(pos))
                 .filter_map(|i| state.track(i)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
             _ => return,
@@ -999,6 +1196,20 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let auth = ui.global::<Auth>();
             if auth.get_busy() || auth.get_locked() { return; }
             let (Some(commands), Some(owner)) = (&state.account_commands, state.desktop.account_owner()) else { return };
+            if matches!(action, 3 | 4) {
+                if !app.get_likes_ready() { return; }
+                let liked = action == 3;
+                let mut seen = std::collections::HashSet::new();
+                let mut remaining: Vec<_> = tracks.into_iter()
+                    .filter(|track| state.liked_ids.contains(&track.id) != liked && seen.insert(track.id.clone()))
+                    .map(|mut track| { track.playlist_item_id = None; track.playlist_added_at = None; track }).collect();
+                remaining.reverse();
+                if !remaining.is_empty() {
+                    begin(&auth, commands, Command::BulkLikes { owner: owner.into(), liked, remaining, local: None }, "Updating liked songs…");
+                }
+                app.invoke_end_selection();
+                return;
+            }
             let (id, mut remaining): (_, Vec<_>) = if action == 1 {
                 let Some(target) = state.playlists.get(destination as usize) else { return };
                 let mut seen = std::collections::HashSet::new();
@@ -1008,7 +1219,7 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
                         track.playlist_added_at = None;
                         PlaylistChange::Add(track)
                     }).collect())
-            } else if action == 2 && app.get_page() == 8 && ui.get_playlist_editable() {
+            } else if action == 2 && app.get_selection_scope() == 8 && ui.get_playlist_editable() {
                 (state.playlist_id.clone(), tracks.into_iter().filter_map(|t| t.playlist_item_id)
                     .map(PlaylistChange::Remove).collect())
             } else { return };
@@ -1315,8 +1526,8 @@ pub fn install(
             ui.global::<App>().invoke_nav(8);
             if auth.get_busy() {
                 *pending_open.borrow_mut() = state.desktop.account_owner().map(|owner| (owner.to_owned(), id));
-            } else {
-                begin(&auth, &commands, Command::Playlist(id), "Loading playlist…");
+            } else if let Some(owner) = state.desktop.account_owner() {
+                begin(&auth, &commands, Command::Playlist(owner.into(), id), "Loading playlist…");
             }
         }
     });
@@ -1425,8 +1636,10 @@ pub fn install(
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_playlist_editable() { return; }
+            let state = state.borrow();
+            let Some(owner) = state.desktop.account_owner() else { return };
             begin(&ui.global::<Auth>(), &commands,
-                Command::DeletePlaylist(state.borrow().playlist_id.clone()), "Deleting playlist…");
+                Command::DeletePlaylist(owner.into(), state.playlist_id.clone()), "Deleting playlist…");
         }
     });
     ui.global::<App>().on_share_chart_track({
@@ -1537,12 +1750,13 @@ pub fn install(
         let commands = commands.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let id = state.borrow().playlist_id.clone();
-            if !id.is_empty() {
+            let state = state.borrow();
+            let id = state.playlist_id.clone();
+            if !id.is_empty() && let Some(owner) = state.desktop.account_owner() {
                 begin(
                     &ui.global::<Auth>(),
                     &commands,
-                    Command::Playlist(id),
+                    Command::Playlist(owner.into(), id),
                     "Loading playlist…",
                 );
             }
@@ -1561,10 +1775,11 @@ pub fn install(
             let Some(track) = state.track(index as usize) else {
                 return;
             };
+            let Some(owner) = state.desktop.account_owner() else { return };
             begin(
                 &ui.global::<Auth>(),
                 &commands,
-                Command::AddPlaylistTrack(state.playlist_id.clone(), Box::new(track.clone())),
+                Command::AddPlaylistTrack(owner.into(), state.playlist_id.clone(), Box::new(track.clone())),
                 "Adding track…",
             );
         }
@@ -1577,9 +1792,10 @@ pub fn install(
             let Some(ui) = weak.upgrade() else { return };
             let state = state.borrow();
             let (Some(track), Some(playlist)) = (state.track(index as usize), state.playlists.get(destination as usize)) else { return };
+            let Some(owner) = state.desktop.account_owner() else { return };
             begin(
                 &ui.global::<Auth>(), &commands,
-                Command::AddPlaylistTrack(playlist.id.clone(), Box::new(track.clone())),
+                Command::AddPlaylistTrack(owner.into(), playlist.id.clone(), Box::new(track.clone())),
                 "Adding track…",
             );
         }
@@ -1597,8 +1813,9 @@ pub fn install(
             let Some(item) = state.playlist_items.get(position as usize) else {
                 return;
             };
+            let Some(owner) = state.desktop.account_owner() else { return };
             begin(&ui.global::<Auth>(), &commands,
-                Command::RemovePlaylistItem(state.playlist_id.clone(), item.id.clone()), "Removing track…");
+                Command::RemovePlaylistItem(owner.into(), state.playlist_id.clone(), item.id.clone()), "Removing track…");
         }
     });
     ui.on_move_playlist_item({
@@ -1609,13 +1826,11 @@ pub fn install(
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_playlist_editable() || ui.get_playlist_filter_active() || ui.get_playlist_sort() != 0 || from == to { return; }
             let state = state.borrow();
-            let items = &state.playlist_items;
-            let (Some(item), Some(target)) = (items.get(from as usize), items.get(to as usize)) else { return };
-            let mut before = items.get((to + i32::from(from < to)) as usize).map(|item| item.id.clone());
-            if item.id.starts_with(LOCAL_ITEM_PREFIX) || target.id.starts_with(LOCAL_ITEM_PREFIX) { return; }
-            if before.as_deref().is_some_and(|id| id.starts_with(LOCAL_ITEM_PREFIX)) { before = None; }
+            let Some(owner) = state.desktop.account_owner() else { return };
+            let order = state.playlist_items.iter().map(|item| item.id.clone()).collect();
+            let Some(movement) = mixed::plan(order, from as usize, to as usize) else { return };
             begin(&ui.global::<Auth>(), &commands,
-                Command::MovePlaylistItem(state.playlist_id.clone(), item.id.clone(), before, state.playlist_revision),
+                Command::MovePlaylistItem(owner.into(), state.playlist_id.clone(), movement, state.playlist_revision),
                 "Saving playlist order…");
         }
     });
@@ -1650,7 +1865,7 @@ pub fn install(
             if !auth.get_locked() && state.desktop.account_owner() == Some(owner.as_str())
                 && ui.global::<App>().get_page() == 8 && state.playlist_id == id
                 && let Some(commands) = &state.account_commands {
-                begin(&auth, commands, Command::Playlist(id), "Loading playlist…");
+                begin(&auth, commands, Command::Playlist(owner, id), "Loading playlist…");
             }
         }
     });
@@ -1766,6 +1981,13 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             app.set_likes_ready(true);
             app.set_likes_error("".into());
         }
+        Event::BulkLikes(likes, local, error) => {
+            if let Some(tracks) = local { state.local_likes = tracks; }
+            publish_likes(ui, state, &likes);
+            auth.set_busy(false);
+            app.set_likes_error(error.unwrap_or_default().into());
+            auth.set_message(error.unwrap_or_default().into());
+        }
         Event::LocalLikes(tracks) => {
             state.local_likes = tracks;
             publish_combined_likes(ui, state);
@@ -1816,14 +2038,24 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             if state.desktop.account_owner() != Some(&owner) || state.preview_pending.as_ref() != Some(&id) { return; }
             state.preview_pending = None;
             let Some(p) = state.playlists.iter().find(|p| p.id == id && p.updated_at == updated) else { return };
-            if state.playlist_previews.contains_key(&id) { return; }
+            if state.playlist_previews.get(&id).is_some_and(|p| p.count.is_some()) { return; }
             let local = read_local_entries(p.description.as_deref().unwrap_or_default()).unwrap_or_default().len();
             let count = result.as_ref().map(|(n, _)| n + local);
             let slots = result.into_iter().flat_map(|(_, urls)| urls).map(|url| state.register_cover(&url)).collect();
-            state.playlist_previews.insert(id, PlaylistPreview { updated, slots, count });
+            let retry_at = count.is_none().then(|| Instant::now() + Duration::from_secs(30));
+            let pinned = state.pins.iter().any(|pin| pin.id == id);
+            state.playlist_previews.insert(id, PlaylistPreview { updated, slots, count, retry_at });
+            if pinned { collections::refresh_pin_art(ui, state); }
             collections::library_rows(ui, state);
         }
-        Event::Playlists(playlists) => {
+        Event::Playlists(owner, playlists, artwork) => {
+            if app.get_account_profile().owner != owner.as_str() { return; }
+            state.electron_art.clear();
+            for (id, electron_art::Selected { updated, image, urls, count, spotify }) in artwork {
+                let custom = image.map_or(0, |url| state.register_cover(&url));
+                let slots = urls.iter().map(|url| state.register_cover(url)).collect();
+                state.electron_art.insert(id, LocalArtwork { updated, custom, slots, count, spotify });
+            }
             // The original client uses a hidden carrier playlist for local-file likes.
             // Never render it as a normal playlist or offer it as a destination.
             if let Some(carrier) = playlists.iter().find(|playlist| playlist.title == LOCAL_LIKES_TITLE) {
@@ -1893,7 +2125,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_busy(false);
             auth.set_message("".into());
         }
-        Event::Playlist(details) => {
+        Event::Playlist(owner, details, order) => {
+            if state.desktop.account_owner() != Some(owner.as_str()) { return; }
             let UserPlaylistDetails { playlist, items } = details;
             let mut tracks: Vec<_> = items.into_iter().map(|item| {
                 let mut track: Track = item.track.into();
@@ -1905,7 +2138,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let local = read_local_entries(playlist.description.as_deref().unwrap_or_default());
             let count = tracks.len() + local.as_ref().map_or(0, Vec::len);
             state.playlist_previews.insert(playlist.id.clone(), PlaylistPreview {
-                updated: playlist.updated_at.clone(), slots, count: Some(count),
+                updated: playlist.updated_at.clone(), slots, count: Some(count), retry_at: None,
             });
             if state.playlist_id != playlist.id {
                 update_playlist_summary(ui, state, playlist, false);
@@ -1919,12 +2152,16 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let mut local_error = None;
             match local {
                 Ok(entries) => {
-                    let existing: std::collections::HashSet<_> = tracks.iter().map(|(_, t)| t.id.clone()).collect();
+                    let mut existing: std::collections::HashSet<_> = tracks.iter().map(|(_, t)| t.id.clone()).collect();
                     tracks.extend(resolve_local_entries(entries).into_iter().filter_map(|mut track| {
-                        if existing.contains(&track.id) { return None; }
+                        if !existing.insert(track.id.clone()) { return None; }
                         track.liked_at = None;
                         Some((track.playlist_item_id.take()?, track))
                     }));
+                    match order {
+                        Ok(saved) => mixed::apply(&mut tracks, &saved),
+                        Err(_) => local_error = Some("Could not read local positions. Showing default order."),
+                    }
                 }
                 Err(error) => local_error = Some(error.message()),
             }
@@ -2194,6 +2431,7 @@ fn publish_playlists(ui: &MainWindow, state: &mut State) {
             .map(|playlist| playlist.title.as_str().into())
             .collect(),
     ));
+    if !state.pins.is_empty() { collections::refresh_pin_art(ui, state); }
     collections::library_rows(ui, state);
     crate::history::refresh_titles(ui, state);
 }

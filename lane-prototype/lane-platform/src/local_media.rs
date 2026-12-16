@@ -240,6 +240,7 @@ pub fn import(root: &Path, source: &Path) -> Result<LocalRecord, String> {
     let added_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let record = LocalRecord { track, file_name, extension, size, added_at, cover_extension, lyrics: tags.lyrics };
     let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES { return Err("Local metadata is too large".into()); }
     let mut manifest = File::create(folder.path().join("record.json")).map_err(|error| error.to_string())?;
     manifest.write_all(&bytes).and_then(|_| manifest.sync_all()).map_err(|error| error.to_string())?;
     drop(manifest);

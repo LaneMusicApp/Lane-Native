@@ -554,16 +554,55 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 assert_eq!(app.get_now_index(), 1);
             }
             6 if app.get_now_index() == 1 && playing && submitted >= 400 => {
+                let shuffle = app.get_shuffle();
+                click(window, width - 277.0, player_y);
+                assert_ne!(app.get_shuffle(), shuffle, "mini shuffle");
+                click(window, width - 277.0, player_y);
+                assert_eq!(app.get_shuffle(), shuffle);
+                let repeat = app.get_repeat();
+                for i in 1..=3 {
+                    click(window, width - 245.0, player_y);
+                    assert_eq!(app.get_repeat(), (repeat + i) % 3, "mini repeat");
+                }
+                click(window, width - 213.0, player_y);
+                assert!(app.get_effects_open(), "mini EQ");
+                click(window, 450., 320.);
+                assert!(!app.get_effects_open());
+                click(window, width - 42., player_y);
+                assert!(ui.global::<Shell>().get_queue_open());
+                click(window, width - 42., player_y);
+                assert!(!ui.global::<Shell>().get_queue_open());
                 click(window, width - 83.0, player_y);
                 assert!(app.get_fullscreen_player());
                 opened_at = Instant::now();
             }
             7 if opened_at.elapsed() > Duration::from_millis(350) && playing => {
+                let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+                let bounds: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
+                let x = bounds[0] + cover[0] + cover[2] + (bounds[2] * 0.04).clamp(24., 56.);
+                let y = bounds[1] + cover[1] + (cover[3] - 197.) / 2.;
+                let controls = (bounds[2] * 0.46).min(544.);
+                click(window, x + controls / 2., y + 66.);
+                assert!((app.get_progress() - 0.5).abs() < 0.03, "fullscreen seek");
+                click(window, width / 2., 17.);
+                assert!(app.get_quality_open());
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_quality_open() && app.get_fullscreen_player());
+                click(window, width - 112., 16.);
+                assert!(app.get_devices_open());
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                assert!(!app.get_devices_open() && app.get_fullscreen_player());
+            }
+            // The audio thread may have consumed the first post-seek PCM
+            // before the UI has observed the Loading → Playing transition.
+            8 if playing && (7000..10000).contains(&position)
+                && state.borrow().desktop.player.status == lane_core::player_state::Status::Playing => {
                 click(window, 20.0, 18.0);
                 assert!(!app.get_fullscreen_player());
                 crate::connect::exercise_transport(&ui, &mut state.borrow_mut());
             }
-            8 if !playing && position.abs_diff(3000) < 120 => {
+            9 if !playing && position.abs_diff(3000) < 120 => {
+                println!("PLAYER_TOOLS_SMOKE_OK shuffle=true repeat=true eq=true queue=true fullscreen_seek=true quality_escape=true devices_escape=true");
                 println!("CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true");
                 println!("AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true");
                 let _ = slint::quit_event_loop();
@@ -1153,6 +1192,10 @@ pub fn start_global_search(ui: &MainWindow) -> Timer {
                 assert_eq!(app.get_search_history().row_data(0).unwrap().title, query);
                 let result = ui.get_search_model().row_data(0).expect("offline music result");
                 assert!(result.title.to_lowercase().contains(&query.to_lowercase()));
+                app.invoke_start_selection();
+                app.invoke_select_range(0, i32::MAX, true);
+                assert_eq!(app.get_selected_count() as usize, ui.get_search_model().row_count(), "skip group headers");
+                app.invoke_end_selection();
                 expected_index = result.index;
                 assert_eq!(app.get_search_collections().row_count(), 0);
                 let y = smoke_target_y(&ui, 450.0, 185..635, "", expected_index);
@@ -1522,7 +1565,9 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                     scroll_search_smoke(&ui, &mut search_scroll_attempts, false);
                     return;
                 };
-                double_click(ui.window(), 385.0, y);
+                click(ui.window(), 385.0, y);
+                assert_eq!(played_search_track.get(), 1, "play mode must start on first release");
+                click(ui.window(), 385.0, y);
             }
             25 => {
                 assert_eq!(played_search_track.get(), 1, "double-click in play mode must start exactly once");
@@ -1693,6 +1738,11 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
                 assert_eq!(items, ["fixture-0", "fixture-2", "fixture-3", "fixture-4"]);
                 drop(state);
                 let app = ui.global::<App>();
+                app.invoke_start_selection();
+                assert_eq!(app.get_selection_loaded_count(), 2);
+                assert_eq!(app.get_selection_collection_count(), 4);
+                app.invoke_select_collection();
+                assert_eq!(app.get_selected_count(), 4);
                 app.invoke_start_selection();
                 app.invoke_select_range(0, 2, true);
                 assert_eq!(app.get_selected_count(), 2, "skip the unavailable match");
@@ -1974,11 +2024,28 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             assert_eq!(reopened_row.index, row.index);
             assert_eq!(reopened_row.title, row.title);
             assert_eq!(reopened_row.artists, row.artists);
+            app.invoke_pick(0, false, true);
+            app.invoke_pick(1, true, true);
+            assert_eq!(app.get_selected_count(), 2);
+            app.invoke_pick(0, false, false);
+            assert_eq!(app.get_selected_count(), 1);
+            app.invoke_end_selection();
             app.set_local_query("smoke artist smoke track".into());
             app.invoke_filter_local();
             assert_eq!(app.get_local_tracks().row_count(), 1);
             assert_eq!(app.get_local_count(), 2);
-            app.invoke_queue_local();
+            app.invoke_start_selection();
+            assert_eq!(app.get_selection_loaded_count(), 1);
+            assert_eq!(app.get_selection_collection_count(), 2);
+            app.invoke_select_collection();
+            assert_eq!(app.get_selected_count(), 2);
+            app.invoke_start_selection();
+            app.invoke_select_range(0, i32::MAX, true);
+            assert_eq!(app.get_selected_count(), 1);
+            app.invoke_apply_selection(0, -1);
+            assert_eq!(state.borrow().desktop.player.queue().entries().len(), 1);
+            assert_eq!(state.borrow().desktop.player.queue().entries()[0].id, removed_id);
+            app.invoke_play_local();
             assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
             app.invoke_shuffle_local();
             assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
@@ -2282,6 +2349,96 @@ mod menu_tests {
     }
 
     #[test]
+    fn library_restores_list_after_data_arrives_and_ignores_filtered_scroll() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter.clone()))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(3);
+        app.set_library_tab(2);
+        app.set_library_list(true);
+        app.on_has_query(|s| !s.trim().is_empty());
+        let saved = Rc::new(Cell::new(480.0));
+        let requested = Rc::new(Cell::new(-1));
+        app.on_library_position({
+            let saved = saved.clone();
+            let requested = requested.clone();
+            move |key| { requested.set(key); if key == 6 { saved.get() } else { 0. } }
+        });
+        app.on_remember_library_position({
+            let saved = saved.clone();
+            move |key, y| { assert_eq!(key, 6); saved.set(y); }
+        });
+        ui.show().unwrap();
+        let draw = || {
+            slint::platform::update_timers_and_animations();
+            adapter.draw_if_needed(|renderer| {
+                let mut pixels = vec![slint::Rgb8Pixel::default(); 1200 * 780];
+                renderer.render(&mut pixels, 1200);
+            });
+        };
+        draw();
+        std::thread::sleep(Duration::from_millis(55));
+        draw();
+        app.set_library_rows(slint::ModelRc::new(slint::VecModel::from((0..60).map(|id|
+            crate::CollectionRow { kind: crate::collections::ALBUM, title: format!("Album {id}").into(), ..Default::default() }
+        ).collect::<Vec<_>>())));
+        draw();
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(55));
+            draw();
+        }
+        assert_eq!(requested.get(), 6, "album list was not queried");
+        assert!((app.get_library_offset() + 480.).abs() < 2., "offset {}", app.get_library_offset());
+        let wheel = || ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(225., 280.), delta_x: 0., delta_y: -120.,
+        });
+        wheel();
+        draw();
+        let unfiltered = saved.get();
+        assert!(unfiltered > 480.);
+        app.set_library_query("album".into());
+        wheel();
+        draw();
+        assert_eq!(saved.get(), unfiltered);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn sidebar_drag_reorders_without_opening_and_create_button_targets_playlists() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(3);
+        app.set_library_tab(1);
+        app.set_catalog_enabled(true);
+        ui.set_sidebar_pins(slint::ModelRc::new(slint::VecModel::from((0..3)
+            .map(|n| crate::SidebarPin { title: format!("Pin {n}").into(), ..Default::default() })
+            .collect::<Vec<_>>())));
+        let moved = Rc::new(Cell::new((-1, -1)));
+        ui.on_move_pin({ let moved = moved.clone(); move |a,b| moved.set((a,b)) });
+        let opened = Rc::new(Cell::new(-1));
+        ui.on_open_pin({ let opened = opened.clone(); move |n| opened.set(n) });
+        let nav = Rc::new(Cell::new(-1));
+        app.on_nav({ let nav = nav.clone(); move |n| nav.set(n) });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        drag(ui.window(), 34., 307., 399.);
+        assert_eq!(moved.get(), (0, 2));
+        assert_eq!(opened.get(), -1);
+        click(ui.window(), 34., 307.);
+        assert_eq!(opened.get(), 0);
+        click(ui.window(), 1148., 731.);
+        assert_eq!(nav.get(), 7);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn grouped_search_pointer_targets_and_library_menu_are_clickable() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -2396,7 +2553,15 @@ mod menu_tests {
         app.on_remove_queue_row({ let removed = removed.clone(); move |position| removed.set(position) });
         ui.show().unwrap();
         slint::platform::update_timers_and_animations();
+        let _ = ui.get_player_top();
+        std::thread::sleep(Duration::from_millis(230));
+        slint::platform::update_timers_and_animations();
         let player_y = ui.get_player_top() + 32.0;
+        assert!((player_y - 736.).abs() <= 8., "mini player must settle within the window");
+        app.set_now_index(1);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_player_top() + 32., player_y, "next track replayed the entrance");
+        app.set_now_index(0);
         let main_left = 1200.0 - ui.get_content_width() - 6.0;
         let center = main_left + ui.get_content_width() / 2.0;
         click(ui.window(), center, player_y);
@@ -2551,6 +2716,7 @@ mod menu_tests {
         assert_eq!(&*artist.borrow(), "first", "fullscreen artist link");
         assert!(!app.get_fullscreen_player(), "artist navigation dismisses fullscreen");
         app.set_lyrics_provider("LRCLIB".into());
+        app.set_lyrics_flow_index(0);
         app.set_lyrics_providers(slint::ModelRc::new(slint::VecModel::from(vec![
             "LRCLIB".into(), "My lyrics".into(),
         ])));
@@ -2578,8 +2744,12 @@ mod menu_tests {
         click(ui.window(), 620.0, 17.0);
         click(ui.window(), 620.0, 145.0);
         assert_eq!(selected_source.get(), 1, "second discovered source must be clickable");
+        app.set_lyrics_synced(false);
+        app.set_lyrics_provider_index(1);
+        app.set_lyrics_provider("My lyrics".into());
         click(ui.window(), 620.0, 17.0);
         click(ui.window(), 620.0, 65.0);
+        assert_eq!(selected_source.get(), 0, "Flow must switch back to a timed source");
         assert!(app.get_lyrics_flow() && !app.get_lyrics_picker(), "switch back to Lane Flow");
         click(ui.window(), 20.0, 18.0);
         assert!(!app.get_fullscreen_player(), "fullscreen back");

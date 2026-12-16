@@ -6,7 +6,7 @@
 //! small number of decode requests can be queued, so fast scrolling cannot
 //! produce an unbounded backlog.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -20,6 +20,9 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 const MAX_PENDING: usize = 48;
 const RETRY_BELOW: usize = MAX_PENDING * 3 / 4;
 const NETWORK_LIMIT: usize = 12; // four active, at most eight waiting when saturated
+const FRESH: Duration = Duration::from_secs(3600);
+const REFRESH_RETRY: Duration = Duration::from_secs(60);
+type Fetch = Result<Option<(Vec<u8>, String)>, String>; // None = HTTP 304
 
 #[derive(Default, Debug)]
 struct CoverMetrics {
@@ -38,8 +41,9 @@ struct CoverMetrics {
     peak_pending: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CoverKey {
+    // Keep cover first: all resolutions of a slot form one ordered range.
     pub cover: usize,
     pub size: u16,
     pub corner_radius: u16,
@@ -55,6 +59,7 @@ impl CoverKey {
 struct Entry {
     image: Image,
     bytes: usize,
+    check_at: Option<Instant>,
 }
 
 struct Request {
@@ -62,6 +67,7 @@ struct Request {
     key: CoverKey,
     source: CoverSource,
     target: u32,
+    refresh: Option<String>,
 }
 
 pub enum CoverSource {
@@ -82,10 +88,13 @@ impl CoverSource {
 
 struct Response {
     key: CoverKey,
+    disk: Option<ArtworkCache>,
+    refresh: bool,
+    check_at: Option<Instant>,
     network: bool,
     disk_hit: bool,
     decode_time: Duration,
-    decoded: Result<SharedPixelBuffer<Rgba8Pixel>, String>,
+    decoded: Result<Option<SharedPixelBuffer<Rgba8Pixel>>, String>,
 }
 
 enum Completion {
@@ -95,9 +104,10 @@ enum Completion {
 
 pub struct CoverCache {
     pub disk: Option<ArtworkCache>,
+    memory_owner: Option<ArtworkCache>,
     budget: usize,
     used: usize,
-    entries: HashMap<CoverKey, Entry>,
+    entries: BTreeMap<CoverKey, Entry>,
     lru: VecDeque<CoverKey>,
     pending: HashSet<CoverKey>,
     requested: usize,
@@ -121,15 +131,19 @@ impl CoverCache {
         catalog: Option<Catalog>,
         notify: impl Fn() + Clone + Send + 'static,
     ) -> Self {
-        Self::with_fetch(budget_bytes, profile, move |url| {
-            catalog.as_ref().ok_or_else(|| "Catalog is offline".to_owned())?.cover(url)
+        Self::with_fetch(budget_bytes, profile, move |url, validator| {
+            if url.starts_with("data:") {
+                return Catalog::inline_cover(url).map(|bytes| Some((bytes, String::new())));
+            }
+            let catalog = catalog.as_ref().ok_or_else(|| "Catalog is offline".to_owned())?;
+            lane_platform::artwork_cache::fetch_artwork(catalog, url, validator)
         }, notify)
     }
 
     fn with_fetch(
         budget_bytes: usize,
         profile: bool,
-        fetch: impl Fn(&str) -> Result<Vec<u8>, String> + Clone + Send + 'static,
+        fetch: impl Fn(&str, &str) -> Fetch + Clone + Send + 'static,
         notify: impl Fn() + Clone + Send + 'static,
     ) -> Self {
         let (request_tx, disk_rx) = std::sync::mpsc::sync_channel::<Request>(MAX_PENDING);
@@ -143,7 +157,7 @@ impl CoverCache {
         let disk_notify = notify.clone();
         let local_fetch = fetch.clone();
         std::thread::spawn(move || {
-            while let Ok(request) = disk_rx.recv() {
+            while let Ok(mut request) = disk_rx.recv() {
                 if request.source.url().is_none() {
                     let local = decode(&request, &local_fetch, None);
                     if disk_result.send(Completion::Ready(local)).is_err() { break; }
@@ -152,16 +166,25 @@ impl CoverCache {
                 }
                 if let Some(cache) = &request.disk
                     && let Some(url) = request.source.url()
-                    && let Some(bytes) = cache.read(url, Duration::from_secs(7 * 86400))
+                    && let Some(entry) = cache.lookup(url, Duration::MAX)
                 {
-                    let hit = decode(&request, &local_fetch, Some(&bytes));
+                    let mut hit = decode(&request, &local_fetch, Some(&entry.bytes));
                     if hit.decoded.is_ok() {
+                        let stale = entry.age >= FRESH;
+                        hit.check_at = Some(Instant::now() + if stale { REFRESH_RETRY } else { FRESH - entry.age });
                         if disk_result.send(Completion::Ready(hit)).is_err() { break; }
                         disk_notify();
+                        // Paint first. Only the disk thread reserves slots; leave
+                        // at least two of the four HTTP workers for cold misses.
+                        if stale && outstanding.load(Ordering::Relaxed) < 2 {
+                            request.refresh = Some(entry.validator);
+                            outstanding.fetch_add(1, Ordering::Relaxed);
+                            if network_tx.send(request).is_err() { break; }
+                        }
                         continue;
                     }
                     invalid.fetch_add(1, Ordering::Relaxed);
-                    cache.discard_corrupt(url, &bytes);
+                    cache.discard_corrupt(url, &entry.bytes);
                 }
                 // Only this reader reserves slots. Release on UI delivery, so
                 // even a full HTTP pipeline cannot consume all pending keys.
@@ -204,11 +227,12 @@ impl CoverCache {
 
         Self {
             disk: None,
+            memory_owner: None,
             budget: budget_bytes,
             used: 0,
             peak_used: 0,
             queue_full: false,
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             lru: VecDeque::new(),
             pending: HashSet::new(),
             requested: 0,
@@ -230,7 +254,10 @@ impl CoverCache {
         key: CoverKey,
         source: impl FnOnce() -> CoverSource,
     ) -> Image {
-        if let Some(entry) = self.entries.get(&key) {
+        self.sync_owner();
+        if let Some(entry) = self.entries.get(&key)
+            && entry.check_at.is_none_or(|deadline| deadline > Instant::now())
+        {
             self.metrics.memory_hits += 1;
             let image = entry.image.clone();
             self.touch(key);
@@ -244,7 +271,7 @@ impl CoverCache {
             if self.pending.len() >= MAX_PENDING {
                 self.queue_full = true;
             } else {
-                let request = Request { key, source: source(), target, disk: self.disk.clone() };
+                let request = Request { key, source: source(), target, disk: self.disk.clone(), refresh: None };
                 match self.request_tx.try_send(request) {
                     Ok(()) => {
                         self.pending.insert(key);
@@ -257,14 +284,30 @@ impl CoverCache {
             }
         }
         // Keep the existing thumbnail visible while another resolution loads.
-        self.entries.iter().filter(|(other, _)| other.cover == key.cover
-            && other.blurred == key.blurred && (other.corner_radius == 0) == (key.corner_radius == 0))
+        // A pending binding can be evaluated repeatedly during scrolling.
+        // Search only this slot, even when the cache holds thousands of covers.
+        let first = CoverKey { size: 0, corner_radius: 0, blurred: false, ..key };
+        self.entries.range(first..).take_while(|(other, _)| other.cover == key.cover)
+            .filter(|(other, _)| other.blurred == key.blurred
+                && (other.corner_radius == 0) == (key.corner_radius == 0))
             .min_by_key(|(other, _)| other.size.abs_diff(key.size))
             .map(|(_, entry)| entry.image.clone()).unwrap_or_default()
     }
 
+    fn sync_owner(&mut self) {
+        if self.memory_owner != self.disk {
+            self.memory_owner = self.disk.clone();
+            self.entries.clear();
+            self.lru.clear();
+            self.failed.clear();
+            self.deferred.clear();
+            self.used = 0;
+        }
+    }
+
     fn touch(&mut self, key: CoverKey) {
-        if let Some(position) = self.lru.iter().position(|entry| *entry == key) {
+        if self.lru.back() == Some(&key) { return; }
+        if let Some(position) = self.lru.iter().rposition(|entry| *entry == key) {
             self.lru.remove(position);
         }
         self.lru.push_back(key);
@@ -293,9 +336,10 @@ impl CoverCache {
             }
             Completion::Ready(response) => response,
         };
-        let Response { key, network, disk_hit, decode_time, decoded } = response;
+        self.sync_owner();
+        let Response { key, disk, refresh, check_at, network, disk_hit, decode_time, decoded } = response;
         self.metrics.corrupt = self.corrupt.load(Ordering::Relaxed);
-        self.pending.remove(&key);
+        if !refresh { self.pending.remove(&key); }
         let mut retry = self.pending.len() < RETRY_BELOW && std::mem::take(&mut self.queue_full);
         if network {
             self.network_pending.fetch_sub(1, Ordering::Relaxed);
@@ -306,8 +350,17 @@ impl CoverCache {
                 self.metrics.repeated_network_requests += 1;
             }
         }
+        if disk != self.disk { return Some((key, true)); }
         let pixels = match decoded {
-            Ok(rgba) => rgba,
+            Ok(Some(rgba)) => rgba,
+            Ok(None) => {
+                if let Some(entry) = self.entries.get_mut(&key) { entry.check_at = check_at; }
+                return Some((key, retry));
+            }
+            Err(_) if refresh => {
+                self.metrics.failures += 1;
+                return Some((key, retry));
+            }
             Err(error) => {
                 self.metrics.failures += 1;
                 self.failed.insert(key.source_variant(), Instant::now() + Duration::from_secs(30));
@@ -326,15 +379,23 @@ impl CoverCache {
             self.metrics.local_hits += 1;
         }
         let bytes = pixels.as_bytes().len();
+        if let Some(previous) = self.entries.remove(&key) {
+            self.used -= previous.bytes;
+            self.lru.retain(|other| *other != key);
+        } else if refresh {
+            // The thumbnail scrolled out of memory while HTTP was pending.
+            return Some((key, retry));
+        }
         while bytes > self.budget - self.used {
             let oldest = self.lru.pop_front().expect("cache byte count matches the LRU");
             self.used -= self.entries.remove(&oldest).expect("LRU entry exists").bytes;
         }
         let image = Image::from_rgba8(pixels);
-        self.entries.insert(key, Entry { image, bytes });
+        self.entries.insert(key, Entry { image, bytes, check_at });
         self.used += bytes;
         self.peak_used = self.peak_used.max(self.used);
-        self.touch(key);
+        // New entries are absent from the LRU; refreshes were removed above.
+        self.lru.push_back(key);
         if let Some(covers) = self.decoded_covers.as_mut() {
             covers.insert(key.cover);
         }
@@ -363,6 +424,7 @@ impl CoverCache {
     }
 
     pub fn pixels(&self, key: CoverKey) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+        if self.memory_owner != self.disk { return None; }
         self.entries.get(&key)?.image.to_rgba8()
     }
 
@@ -381,12 +443,17 @@ impl CoverCache {
 
 fn decode(
     request: &Request,
-    fetch: &impl Fn(&str) -> Result<Vec<u8>, String>,
+    fetch: &impl Fn(&str, &str) -> Fetch,
     cached: Option<&[u8]>,
 ) -> Response {
     let network = cached.is_none() && request.source.url().is_some();
     let mut started = Instant::now();
     let mut downloaded = None;
+    let response = |decoded, decode_time| Response {
+        key: request.key, disk: request.disk.clone(), refresh: request.refresh.is_some(),
+        check_at: (network && request.disk.is_some()).then(|| Instant::now() + FRESH),
+        decoded, network, disk_hit: cached.is_some(), decode_time,
+    };
     let decoded = match &request.source {
         CoverSource::File(path) => std::fs::File::open(path)
             .map_err(|error| error.to_string())
@@ -396,13 +463,20 @@ fn decode(
             .and_then(|path| std::fs::File::open(path).map_err(|error| error.to_string()))
             .and_then(|file| decode_image(BufReader::new(file), request.target)),
         CoverSource::Remote(url) | CoverSource::Banner(url) => {
-            let fetched = if cached.is_none() {
-                fetch(url).map(|bytes| downloaded = Some(bytes))
-            } else {
-                Ok(())
-            };
-            fetched.and_then(|()| {
-                let bytes = cached.or(downloaded.as_deref()).expect("fetched or cached");
+            if cached.is_none() {
+                match fetch(url, request.refresh.as_deref().unwrap_or_default()) {
+                    Ok(Some(data)) => downloaded = Some(data),
+                    Ok(None) => {
+                        if let (Some(cache), Some(validator)) = (&request.disk, &request.refresh) {
+                            cache.validated(url, validator);
+                        }
+                        return response(Ok(None), Duration::ZERO);
+                    }
+                    Err(error) => return response(Err(error), Duration::ZERO),
+                }
+            }
+            (|| {
+                let bytes = cached.unwrap_or_else(|| downloaded.as_ref().unwrap().0.as_slice());
                 started = Instant::now();
                 let reader = Cursor::new(bytes);
                 let image = if matches!(request.source, CoverSource::Banner(_)) {
@@ -411,7 +485,7 @@ fn decode(
                     decode_image(reader, request.target)?
                 };
                 Ok(image)
-            })
+            })()
         }
     }.map(|mut rgba| {
         if request.key.blurred {
@@ -426,12 +500,12 @@ fn decode(
         SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height())
     });
     let decode_time = started.elapsed();
-    if decoded.is_ok() && let (Some(cache), Some(url), Some(bytes)) =
+    if decoded.is_ok() && let (Some(cache), Some(url), Some((bytes, validator))) =
         (&request.disk, request.source.url(), downloaded)
     {
-        let _ = cache.store(url, &bytes);
+        let _ = cache.store_artwork(url, &bytes, &validator);
     }
-    Response { key: request.key, decoded, network, disk_hit: cached.is_some(), decode_time }
+    response(decoded.map(Some), decode_time)
 }
 
 fn read_image(reader: impl Read + Seek + std::io::BufRead) -> Result<image::DynamicImage, String> {
@@ -488,6 +562,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_playlist_art_decodes_without_network_or_catalog() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = CoverCache::new(1024 * 1024, true, None, move || { let _ = tx.send(()); });
+        let mut images = vec!["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_owned()];
+        // Optional isolated diagnostic. Only inline bytes are ever decoded.
+        if let Some(path) = std::env::var_os("LANE_TEST_INLINE_ART") {
+            let data: serde_json::Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+            images.extend(data["lane_playlist_covers_v1"].as_object().unwrap().values()
+                .filter_map(|v| v.as_str()).filter(|url| url.starts_with("data:image/")).map(str::to_owned));
+            assert!(images.len() > 1);
+        }
+        for (cover, url) in images.iter().enumerate() {
+            for size in [64, 192, 384] {
+                let key = CoverKey { cover, size, corner_radius: 8, blurred: false };
+                cache.get_or_request(key, || CoverSource::Remote(url.as_str().into()));
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(cache.poll().unwrap().0, key);
+                assert_eq!(cache.pixels(key).unwrap().width(), u32::from(size));
+            }
+        }
+        assert_eq!(cache.metrics.network_requests, 0);
+        println!("Offline inline artwork: {} images × 3 sizes", images.len());
+    }
+
+    #[test]
+    fn stale_artwork_paints_first_and_only_valid_changes_replace_it() {
+        let root = std::env::temp_dir().join(format!("lane-refresh-{:016x}", fastrand::u64(..)));
+        let disk = ArtworkCache::new(&root, "synthetic");
+        let url = "https://example.invalid/same";
+        let key = CoverKey { cover: 0, size: 32, corner_radius: 0, blurred: false };
+        let png = |red| {
+            let mut data = Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(32, 32, image::Rgba([red, 2, 3, 255]))
+                .write_to(&mut data, image::ImageFormat::Png).unwrap();
+            data.into_inner()
+        };
+        for (result, red, fresh) in [
+            (Err("offline".to_owned()), 1, false),
+            (Ok(Some((b"invalid".to_vec(), "\"bad\"".to_owned()))), 1, false),
+            (Ok(None), 1, true),
+            (Ok(Some((png(9), "\"new\"".to_owned()))), 9, true),
+        ] {
+            disk.store_artwork(url, &png(1), "\"old\"").unwrap();
+            let only_child = |path| std::fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
+            let file = only_child(only_child(root.join("artwork-v1")));
+            std::fs::OpenOptions::new().write(true).open(file).unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 86400)).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut cache = CoverCache::with_fetch(4096, true, move |requested, validator| {
+                assert_eq!(requested, url);
+                assert_eq!(validator, "\"old\"");
+                result.clone()
+            }, move || { let _ = tx.send(()); });
+            cache.disk = Some(disk.clone());
+            cache.get_or_request(key, || CoverSource::Remote(url.into()));
+            for expected in [1, red] {
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(cache.poll().unwrap().0, key);
+                assert_eq!(cache.pixels(key).unwrap().as_bytes()[0], expected);
+                assert_eq!(cache.used_bytes(), 4096);
+                assert_eq!(cache.progress().1, 0);
+            }
+            assert_eq!(cache.metrics.network_requests, 1);
+            assert_eq!(cache.network_pending.load(Ordering::Relaxed), 0);
+            assert_eq!(disk.read(url, Duration::MAX).unwrap(), png(red));
+            assert_eq!(disk.read(url, FRESH).is_some(), fresh);
+            cache.disk = Some(ArtworkCache::new(&root, "other"));
+            assert!(cache.pixels(key).is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn remote_artwork_reopens_offline_bypasses_saturated_http_and_repairs_corruption() {
         let root = std::env::temp_dir().join(format!("lane-art-{:016x}", fastrand::u64(..)));
         std::fs::create_dir(&root).unwrap();
@@ -502,7 +649,7 @@ mod tests {
         let online = || {
             let bytes = png.clone();
             let (tx, rx) = std::sync::mpsc::channel();
-            let mut cache = CoverCache::with_fetch(4096, true, move |_| Ok(bytes.clone()),
+            let mut cache = CoverCache::with_fetch(4096, true, move |_, _| Ok(Some((bytes.clone(), String::new()))),
                 move || { let _ = tx.send(()); });
             cache.disk = Some(disk());
             cache.get_or_request(key, source);
@@ -529,7 +676,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let (release, wait) = std::sync::mpsc::channel::<()>();
             let wait = Arc::new(std::sync::Mutex::new(wait));
-            let mut cache = CoverCache::with_fetch(4096, true, move |_| {
+            let mut cache = CoverCache::with_fetch(4096, true, move |_, _| {
                 let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
                 Err("offline".into())
             }, move || { let _ = tx.send(()); });

@@ -101,11 +101,12 @@ fn sidebar_pins(assets: &std::path::Path) -> Vec<SidebarPin> {
             }
         };
         Some(SidebarPin {
+            provider: Default::default(),
             title: (*title).into(),
             cover,
             cover_slot: 0,
             round: false,
-            active: false,
+            ..Default::default()
         })
     })
     .collect()
@@ -197,7 +198,7 @@ struct VibeLaunch {
     character: vibe_taste::Character,
     mood: vibe_taste::Mood,
     language: vibe_language::Language,
-    cancelled: bool,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     restart: bool,
     result: std::sync::mpsc::Receiver<(vibe_session::Profile, Vec<Track>)>,
 }
@@ -264,6 +265,7 @@ struct State {
     account_commands: Option<std::sync::mpsc::Sender<account::Command>>,
     playlist_items: Vec<account::OwnedPlaylistItem>,
     playlist_previews: HashMap<String, account::PlaylistPreview>,
+    electron_art: HashMap<String, account::LocalArtwork>,
     preview_pending: Option<String>,
     playlist_id: String,
     playlist_revision: f64,
@@ -412,6 +414,7 @@ impl State {
         self.pins.clear();
         self.playlist_items.clear();
         self.playlist_previews.clear();
+        self.electron_art.clear();
         self.preview_pending = None;
         self.playlist_id.clear();
         self.playlist_revision = 0.0;
@@ -496,6 +499,7 @@ impl State {
         app.set_now_title("".into());
         app.set_now_artists("".into());
         app.set_now_credits(Default::default());
+        app.set_library_offset(0.0);
         app.set_now_liked(false);
         app.set_now_local(false);
         app.set_likes_ready(false);
@@ -746,7 +750,7 @@ impl State {
 
     fn sync_vibe_likes(&self) {
         if !self.desktop.has_vibe_profile() { return; }
-        let tracks = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:")).take(300).cloned().collect();
+        let tracks = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:") && vibe_taste::is_vibe_track(track)).take(300).cloned().collect();
         if self.liked_indices.is_some() {
             self.desktop.sync_vibe_likes(&self.liked_ids, tracks);
         } else {
@@ -756,16 +760,18 @@ impl State {
     }
 
     fn vibe_profile(&self, character: vibe_taste::Character, mood: vibe_taste::Mood, language: vibe_language::Language) -> vibe_session::Profile {
-        let liked = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:")).take(300).cloned().collect();
+        let liked = self.liked_rows().filter_map(|index| self.track(index)).filter(|track| !track.id.starts_with("local:") && vibe_taste::is_vibe_track(track)).take(300).cloned().collect();
         let history = self.history_recent.iter().filter_map(|&index| self.track(index as usize).cloned()).collect();
         let popular = self.popular.iter().chain(&self.trending).take(40).filter_map(|&index| self.track(index).cloned()).collect();
-        vibe_session::Profile::new(liked, history, popular, character, mood, language)
+        let profile = vibe_session::Profile::new(liked, history, popular, character, mood, language);
+        profile.set_exclusions(vibe_session::Exclusions::from_preferences(&self.desktop.player.preferences));
+        profile
     }
 
     fn start_account_vibe(&mut self, ui: &MainWindow) {
         let app = ui.global::<App>();
         if let Some(pending) = &mut self.vibe_launch {
-            pending.cancelled = true;
+            pending.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
             pending.restart = false;
             app.set_vibe_loading(false);
             app.set_vibe_message("Previous request cancelled. Try again when it finishes.".into());
@@ -779,15 +785,16 @@ impl State {
         let mood = vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood);
         let language = vibe_language::Language::from_key(&self.desktop.player.preferences.vibe_language);
         let profile = self.vibe_profile(character, mood, language);
+        let cancelled = profile.cancellation();
         let exclude = self.desktop.player.queue().current().map(|track| HashSet::from([track.id.clone()])).unwrap_or_default();
         let session = self.desktop.player.queue().session();
         let (sender, result) = std::sync::mpsc::sync_channel(1);
         match std::thread::Builder::new().name("lane-vibe-start".into()).spawn(move || {
-            let batch = profile.batch(&catalog, &exclude, true);
+            let batch = profile.initial_batch(&catalog, &exclude);
             let _ = sender.send((profile, batch));
         }) {
             Ok(_) => {
-                self.vibe_launch = Some(VibeLaunch { session, character, mood, language, cancelled: false, restart: false, result });
+                self.vibe_launch = Some(VibeLaunch { session, character, mood, language, cancelled, restart: false, result });
                 app.set_vibe_loading(true);
                 app.set_vibe_message("Preparing My Vibe…".into());
             }
@@ -801,7 +808,7 @@ impl State {
     fn apply_vibe_settings(&mut self, ui: &MainWindow) {
         let app = ui.global::<App>();
         if let Some(pending) = &mut self.vibe_launch {
-            pending.cancelled = true;
+            pending.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
             pending.restart = true;
             app.set_vibe_loading(true);
             app.set_vibe_message("Updating My Vibe…".into());
@@ -816,6 +823,9 @@ impl State {
     fn poll_vibe(&mut self, ui: &MainWindow) {
         use std::sync::mpsc::TryRecvError;
         let Some(pending) = self.vibe_launch.as_ref() else { return };
+        if pending.session != self.desktop.player.queue().session() {
+            pending.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let result = match pending.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Disconnected) => None,
@@ -828,7 +838,7 @@ impl State {
             self.start_account_vibe(ui);
             return;
         }
-        if pending.cancelled || pending.session != self.desktop.player.queue().session()
+        if pending.cancelled.load(std::sync::atomic::Ordering::Relaxed) || pending.session != self.desktop.player.queue().session()
             || pending.character != vibe_taste::Character::from_index(self.desktop.player.preferences.vibe_character)
             || pending.mood != vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood)
             || pending.language != vibe_language::Language::from_key(&self.desktop.player.preferences.vibe_language) {
@@ -836,9 +846,14 @@ impl State {
             return;
         }
         let result = result.map(|(profile, mut tracks)| {
+            profile.set_exclusions(vibe_session::Exclusions::from_preferences(&self.desktop.player.preferences));
             tracks.retain(|track| self.desktop.player.preferences.can_recommend(track));
             (profile, tracks)
         });
+        if result.as_ref().is_none_or(|(profile, tracks)| tracks.is_empty() && profile.unavailable()) {
+            app.set_vibe_message("Recommendation sources unavailable. Try again later.".into());
+            return;
+        }
         let Some((profile, tracks)) = result.filter(|(_, tracks)| !tracks.is_empty()) else {
             app.set_vibe_message("No matching recommendations yet. Choose another setting or try again.".into());
             return;
@@ -1110,12 +1125,14 @@ impl FrameStats {
         let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
         let percentile = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
         println!(
-            "FRAME_STATS label={label} n={} mean={mean:.2} p50={:.2} p95={:.2} p99={:.2} max={:.2}",
+            "FRAME_STATS label={label} n={} mean={mean:.2} p50={:.2} p95={:.2} p99={:.2} max={:.2} over_budget={} missed_60hz_est={}",
             sorted.len(),
             percentile(0.50),
             percentile(0.95),
             percentile(0.99),
-            sorted.last().copied().unwrap_or(0.0)
+            sorted.last().copied().unwrap_or(0.0),
+            sorted.iter().filter(|&&ms| ms > 1000.0 / 60.0).count(),
+            sorted.iter().map(|ms| ((ms * 0.06).round() as u64).saturating_sub(1)).sum::<u64>()
         );
     }
 }
@@ -1296,7 +1313,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let audio_fixture = std::env::var_os("LANE_UI_AUDIO_FILE").map(PathBuf::from)
-        .or_else(|| matches!(options.scenario.as_str(), "playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
+        .or_else(|| matches!(options.scenario.as_str(), "playback" | "vibe-playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
             .then(|| options.assets.join("data/lane-fixture.wav")));
     let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
@@ -1422,6 +1439,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         account_commands: None,
         playlist_items: Vec::new(),
         playlist_previews: HashMap::new(),
+        electron_art: HashMap::new(),
         preview_pending: None,
         playlist_id: String::new(),
         playlist_revision: 0.0,
@@ -1581,15 +1599,36 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "settings-youtube-screenshot" => Some(SettingsPage::Youtube),
         "settings-spotify-screenshot" => Some(SettingsPage::Spotify),
         "settings-yandex-screenshot" => Some(SettingsPage::Yandex),
-        "settings-connect-screenshot" => Some(SettingsPage::Connect),
+        "settings-connect-screenshot" | "settings-peers-screenshot" => Some(SettingsPage::Connect),
         "settings-discord-screenshot" => Some(SettingsPage::Discord),
         "settings-profile-screenshot" => Some(SettingsPage::Profile),
         "settings-storage-screenshot" => Some(SettingsPage::Storage),
         "settings-about-screenshot" => Some(SettingsPage::About),
         _ => None,
     } {
-        ui.global::<App>().invoke_nav(4);
-        ui.global::<Settings>().invoke_select_page(page);
+        // Opening Settings suspends the hero. Let the fixture paint behind
+        // the glass first, as it does when navigating from Home.
+        let weak = ui.as_weak();
+        let open = move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<App>().invoke_nav(4);
+                ui.global::<Settings>().invoke_select_page(page);
+            }
+        };
+        if parity && options.scenario != "settings-peers-screenshot" {
+            Timer::single_shot(Duration::from_millis(500), open);
+        } else {
+            open();
+        }
+        if options.scenario == "settings-peers-screenshot" && !account_enabled {
+            let settings = ui.global::<Settings>();
+            settings.set_connect_channel("abcdef".into());
+            settings.set_device_name("PC (Fedora Linux)".into());
+            settings.set_connect_linked(true);
+            settings.set_peer_phones(ModelRc::new(VecModel::from(vec![true])));
+            settings.set_peers(ModelRc::new(VecModel::from(vec!["Phone (A17)".into()])));
+            settings.set_playing_peer(0);
+        }
     }
     if options.scenario == "home-smoke" {
         timers.push(visible_smoke::start_home(&ui));
@@ -1707,6 +1746,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     let remote = state.mirror.as_ref();
     app.set_mirroring(remote.is_some());
     let current = remote.map(|r| &r.queue[0]).or_else(|| queue.current());
+    ui.global::<Comments>().set_supported(state.desktop.account_owner().is_some()
+        && current.is_some_and(|track| lane_platform::account::comments::supported(&track.id)));
     let index = current.and_then(|track| state.index_of(&track.id));
     let artwork_changed = index != state.shown_index;
     if artwork_changed {
@@ -1714,7 +1755,14 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_now_index(index.map_or(-1, |index| index as i32));
         app.set_now_title(current.map_or("", |track| track.title.as_str()).into());
         app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
-        app.set_now_credits(ModelRc::new(VecModel::from(current.map(collections::player_credits).unwrap_or_default())));
+        let mut credits = current.map(collections::player_credits).unwrap_or_default();
+        for credit in &mut credits {
+            if !credit.id.is_empty() && let Some(artist) = state.saved_artists.iter().cloned()
+                .chain(app.get_search_collections().iter()).find(|row| row.kind == collections::ARTIST && row.id == credit.id && row.cover_slot > 0) {
+                credit.cover_slot = artist.cover_slot;
+            }
+        }
+        app.set_now_credits(ModelRc::new(VecModel::from(credits)));
         app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
         app.set_now_local(current.is_some_and(|track| track.id.starts_with("local:")));
         app.set_now_liked(current.is_some_and(|track| if state.liked_indices.is_some() {
@@ -2217,6 +2265,15 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 }
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
+    state.borrow_mut().desktop.listen_for_audio(ui.as_weak());
+    ui.on_audio_ready({
+        let state = Rc::downgrade(&state);
+        move || {
+            if let Some(state) = state.upgrade() && let Ok(mut state) = state.try_borrow_mut() {
+                state.desktop.accept_ready_audio();
+            }
+        }
+    });
     ui.global::<App>().on_backdrop_tick({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -2510,7 +2567,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if let Some(ui) = weak.upgrade() {
                 let app = ui.global::<App>();
                 let shell = ui.global::<Shell>();
-                if app.get_page() == 10 && page != 10 && page != 2 {
+                if app.get_page() == 10 && !matches!(page, 2 | 7 | 10) {
                     app.set_local_remove_index(-1);
                     app.set_local_dragging(false);
                     app.set_local_search_open(false);
@@ -2696,6 +2753,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)) else { return };
             let prefs = &state.desktop.player.preferences;
             let artist = lane_core::player_state::Preferences::primary_recommendation_artist(track);
+            app.set_less_track(prefs.less_recommendation_tracks.contains(&track.id));
+            app.set_less_artist(prefs.less_recommendation_artists.contains(&vibe_taste::artist_key(track)));
             app.set_chart_track_hidden(prefs.hidden_recommendation_tracks.contains(&track.id));
             app.set_chart_artist_hidden(prefs.hidden_recommendation_artists.contains(&artist));
             app.set_chart_has_artist(!artist.is_empty());
@@ -2716,6 +2775,20 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             } else {
                 state.desktop.player.preferences.toggle_recommendation_track(&track.id);
             }
+            state.desktop.sync_vibe_votes();
+        });
+    }
+    {
+        let state = state.clone();
+        ui.global::<App>().on_vibe_feedback(move |index, action| {
+            let mut state = state.borrow_mut();
+            let Some(track) = state.track(index as usize) else { return };
+            let key = if action == 0 { track.id.clone() } else { vibe_taste::artist_key(track) };
+            if key.is_empty() { return; }
+            let prefs = &mut state.desktop.player.preferences;
+            let votes = if action == 0 { &mut prefs.less_recommendation_tracks } else { &mut prefs.less_recommendation_artists };
+            if !votes.remove(&key) { votes.insert(key); }
+            state.desktop.sync_vibe_votes();
         });
     }
     {
@@ -3292,10 +3365,10 @@ fn install_timers(
             state.vibe.set_visible(visible);
             if !visible { return; }
             let (width, height) = (ui.get_vibe_render_width(), ui.get_vibe_height() + 70.0);
-            let levels = state.desktop.audio.as_ref().map(|audio| audio.vibe_levels());
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
-            if let Some(frame) = state.vibe.frame(width, height,
+            let levels = state.desktop.audio.as_ref().filter(|_| playing).map(|audio| audio.vibe_levels());
+            if let Some(frame) = state.vibe.frame((width, height, ui.get_vibe_bleed()),
                     playing, app.get_playing() || app.get_player_loading(), levels, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
                 if let Some(soft) = frame.soft { app.set_vibe_soft_image(soft); }
                 let [x, y, w, h] = frame.bounds;
@@ -3463,7 +3536,7 @@ fn install_timers(
         let mut hidden = false;
         let mut toggle = false;
         let mut playback_started = None;
-        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "hide" | "settings-profile") { 16 } else { 250 };
+        let interval = if matches!(scenario.as_str(), "scroll" | "cycles" | "resize" | "resize-sweep" | "hide" | "settings-profile") { 16 } else { 250 };
         timer.start(TimerMode::Repeated, Duration::from_millis(interval), move || {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
@@ -3502,6 +3575,12 @@ fn install_timers(
                         visible_smoke::player_pointer(&ui, &scenario);
                         phase = 2;
                     }
+                }
+                "vibe-playback" if phase == 0 => {
+                    let mut state = state.borrow_mut();
+                    state.play_catalog(&[0], 0, "my-vibe");
+                    publish_player(&ui, &mut state);
+                    phase = 1;
                 }
                 "playback" => {
                     if phase == 0 {
@@ -3651,6 +3730,12 @@ fn install_timers(
                         println!("NAV_SWITCH page={page} dispatch_us={}", started.elapsed().as_micros());
                         cycle += 1;
                     }
+                }
+                "resize-sweep" => {
+                    // Continuous drag within both desktop clients' supported
+                    // range. Keep Home mounted; `resize` also changes pages.
+                    let t = (1.0 - (phase_time * std::f32::consts::FRAC_PI_2).cos()) / 2.0;
+                    ui.window().set_size(slint::LogicalSize::new(1100.0 + 820.0 * t, 705.0 + 495.0 * t));
                 }
                 "resize" => {
                     if phase_time > 2.0 {

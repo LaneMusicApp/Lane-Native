@@ -162,10 +162,15 @@ struct Scene {
 }
 
 impl Scene {
+    fn blend_weight(&self) -> f32 {
+        0.5 - 0.5 * (self.blend * std::f32::consts::PI).cos()
+    }
+
     fn replace(&mut self, next: Vec<Color>) {
         // Interrupt a transition at the currently visible color, not its target.
+        let weight = self.blend_weight();
         for (a, b) in self.current.iter_mut().zip(&self.previous) {
-            *a = mix(*b, *a, self.blend);
+            *a = mix(*b, *a, weight);
         }
         self.previous = std::mem::replace(&mut self.current, next);
         self.blend = if self.previous.is_empty() { 1. } else { 0. };
@@ -179,6 +184,7 @@ impl Scene {
         };
         self.time += dt * speed;
         self.blend = (self.blend + dt).min(1.);
+        let weight = self.blend_weight();
         if self.blend == 1. {
             self.previous.clear();
         }
@@ -203,7 +209,7 @@ impl Scene {
             let sy = coord(v, qy, ry);
             let mut color = sample(&self.current, sx, sy);
             if self.blend < 1. {
-                color = mix(sample(&self.previous, sx, sy), color, self.blend);
+                color = mix(sample(&self.previous, sx, sy), color, weight);
             }
             let vignette = 1. - (x * x + y * y) * 0.3;
             let rgb = mix([luma(color); 3], color, saturation);
@@ -212,4 +218,17 @@ impl Scene {
         }
         frame
     }
+}
+
+#[test]
+fn interrupted_transition_starts_at_the_visible_eased_color() {
+    let mut scene = Scene::default();
+    scene.replace(vec![[0.; 3]; SIZE * SIZE]);
+    scene.replace(vec![[200.; 3]; SIZE * SIZE]);
+    scene.render(0.25, 2);
+    scene.replace(vec![[100.; 3]; SIZE * SIZE]);
+    assert!((scene.previous[0][0] - 29.28932).abs() < 0.001);
+    assert_eq!(scene.blend_weight(), 0.);
+    scene.render(1., 2);
+    assert!(scene.previous.is_empty());
 }

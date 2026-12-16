@@ -149,6 +149,8 @@ impl View {
         self.sources.clear();
         self.selected = 0;
         app.set_lyrics_providers(Default::default());
+        app.set_lyrics_flow_index(-1);
+        app.set_lyrics_provider_index(0);
         self.attempted = false;
         self.needs_provider = false;
         self.set_offset(ui, 0);
@@ -194,6 +196,10 @@ impl View {
     fn offer(&mut self, ui: &MainWindow, lyrics: Lyrics, source: &'static str) {
         if lyrics.lines.is_empty() || self.sources.iter().any(|(name, _)| *name == source) { return; }
         self.sources.push((source, lyrics));
+        if self.sources.last().is_some_and(|(_, lyrics)| lyrics.synced)
+            && ui.global::<App>().get_lyrics_flow_index() < 0 {
+            ui.global::<App>().set_lyrics_flow_index((self.sources.len() - 1) as i32);
+        }
         ui.global::<App>().set_lyrics_providers(ModelRc::new(VecModel::from(
             self.sources.iter().map(|(name, _)| slint::SharedString::from(*name)).collect::<Vec<_>>()
         )));
@@ -209,6 +215,7 @@ impl View {
         let timing = if lyrics.synced { "Synced lyrics" } else { "Plain lyrics" };
         app.set_lyrics_source(format!("{source} · {timing}").into());
         app.set_lyrics_provider((*source).into());
+        app.set_lyrics_provider_index(index as i32);
         app.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
         app.set_lyrics_synced(lyrics.synced);
         app.set_lyrics_status("".into());
@@ -602,12 +609,16 @@ mod tests {
         assert_eq!(app.get_lyrics_providers().row_count(), 2);
         assert_eq!(app.get_lyrics_provider(), "My lyrics");
         assert!(!app.get_lyrics_synced());
+        assert_eq!(app.get_lyrics_flow_index(), 1);
+        assert_eq!(app.get_lyrics_provider_index(), 0);
         view.select(&ui, 1);
+        assert_eq!(app.get_lyrics_provider_index(), 1);
         assert_eq!(app.get_lyrics_provider(), "LRCLIB");
         assert!(app.get_lyrics_synced());
         view.clear(&ui, Some("other".into()));
         view.select(&ui, 1);
         assert_eq!(app.get_lyrics_providers().row_count(), 0);
+        assert_eq!(app.get_lyrics_flow_index(), -1);
         assert!(app.get_lyrics_provider().is_empty());
     }
 

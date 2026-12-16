@@ -1162,10 +1162,10 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
         _ => 5,
     });
     settings.set_volume_repeats(prefs.volume_shortcut_repeats);
-    let theme = THEMES
-        .iter()
-        .position(|&(id, _)| id == prefs.theme_preset)
-        .unwrap_or(0) as i32;
+    let theme = theme_index(match prefs.theme_preset.as_str() {
+        "liquid-glass" => "dark",
+        preset => preset,
+    }).unwrap_or(0);
     ui.global::<Theme>().set_preset(theme);
     let color = parse_color(&prefs.custom_color).unwrap_or(0x9288ad);
     ui.global::<Theme>()
@@ -1498,7 +1498,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     OptionId::Prompt => &mut prefs.youtube_prompt,
                     OptionId::SyncLibrary => &mut prefs.youtube_library,
                     OptionId::AlsoLike => &mut prefs.yandex_also_like,
-                    OptionId::SyncTheme => &mut prefs.sync_theme,
+                    OptionId::SyncTheme => {
+                        if prefs.sync_theme != value {
+                            let now = lane_platform::connect::now();
+                            prefs.theme_preference_version = now.max(prefs.theme_preference_version.saturating_add(1));
+                            if value {
+                                prefs.theme_version = now.max(prefs.theme_version.saturating_add(1));
+                            }
+                        }
+                        &mut prefs.sync_theme
+                    }
                     OptionId::ConnectAccount => &mut prefs.connect_account,
                     OptionId::DownloadLikes => &mut prefs.download_likes,
                     OptionId::Presence => &mut prefs.discord.enabled,
@@ -1897,6 +1906,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let prefs = &mut state.desktop.player.preferences;
             if prefs.theme_preset == id { return; }
             prefs.theme_preset = id.into();
+            prefs.theme_version = lane_platform::connect::now().max(prefs.theme_version.saturating_add(1));
             publish(&ui, prefs);
             state.save_playback_preferences(&ui);
         }
@@ -1921,7 +1931,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             };
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
-            prefs.custom_color = format!("#{color:06x}");
+            let color = format!("#{color:06x}");
+            if prefs.custom_color == color { return true; }
+            prefs.custom_color = color;
+            prefs.theme_version = lane_platform::connect::now().max(prefs.theme_version.saturating_add(1));
             publish(&ui, prefs);
             state.save_playback_preferences(&ui);
             true

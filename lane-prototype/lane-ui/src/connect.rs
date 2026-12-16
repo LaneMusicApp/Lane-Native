@@ -4,11 +4,14 @@ use lane_platform::connect::{self, Event, Health, Identity, Link, now};
 use serde_json::{Value, json};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
 mod mirror;
+mod replay;
+mod theme;
+use theme::Theme;
 pub(crate) use mirror::Mirror;
 
 struct Peer {
@@ -16,7 +19,6 @@ struct Peer {
     name: String,
     seen: u64,
     last_message: u64,
-    last_seq: u64,
     phone: bool,
 }
 
@@ -27,6 +29,7 @@ struct Session {
     id: String,
     peers: Vec<Peer>,
     heartbeat: u64,
+    last_sent: Cell<u64>,
     seq: u64,
     epoch: u64,
     clock: u64,
@@ -35,23 +38,15 @@ struct Session {
     last_state: Option<Value>,
     health: Health,
     started: Instant,
+    restart_at: Option<Instant>,
+    replay: replay::History,
     probe: Option<Instant>,
     identity: Option<Rc<Identity>>,
     device_name: String,
     outbox: RefCell<std::collections::VecDeque<Value>>,
     departed: Vec<(String, u64)>,
-    theme: (bool, String, String),
-    version: u64,
+    theme: Theme,
     pending: Option<(String, u64, u64)>,
-}
-
-fn theme(state: &State) -> (bool, String, String) {
-    let prefs = &state.desktop.player.preferences;
-    (
-        prefs.sync_theme,
-        prefs.theme_preset.clone(),
-        prefs.custom_color.clone(),
-    )
 }
 
 fn wire(track: &Track) -> Option<Value> {
@@ -139,16 +134,18 @@ impl Session {
             peers: vec![],
             health: Health::Connecting,
             started: Instant::now(),
+            restart_at: None,
+            replay: Default::default(),
             probe: None,
             heartbeat: 0,
+            last_sent: Cell::new(0),
             seq: 0,
             epoch: 0,
             clock: 0,
             last_session: None,
             was_active: false,
             last_state: None,
-            theme: theme(state),
-            version: now(),
+            theme: Theme::from(&state.desktop.player.preferences),
             pending: None,
         }
     }
@@ -175,7 +172,9 @@ impl Session {
     }
 
     fn send(&self, settings: &Settings, mut payload: Value) -> bool {
-        let time = now();
+        // A single UI tick can flush two deliberate, identical skips. Give
+        // each frame a distinct timestamp without changing the v1 envelope.
+        let time = now().max(self.last_sent.get().saturating_add(1));
         payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":"desktop","lastSeen":time});
         payload["clock"] = json!(time.max(self.clock));
         if !connect::fit_message(&mut payload) {
@@ -184,6 +183,7 @@ impl Session {
         if self.outbox.borrow().len() >= 32 {
             return false;
         }
+        self.last_sent.set(time);
         self.outbox.borrow_mut().push_back(payload);
         self.drain_outbox();
         true
@@ -329,32 +329,29 @@ impl Session {
         {
             return;
         }
-        let seq = if is_state {
-            value["state"]["seq"].as_u64().unwrap_or(0)
-        } else {
-            0
-        };
+        let addressed = value["to"] == self.id;
+        if !self.replay.accept(id, sent, addressed, &value) {
+            return;
+        }
         if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
             if sent < peer.last_message {
-                return;
+                // A heartbeat on the faster relay can overtake a snapshot.
+                // Apply the snapshot without rolling back the device name.
+                if !is_state {
+                    return;
+                }
+            } else {
+                peer.phone = from["kind"] == "phone";
+                peer.seen = now();
+                peer.last_message = sent;
+                peer.name = name.chars().take(40).collect();
             }
-            if is_state && peer.last_seq > 0 && seq <= peer.last_seq {
-                return;
-            }
-            if seq > 0 {
-                peer.last_seq = seq;
-            }
-            peer.phone = from["kind"] == "phone";
-            peer.seen = now();
-            peer.last_message = sent;
-            peer.name = name.chars().take(40).collect();
         } else if self.peers.len() < 32 {
             self.peers.push(Peer {
                 id: id.into(),
                 name: name.chars().take(40).collect(),
                 seen: now(),
                 last_message: sent,
-                last_seq: seq,
                 phone: from["kind"] == "phone",
             });
         } else {
@@ -367,7 +364,6 @@ impl Session {
                 .unwrap_or(0),
         );
         self.refresh_epoch(state);
-        let addressed = value["to"] == self.id;
         let playing = matches!(
             state.desktop.player.status,
             Status::Playing | Status::Loading
@@ -376,13 +372,12 @@ impl Session {
             "hello" => {
                 if value["requestState"] != false {
                     self.broadcast(&settings, state, true);
-                    if self.theme.0 {
-                        self.send_theme(&settings);
-                    }
+                    self.send_theme(&settings);
                 }
             }
             "bye" => {
                 self.peers.retain(|p| p.id != id);
+                self.replay.forget_state(id);
                 if self.departed.len() == 32 {
                     self.departed.remove(0);
                 }
@@ -453,6 +448,7 @@ impl Session {
                         && old.id == id
                     {
                         remote.commands = std::mem::take(&mut old.commands);
+                        remote.overloaded = old.overloaded;
                         remote.unmuted = old.unmuted;
                     }
                     let missing = remote
@@ -471,34 +467,11 @@ impl Session {
                 }
             }
             "theme-settings" => {
-                let incoming = &value["settings"];
-                let version = incoming["themeVersion"].as_u64().unwrap_or(0);
-                if !self.theme.0 || version <= self.version || version > now() + 60_000 {
-                    return;
-                }
                 let prefs = &mut state.desktop.player.preferences;
-                if incoming["syncEnabled"] == false {
-                    prefs.sync_theme = false;
-                } else if incoming["syncEnabled"] == true
-                    && let Some(preset) = incoming["preset"].as_str()
-                    && crate::settings::theme_index(preset).is_some()
-                {
-                    if preset == "custom"
-                        && let Some(color) = incoming["customColor"].as_str()
-                        && color.len() == 7
-                        && color.starts_with('#')
-                        && color[1..].bytes().all(|c| c.is_ascii_hexdigit())
-                    {
-                        prefs.custom_color = color.to_owned();
-                    }
-                    prefs.theme_preset = preset.to_owned();
-                } else {
-                    return;
-                }
+                if !theme::merge(prefs, &value["settings"]) { return; }
+                self.theme = Theme::from(&*prefs);
                 crate::settings::publish(ui, prefs);
                 state.save_playback_preferences(ui);
-                self.theme = theme(state);
-                self.version = version;
             }
             "takeover" if addressed => {
                 let Some(tracks) = value["queue"].as_array().filter(|q| q.len() <= 8) else {
@@ -632,8 +605,9 @@ impl Session {
     }
 
     fn send_theme(&self, settings: &Settings) {
-        self.send(settings, json!({"t":"theme-settings","settings":{"syncEnabled":self.theme.0,
-            "preferenceVersion":self.version,"themeVersion":self.version,"preset":self.theme.1,"customColor":self.theme.2}}));
+        if self.theme.preference_version > 0 {
+            self.send(settings, json!({"t":"theme-settings","settings":self.theme}));
+        }
     }
 
     fn select(&mut self, settings: &Settings, state: &State, index: i32) {
@@ -657,6 +631,9 @@ impl Session {
     }
 
     fn flush(&self, settings: &Settings, remote: &mut Mirror) {
+        if std::mem::take(&mut remote.overloaded) {
+            settings.set_pairing_status("Couldn’t complete this step. Try again.".into());
+        }
         while let Some(action) = remote.commands.first() {
             if !self.send(settings, json!({"t":"cmd","to":remote.id,"action":action})) {
                 settings.set_pairing_status(
@@ -673,7 +650,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         if self.identity.is_some() {
             // Never read a replacement account's preferences for the old channel.
-            let time = now();
+            let time = now().max(self.last_sent.get().saturating_add(1));
             let _ = self
                 .link
                 .send
@@ -692,6 +669,7 @@ fn detach(ui: &MainWindow, state: &mut State) {
 }
 
 pub(super) fn clear(settings: &Settings) {
+    settings.set_connect_channel("".into());
     settings.set_connect_linked(false);
     settings.set_peer_phones(ModelRc::default());
     settings.set_playing_peer(-1);
@@ -741,7 +719,15 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let snapshot = json!({"t":"state","from":peer,"state":{
         "track":track,"queue":[track,wire(state.desktop.player.queue().current().unwrap())],
         "positionMs":6000,"volume":0.75,"status":"playing","seq":6,"epoch":now()+2000}});
+    // A faster presence relay overtakes the snapshot after reconnection.
+    session.peers.clear();
+    let mut heartbeat = peer.clone();
+    heartbeat["lastSeen"] = json!(peer["lastSeen"].as_u64().unwrap() + 1);
+    heartbeat["name"] = json!("Renamed");
+    session.receive(ui, state, json!({"t":"hello","from":heartbeat,"requestState":false}));
     session.receive(ui, state, snapshot.clone());
+    assert_eq!(session.peers.len(), 1);
+    assert_eq!(session.peers[0].name, "Renamed");
     assert_eq!(app.get_now_title(), "Remote track");
     assert!(app.get_playing());
     assert_eq!(state.mirror.as_ref().unwrap().queue.len(), 2);
@@ -784,7 +770,7 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let request = replies.try_recv().unwrap();
     assert_eq!(request["to"], "fixture");
     assert_eq!(request["action"], json!({"type":"transfer","to":local}));
-    session.receive(ui, state, json!({"t":"bye","from":peer}));
+    session.receive(ui, state, json!({"t":"bye","from":heartbeat}));
     assert!(state.mirror.is_none());
     session.receive(ui, state, json!({"t":"hello","from":peer}));
     assert!(
@@ -845,6 +831,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             detach(&ui, &mut state.borrow_mut());
             clear(&settings);
             settings.set_pairing_code(code.into());
+            settings.set_connect_channel(session.link.fingerprint.as_str().into());
             settings.set_pairing_status("Connecting…".into());
             *active.borrow_mut() = Some(session);
         }
@@ -886,6 +873,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             if auto && active.is_none() && now() >= retry_at && owner.is_some() {
                 match Session::open(&state, None, None, &settings) {
                     Ok(session) => {
+                        settings.set_connect_channel(session.link.fingerprint.as_str().into());
                         *active = Some(session);
                         settings.set_connect_linked(false);
                         settings.set_pairing_status("Connecting…".into());
@@ -898,6 +886,35 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             }
         }
         let Some(session) = active.as_mut() else { return };
+        // A stopped worker is different from a transient relay outage. Reopen
+        // the original channel only after the owner/lock checks above.
+        if let Some(deadline) = session.restart_at {
+            if Instant::now() < deadline {
+                return;
+            }
+            let link = if session.automatic {
+                let Some(owner) = session.owner.as_deref() else { return };
+                connect::start_account(owner)
+            } else {
+                let code = settings.get_pairing_code();
+                if code.is_empty() {
+                    active.take();
+                    clear(&settings);
+                    return;
+                }
+                connect::start(code.as_str())
+            };
+            let Ok(link) = link else {
+                session.restart_at = Some(Instant::now() + Duration::from_secs(30));
+                return;
+            };
+            session.link = link;
+            session.restart_at = None;
+            session.health = Health::Connecting;
+            session.started = Instant::now();
+            session.probe = None;
+            settings.set_pairing_status("Connecting…".into());
+        }
         let mut changed = false;
         session.drain_outbox();
         let mut sync = false;
@@ -906,11 +923,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    active.take();
+                    session.restart_at = Some(Instant::now() + Duration::from_secs(6));
+                    session.health = Health::Offline;
+                    session.pending = None;
+                    session.peers.clear();
+                    session.outbox.get_mut().clear();
                     detach(&ui, &mut state.borrow_mut());
-                    clear(&settings);
+                    settings.set_connect_linked(false);
+                    settings.set_peer_phones(ModelRc::default());
+                    settings.set_peers(ModelRc::default());
                     settings.set_pairing_status("Offline · Retrying…".into());
-                    retry_at = now() + 6_000;
                     return;
                 }
             };
@@ -944,9 +966,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                 session.device_name = name.to_string();
                 session.send(&settings, json!({"t":"hello","requestState":true}));
                 session.broadcast(&settings, &state.borrow(), true);
-                if session.theme.0 { session.send_theme(&settings); }
+                session.send_theme(&settings);
             }
-            if let Some(remote) = &mut state.borrow_mut().mirror { session.flush(&settings, remote); }
+            if let Some(remote) = &mut state.borrow_mut().mirror {
+                session.flush(&settings, remote);
+                if remote.needs_snapshot(session.probe) {
+                    session.probe(&settings);
+                }
+            }
         }
         let old = session.peers.len();
         session.peers.retain(|p| now().saturating_sub(p.seen) < 150_000);
@@ -965,6 +992,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                     Health::RateLimited => "Rate limited · Retrying…",
                     _ => "Offline · Retrying…",
                 }
+            } else if session.pending.is_some() {
+                "Transferring…"
             } else if session.peers.is_empty() {
                 if session.automatic { "No other devices online. Open Lane on another device signed in to this account." }
                 else { "Use the same code on all your devices. Anyone with the code can control your playback, so keep it to yourself." }
@@ -978,12 +1007,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
         if online {
             session.broadcast(&settings, &state, false);
         }
-        let current = theme(&state);
-        if current != session.theme {
-            let send = session.theme.0 || current.0;
-            session.theme = current;
-            session.version = now();
-            if send { session.send_theme(&settings); }
+        let prefs = &state.desktop.player.preferences;
+        if !session.theme.matches(prefs) {
+            session.theme = Theme::from(prefs);
+            if online { session.send_theme(&settings); }
         }
     });
     timer

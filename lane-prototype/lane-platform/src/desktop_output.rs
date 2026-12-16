@@ -135,7 +135,9 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
                 return;
             }
             if let Ok(mut queue) = queue.try_lock() {
+                let consumed = !queue.is_empty() && !output.is_empty();
                 for sample in output { *sample = T::from_sample(queue.pop_front().unwrap_or(0.0)); }
+                if consumed { shared.consumed_pcm(); }
             } else {
                 output.fill(T::EQUILIBRIUM);
             }

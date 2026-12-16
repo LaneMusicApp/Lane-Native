@@ -14,6 +14,7 @@ const BLOCK: u64 = 256 * 1024;
 const STARTUP_BYTES: u64 = 64 * 1024;
 const CACHE_FILL_BLOCK: u64 = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
 static CACHE_FILL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
@@ -134,10 +135,9 @@ impl RemoteAudio {
         let deadline = Instant::now() + timeout;
         if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
         if length_hint.is_some_and(|len| len == 0 || len > MAX_BYTES) { return Err("Remote audio size is unsupported".into()); }
-        // For known-length media, retain the first decoder block from the
-        // validation request instead of throwing it away and fetching it
-        // again on device open. Unknown lengths retain the 64-byte probe.
-        let end = length_hint.map_or(63, |len| {
+        // Unknown-length MP3s also reuse the decoder prefix. RFC 9110 permits
+        // clipping the requested interval at the actual end of a short file.
+        let end = length_hint.map_or(STARTUP_BYTES - 1, |len| {
             if len > STARTUP_BYTES { STARTUP_BYTES - 1 } else { 63.min(len.saturating_sub(1)) }
         });
         for mode in [RangeMode::Header, RangeMode::Query] {
@@ -148,21 +148,25 @@ impl RemoteAudio {
             if remaining.is_zero() { return Err("Remote audio probe timed out".into()); }
             let mut response = range_request(&client, &url, user_agent, mode, 0, end, remaining)
                 .map_err(RangeError::message)?;
+            let end = match (length_hint, content_range(&response)) {
+                (None, Some((_, _, total))) => end.min(total - 1),
+                _ => end,
+            };
             if let Some(length) = valid_range(&response, 0, end, length_hint, mode) {
                 let mut prefix = vec![0; (end + 1) as usize];
                 response.read_exact(&mut prefix)
                     .map_err(|_| "Remote audio probe did not return the promised bytes")?;
                 if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
                 let mut cached = RangeCache::new();
-                // For short tracks leave the regular reader responsible for
-                // completing the cache, after the account target is attached.
-                if end + 1 == STARTUP_BYTES && let Some(cache) = cached.as_mut() {
+                // A clipped prefix can already cover the entire recording.
+                if (end + 1 == STARTUP_BYTES || length_hint.is_none()) && let Some(cache) = cached.as_mut() {
                     if cache.record(0, &prefix).is_err() { cached = None; }
                 }
                 crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={}", prefix.len(), cached.as_ref().is_some_and(|cache| !cache.covered.is_empty())));
                 return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(cached)),
                     refusal: Default::default(), expired_read: Default::default() });
             }
+            if response.status().as_u16() != 200 || length_hint.is_none() { break; }
         }
         Err("Remote audio source does not support verified byte ranges".into())
     }
@@ -425,10 +429,9 @@ impl RemoteAudio {
     pub(crate) fn attach_cache(&self, cache: crate::audio_cache::AudioCache, id: &str,
         quality: lane_core::player_state::AudioQuality, generation: u64) {
         if !cache.can_store(self.length, generation) { return; }
-        if let Ok(mut slot) = self.cached.lock() {
-            if let Some(state) = slot.as_mut() {
-                state.target = Some(CacheTarget { cache, id: id.into(), quality, generation });
-            }
+        if let Ok(mut slot) = self.cached.lock() && let Some(state) = slot.as_mut() {
+            state.target = Some(CacheTarget { cache, id: id.into(), quality, generation });
+            self.commit_if_complete(state);
         }
     }
     fn cached_read(&self, pos: u64, out: &mut [u8]) -> usize {
@@ -443,6 +446,9 @@ impl RemoteAudio {
         let Ok(mut slot) = self.cached.lock() else { return; };
         let Some(state) = slot.as_mut() else { return; };
         if state.record(pos, bytes).is_err() { *slot = None; return; }
+        self.commit_if_complete(state);
+    }
+    fn commit_if_complete(&self, state: &mut RangeCache) {
         if state.complete(self.length) {
             if let Some(target) = state.target.take() {
                 let Ok(input) = state.file.reopen() else { return; };
@@ -566,10 +572,16 @@ impl Read for RangeSource {
                 let remaining = deadline.saturating_duration_since(started);
                 if remaining.is_zero() { return Err(io::Error::other(RangeError::Timeout.message())); }
                 let response = match range_request(&self.remote.client, &self.remote.url, self.remote.user_agent,
-                    self.remote.mode, self.pos, end, remaining) {
+                    self.remote.mode, self.pos, end, remaining.min(ATTEMPT_TIMEOUT)) {
                     Ok(response) => response,
                     Err(RangeError::Network | RangeError::Timeout | RangeError::Http(408 | 500 | 502..=504))
                         if retries < 2 => { retries += 1; continue; }
+                    Err(RangeError::Http(403)) if SystemTime::now().duration_since(UNIX_EPOCH)
+                        .is_ok_and(|now| expired_url(&self.remote.url, now.as_secs())) => {
+                        // The signed deadline may have passed in flight.
+                        self.remote.expired_read.store(true, Ordering::Relaxed);
+                        return Err(io::Error::other("Progressive audio URL expired"));
+                    }
                     Err(RangeError::Http(code @ (401 | 403 | 407 | 429 | 451))) => {
                         let _ = self.remote.refusal.set(code);
                         return Err(io::Error::other(RangeError::Http(code).message()));
@@ -585,6 +597,7 @@ impl Read for RangeSource {
             let block = active.as_mut().expect("range just opened");
             let size = out.len().min((block.end - self.pos + 1) as usize);
             if let Ok(read @ 1..) = block.response.read(&mut out[..size]) {
+                if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
                 self.remote.record_bytes(self.pos, &out[..read]);
                 self.pos += read as u64;
                 block.next = self.pos;
@@ -721,6 +734,55 @@ mod tests {
         reader.seek(SeekFrom::Start(1)).unwrap();
         assert!(reader.read(&mut bytes).unwrap_err().to_string().contains("HTTP 429"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_headers_leave_time_for_a_second_request_at_the_same_position() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/stall", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let mut stalled = None;
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&socket).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
+                assert!(headers.to_ascii_lowercase().contains("range: bytes=3-5"));
+                if attempt == 0 { stalled = Some(socket); continue; }
+                write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef").unwrap();
+            }
+            drop(stalled);
+        });
+        let remote = RemoteAudio {
+            client: Client::builder().no_proxy().build().unwrap(), url,
+            user_agent: "Lane test", length: 6, mode: RangeMode::Header,
+            cached: Default::default(), mp4_index: Default::default(),
+            refusal: Default::default(), expired_read: Default::default(),
+        };
+        let mut reader = remote.open(Default::default());
+        reader.seek(SeekFrom::Start(3)).unwrap();
+        let mut bytes = [0; 3];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"def");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unknown_length_mp3_reuses_clipped_prefix() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/mp3", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&socket).lines().map(Result::unwrap)
+                .take_while(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
+            assert!(headers.to_ascii_lowercase().contains("range: bytes=0-65535"));
+            write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\nID3abc").unwrap();
+        });
+        let remote = RemoteAudio::probe(Client::builder().no_proxy().build().unwrap(), url,
+            "Lane test", None, &AtomicBool::new(false)).unwrap();
+        server.join().unwrap();
+        let mut data = Vec::new();
+        remote.open(Default::default()).read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"ID3abc");
     }
 
     #[test]
