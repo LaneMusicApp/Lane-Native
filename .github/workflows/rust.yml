@@ -25,6 +25,21 @@ concurrency:
   group: native-rust-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  android-platform:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Install Android cross-build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version 3.5.4 --locked
+      - name: Check platform adapters including Opus and TLS (not APK or device tests)
+        working-directory: lane-prototype
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 check --locked -p lane-platform -j 2
   rust:
     strategy:
       fail-fast: false
