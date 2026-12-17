@@ -417,7 +417,11 @@ impl StreamingPlayer {
 
     pub fn vibe_levels(&self) -> (f32, f32) {
         if !self.is_playing() || self.is_seeking() { return (0., 0.); }
-        let Ok(window) = self.shared.vibe_window.try_lock() else { return (0., 0.); };
+        // Release the callback's window before running the FFT.
+        let window = match self.shared.vibe_window.try_lock() {
+            Ok(window) => window.clone(),
+            Err(_) => return (0., 0.),
+        };
         let Ok(mut spectrum) = self.shared.spectrum.try_lock() else { return (0., 0.); };
         spectrum.levels(&window)
     }
@@ -548,9 +552,13 @@ impl OutputSink {
                 shared.consumed_pcm();
                 Ok(true)
             }
-            Self::Pipe { stdin, .. } => {
+            Self::Pipe { stdin, channels, rate, .. } => {
                 stdin.as_mut().ok_or("audio pipe closed")?.write_all(bytemuck_i16(samples))
                     .map_err(|error| format!("write PCM: {error}"))?;
+                // pw-cat has no consumption callback; submission is the closest clock.
+                if let Ok(mut window) = shared.vibe_window.try_lock() {
+                    window.push(samples, *channels, *rate);
+                }
                 shared.consumed_pcm();
                 Ok(true)
             }
@@ -901,9 +909,6 @@ fn decode_loop(
                 if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { continue; }
                 output_started = true;
                 if !output.write(samples, shared)? { continue; }
-                if let Ok(mut window) = shared.vibe_window.try_lock() {
-                    window.push(samples, channels, sample_rate as u32);
-                }
                 if let Some(seek_start) = seek_started.take() {
                     if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
                         shared.seeking.store(false, Ordering::SeqCst);
