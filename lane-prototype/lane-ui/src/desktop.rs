@@ -1702,7 +1702,9 @@ pub(crate) fn profile_dir() -> Result<PathBuf, Box<dyn Error>> {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"));
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    let base = crate::ANDROID_DATA.get().cloned();
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     Ok(base.ok_or("could not locate the native data directory")?.join("lane-slint"))

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Isolated preview only. Never replace the installed Capacitor package.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
+export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$sdk/ndk/28.2.13676358"}
+tools="$sdk/build-tools/35.0.0"
+out=${CARGO_TARGET_DIR:-"$PWD/target"}/android-preview
+mkdir -p "$out"
+out=$(realpath "$out")
+stage=$(mktemp -d "$out/build.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+export CARGO_PROFILE_DEV_DEBUG=0
+cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 -o "$stage/lib" \
+    rustc --locked -p lane-ui --lib --crate-type cdylib -j 2
+mkdir -p "$stage/res/drawable"
+cp lane-ui/ui/icons/oryva.png "$stage/res/drawable/"
+"$tools/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"
+"$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" \
+    --manifest android/AndroidManifest.xml -o "$stage/base.apk" "$stage/res.zip"
+cd "$stage"
+for abi in arm64-v8a armeabi-v7a; do
+    readelf -Ws "lib/$abi/liblane_ui.so" > "$abi.symbols"
+    grep -Eq 'GLOBAL +DEFAULT +[0-9]+ ANativeActivity_onCreate$' "$abi.symbols"
+done
+zip -q -r base.apk lib
+"$tools/zipalign" -f -P 16 4 base.apk aligned.apk
+keytool -genkeypair -keystore preview.p12 -alias preview -keyalg RSA -validity 30 \
+    -storepass android -keypass android -dname "CN=Disposable Android Debug"
+"$tools/apksigner" sign --ks preview.p12 --ks-pass pass:android --out preview.apk aligned.apk
+"$tools/apksigner" verify --verbose preview.apk
+mv preview.apk "$out/oryva-native-preview.apk"

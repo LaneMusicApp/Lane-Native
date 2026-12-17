@@ -1228,6 +1228,26 @@ fn audio_smoke(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: slint::android::AndroidApp) {
+    let Some(data) = app.internal_data_path() else {
+        eprintln!("Oryva: missing private application directory");
+        return;
+    };
+    let _ = ANDROID_DATA.set(data);
+    if let Err(error) = slint::android::init(app) {
+        eprintln!("Oryva: Android initialization failed: {error}");
+        return;
+    }
+    if let Err(error) = run() {
+        eprintln!("Oryva: startup failed: {error}");
+    }
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     settings::default_device_name();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -1236,7 +1256,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return provider_window::run().map_err(|_| "Provider window unavailable".into());
     }
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
-        println!("Oryva {} ({})", option_env!("LANE_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        println!("Oryva {} (Native {}; {})", option_env!("LANE_REVISION").unwrap_or("unknown"), env!("CARGO_PKG_VERSION"),
             std::env::current_exe()?.display());
         return Ok(());
     }
