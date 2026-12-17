@@ -23,6 +23,9 @@ const ACCOUNT_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
 const LEGACY_API: &str = "https://lane-app.site";
 const VAULT_SERVICE: &str = "site.lane-app.native";
 const VAULT_ENTRY: &str = "account-session-v1";
+// Same version-client convention as 1.8.21. Development builds report the
+// actual crate version rather than claiming the pending stable release.
+const CLIENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1380,6 +1383,7 @@ fn send<T: DeserializeOwned>(
     let mut request = client
         .request(method, url)
         .header("Accept", "application/json")
+        .header("x-client-version", CLIENT_VERSION)
         .header("x-platform", std::env::consts::OS);
     if let Some(bearer) = bearer {
         request = request.bearer_auth(bearer);
@@ -1586,6 +1590,35 @@ mod tests {
             code: Some(code),
             retry_after: Some(Duration::from_secs(41)),
         })
+    }
+
+    #[test]
+    fn account_transport_reports_native_build_and_honors_rate_limit_over_body() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/v1/auth/refresh", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let headers: Vec<_> = BufReader::new(&socket).lines()
+                .map(|line| line.unwrap().to_ascii_lowercase())
+                .take_while(|line| !line.is_empty()).collect();
+            let body = r#"{"code":"INVALID_REFRESH_TOKEN"}"#;
+            write!(socket, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nRetry-After: 43\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            headers
+        });
+        let http = Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let response = send(&http, Method::POST, url, None, None);
+        let headers = server.join().unwrap();
+        assert!(headers.contains(&format!("x-platform: {}", std::env::consts::OS)));
+        assert!(headers.contains(&format!("x-client-version: {}-native", env!("CARGO_PKG_VERSION"))));
+        let mut client = fixture_client();
+        let now = Instant::now();
+        assert!(matches!(client.finish_refresh(response, now), Err(Error::Http {
+            status: 429, code: Some(ErrorCode::InvalidRefreshToken), ..
+        })));
+        assert!(client.has_session());
+        assert_eq!(client.refresh_cooldown.unwrap().0, now + Duration::from_secs(43));
     }
 
     #[test]
