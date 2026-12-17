@@ -1244,7 +1244,21 @@ fn android_main(app: slint::android::AndroidApp) {
         eprintln!("Oryva: missing private application directory");
         return;
     };
-    let _ = ANDROID_DATA.set(data);
+    // Rust's Android temp_dir fallback (/data/local/tmp) is not writable
+    // by sandboxed apps. Range identities, HLS segments and downloads all
+    // use tempfile. Clean abandoned files once, never on activity recreation.
+    if ANDROID_DATA.set(data).is_ok() {
+        let scratch = ANDROID_DATA.get().unwrap().join("audio-tmp");
+        if scratch.exists() {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        if std::fs::create_dir_all(&scratch).is_err()
+            || tempfile::env::override_temp_dir(&scratch).is_err()
+        {
+            eprintln!("Oryva: cannot initialize private audio storage");
+            return;
+        }
+    }
     if let Err(error) = slint::android::init(app) {
         eprintln!("Oryva: Android initialization failed: {error}");
         return;

@@ -29,6 +29,8 @@ path = "../lane-core"
 path = "../lane-audio"
 
 [target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
 # The NDK does not expose a system libssl. Use Rustls with bundled roots.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 

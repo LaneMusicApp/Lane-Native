@@ -121,30 +121,8 @@ pub trait KeyringAdapter: Send + Sync {
 
 pub struct KeyringImpl;
 
-// keyring's Android fallback creates an independent mock for each Entry.
-// The preview needs read-after-write for rotation and logout, but must never
-// persist secrets to disk until a Keystore-backed adapter is available.
 #[cfg(target_os = "android")]
-static PREVIEW_SESSION: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(String, String), zeroize::Zeroizing<String>>>,
-> = std::sync::LazyLock::new(Default::default);
-
-#[cfg(target_os = "android")]
-impl KeyringAdapter for KeyringImpl {
-    fn set_password(&self, service: &str, user: &str, password: &str) -> Result<(), String> {
-        PREVIEW_SESSION.lock().map_err(|_| "Session unavailable")?
-            .insert((service.into(), user.into()), zeroize::Zeroizing::new(password.into()));
-        Ok(())
-    }
-    fn get_password(&self, service: &str, user: &str) -> Result<Option<String>, String> {
-        Ok(PREVIEW_SESSION.lock().map_err(|_| "Session unavailable")?
-            .get(&(service.into(), user.into())).map(|s| s.to_string()))
-    }
-    fn delete_password(&self, service: &str, user: &str) -> Result<(), String> {
-        PREVIEW_SESSION.lock().map_err(|_| "Session unavailable")?.remove(&(service.into(), user.into()));
-        Ok(())
-    }
-}
+mod android_vault;
 
 #[cfg(not(target_os = "android"))]
 impl KeyringAdapter for KeyringImpl {

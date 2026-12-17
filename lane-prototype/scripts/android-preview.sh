@@ -17,6 +17,10 @@ mkdir -p "$out"
 out=$(realpath "$out")
 stage=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
+jar="$sdk/platforms/android-35/android.jar"
+mkdir "$stage/classes"
+javac --release 8 -classpath "$jar" -d "$stage/classes" android/OryvaApplication.java
+"$tools/d8" --min-api 26 --lib "$jar" --output "$stage" "$stage"/classes/app/oryva/*.class
 export CARGO_PROFILE_DEV_DEBUG=0
 package=app.oryva.nativepreview
 name=oryva-native-preview
@@ -47,7 +51,7 @@ for abi in arm64-v8a armeabi-v7a; do
         exit 1
     fi
 done
-zip -q -r base.apk lib
+zip -q -r base.apk lib classes.dex
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk
 keytool -genkeypair -keystore preview.p12 -alias preview -keyalg RSA -validity 30 \
     -storepass android -keypass android -dname "CN=Disposable Android Debug"
