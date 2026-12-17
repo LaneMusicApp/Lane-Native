@@ -2739,6 +2739,9 @@ mod menu_tests {
         assert!(!app.get_devices_open());
         click(ui.window(), 1158.0, player_y);
         assert!(shell.get_queue_open(), "mini queue button");
+        click(ui.window(), main_left + 36.0, player_y);
+        assert!(app.get_fullscreen_player(), "mini cover opens fullscreen");
+        app.invoke_close_fullscreen();
         click(ui.window(), 1117.0, player_y);
         assert!(app.get_fullscreen_player(), "mini fullscreen button");
         slint::platform::update_timers_and_animations();
@@ -2791,6 +2794,17 @@ mod menu_tests {
         click(ui.window(), 970.0, 300.0);
         assert_eq!(queued.get(), 1, "queue menu must keep the clicked track after dismissal");
         assert_eq!(app.get_queue_context_position(), -1);
+        let album = Rc::new(Cell::new(-1));
+        app.on_open_track_album({ let album = album.clone(); move |index| album.set(index) });
+        app.set_chart_has_album(true);
+        right_click(ui.window(), 820.0, 205.0);
+        assert_eq!(app.get_queue_context_position(), 1);
+        click(ui.window(), 860.0, 375.0);
+        assert_eq!(album.get(), 1, "album action keeps the selected queue track");
+        assert!(!app.get_fullscreen_player(), "album navigation dismisses fullscreen");
+        app.set_chart_has_album(false);
+        app.invoke_open_fullscreen();
+        app.set_fullscreen_queue_open(true);
         click(ui.window(), 813.0, 28.0);
         assert!(!app.get_fullscreen_queue_open(), "fullscreen queue back");
         assert!(app.get_fullscreen_player());

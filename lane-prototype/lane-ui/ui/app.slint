@@ -763,6 +763,10 @@ component TrackActions inherits VerticalLayout {
         destructive: true; enabled: root.available && !App.local-busy;
         clicked => { let index = root.index; root.dismiss(); App.confirm-local-removal(index); }
     }
+    if root.available && App.chart-has-album: MenuItem {
+        text: Language.t("Go to album"); row-height: 30px; icon: @image-url("icons/album-fill.svg");
+        clicked => { let index = root.index; root.show-page-action(); App.open-track-album(index); }
+    }
     if root.available && App.chart-can-share: MenuItem {
         text: Language.t("Share"); row-height: 30px; separator: true; icon: @image-url("icons/share.svg");
         enabled: root.available && Auth.enabled && !Auth.locked && !Auth.busy;
