@@ -176,6 +176,14 @@ fn account_lock() -> Option<File> {
     Some(lock)
 }
 
+#[cfg(target_os = "android")]
+fn dirs_for_lock() -> Option<std::path::PathBuf> {
+    // NativeActivity has no writable desktop HOME. Match the scope of the
+    // Android Keystore alias across activities and account/profile changes.
+    crate::ANDROID_DATA.get().cloned()
+}
+
+#[cfg(not(target_os = "android"))]
 fn dirs_for_lock() -> Option<std::path::PathBuf> {
     if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
