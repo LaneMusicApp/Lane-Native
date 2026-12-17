@@ -1200,12 +1200,6 @@ export component ProfileCrop inherits VerticalLayout {
 
 export component ProfilePrivacy inherits Rectangle {
     in property <PrivacyOption> option;
-    // Animate immediately in both directions. The server model remains
-    // authoritative once the request completes (including on failure).
-    private property <bool> saving: Auth.busy;
-    private property <bool> pending;
-    private property <bool> requested;
-    changed saving => { if !self.saving { self.pending = false; } }
     background: Theme.ink.transparentize(0.93); border-radius: 16px;
     VerticalLayout {
         padding: 4px; padding-top: 10px; padding-bottom: 10px;
@@ -1213,15 +1207,10 @@ export component ProfilePrivacy inherits Rectangle {
             title: Language.t(root.option.title);
             description: Language.t(root.option.description);
             SettingSwitch {
-                label: Language.t(root.option.title); enabled: !Auth.busy && !Auth.locked;
-                checked: root.pending && root.saving ? root.requested : root.option.checked;
+                label: Language.t(root.option.title); enabled: !Auth.locked;
+                checked: root.option.checked;
                 disabled-opacity: 1;
-                toggled(value) => {
-                    root.requested = value;
-                    root.pending = true;
-                    Auth.set-privacy(root.option.key, value);
-                    if !Auth.busy { root.pending = false; }
-                }
+                toggled(value) => { Auth.set-privacy(root.option.key, value); }
             }
         }
     }

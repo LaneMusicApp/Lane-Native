@@ -274,6 +274,7 @@ struct State {
     visible_likes: Vec<usize>,
     playable_likes: Vec<usize>,
     local_media: local_media::View,
+    privacy_save: account::PrivacySave,
 }
 
 impl State {
@@ -1476,6 +1477,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         visible_likes: Vec::new(),
         playable_likes: Vec::new(),
         local_media: local_media::View::default(),
+        privacy_save: account::PrivacySave::default(),
     }));
 
     ui.set_grid_model(ModelRc::new(grid_model));

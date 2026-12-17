@@ -97,6 +97,13 @@ pub(crate) enum PlaylistChange {
     Remove(String),
 }
 
+#[derive(Default)]
+pub(crate) struct PrivacySave {
+    pub in_flight: bool,
+    pub queued: Option<Privacy>,
+    pub rollback: Option<Vec<PrivacyOption>>,
+}
+
 enum Event {
     Signup(signup::Response),
     User(User, String, bool),
@@ -406,18 +413,15 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 continue;
             }
             Command::Privacy(patch) => {
-                match client.update_privacy(patch) {
+                // The patch is cloned for the request; it is still
+                // needed to confirm the requested values.
+                match client.update_privacy(patch.clone()) {
                     Ok(user) => {
-                        let public = user.privacy.is_public;
-                        let confirmed = client
-                            .profile(&user.id)
-                            .ok()
-                            .and_then(|profile| {
-                                let mut privacy = profile.privacy?;
-                                privacy.is_public = privacy.is_public.or(profile.is_public).or(public);
-                                Some(privacy)
-                            })
-                            .unwrap_or(user.privacy);
+                        // The PATCH response confirms the requested
+                        // fields. The profile re-read only fills fields
+                        // the update response omitted, so a stale
+                        // profile can never overwrite a saved change.
+                        let confirmed = confirm_privacy(&user.privacy, &patch, client.profile(&user.id).ok().as_ref());
                         if client.has_session() {
                             let _ = events.send(Event::Privacy(confirmed));
                         } else {
@@ -1452,6 +1456,7 @@ pub fn install(
     auth.on_set_privacy({
         let weak = ui.as_weak();
         let commands = commands.clone();
+        let state = state.clone();
         move |key, value| {
             let Some(ui) = weak.upgrade() else { return };
             let auth = ui.global::<Auth>();
@@ -1467,12 +1472,36 @@ pub fn install(
                 4 => patch.participate_leaderboards = Some(value),
                 _ => return,
             }
-            begin(
-                &auth,
-                &commands,
-                Command::Privacy(patch),
-                "Saving account settings…",
-            );
+
+            let mut st = state.borrow_mut();
+            let options = auth.get_privacy().iter().collect::<Vec<_>>();
+            if st.privacy_save.rollback.is_none() {
+                st.privacy_save.rollback = Some(options.clone());
+            }
+            // Optimistically update the model so fast toggles and
+            // profile refreshes see the intended value.
+            let mut next = options;
+            if let Some(row) = next.iter_mut().find(|row| row.key == key) {
+                row.checked = value;
+            }
+            publish_privacy(&auth, next);
+
+            if st.privacy_save.in_flight {
+                st.privacy_save.queued = Some(merge_privacy_patch(st.privacy_save.queued.take(), &patch));
+                return;
+            }
+
+            if commands.send(Command::Privacy(patch)).is_ok() {
+                st.privacy_save.in_flight = true;
+                auth.set_message("".into());
+            } else {
+                if let Some(rollback) = st.privacy_save.rollback.take() {
+                    publish_privacy(&auth, rollback);
+                }
+                st.privacy_save.queued = None;
+                st.privacy_save.in_flight = false;
+                auth.set_message("The account service could not start. Reopen Oryva and try again.".into());
+            }
         }
     });
     auth.on_update_profile({
@@ -2254,8 +2283,49 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         }
         Event::Profile(mut profile) => {
             if let Some(privacy) = &mut profile.privacy {
-                privacy.is_public = privacy.is_public.or(profile.is_public)
-                    .or_else(|| auth.get_privacy().iter().find(|row| row.key == 0).map(|row| row.checked));
+                let local = auth.get_privacy().iter().collect::<Vec<_>>();
+                let preserve_local = state.privacy_save.in_flight;
+                for row in &local {
+                    match row.key {
+                        0 => {
+                            privacy.is_public = if preserve_local {
+                                Some(row.checked)
+                            } else {
+                                privacy.is_public.or(profile.is_public).or(Some(row.checked))
+                            };
+                        }
+                        1 => {
+                            privacy.show_activity = if preserve_local {
+                                Some(row.checked)
+                            } else {
+                                privacy.show_activity.or(Some(row.checked))
+                            };
+                        }
+                        2 => {
+                            privacy.show_history = if preserve_local {
+                                Some(row.checked)
+                            } else {
+                                privacy.show_history.or(Some(row.checked))
+                            };
+                        }
+                        3 => {
+                            privacy.show_liked_tracks = if preserve_local {
+                                Some(row.checked)
+                            } else {
+                                privacy.show_liked_tracks.or(Some(row.checked))
+                            };
+                        }
+                        4 => {
+                            privacy.participate_leaderboards = if preserve_local {
+                                Some(row.checked)
+                            } else {
+                                privacy.participate_leaderboards.or(Some(row.checked))
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                if privacy.is_public.is_none() { privacy.is_public = profile.is_public; }
                 publish_privacy(&auth, privacy_options(privacy));
                 profile::privacy(&app, privacy);
             }
@@ -2298,6 +2368,24 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         Event::Privacy(privacy) => {
             profile::privacy(&app, &privacy);
             publish_privacy(&auth, privacy_options(&privacy));
+            if state.privacy_save.in_flight {
+                if let Some(next) = state.privacy_save.queued.take() {
+                    if let Some(commands) = &state.account_commands {
+                        if commands.send(Command::Privacy(next)).is_ok() {
+                            auth.set_message("".into());
+                            return;
+                        }
+                    }
+                    if let Some(rollback) = state.privacy_save.rollback.take() {
+                        publish_privacy(&auth, rollback);
+                    }
+                    state.privacy_save.in_flight = false;
+                    auth.set_message(privacy_save_error("The account service could not start. Reopen Oryva and try again.").into());
+                    return;
+                }
+                state.privacy_save.in_flight = false;
+                state.privacy_save.rollback = None;
+            }
             auth.set_busy(false);
             auth.set_message("".into());
         }
@@ -2307,9 +2395,17 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message("".into());
         }
         Event::Failed(message, recoverable) => {
+            let was_privacy_save = state.privacy_save.in_flight;
+            if was_privacy_save {
+                if let Some(rollback) = state.privacy_save.rollback.take() {
+                    publish_privacy(&auth, rollback);
+                }
+                state.privacy_save.in_flight = false;
+                state.privacy_save.queued = None;
+            }
             auth.set_busy(false);
             auth.set_recoverable(recoverable);
-            auth.set_message(message.into());
+            auth.set_message(if was_privacy_save { privacy_save_error(message).into() } else { message.into() });
         }
         Event::SyncDone(message) => {
             auth.set_busy(false);
@@ -2487,6 +2583,128 @@ mod playlist_tests {
         assert_eq!(start, 2);
         assert_eq!(queue[0].playlist_item_id.as_deref(), Some("item-4"));
         assert_eq!(track_search::timestamp(queue[start].playlist_added_at.as_ref()), Some(2));
+    }
+}
+
+fn merge_privacy_patch(previous: Option<Privacy>, patch: &Privacy) -> Privacy {
+    let mut merged = previous.unwrap_or_default();
+    if patch.is_public.is_some() { merged.is_public = patch.is_public; }
+    if patch.show_activity.is_some() { merged.show_activity = patch.show_activity; }
+    if patch.show_history.is_some() { merged.show_history = patch.show_history; }
+    if patch.show_liked_tracks.is_some() { merged.show_liked_tracks = patch.show_liked_tracks; }
+    if patch.participate_leaderboards.is_some() { merged.participate_leaderboards = patch.participate_leaderboards; }
+    merged
+}
+
+fn privacy_save_error(_message: &str) -> &'static str {
+    "Couldn't save account settings. Try again."
+}
+
+/// Merge privacy values after a successful privacy update.
+/// Requested fields win (the request succeeded), the update
+/// response is next, and the profile re-read only fills fields
+/// that neither source reported.
+fn confirm_privacy(update: &Privacy, patch: &Privacy, profile: Option<&Profile>) -> Privacy {
+    let mut confirmed = update.clone();
+    for (target, source) in [
+        (&mut confirmed.is_public, patch.is_public),
+        (&mut confirmed.show_activity, patch.show_activity),
+        (&mut confirmed.show_history, patch.show_history),
+        (&mut confirmed.show_liked_tracks, patch.show_liked_tracks),
+        (&mut confirmed.participate_leaderboards, patch.participate_leaderboards),
+    ] {
+        if source.is_some() {
+            *target = source;
+        }
+    }
+    if let Some(profile) = profile {
+        if let Some(privacy) = &profile.privacy {
+            if confirmed.is_public.is_none() { confirmed.is_public = privacy.is_public; }
+            if confirmed.show_activity.is_none() { confirmed.show_activity = privacy.show_activity; }
+            if confirmed.show_history.is_none() { confirmed.show_history = privacy.show_history; }
+            if confirmed.show_liked_tracks.is_none() { confirmed.show_liked_tracks = privacy.show_liked_tracks; }
+            if confirmed.participate_leaderboards.is_none() { confirmed.participate_leaderboards = privacy.participate_leaderboards; }
+        }
+        if confirmed.is_public.is_none() { confirmed.is_public = profile.is_public; }
+    }
+    confirmed
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    fn profile_with(is_public: Option<bool>, privacy: Option<Privacy>) -> Profile {
+        Profile { is_public, privacy, ..Default::default() }
+    }
+
+    #[test]
+    fn requested_patch_wins_over_stale_profile_read() {
+        // The profile re-read can lag behind the saved change.
+        let patch = Privacy { is_public: Some(true), ..Default::default() };
+        let stale = profile_with(Some(false), Some(Privacy { is_public: Some(false), ..Default::default() }));
+        let confirmed = confirm_privacy(&Privacy::default(), &patch, Some(&stale));
+        assert_eq!(confirmed.is_public, Some(true));
+    }
+
+    #[test]
+    fn requested_patch_wins_over_stale_update_response() {
+        let patch = Privacy { is_public: Some(false), ..Default::default() };
+        let update = Privacy { is_public: Some(true), ..Default::default() };
+        let confirmed = confirm_privacy(&update, &patch, None);
+        assert_eq!(confirmed.is_public, Some(false));
+    }
+
+    #[test]
+    fn unpatched_fields_keep_the_update_response_value() {
+        let patch = Privacy { is_public: Some(true), ..Default::default() };
+        let update = Privacy { show_history: Some(true), ..Default::default() };
+        let confirmed = confirm_privacy(&update, &patch, None);
+        assert_eq!(confirmed.is_public, Some(true));
+        assert_eq!(confirmed.show_history, Some(true));
+    }
+
+    #[test]
+    fn profile_read_only_fills_missing_fields() {
+        let patch = Privacy::default();
+        let stale = profile_with(
+            Some(false),
+            Some(Privacy { show_activity: Some(true), ..Default::default() }),
+        );
+        let confirmed = confirm_privacy(&Privacy::default(), &patch, Some(&stale));
+        assert_eq!(confirmed.is_public, Some(false));
+        assert_eq!(confirmed.show_activity, Some(true));
+    }
+
+    #[test]
+    fn profile_top_level_fills_missing_is_public() {
+        let confirmed = confirm_privacy(&Privacy::default(), &Privacy::default(), Some(&profile_with(Some(false), None)));
+        assert_eq!(confirmed.is_public, Some(false));
+    }
+
+    #[test]
+    fn queued_patch_merges_latest_values() {
+        let first = Privacy { is_public: Some(true), ..Default::default() };
+        let second = Privacy { show_history: Some(false), ..Default::default() };
+        let merged = merge_privacy_patch(Some(first), &second);
+        assert_eq!(merged.is_public, Some(true));
+        assert_eq!(merged.show_history, Some(false));
+    }
+
+    #[test]
+    fn queued_patch_replaces_same_field() {
+        let first = Privacy { is_public: Some(true), ..Default::default() };
+        let second = Privacy { is_public: Some(false), ..Default::default() };
+        let merged = merge_privacy_patch(Some(first), &second);
+        assert_eq!(merged.is_public, Some(false));
+    }
+
+    #[test]
+    fn privacy_save_error_is_localized_key() {
+        assert_eq!(
+            privacy_save_error("No internet connection"),
+            "Couldn't save account settings. Try again."
+        );
     }
 }
 
