@@ -527,9 +527,50 @@ impl RemoteAudio {
 }
 
 struct BlockResponse {
-    response: Response,
+    response: Box<dyn Read + Send>,
     end: u64,
     next: u64,
+}
+
+// reqwest's timeout also runs while the decoder is playing buffered samples.
+// A 256 KiB range at 128 kbps lasts ~16 s, well past ATTEMPT_TIMEOUT. Drain
+// just the current validated foreground response independently of that clock.
+// Cache fill already reads continuously and does not need another worker.
+fn playback_body(mut response: Response, length: u64) -> io::Result<Box<dyn Read + Send>> {
+    if length > BLOCK {
+        return Ok(Box::new(response));
+    }
+    const CHUNK: usize = 16 * 1024;
+    let (tx, rx) = std::sync::mpsc::sync_channel((BLOCK as usize / CHUNK) + 1);
+    std::thread::Builder::new().name("lane-range-body".into()).spawn(move || {
+        let mut left = length as usize;
+        while left > 0 {
+            let mut chunk = Vec::with_capacity(CHUNK.min(left));
+            let result = response.by_ref().take(CHUNK.min(left) as u64).read_to_end(&mut chunk);
+            if chunk.is_empty() { break; }
+            left -= chunk.len();
+            // Preserve a partial final read. The existing range retry starts
+            // at the first unread byte. Dropping the reader cancels delivery.
+            if tx.send(chunk).is_err() || result.is_err() { break; }
+        }
+    })?;
+    Ok(Box::new(PlaybackBody { rx, current: io::Cursor::new(Vec::new()) }))
+}
+
+struct PlaybackBody {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    current: io::Cursor<Vec<u8>>,
+}
+
+impl Read for PlaybackBody {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        if self.current.position() == self.current.get_ref().len() as u64 {
+            let Ok(chunk) = self.rx.recv() else { return Ok(0); };
+            self.current = io::Cursor::new(chunk);
+        }
+        self.current.read(out)
+    }
 }
 
 pub(crate) struct RangeSource {
@@ -605,6 +646,11 @@ impl Read for RangeSource {
                     return Err(io::Error::other("Remote audio response returned an invalid range"));
                 }
                 crate::catalog::playback_debug(format_args!("stage=stream_range start={} end={end} retries={retries} elapsed_ms={}", self.pos, started.elapsed().as_millis()));
+                let response = if self.block_bytes == BLOCK {
+                    playback_body(response, end - self.pos + 1)?
+                } else {
+                    Box::new(response)
+                };
                 *active = Some(BlockResponse { response, end, next: self.pos });
             }
             let block = active.as_mut().expect("range just opened");
@@ -717,6 +763,31 @@ mod tests {
         assert!(parse_sidx(&bytes, 128, 327, vec![0; 64]).is_none());
         bytes[24] |= 0x80;
         assert!(parse_sidx(&bytes, 128, 328, vec![0; 64]).is_none());
+    }
+
+    #[test]
+    fn slow_decoder_keeps_the_entire_range_after_http_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/paced", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() { break; }
+            }
+            write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{BLOCK}\r\nContent-Length: {BLOCK}\r\nConnection: close\r\n\r\n", BLOCK - 1).unwrap();
+            socket.write_all(&vec![42; BLOCK as usize]).unwrap();
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let response = range_request(&client, &url, "test", RangeMode::Header, 0,
+            BLOCK - 1, Duration::from_secs(2)).map_err(|e| e.message()).unwrap();
+        let mut body = playback_body(response, BLOCK).unwrap();
+        let mut first = [0; 1];
+        body.read_exact(&mut first).unwrap();
+        server.join().unwrap();
+        thread::sleep(Duration::from_millis(2100));
+        let mut data = first.to_vec();
+        body.read_to_end(&mut data).unwrap();
+        assert_eq!(data, vec![42; BLOCK as usize]);
     }
 
     #[test]
