@@ -153,6 +153,39 @@ mod synthetic_fixture_tests {
         assert!(snapshot.tracks().iter().all(|track| track.cover_url.starts_with("https://example.invalid/")));
     }
     #[test]
+    fn vibe_survives_100_sequential_skips_without_replaying_or_clustering() {
+        use crate::vibe_taste::{Character, Mood, Taste};
+        use std::collections::HashSet;
+        let pool = (0..400).map(|i| Track {
+            id: format!("fixture-{i}"), title: format!("Song {i}"),
+            artists: format!("Artist {}", i % 20), duration_ms: 180_000.,
+            music_video_type: Some("MUSIC_VIDEO_TYPE_ATV".into()), ..Default::default()
+        }).collect::<Vec<_>>();
+        let mut taste = Taste::build(&[], &[], &[], &[]);
+        taste.downrank(&HashSet::new(), &HashSet::from([crate::vibe_taste::artist_key(&pool[0])]));
+        let profile = crate::vibe_session::Profile::new(vec![], vec![], vec![],
+            Character::Default, Mood::Any, Default::default());
+        let tracks = taste.select(pool, Character::Default, 101, &HashSet::new(),
+            &HashSet::new(), false, &mut fastrand::Rng::with_seed(20261206));
+        assert_eq!(tracks.len(), 101);
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        desktop.play_vibe(profile, tracks);
+        let mut ids = HashSet::new();
+        let mut artists = HashSet::new();
+        let mut previous = String::new();
+        for step in 0..=100 {
+            if step > 0 { desktop.skip(true, false); }
+            let current = desktop.player.queue().current().unwrap();
+            assert!(ids.insert(current.id.clone()), "repeat at {step}");
+            assert_ne!(current.artists, previous);
+            assert_ne!(current.artists, "Artist 0");
+            artists.insert(current.artists.clone());
+            previous.clone_from(&current.artists);
+        }
+        assert_eq!(artists.len(), 19);
+    }
+
+    #[test]
     fn autoplay_prefetch_appends_without_restarting_playback_and_discards_stale_results() {
         let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
         let seed = Track { id: "seed".into(), ..Track::default() };
