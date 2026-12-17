@@ -1644,6 +1644,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if !cfg!(target_os = "linux") || !seed_fixture_history {
             return Err("home-native-pointer-smoke requires the Linux synthetic Home fixture".into());
         }
+        #[cfg(target_os = "linux")]
         timers.push(visible_smoke::start_home_native_pointer(&ui));
     }
     if settings_smoke {
@@ -2177,6 +2178,7 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
     shell.on_window_action(move |action| {
         let Some(ui) = weak.upgrade() else { return };
         match action {
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             0 => {
                 let settings = ui.global::<Settings>();
                 let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();

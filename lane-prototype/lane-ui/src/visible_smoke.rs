@@ -1007,6 +1007,7 @@ fn double_click(window: &Window, x: f32, y: f32) {
 
 // Winit's simulated WindowEvent is delivered to the main component. Real
 // X11 pointer events also reach its independently rendered PopupWindow.
+#[cfg(target_os = "linux")]
 fn native_pointer_move(ui: &MainWindow, x: i32, y: i32, focus_main: bool) {
     use slint::winit_030::{WinitWindowAccessor, winit::raw_window_handle::{HasWindowHandle, RawWindowHandle}};
     // Target this window directly, even when Xvfb reports a different
@@ -1035,6 +1036,7 @@ fn native_pointer_move(ui: &MainWindow, x: i32, y: i32, focus_main: bool) {
     eprintln!("HOME_NATIVE_POINTER target={id} x={x} y={y} {}", String::from_utf8_lossy(&location.stdout).trim().replace('\n', " "));
 }
 
+#[cfg(target_os = "linux")]
 fn native_pointer_button(button: u8, down: bool) {
     let status = std::process::Command::new("xdotool")
         .args([if down { "mousedown" } else { "mouseup" }, &button.to_string()])
@@ -1063,6 +1065,7 @@ fn drag(window: &Window, x: f32, start_y: f32, end_y: f32) {
 /// Run OS pointer input in a fresh process, without any injected Slint
 /// WindowEvents in the same event stream. This keeps the actual X11 context
 /// menu acceptance separate from the cross-platform synthetic Home tests.
+#[cfg(target_os = "linux")]
 pub fn start_home_native_pointer(ui: &MainWindow) -> Timer {
     use slint::winit_030::WinitWindowAccessor;
     let started = Instant::now();
