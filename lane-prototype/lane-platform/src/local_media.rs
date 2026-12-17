@@ -60,7 +60,7 @@ pub fn device_identity(root: &Path) -> Result<(String, String), String> {
     };
     let name = if cfg!(target_os = "windows") { "PC (Windows)" }
         else if cfg!(target_os = "macos") { "Mac" } else if cfg!(target_os = "linux") { "PC (Linux)" }
-        else { "Lane Native" };
+        else { "Oryva" };
     Ok((id, name.into()))
 }
 pub fn entry(root: &Path, id: &str) -> Result<crate::account::LocalEntry, String> {

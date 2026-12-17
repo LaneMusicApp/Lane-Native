@@ -189,13 +189,13 @@ impl Error {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Network => {
-                "Unable to reach the Lane server. Check your connection and try again."
+                "Unable to reach the Oryva server. Check your connection and try again."
             }
-            Self::Timeout => "The Lane server took too long to respond. Try again.",
-            Self::InvalidResponse => "The Lane server returned an unexpected response.",
+            Self::Timeout => "The Oryva server took too long to respond. Try again.",
+            Self::InvalidResponse => "The Oryva server returned an unexpected response.",
             Self::PlaylistDescriptionTooLong => "The description and its playlist metadata exceed 2,000 characters.",
             Self::HumanCheck => {
-                "This server requires a browser verification. Use Lane Electron to sign in."
+                "This server requires a browser verification. Use the legacy desktop client to sign in."
             }
             Self::Proof => "The sign-in check could not be completed. Try again.",
             Self::Expired => "Your session has expired. Sign in again.",
@@ -212,15 +212,15 @@ impl Error {
             Self::Http { status: 429, .. } => "Too many requests. Wait a moment and try again.",
             Self::Http {
                 status: 500..=599, ..
-            } => "The Lane server is temporarily unavailable.",
-            Self::Http { status: 403, .. } => "The Lane server refused the request.",
+            } => "The Oryva server is temporarily unavailable.",
+            Self::Http { status: 403, .. } => "The Oryva server refused the request.",
             Self::Http { status: 404, .. } => {
-                "The requested data is unavailable on this Lane server."
+                "The requested data is unavailable on this Oryva server."
             }
             Self::Http { status: 409, .. } => {
                 "The data changed on the server. Reload it before trying again."
             }
-            Self::Http { .. } => "The Lane server could not complete the request.",
+            Self::Http { .. } => "The Oryva server could not complete the request.",
         }
     }
 }

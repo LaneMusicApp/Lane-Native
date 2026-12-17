@@ -1,6 +1,6 @@
 //! Public Music release shelves and distributor dates, independent of login.
 use super::{cover, explicit, linked_artist, search_item, text, values};
-use crate::catalog::{Catalog, LANE_API, json, valid_id};
+use crate::catalog::{Catalog, LANE_API, read_json, send, valid_id};
 use lane_core::catalog::{
     Album, AlbumCredit, AlbumDetails, ApiTrack, ArtistRelease, DetailKind, Details, SearchResult,
 };
@@ -322,13 +322,28 @@ impl Catalog {
             .lane
             .join(&format!("/v1/public/youtube/innertube/{endpoint}"))
             .expect("catalog URL");
-        json(
-            self.client
-                .post(url)
-                .timeout(Duration::from_secs(6))
-                .json(&body),
-            "Music release",
-        )
+        // These are read-only lookups. Retry a broken body once within the
+        // original deadline, never a rejected request or malformed JSON.
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let mut retried = false;
+        loop {
+            let request = self.client.post(url.clone())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .json(&body);
+            let response = send(request, "Music release")?;
+            match read_json(response) {
+                Ok(value) => return Ok(value),
+                Err(error) if error.is_io() && !retried
+                    && deadline.saturating_duration_since(std::time::Instant::now()) > Duration::from_millis(500) => {
+                    retried = true;
+                }
+                Err(error) => {
+                    eprintln!("Music release response: {error}");
+                    return Err("Music release: invalid catalog response".into());
+                }
+            }
+        }
     }
 
     fn browse_release(&self, id: &str) -> Result<Value, String> {
@@ -407,6 +422,29 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_release_body_is_retried_but_rate_limit_is_terminal() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut catalog = Catalog::new().unwrap();
+        catalog.client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        catalog.lane = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        let server = std::thread::spawn(move || {
+            for (status, body) in [(200, "{"), (200, "{}"), (429, "{}")] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                for line in reader.by_ref().lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                reader.read_exact(&mut [0; 2]).unwrap();
+                write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+        });
+        assert_eq!(catalog.release_request("browse", json!({})).unwrap(), json!({}));
+        assert_eq!(catalog.release_request("browse", json!({})).unwrap_err(), "Music release: HTTP 429");
+        server.join().unwrap();
+    }
 
     #[test]
     fn soundcloud_single_preserves_provider_identity_and_release_day() {

@@ -1,14 +1,14 @@
-# lane-prototype
+# Oryva
 
-Native Rust workspace for Lane with a Slint interface.
+Native Rust workspace for Oryva with a Slint interface.
 It is a sibling of the existing Electron, Tauri and Capacitor clients and does
-not change or replace them. In Lane-Native, this workspace builds independently
+not change or replace them. In Oryva, this workspace builds independently
 of the web client; no checkout of the original application is required.
 
 ```
 lane-core      account and library contracts, queue logic (reuses native/lane-queue), radio
 lane-audio     EQ, granular pitch shifter, convolver reverb, limiter, engine
-lane-platform  Lane account API, OS keyring, catalog HTTP, streaming audio output
+lane-platform  Oryva account API, OS keyring, catalog HTTP, streaming audio output
 lane-storage   versioned SQLite snapshots for local player state
 lane-ui        Slint app: shell, library, covers, My Vibe, player, audio wiring
 ```
@@ -20,7 +20,6 @@ web client; the UI renders the fixture-based mixes in offline mode.
 
 ```bash
 cargo build --locked --release -p lane-ui -j 2
-./target/release/lane-native
 ```
 
 `lane-ui` is still built for existing scripts. To use the same release from
@@ -32,6 +31,9 @@ mkdir -p ~/.local/bin ~/.local/opt/lane-native
 install -m 755 scripts/launch ~/.local/opt/lane-native/launch
 ln -sfn "$(git rev-parse --path-format=absolute --git-common-dir)" ~/.local/opt/lane-native/repository
 ln -sfn ../opt/lane-native/launch ~/.local/bin/lane-native
+ln -sfn lane-native ~/.local/bin/oryva
+install -Dm644 lane-ui/ui/icons/oryva.png ~/.local/share/icons/hicolor/256x256/apps/oryva.png
+install -Dm644 scripts/lane-native.desktop ~/.local/share/applications/lane-native.desktop
 lane-native --which
 lane-native --build
 ```
@@ -54,31 +56,31 @@ bash run.sh
 The UI reads synthetic offline test assets from `lane-ui/assets` (generated covers and a generated WAV tone; a 1850-track liked fixture is generated in Rust at startup). Set `LANE_UI_ASSETS=/path/to/assets` to point
 elsewhere.
 
-On a normal desktop launch, sign in with an existing Lane account. On Linux,
+On a normal desktop launch, sign in with an existing Oryva account. On Linux,
 session restoration uses the desktop's Secret Service; Windows and macOS use
 their native credential stores. Liked Songs, playlists, history, statistics,
-pins and Daily Mixes are read from Lane. The profile settings include sign-out.
+pins and Daily Mixes are read from Oryva. The profile settings include sign-out.
 Playback state is local and scoped to the account, and is checkpointed
 every ten seconds when changed. Listening history uses actual submitted PCM
 time and an account-scoped durable outbox. My Vibe queues can request more
-tracks from the public Lane radio API when they run out.
+tracks from the public Oryva radio API when they run out.
 
 ### Подключение Яндекса, YouTube и Spotify (desktop)
 
-После входа в Lane откройте **Настройки → Интеграции**, выберите сервис и
+После входа в Oryva откройте **Настройки → Интеграции**, выберите сервис и
 нажмите **Войти**. На Linux для сборки требуется WebKitGTK 4.1
 (`libwebkit2gtk-4.1-dev` в Ubuntu, `webkit2gtk4.1-devel` в Fedora).
 
 | Сервис | Вход |
 |---|---|
-| Spotify | Войдите в отдельном окне Spotify. WebView хранит сессию отдельно для каждого владельца Lane. Импорт через Exportify CSV остаётся отдельной операцией. |
-| Яндекс Музыка | Подтвердите доступ в окне Яндекс ID. Привязка синхронизируется с Lane, после подключения можно импортировать понравившиеся треки. |
+| Spotify | Войдите в отдельном окне Spotify. WebView хранит сессию отдельно для каждого владельца Oryva. Импорт через Exportify CSV остаётся отдельной операцией. |
+| Яндекс Музыка | Подтвердите доступ в окне Яндекс ID. Привязка синхронизируется с Oryva, после подключения можно импортировать понравившиеся треки. |
 | YouTube | Зарегистрируйте **Desktop app** в [Google Cloud](https://console.cloud.google.com/auth/clients), включите YouTube Data API v3 и настройте экран согласия и тестовых пользователей. Положите JSON клиента в `~/.lane-native/youtube-client.json` (Windows: `%LOCALAPPDATA%\.lane-native\youtube-client.json`) или задайте `LANE_YOUTUBE_CLIENT_JSON` с путём к нему. Иначе при входе откроется выбор файла. Нажмите **Войти** и подтвердите доступ в системном браузере (PKCE, автоматический порт на `127.0.0.1`). Для настроенного входа по коду приоритет имеет регистрация **TVs and Limited Input devices**: `LANE_YOUTUBE_TV_CLIENT_ID` и `LANE_YOUTUBE_TV_CLIENT_SECRET` в окружении процесса. Реквизиты храните вне репозитория. |
 
-Lane Native использует локальную сессию Google для воспроизведения от имени аккаунта и чтения библиотеки без Electron. При включённой синхронизации загружаются собственные плейлисты и понравившиеся видео, а при доступности YouTube Music — также сохранённые списки. Изменения в YouTube не отправляются.
+Oryva использует локальную сессию Google для воспроизведения от имени аккаунта и чтения библиотеки без Electron. При включённой синхронизации загружаются собственные плейлисты и понравившиеся видео, а при доступности YouTube Music — также сохранённые списки. Изменения в YouTube не отправляются.
 
 Для кода действует срок Google (до 30 минут), для локального перенаправления — три минуты. Сеансы Google сохраняются в системном
-хранилище паролей отдельно для каждой пары «аккаунт Lane — сервис».
+хранилище паролей отдельно для каждой пары «аккаунт Oryva — сервис».
 **Выйти** на вкладке удаляет эту связь на устройстве. Для отзыва разрешения
 у самого сервиса используйте настройки доступа в его аккаунте.
 В группе YouTube можно независимо отключить воспроизведение через подключённый
@@ -89,10 +91,10 @@ Lane Native использует локальную сессию Google для �
 
 `LANE_UI_OFFLINE=1 bash run.sh` opens the previous fixture-based Home, library
 and local search. The bundled Home catalog is fully synthetic. Private local snapshots must be supplied explicitly via `LANE_UI_HOME_SNAPSHOT` and must never be committed. No account is needed for fixture-based UI and playback
-checks. In online mode, the public charts and search retain the existing Lane
+checks. In online mode, the public charts and search retain the existing Oryva
 and Audius catalog adapters. Start an Audius track to check playback on Linux
 (CPAL / ALSA; PipeWire fallback). Remote audio is staged in a temporary file for seeking;
-Lane's public YouTube AAC route and Invidious fallback may reject playback.
+Oryva's public YouTube AAC route and Invidious fallback may reject playback.
 Set `LANE_CATALOG_API_URL` to override the public catalog origin. This setting
 does not change where account credentials are sent.
 For a short live check of both feeds, search, a cover and playback progress,
@@ -136,7 +138,7 @@ LANE_UI_OFFLINE=1 LANE_UI_SCENARIO=playback LANE_UI_DURATION_MS=1800000 \
   LANE_UI_PROFILE=1 bash run.sh 2>&1 | tee playback.log
 ```
 
-The previous external profiling helper scripts are not included in Lane-Native.
+The previous external profiling helper scripts are not included in Oryva.
 Use the printed metrics and Linux procfs (e.g. /proc/PID/smaps_rollup) for
 resource measurements. The runtime checks require a desktop session and audio
 sink; CI compilation does not validate real audio output.

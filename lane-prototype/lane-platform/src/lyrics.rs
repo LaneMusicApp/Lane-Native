@@ -217,7 +217,7 @@ impl LyricsClient {
     pub fn new() -> Result<Self, String> {
         let client = Client::builder().connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none())
-            .user_agent("Lane/1.8 native").build().map_err(|_| "Lyrics client unavailable")?;
+            .user_agent("Oryva/1.8 native").build().map_err(|_| "Lyrics client unavailable")?;
         Ok(Self { client, cooldown: Arc::new(Mutex::new(None)) })
     }
     fn get<T: serde::de::DeserializeOwned>(&self, endpoint: &str, params: &[(&str, String)], cancelled: &AtomicBool)
@@ -227,7 +227,7 @@ impl LyricsClient {
             return Err("Lyrics provider temporarily unavailable. Try again later.".into());
         }
         let response = self.client.get(format!("{BASE}/{endpoint}")).query(params)
-            .header("Lrclib-Client", "Lane (https://github.com/flufi230/Lane-Native)")
+            .header("Lrclib-Client", "Oryva (https://github.com/flufi230/Lane-Native)")
             .send().map_err(|_| "Lyrics provider connection failed")?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND { return Ok(None); }

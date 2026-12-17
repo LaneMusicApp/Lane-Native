@@ -1,6 +1,6 @@
 [package]
 name = "lane-storage"
-description = "SQLite snapshot storage for Lane"
+description = "SQLite snapshot storage for Oryva"
 publish = false
 edition.workspace = true
 version.workspace = true

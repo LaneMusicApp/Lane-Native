@@ -50,7 +50,7 @@ pub(super) fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         let mut finished = false;
         ui.set_loading(true);
         ui.set_load_percent(5);
-        ui.set_load_label("Starting Lane…".into());
+        ui.set_load_label("Starting Oryva…".into());
         timer.start(TimerMode::Repeated, Duration::from_millis(32), move || {
             let (Some(ui), Some(state)) = (weak.upgrade(), state.upgrade()) else { return };
             let mut state = state.borrow_mut();

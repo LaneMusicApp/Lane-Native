@@ -52,7 +52,7 @@ def compare(ref, image, dest):
 
 def report(root):
     (root / "diff").mkdir(exist_ok=True)
-    gallery = ['<!doctype html><meta charset="utf-8"><title>Lane Phase 3</title>',
+    gallery = ['<!doctype html><meta charset="utf-8"><title>Oryva Phase 3</title>',
                '<style>body{background:#151515;color:white;font:16px sans-serif}'
                'img{width:20%;vertical-align:top}</style>',
                '<h1>Electron · Native до · после · Δ до ×4 · Δ после ×4</h1>',

@@ -18,6 +18,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -36,14 +38,14 @@ class MainActivity : ComponentActivity() {
                 if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
             } else if (dark) darkColorScheme() else lightColorScheme()
             MaterialTheme(colorScheme = colors, shapes = Shapes(large = RoundedCornerShape(28.dp), extraLarge = RoundedCornerShape(32.dp))) {
-                LaneScreen()
+                OryvaScreen()
             }
         }
     }
 }
 
 @Composable
-private fun LaneScreen() {
+private fun OryvaScreen() {
     val context = LocalContext.current
     var controller by remember { mutableStateOf<MediaController?>(null) }
     var url by remember { mutableStateOf("") }
@@ -83,7 +85,12 @@ private fun LaneScreen() {
     }
     Scaffold { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Lane", style = MaterialTheme.typography.displayMedium)
+            Icon(
+                painter = painterResource(R.drawable.oryva_horizontal),
+                contentDescription = stringResource(R.string.app_name),
+                modifier = Modifier.size(188.dp, 48.dp),
+                tint = MaterialTheme.colorScheme.onBackground
+            )
             Text("Your music", style = MaterialTheme.typography.titleLarge)
             Button(onClick = { picker.launch(arrayOf("audio/*")) }, enabled = controller != null, modifier = Modifier.fillMaxWidth()) { Text("Open audio files") }
             OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("Audio stream URL") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp))

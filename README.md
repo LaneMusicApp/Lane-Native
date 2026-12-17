@@ -1,6 +1,6 @@
-# Lane-Native
+# Oryva
 
-Experimental native Rust/Slint Lane client. This development snapshot is not a production release.
+Oryva is the native Rust/Slint client for existing Lane accounts. This development snapshot is not a production release.
 
 Build and test instructions: [lane-prototype/README.md](lane-prototype/README.md).
 Migration and acceptance gates: [lane-prototype/MIGRATION_PLAN.md](lane-prototype/MIGRATION_PLAN.md).

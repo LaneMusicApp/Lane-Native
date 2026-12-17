@@ -32,7 +32,14 @@ impl ImportPlan {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field.as_bytes());
         }
-        format!("Lane import in progress · {:.32}", format!("{:x}", hash.finalize()))
+        format!("Oryva import in progress · {:.32}", format!("{:x}", hash.finalize()))
+    }
+
+    // Pending playlists created before the rename must still resume by exact hash.
+    pub fn matches_pending(label: &str, description: &str) -> bool {
+        description == label || description.strip_prefix("Lane ").is_some_and(|suffix| {
+            label.strip_prefix("Oryva ") == Some(suffix)
+        })
     }
 
     pub fn tag(&self) -> String { format!("\u{2063}lane-source:{}", self.source) }
@@ -146,7 +153,7 @@ fn yandex_account(
                 write(Some(access))?
             }
             #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-            return Err("Link this account in Lane Desktop first, then try again.");
+            return Err("Link this account in Oryva Desktop first, then try again.");
         }
         _ => remote,
     };
@@ -494,7 +501,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     let result = (|| {
                         let (title, songs) = if yandex {
                             let (commands, owner) =
-                                account.ok_or("Sign in to your Lane account to import tracks.")?;
+                                account.ok_or("Sign in to your Oryva account to import tracks.")?;
                             let access = session(&commands, &owner, ProviderRequest::Read(Provider::Yandex, 0))?
                                 .session.filter(Access::active).ok_or("Not signed in")?;
                             let songs = access.yandex_likes(|| {
@@ -513,14 +520,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             (title, parse(&text)?)
                         };
                         let catalog =
-                            catalog.ok_or("Sign in to your Lane account to import tracks.")?;
+                            catalog.ok_or("Sign in to your Oryva account to import tracks.")?;
                         let total = songs.len();
                         let mut tracks = Vec::new();
                         let mut matched = std::collections::HashSet::new();
                         let mut errors = 0;
                         for (i, (song, artist)) in songs.into_iter().enumerate() {
                             if let Err(mpsc::TrySendError::Disconnected(_)) = send
-                                .try_send(ResultState::Progress(crate::locale::lookup(locale, "Matching tracks in Lane: {done} of {total}")
+                                .try_send(ResultState::Progress(crate::locale::lookup(locale, "Matching tracks in Oryva: {done} of {total}")
                                     .replace("{done}", &i.to_string()).replace("{total}", &total.to_string())))
                             {
                                 return Err("");
@@ -533,7 +540,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                                 Err(_) => {
                                     errors += 1;
                                     if errors >= 3 {
-                                        return Err("Could not reach the Lane catalog");
+                                        return Err("Could not reach the Oryva catalog");
                                     }
                                 }
                             }
@@ -658,7 +665,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             if settings.get_provider_busy() { return; }
             let Some((commands, owner)) = state.account_commands.clone()
                 .zip(state.desktop.account_owner().map(str::to_owned)) else {
-                settings.set_provider_message("Sign in to Lane first.".into());
+                settings.set_provider_message("Sign in to Oryva first.".into());
                 return;
             };
             let native = settings.get_youtube_oauth_connected();
@@ -942,6 +949,10 @@ fn import_lost_create_reply_rechecks_the_same_operation_and_resumes_prefix() {
         let Write::Begin(plan) = op else { panic!("unexpected write") };
         assert!(!plan.lookup_only);
         label = plan.pending_label();
+        let legacy = label.replacen("Oryva ", "Lane ", 1);
+        assert_ne!(label, legacy);
+        assert!(ImportPlan::matches_pending(&label, &legacy));
+        assert!(!ImportPlan::matches_pending(&label, &format!("{legacy}x")));
         Err("Timeout")
     }, |_| Ok(())), Err("Timeout"));
     let mut added = Vec::new();

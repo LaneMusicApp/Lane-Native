@@ -1,6 +1,6 @@
 [package]
 name = "lane-audio"
-description = "Lane audio engine prototype: EQ, granular pitch shifter, reverb, limiter"
+description = "Oryva audio engine prototype: EQ, granular pitch shifter, reverb, limiter"
 publish = false
 edition = "2024"
 

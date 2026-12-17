@@ -22,7 +22,7 @@ impl User {
             .filter(|name| !name.trim().is_empty())
             .or(self.username.as_deref())
             .or(self.email.as_deref())
-            .unwrap_or("Lane")
+            .unwrap_or("Oryva")
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "lane-core"
-description = "Lane shared Rust core: models, queue, history, radio, service contracts"
+description = "Oryva shared Rust core: models, queue, history, radio, service contracts"
 publish = false
 edition = "2024"
 

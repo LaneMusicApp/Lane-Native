@@ -35,7 +35,7 @@ const ACTIVE: u32 = 0;
 const EOF: u32 = 1;
 const FAILED: u32 = 2;
 const OUTPUT_FAILED: u32 = 3;
-const EXPIRED_READ: u32 = 4;
+const REFRESH_READ: u32 = 4;
 pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
 
 struct Shared {
@@ -298,7 +298,9 @@ impl StreamingPlayer {
                     Ok(()) => EOF,
                     Err(error) => {
                         eprintln!("audio stream failed: {error}");
-                        if progressive.is_some_and(|remote| remote.expired_read()) { EXPIRED_READ } else { FAILED }
+                        if progressive.is_some_and(|remote| remote.refresh_after_read(shared.submitted_ms.load(Ordering::Relaxed))) {
+                            REFRESH_READ
+                        } else { FAILED }
                     }
                 };
                 // Preserve a device failure already reported by the callback or writer.
@@ -383,11 +385,11 @@ impl StreamingPlayer {
     }
 
     pub fn failed(&self) -> bool {
-        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED | EXPIRED_READ)
+        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED | REFRESH_READ)
     }
 
-    pub fn expired_read(&self) -> bool {
-        self.shared.outcome.load(Ordering::SeqCst) == EXPIRED_READ
+    pub fn needs_source_refresh(&self) -> bool {
+        self.shared.outcome.load(Ordering::SeqCst) == REFRESH_READ
     }
 
     pub fn output_failed(&self) -> bool {

@@ -11,7 +11,7 @@ export component TransportButton inherits Rectangle {
     height: self.width;
     button := ChromeButton {
         width: parent.width; height: parent.height;
-        label: Language.t(root.loading ? "Cancel loading" : root.playing ? "Pause" : "Play");
+        label: Language.t(root.loading ? "Cancel" : root.playing ? "Pause" : "Play");
         primary: root.mini; radius: root.mini ? 18px : 8px;
         hover-background: transparent; expand-on-hover: root.mini;
         clicked => { root.clicked(); }

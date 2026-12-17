@@ -338,8 +338,7 @@ export component LoginScreen inherits Rectangle {
             border-radius: 14px;
             background: #303033;
             Image { width: 100%; height: 100%; source: @image-url("icons/login-brand.svg"); image-fit: fill; }
-            Image { x: 28px; y: 24px; width: 30px; height: 30px; source: @image-url("icons/logo.svg"); }
-            Text { x: 68px; y: 24px; height: 30px; text: "Lane"; color: white; font-size: 17px; font-weight: 600; vertical-alignment: center; }
+            Image { x: 28px; y: 24px; width: 118px; height: 30px; source: @image-url("icons/oryva-horizontal.svg"); accessible-label: "Oryva"; }
             AppearancePicker {
                 x: 28px; y: 54px + (headline.y - 54px - self.height) / 3;
                 login: true; enabled: root.ready;
@@ -403,7 +402,7 @@ export component LoginScreen inherits Rectangle {
                 visible: (root.request && !Auth.reset) || root.verifying;
                 x: 0px; y: 44px; width: parent.width;
                 height: root.verifying ? max(23px, self.preferred-height * 1.3) : max(22px, self.preferred-height); wrap: word-wrap;
-                text: root.verifying ? Language.format(Auth.reset ? "If a Lane account uses {email}, you’ll receive a code." :
+                text: root.verifying ? Language.format(Auth.reset ? "If an Oryva account uses {email}, you’ll receive a code." :
                     "We sent a code to {email}.", Auth.issued-email) : address.text;
                 color: #dedee3; font-size: 14px;
             }

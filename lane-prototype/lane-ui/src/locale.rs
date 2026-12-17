@@ -115,13 +115,19 @@ pub(super) fn install(ui: &MainWindow) {
     language.on_profile_stat(|i, raw, duration| profile_stat(i as usize, &raw, duration));
     language.on_song_count(|i, count| media_count(i as usize, count, false));
     language.on_track_count(|i, count| media_count(i as usize, count, true));
+    language.on_match_count(|i, count, total| {
+        lookup(i as usize, "{count} of {total}")
+            .replace("{count}", &count.to_string())
+            .replace("{total}", &total.to_string())
+            .into()
+    });
     language.on_translate(|i, source, argument| {
         let text = lookup(i as usize, &source);
         if argument.is_empty() {
             return text.into();
         }
         // Never interpret placeholders inside an address or search query.
-        let token = ["{step}", "{seconds}", "{email}", "{query}", "{size}", "{count}", "{name}"]
+        let token = ["{step}", "{seconds}", "{email}", "{query}", "{size}", "{count}", "{name}", "{device}"]
             .into_iter()
             .find(|token| source.contains(token));
         match token {
@@ -176,7 +182,7 @@ mod tests {
             assert_eq!(row.split('\t').count(), 18, "{source}");
             for value in row.split('\t') {
                 assert!(!value.is_empty());
-                for token in ["{email}", "{step}", "{total}", "{seconds}", "{query}", "{size}"] {
+                for token in ["{email}", "{step}", "{total}", "{seconds}", "{query}", "{size}", "{device}", "{count}"] {
                     assert_eq!(source.contains(token), value.contains(token), "{value}");
                 }
             }

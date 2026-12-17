@@ -356,16 +356,12 @@ impl VibeRenderer {
         self.logical_width = logical_width;
         self.logical_height = logical_height;
         self.quality = quality;
-        // The silk layer carries the fine neon tubes, so it keeps most of the
-        // resolution; the blurred layers are cheap at a third of it.
-        // The normal hero is already cropped to a centered 1200px stage by
-        // the UI. Keep silk at 1 logical pixel per texel at desktop widths.
-        // Expanded hero can be larger: retain the existing bounded texture.
-        let max_width = if logical_height > HERO_HEIGHT + BLEED + 50.0 { 900.0 } else { 1200.0 };
-        let scale = (max_width / logical_width).min(1.0) * quality;
+        // Keep the 1.4px cores sharp on expanded desktop stages as well.
+        // Bound both dimensions before applying adaptive frame quality.
+        let scale = (1920.0 / logical_width).min(1200.0 / logical_height).min(1.0) * quality;
         self.width = (self.logical_width * scale).round().max(1.0) as u32;
         self.height = (self.logical_height * scale).round().max(1.0) as u32;
-        let soft_scale = (0.4_f32 * quality).min(scale);
+        let soft_scale = (0.6_f32 * quality).min(scale);
         let soft_width = (self.logical_width * soft_scale).round().max(1.0) as u32;
         let soft_height = (self.logical_height * soft_scale).round().max(1.0) as u32;
         self.pixmap = Pixmap::new(self.width, self.height).unwrap();
@@ -496,9 +492,9 @@ impl VibeRenderer {
         };
 
         // ---- glow layer: coloured light around a dark centre -------------
-        // The soft layers refresh at half the strand cadence; the crisp
-        // animated tubes keep the full cadence.
-        let refresh_soft_layers = self.glow_age % 2 == 0;
+        // During playback and like pulses all three layers must use the
+        // same radius. Reuse lighting only during the slow idle drift.
+        let refresh_soft_layers = self.playing || self.pulse > 0.02 || self.glow_age % 2 == 0;
         if refresh_soft_layers {
             self.glow.fill(Color::TRANSPARENT);
             self.bloom.fill(Color::TRANSPARENT);
@@ -1253,13 +1249,13 @@ mod tests {
             let mut uploaded = frame.silk.as_bytes().len();
             match frame.soft {
                 SoftUpdate::Replace(pixels) => {
-                    assert_eq!(i % 2, 0);
+                    assert!(i % 2 == 0 || i >= 2);
                     uploaded += pixels.as_bytes().len();
                     let mut soft = Pixmap::new(pixels.width(), pixels.height()).unwrap();
                     soft.data_mut().copy_from_slice(pixels.as_bytes());
                     last_soft = Some(soft);
                 }
-                SoftUpdate::Keep => assert_eq!(i % 2, 1),
+                SoftUpdate::Keep => assert_eq!(i, 1),
                 SoftUpdate::Clear => panic!("layered frame must not clear lighting"),
             }
             let mut reconstructed = Pixmap::new(layered.width, layered.height).unwrap();
@@ -1354,7 +1350,9 @@ mod tests {
         assert_eq!(renderer.silk_angles.len(), 1200 * 470);
         assert!(renderer.silk_angles.iter().all(|&angle| usize::from(angle) < COLOR_SEGMENTS * 256));
         renderer.resize(1920.0, 1100.0);
-        assert!(renderer.width <= 900);
+        assert_eq!((renderer.width, renderer.height), (1920, 1100));
+        renderer.resize(3840.0, 2160.0);
+        assert_eq!((renderer.width, renderer.height), (1920, 1080));
     }
 
     #[test]

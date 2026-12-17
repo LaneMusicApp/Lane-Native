@@ -6,10 +6,16 @@ export global Language {
     pure callback song-count(int, int) -> string;
     pure callback profile-stat(int, string, bool) -> string;
     pure callback track-count(int, int) -> string;
+    pure callback match-count(int, int, int) -> string;
     public pure function t(source: string) -> string {
         return root.selected == 0 ? source : root.translate(root.selected, source, "");
     }
     public pure function format(source: string, value: string) -> string {
         return root.translate(root.selected, source, value);
+    }
+    public pure function duration(seconds: int) -> string {
+        return seconds >= 3600 ?
+            floor(seconds / 3600) + " " + root.t("hr") + " " + mod(floor(seconds / 60), 60) + " " + root.t("min") :
+            floor(seconds / 60) + " " + root.t("min") + " " + mod(seconds, 60) + " " + root.t("sec");
     }
 }

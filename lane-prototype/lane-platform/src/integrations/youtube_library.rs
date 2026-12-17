@@ -8,7 +8,7 @@ fn library_error(body: &Value) -> &'static str {
     let detail = error["details"][0]["reason"].as_str();
     match (reason, detail) {
         (Some("accessNotConfigured"), _) | (_, Some("SERVICE_DISABLED")) => {
-            "Enable YouTube Data API v3 in the Google Cloud project for Lane."
+            "Enable YouTube Data API v3 in the Google Cloud project for Oryva."
         }
         (Some("quotaExceeded" | "dailyLimitExceeded"), _) | (_, Some("QUOTA_EXCEEDED")) => {
             "YouTube API quota exceeded. Try again later."
@@ -147,7 +147,7 @@ fn track(item: &Value, liked: bool) -> Option<Track> {
 fn disabled_api_and_denied_consent_have_different_remedies() {
     assert_eq!(
         library_error(&json!({"error":{"details":[{"reason":"SERVICE_DISABLED"}]}})),
-        "Enable YouTube Data API v3 in the Google Cloud project for Lane."
+        "Enable YouTube Data API v3 in the Google Cloud project for Oryva."
     );
     assert_eq!(
         library_error(&json!({"error":{"errors":[{"reason":"insufficientPermissions"}]}})),

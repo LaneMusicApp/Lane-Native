@@ -301,20 +301,20 @@ impl Catalog {
     }
 
     fn with_origin(origin: &str) -> Result<Self, String> {
-        let lane = Url::parse(origin.trim()).map_err(|_| "Invalid Lane catalog API URL")?;
+        let lane = Url::parse(origin.trim()).map_err(|_| "Invalid Oryva catalog API URL")?;
         if lane.host().is_none()
             || !(lane.scheme() == "https"
                 || (lane.scheme() == "http"
                     && matches!(lane.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
         {
-            return Err("The Lane catalog API requires HTTPS or a loopback URL".into());
+            return Err("The Oryva catalog API requires HTTPS or a loopback URL".into());
         }
         // DNS/TLS and proxy negotiation can exceed three seconds even when
         // the catalog is healthy. Requests run on bounded background workers.
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))
-            .user_agent("Lane/1.8 (native)")
+            .user_agent("Oryva/1.8 (native)")
             .build()
             .map_err(|_| "Could not initialize the catalog HTTP client")?;
         // Keep the anonymous player/media transport independent of the Lane
@@ -349,7 +349,7 @@ impl Catalog {
             ("SoundCloud", "https://soundcloud.com/"),
         ];
         let health = self.lane.join("/health").expect("valid endpoint");
-        let requests = std::iter::once(("Lane API", client.get(health), true))
+        let requests = std::iter::once(("Oryva API", client.get(health), true))
             .chain(public.into_iter().map(|(service, url)| (service, client.head(url), false)));
         Ok(std::thread::scope(|scope| {
             let workers = requests.map(|(service, request, require_success)| scope.spawn(move || {
@@ -432,7 +432,7 @@ impl Catalog {
     pub fn chart(&self, window: ChartWindow) -> Result<Vec<ChartEntry>, String> {
         let url = self.lane.join("/v1/explore/popular").expect("valid endpoint");
         let request = self.client.get(url).query(&[("window", window.parameter()), ("limit", "20")]);
-        let mut response: ChartResponse = json(request, "Lane charts")?;
+        let mut response: ChartResponse = json(request, "Oryva charts")?;
         response.items.retain(|entry| entry.play_count.is_finite() && entry.play_count >= 0.0);
         response.items.sort_by(|a, b| b.play_count.total_cmp(&a.play_count));
         Ok(response.items.into_iter().take(20).map(|item| {
@@ -455,7 +455,7 @@ impl Catalog {
         let request = self.client.post(url).json(&serde_json::json!({
             "k": 30, "history": history,
         }));
-        let response: Radio = json(request, "Lane radio")?;
+        let response: Radio = json(request, "Oryva radio")?;
         Ok(response.items.into_iter()
             .filter(|item| item.catalog_unavailable != Some(true))
             .take(30).map(|track| self.lane_track(track)).collect())
@@ -550,10 +550,10 @@ impl Catalog {
         let mut request = self.client.get(self.lane.join("/v1/search").expect("valid endpoint"))
             .query(&[("q", query), ("type", kind)]);
         if let Some(timeout) = timeout {
-            if timeout.is_zero() { return Err("Lane search timed out".into()); }
+            if timeout.is_zero() { return Err("Oryva search timed out".into()); }
             request = request.timeout(timeout);
         }
-        Ok(json::<Results>(request, "Lane search")?.items)
+        Ok(json::<Results>(request, "Oryva search")?.items)
     }
 
     fn search_catalog(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
@@ -758,7 +758,7 @@ impl Catalog {
         }
         let mut url = self.lane.clone();
         url.path_segments_mut().expect("HTTP base URL").clear().extend(["v1", kind.endpoint(), id]);
-        json(self.client.get(url), "Lane collection")
+        json(self.client.get(url), "Oryva collection")
     }
 
     pub fn public_playlist(&self, id: &str) -> Result<lane_core::account::UserPlaylistDetails, String> {
@@ -958,7 +958,7 @@ impl Catalog {
             data: T,
         }
         let request = self.client.get(format!("{AUDIUS_API}/{path}"))
-            .query(params).query(&[("app_name", "Lane")]);
+            .query(params).query(&[("app_name", "Oryva")]);
         Ok(json::<Response<T>>(request, "Audius catalog")?.data)
     }
 
@@ -996,7 +996,7 @@ impl Catalog {
             .client
             .get(format!("{AUDIUS_API}/tracks/{kind}"))
             .query(params)
-            .query(&[("app_name", "Lane")]);
+            .query(&[("app_name", "Oryva")]);
         let response: Results = json(request, "Audius catalog")?;
         Ok(response
             .data
@@ -1054,9 +1054,9 @@ impl Catalog {
     ) -> Result<(AudioFile, lane_core::player_state::AudioQuality), String> {
         use lane_core::player_state::AudioQuality;
         let url = Url::parse(&stream.url).ok().filter(liner_media_url)
-            .ok_or("Lane server returned an unsupported media URL")?;
+            .ok_or("Oryva server returned an unsupported media URL")?;
         if stream.size == 0 || stream.size > MAX_AUDIO_BYTES {
-            return Err("Lane server returned an unsupported media size".into());
+            return Err("Oryva server returned an unsupported media size".into());
         }
         let mime = stream.mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         let codec = stream.codec.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -1066,25 +1066,25 @@ impl Catalog {
             "audio/flac" | "audio/x-flac" => ".flac",
             "audio/wav" | "audio/x-wav" => ".wav",
             "audio/ogg" if codec == "vorbis" => ".ogg",
-            _ => return Err("Lane server audio codec is not supported by the native decoder".into()),
+            _ => return Err("Oryva server audio codec is not supported by the native decoder".into()),
         };
-        if codec.contains("opus") || mime.contains("webm") { return Err("Lane server audio codec is not supported by the native decoder".into()); }
+        if codec.contains("opus") || mime.contains("webm") { return Err("Oryva server audio codec is not supported by the native decoder".into()); }
         let file = match crate::remote_audio::RemoteAudio::probe_with_timeout(
-            self.youtube_direct.clone(), url.clone(), "Lane/1.8 (native)", Some(stream.size),
+            self.youtube_direct.clone(), url.clone(), "Oryva/1.8 (native)", Some(stream.size),
             cancelled, Duration::from_secs(5)) {
             Ok(remote) => AudioFile::streaming(remote, suffix)?,
             Err(error) if error == "Remote audio source does not support verified byte ranges"
                 && !cancelled.load(Ordering::Relaxed) => {
-                self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Lane server audio",
+                self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Oryva server audio",
                     Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?
             }
             Err(error) => return Err(error),
         };
         let size = match &file.1 {
             Some(AudioStream::Ranges(remote)) => remote.len(),
-            _ => std::fs::metadata(file.path()).map_err(|_| "Could not inspect Lane server audio")?.len(),
+            _ => std::fs::metadata(file.path()).map_err(|_| "Could not inspect Oryva server audio")?.len(),
         };
-        if size != stream.size { return Err("Lane server audio size mismatch".into()); }
+        if size != stream.size { return Err("Oryva server audio size mismatch".into()); }
         let bitrate = if duration_ms.is_finite() && duration_ms > 0.0 { size as f64 * 8_000.0 / duration_ms } else { 128_000.0 };
         let quality = if suffix == ".flac" || suffix == ".wav" || bitrate >= 192_000.0 { AudioQuality::High }
             else if bitrate <= 80_000.0 { AudioQuality::Low } else { AudioQuality::Standard };
@@ -1269,7 +1269,7 @@ impl Catalog {
         let data = access.youtube("player", serde_json::json!({"videoId":video})).ok()?;
         let (url, quality, suffix) = direct_audio_format(&data, quality)?;
         let remote = crate::remote_audio::RemoteAudio::probe_with_timeout(
-            self.youtube_direct.clone(), url, "Lane", None, cancelled, Duration::from_secs(5),
+            self.youtube_direct.clone(), url, "Oryva", None, cancelled, Duration::from_secs(5),
         ).ok()?;
         Some((AudioFile::streaming(remote, suffix).ok()?, quality))
     }
@@ -1442,11 +1442,11 @@ impl Catalog {
         if let AudioSourceId::Audius(raw) = source {
             if prefetch { return Err("Audius deferred to foreground".into()); }
             playback_debug(format_args!("stage=provider track={id} source=Audius"));
-            let url = Url::parse(&format!("{AUDIUS_API}/tracks/{raw}/stream?app_name=Lane"))
+            let url = Url::parse(&format!("{AUDIUS_API}/tracks/{raw}/stream?app_name=Oryva"))
                 .map_err(|_| "Invalid Audius stream endpoint")?;
             if progressive {
                 match crate::remote_audio::RemoteAudio::probe(self.client.clone(), url.clone(),
-                    "Lane/1.8 (native)", None, cancelled_flag) {
+                    "Oryva/1.8 (native)", None, cancelled_flag) {
                     Ok(remote) => return AudioFile::streaming(remote, ".mp3").map(|audio| (audio, quality)),
                     Err(error) if error == "Remote audio source does not support verified byte ranges" && !cancelled() => {}
                     Err(error) => return Err(error),
@@ -1517,7 +1517,7 @@ impl Catalog {
             if self.lane.as_str().trim_end_matches('/') == LANE_API {
                 relays.insert(0, Url::parse(LANE_PUBLIC_API).expect("valid public origin"));
             }
-            let mut relay_error = "Lane audio relay unavailable".to_owned();
+            let mut relay_error = "Oryva audio relay unavailable".to_owned();
             for relay in relays {
                 playback_debug(format_args!("stage=provider track={id} source=LaneRelay host={}", relay.host_str().unwrap_or("unknown")));
                 let proxy = relay.join(&format!("/v1/public/youtube/stream/{id}")).expect("valid endpoint");
@@ -1534,7 +1534,7 @@ impl Catalog {
                     playback_debug(format_args!("stage=relay_format track={id} itag={itag} quality={actual_quality:?}"));
                     let timeout = Duration::from_secs(if progressive { 6 } else { 12 });
                     let timeout = alternate_deadline.map_or(timeout, |deadline| timeout.min(deadline.saturating_duration_since(Instant::now())));
-                    match self.save_audio_with_timeout(request, ".m4a", "Lane YouTube audio",
+                    match self.save_audio_with_timeout(request, ".m4a", "Oryva YouTube audio",
                         timeout, cancelled) {
                         Ok(audio) => return Ok((audio, actual_quality)),
                         Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
@@ -1855,14 +1855,18 @@ fn json<T: DeserializeOwned>(request: RequestBuilder, service: &str) -> Result<T
         request.header(reqwest::header::ACCEPT, "application/json"),
         service,
     )?;
+    read_json(response).map_err(|error| {
+        eprintln!("{service} response: {error}");
+        format!("{service}: invalid catalog response")
+    })
+}
+
+fn read_json<T: DeserializeOwned>(response: Response) -> serde_json::Result<T> {
     // serde_json's reader requests individual bytes. Buffer below the
     // parser so a large chart/search body doesn't re-enter reqwest's
     // blocking runtime for every byte within the same request deadline.
     let reader = std::io::BufReader::new(response.take(2 * 1024 * 1024));
-    serde_json::from_reader(reader).map_err(|error| {
-        eprintln!("{service} response: {error}");
-        format!("{service}: invalid catalog response")
-    })
+    serde_json::from_reader(reader)
 }
 
 #[derive(Deserialize)]
@@ -2263,7 +2267,7 @@ mod public_profile_tests {
 fn live_home_catalog_smoke() {
     let catalog = Catalog::new().expect("public catalog client");
     for (period, window) in [("weekly", ChartWindow::Week), ("all-time", ChartWindow::AllTime)] {
-        let entries = catalog.chart(window).expect("public Lane chart");
+        let entries = catalog.chart(window).expect("public Oryva chart");
         assert!(!entries.is_empty(), "{period} chart is empty");
         assert!(entries.len() <= 20);
         assert!(entries.iter().all(|entry| !entry.track.id.is_empty() && !entry.track.title.is_empty()));

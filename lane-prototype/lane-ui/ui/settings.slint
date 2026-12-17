@@ -1,7 +1,7 @@
 import { LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import { ChromeButton, Shell, Theme } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption } from "login.slint";
-import { LaneMenu, MenuItem } from "menu.slint";
+import { OryvaMenu, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
@@ -284,15 +284,17 @@ export component SettingSwitch inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
     private property <bool> mouse-focused;
+    private property <float> progress: root.checked ? 1 : 0;
+    animate progress { duration: 230ms; easing: ease-in-out; }
+    private property <color> tint: root.checked ? #34c759 : #ff3b30;
+    animate tint { duration: 230ms; easing: ease-in-out; }
     callback toggled(bool);
     width: 40px; height: 22px;
     border-radius: 12px;
     border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
     border-color: Theme.foreground;
-    background: root.checked ? Theme.foreground
-        : Theme.ink.transparentize(Theme.light ? 0.88 : 0.93);
+    background: root.tint;
     opacity: root.enabled ? 1 : 0.4;
-    animate background { duration: 200ms; }
     accessible-role: checkbox;
     accessible-label: root.label;
     accessible-checked: root.checked;
@@ -301,9 +303,25 @@ export component SettingSwitch inherits Rectangle {
     forward-focus: keys;
 
     Rectangle {
-        x: root.checked ? 21px : 3px; width: 16px; height: 16px;
-        border-radius: 8px; background: root.checked ? Theme.surface : white;
-        animate x, background { duration: 200ms; easing: ease-out; }
+        x: 1.5px + (root.width - root.height) * root.progress;
+        width: 19px; height: 19px;
+        border-radius: 9.5px; background: white;
+
+        // Move both diagonals from a shared centre to the two arms of the tick.
+        Rectangle {
+            x: (parent.width - self.width) / 2 - 2.25px * root.progress;
+            y: (parent.height - self.height) / 2 + 1.75px * root.progress;
+            width: 11.5px - 5.5px * root.progress; height: 1.6px;
+            transform-rotation: 45deg + 6deg * root.progress;
+            border-radius: 0.8px; background: root.tint;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2 + 1.375px * root.progress;
+            y: (parent.height - self.height) / 2;
+            width: 11.5px - 1.5px * root.progress; height: 1.6px;
+            transform-rotation: -45deg - 12deg * root.progress;
+            border-radius: 0.8px; background: root.tint;
+        }
     }
     keys := FocusScope {
         enabled: root.enabled;
@@ -408,7 +426,7 @@ component SettingSelect inherits Rectangle {
         height: parent.height;
         clicked => { choices.show(); }
     }
-    choices := LaneMenu {
+    choices := OryvaMenu {
         width: root.width;
         origin: root.absolute-position; anchor-x: 0px;
         anchor-y: root.height + 5px; trigger-height: root.height;
@@ -478,7 +496,7 @@ component IntegrationRows inherits SettingCard {
         if row.option == IntegrationOption.Format: SettingSelect {
             width: 210px; label: Language.t(row.title);
             enabled: Settings.presence;
-            options: ["Lane (Default)", "Artist", "Song Title", "Artist - Song", "Song - Artist"];
+            options: ["Oryva (Default)", "Artist", "Song Title", "Artist - Song", "Song - Artist"];
             selected: Settings.discord-format;
             chosen(index) => { Settings.set-discord-format(index); }
         }
@@ -621,7 +639,7 @@ component ProviderSettings inherits VerticalLayout {
             if root.yandex: SettingRow {
                 glyph: @image-url("icons/heart.svg"); font-family: Settings.shortcut-font;
                 title: Language.t("Also add to Liked Songs");
-                description: Language.t("Save matched tracks to the playlist and to your Liked Songs in Lane.");
+                description: Language.t("Save matched tracks to the playlist and to your Liked Songs in Oryva.");
                 SettingSwitch {
                     label: Language.t("Also add to Liked Songs"); checked: Settings.also-like;
                     toggled(value) => { Settings.change-option(IntegrationOption.AlsoLike, value); }
@@ -735,7 +753,7 @@ component ConnectSettings inherits VerticalLayout {
         }
         SettingRow {
             title: Language.t("Sync theme across all devices"); font-family: Settings.shortcut-font;
-            description: Language.t("Theme changes smoothly appear on linked Lane Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");
+            description: Language.t("Theme changes smoothly appear on linked Oryva Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");
             SettingSwitch {
                 checked: Settings.sync-theme; label: Language.t("Sync theme across all devices");
                 toggled(value) => { Settings.change-option(IntegrationOption.SyncTheme, value); }
@@ -1198,7 +1216,7 @@ export component ProfilePrivacy inherits Rectangle {
 export component ProfileSettings inherits VerticalLayout {
     spacing: 16px;
     if !Auth.enabled: SettingCard {
-        SettingRow { title: "Offline session"; description: "Sign in to Lane to manage your profile and account settings."; }
+        SettingRow { title: "Offline session"; description: "Sign in to Oryva to manage your profile and account settings."; }
     }
     if Auth.enabled: HorizontalLayout {
         alignment: center; padding-top: 8px;
@@ -1563,7 +1581,7 @@ export component SettingsDialog inherits Rectangle {
                                     }
                                 }
                                 if Settings.show-custom-color && Settings.theme == 10: SettingRow {
-                                    title: Language.t("Theme color"); description: Language.t("Pick a color. Lane softens it and adapts the rest of the palette.");
+                                    title: Language.t("Theme color"); description: Language.t("Pick a color. Oryva softens it and adapts the rest of the palette.");
                                     SettingButton {
                                         width: 112px; label: Settings.custom-color; left-aligned: true;
                                         description: "Custom color: " + self.label; background: Theme.hover;
@@ -1794,13 +1812,9 @@ export component SettingsDialog inherits Rectangle {
                                 height: 340px; border-radius: 20px; background: Theme.hover;
                                 VerticalLayout {
                                     padding: 28px; spacing: 12px;
-                                    VerticalLayout {
-                                        spacing: 4px;
-                                        Image {
-                                            width: 48px; height: 48px; source: @image-url("icons/logo.svg");
-                                            colorize: Theme.foreground;
-                                        }
-                                        Text { text: "Lane"; font-size: 22px; font-weight: 600; color: Theme.foreground; }
+                                    Image {
+                                        width: 78px; height: 93px; source: @image-url("icons/oryva-stacked.svg");
+                                        colorize: Theme.foreground; accessible-label: "Oryva";
                                     }
                                     Rectangle { vertical-stretch: 1; }
                                     HorizontalLayout {

@@ -589,8 +589,6 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_quality_open() && app.get_fullscreen_player());
                 click(window, width - 112., 16.);
-                assert!(app.get_devices_open());
-                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_devices_open() && app.get_fullscreen_player());
             }
             // The audio thread may have consumed the first post-seek PCM
@@ -1265,7 +1263,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.invoke_open_mix(1);
                 assert_eq!(app.get_page(), 6);
                 assert_eq!(app.get_mix_context(), "playlist:daily-mix-1");
-                assert!(!app.get_mix_duration().is_empty());
+                assert!(app.get_mix_duration() > 0);
             }
             -2 => {
                 let tracks = app.get_mix_tracks();
@@ -1686,6 +1684,20 @@ pub fn start_playlist(ui: &MainWindow, state: Rc<RefCell<State>>, smoke: bool) -
         if let Ok(query) = std::env::var("LANE_UI_PLAYLIST_FIXTURE_QUERY") {
             ui.set_playlist_query(query.into());
             ui.invoke_filter_playlist();
+        }
+        if std::env::var_os("LANE_UI_PLAYLIST_FIXTURE_SELECTION").is_some() {
+            // Keep a checked row and a hovered, unchecked row in the same capture.
+            let app = ui.global::<App>();
+            app.invoke_start_selection();
+            app.invoke_select_range(0, 0, true);
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(450), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().dispatch_event(WindowEvent::PointerMoved {
+                        position: LogicalPosition::new(380.0, 360.0),
+                    });
+                }
+            });
         }
         return None;
     }
@@ -2274,6 +2286,55 @@ mod menu_tests {
     }
 
     #[test]
+    fn filtered_playlist_never_paints_the_first_tracks_art_while_another_is_loading() {
+        fn model<T: Clone + 'static>(rows: Vec<T>) -> slint::ModelRc<T> {
+            slint::ModelRc::new(slint::VecModel::from(rows))
+        }
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter.clone()))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(8);
+        app.set_track_cover_slots(model(vec![1, 2]));
+        app.set_cover_epochs(model(vec![0, 0, 0]));
+        ui.set_playlist_artwork(model(vec![1]));
+        ui.set_playlist_tracks(model(vec![
+            crate::TrackRow { index: 0, ..Default::default() },
+            crate::TrackRow { index: 1, ..Default::default() },
+        ]));
+        ui.set_playlist_matches(model(vec![1]));
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        app.on_cover_for({
+            let requested = requested.clone();
+            move |slot, size, radius, _, _, _| {
+                requested.borrow_mut().push((slot, size, radius));
+                slint::Image::default()
+            }
+        });
+        ui.show().unwrap();
+        for mode in [0, 1] {
+            if mode != 0 { requested.borrow_mut().clear(); }
+            app.set_view_mode(mode);
+            for frame in 0..3 {
+                if frame > 0 { std::thread::sleep(Duration::from_millis(55)); }
+                slint::platform::update_timers_and_animations();
+                ui.window().request_redraw();
+                adapter.draw_if_needed(|renderer| {
+                    renderer.render(&mut vec![slint::Rgb8Pixel::default(); 1200 * 780], 1200);
+                });
+            }
+            let calls = requested.borrow();
+            let (_, size, radius) = calls.iter().find(|call| call.0 == 2)
+                .unwrap_or_else(|| panic!("missing track request in mode {mode}: {calls:?}"));
+            // The header can request slot 1, but not at the row's geometry.
+            assert!(!calls.contains(&(1, *size, *radius)), "borrowed a different cover in mode {mode}: {calls:?}");
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn create_playlist_modal_handles_submit_busy_and_escape_without_navigation() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -2300,11 +2361,13 @@ mod menu_tests {
         slint::platform::update_timers_and_animations();
         std::thread::sleep(Duration::from_millis(220));
         slint::platform::update_timers_and_animations();
-        click(ui.window(), 504., 414.);
+        click(ui.window(), 504., 431.);
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Mix".into() });
-        click(ui.window(), 600., 563.);
-        click(ui.window(), 600., 563.);
-        assert_eq!(&*submissions.borrow(), &[("Mix".to_owned(), String::new())]);
+        click(ui.window(), 504., 493.);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Demo".into() });
+        click(ui.window(), 720., 560.);
+        click(ui.window(), 720., 560.);
+        assert_eq!(&*submissions.borrow(), &[("Mix".to_owned(), "Demo".to_owned())]);
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         assert!(app.get_creating_playlist());
         auth.set_busy(false);
@@ -2684,6 +2747,11 @@ mod menu_tests {
         click(ui.window(), controls_x + 544.0 - 1.5 * 35.0, top + 186.0);
         assert!(app.get_fullscreen_queue_open(), "fullscreen queue button");
         assert!(app.get_fullscreen_player(), "opening queue must not close fullscreen");
+        // The drawer slides in from the right over 280 ms.
+        slint::platform::update_timers_and_animations();
+        let _: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        std::thread::sleep(Duration::from_millis(310));
+        slint::platform::update_timers_and_animations();
         click(ui.window(), 820.0, 135.0);
         assert_eq!(played.get(), 0, "fullscreen queue row click");
         drag(ui.window(), 1114.0, 137.0, 205.0);
@@ -2750,7 +2818,7 @@ mod menu_tests {
         click(ui.window(), 620.0, 17.0);
         click(ui.window(), 620.0, 65.0);
         assert_eq!(selected_source.get(), 0, "Flow must switch back to a timed source");
-        assert!(app.get_lyrics_flow() && !app.get_lyrics_picker(), "switch back to Lane Flow");
+        assert!(app.get_lyrics_flow() && !app.get_lyrics_picker(), "switch back to Oryva Flow");
         click(ui.window(), 20.0, 18.0);
         assert!(!app.get_fullscreen_player(), "fullscreen back");
         assert!(shell.get_queue_open(), "normal queue state was not lost");

@@ -1,6 +1,6 @@
 [package]
 name = "lane-platform"
-description = "Lane platform adapters: audio, media session, notifications, keyring, files"
+description = "Oryva platform adapters: audio, media session, notifications, keyring, files"
 publish = false
 edition = "2024"
 

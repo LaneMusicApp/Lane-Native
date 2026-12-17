@@ -367,7 +367,7 @@ impl Controller {
         let provider = selected(ui);
         let card = provider.and_then(|p| accounts.cards.get(&p));
         let (message, button) = match card {
-            None => ("Sign in to Lane first.", ""),
+            None => ("Sign in to Oryva first.", ""),
             Some(card) => match &card.pending {
                 Some((Action::SignIn, _)) => ("Finish signing in through your browser.", "Cancel"),
                 Some(_) => ("Loading", ""),

@@ -221,11 +221,11 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
             // A title alone never identifies the destination.
             let eligible = |p: &&UserPlaylist| !p.is_public && p.title == plan.title;
             let mut unfinished = lists.iter().filter(eligible)
-                .filter(|p| p.description.as_deref() == Some(pending.as_str()));
+                .filter(|p| crate::imports::ImportPlan::matches_pending(&pending, p.description.as_deref().unwrap_or_default()));
             if let Some(p) = unfinished.next() {
                 if unfinished.next().is_some() { return Err("Multiple unfinished imports. Check your library."); }
                 let page = client.playlist(&p.id).map_err(message)?;
-                if page.playlist.is_public || page.playlist.description.as_deref() != Some(pending.as_str()) {
+                if page.playlist.is_public || page.playlist.description != p.description {
                     return Err("Imported playlist changed. Check your library.");
                 }
                 let existing = ordered_ids(page);
@@ -248,7 +248,7 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
             let description = page.playlist.description.as_deref().unwrap_or_default();
             let tag = plan.tag();
             let finalized = description == tag;
-            if page.playlist.is_public || (!finalized && description != plan.pending_label()) || ordered_ids(page) != plan.ids {
+            if page.playlist.is_public || (!finalized && !crate::imports::ImportPlan::matches_pending(&plan.pending_label(), description)) || ordered_ids(page) != plan.ids {
                 return Err("Imported playlist changed. Check your library.");
             }
             if finalized { return Ok(Checkpoint::default()); }
@@ -269,7 +269,7 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
 fn run_worker(commands: Receiver<Command>, events: Events) {
     let Some(_lock) = account_lock() else {
         let _ = events.send(Event::Failed(
-            "Close the other Lane native window and reopen this one.",
+            "Close the other Oryva window and reopen this one.",
             true,
         ));
         return;
@@ -360,7 +360,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 }
                 let response = client.resolve_liner_audio(&video_id).map_err(|error| {
                     match error {
-                        Error::Http { status, .. } => format!("Lane server playback: HTTP {status}"),
+                        Error::Http { status, .. } => format!("Oryva server playback: HTTP {status}"),
                         _ => error.message().to_owned(),
                     }
                 });
@@ -1283,21 +1283,16 @@ pub(super) fn clear_playlist_tracks(ui: &MainWindow) {
     ui.set_playlist_first_match(-1);
     ui.set_playlist_first_playable(-1);
     ui.set_playlist_tracks(ModelRc::default());
-    ui.set_playlist_duration("".into());
+    ui.set_playlist_duration(-1);
 }
 
 pub(super) fn publish_playlist_tracks(ui: &MainWindow, state: &mut State, tracks: Vec<(String, Track)>) {
     if ui.global::<App>().get_page() == 8 { ui.global::<App>().invoke_end_selection(); }
     let slots = artwork_slots(state, tracks.iter().map(|(_, t)| t));
     ui.set_playlist_artwork(model(slots));
-    let duration = (tracks.iter().map(|(_, track)| track.duration_ms).sum::<f64>() / 1000.0) as u64;
-    let duration = if duration >= 3600 {
-        format!("{} hr {} min", duration / 3600, duration / 60 % 60)
-    } else {
-        format!("{} min {} sec", duration / 60, duration % 60)
-    };
-    ui.set_playlist_duration(duration.into());
+    ui.set_playlist_duration((tracks.iter().map(|(_, track)| track.duration_ms).sum::<f64>() / 1000.0) as i32);
     let (metadata, tracks): (Vec<_>, Vec<_>) = tracks.into_iter().map(|(id, mut track)| {
+        state.recover_artwork(&mut track);
         ((id, track_search::matching_text(&track), track.playlist_added_at.take()), track)
     }).unzip();
     state.playlist_items = state.register_tracks(tracks).into_iter().zip(metadata)
@@ -1386,7 +1381,7 @@ pub fn install(
         auth.set_message("Restoring session…".into());
         let _ = commands.send(Command::Restore);
     } else {
-        auth.set_message("The account service could not start. Reopen Lane and try again.".into());
+        auth.set_message("The account service could not start. Reopen Oryva and try again.".into());
     }
     signup::install(ui, commands.clone());
     auth.on_login({
@@ -1890,7 +1885,7 @@ pub(crate) fn begin(auth: &Auth, commands: &Sender<Command>, command: Command, m
         auth.set_busy(true);
         auth.set_message(message.into());
     } else {
-        auth.set_message("The account service could not start. Reopen Lane and try again.".into());
+        auth.set_message("The account service could not start. Reopen Oryva and try again.".into());
     }
 }
 
@@ -1939,9 +1934,6 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                     crate::settings::publish(ui, &state.desktop.player.preferences);
                     crate::settings::restore_library(ui, state);
                     collections::publish_pins(ui, state, Vec::new());
-                    state.tags.cancel();
-                    app.set_tags_enabled(state.desktop.player.preferences.tags_enabled);
-                    app.set_liked_tag(0);
                     publish_player(ui, state);
                 }
                 Ok(false) => {}
@@ -2387,7 +2379,6 @@ fn publish_combined_likes(ui: &MainWindow, state: &mut State) {
     crate::refresh_search_library(ui, state, false);
     crate::history::refresh_likes(ui, state);
     refresh_track_hearts(ui, state);
-    state.tags.invalidate();
     state.sync_vibe_likes();
     app.set_track_count(count as i32);
     refresh_likes(ui, state);

@@ -51,7 +51,7 @@ pub fn fetch_artwork(
     let pool = if conditional.is_some() { &CONDITIONAL } else { &PLAIN };
     let Some(client) = pool.get_or_init(|| Client::builder()
         .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(15))
-        .user_agent("Lane/1.8 (native)")
+        .user_agent("Oryva/1.8 (native)")
         .redirect(if conditional.is_some() { Policy::none() } else { Policy::default() })
         .build().ok())
     else { return plain(); };

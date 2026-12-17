@@ -74,7 +74,7 @@ fn activity(
         2 => (title.clone(), 2),
         3 => (format!("{artist} - {title}"), 1),
         4 => (format!("{title} - {artist}"), 2),
-        _ => ("Lane".into(), 0),
+        _ => ("Oryva".into(), 0),
     };
     let mut details = if mode == 2 {
         name.clone()
@@ -114,11 +114,11 @@ fn activity(
     let mut buttons = vec![];
     if p.listen_button {
         buttons.push(
-            json!({"label":"Lane on GitHub","url":"https://github.com/LaneMusicApp/lanes-app"}),
+            json!({"label":"Oryva on GitHub","url":"https://github.com/LaneMusicApp/lanes-app"}),
         );
     }
     if p.download_button {
-        buttons.push(json!({"label":"Get Lane","url":"https://discord.gg/D5saRWxcUx"}));
+        buttons.push(json!({"label":"Get Oryva","url":"https://discord.gg/D5saRWxcUx"}));
     }
     if !buttons.is_empty() {
         a["buttons"] = Value::Array(buttons);
@@ -353,7 +353,7 @@ mod tests {
         for format in 0..5 {
             let prefs = DiscordPreferences { format, ..Default::default() };
             let a = activity(&track, &prefs, true, 10, 90, "");
-            if format == 0 { assert_eq!(a["name"], "Lane"); }
+            if format == 0 { assert_eq!(a["name"], "Oryva"); }
             assert!(a["details"].as_str().unwrap().ends_with(" (Paused)") ||
                 a["state"].as_str().unwrap().ends_with(" (Paused)"));
             assert!(a.get("timestamps").is_none());

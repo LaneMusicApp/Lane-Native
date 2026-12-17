@@ -19,7 +19,7 @@ export global Shell {
     callback search(string, bool);
 }
 
-struct LanePalette { canvas: color, surface: color, elevated: color, panel: color, border: color }
+struct OryvaPalette { canvas: color, surface: color, elevated: color, panel: color, border: color }
 
 export global Theme {
     in property <int> preset: 0;
@@ -28,7 +28,7 @@ export global Theme {
     private property <bool> custom: preset == 10;
     out property <color> accent: custom ? custom-seed.mix(#bfc0c9, 0.25) : foreground;
     private property <color> custom-surface: custom-seed.mix(#111216, 0.08);
-    private property <[LanePalette]> palettes: [
+    private property <[OryvaPalette]> palettes: [
         { canvas: #000000, surface: #000000, elevated: #09090b, panel: #0b0b0d, border: #161619 },
         { canvas: #000000, surface: #0a0a0a, elevated: #141414, panel: #1a1a1a, border: #1a1a1a },
         { canvas: #0d0a14, surface: #11101a, elevated: #1b1725, panel: #211c2d, border: #262137 },
@@ -38,7 +38,7 @@ export global Theme {
         { canvas: #14100d, surface: #1e1814, elevated: #30261f, panel: #3c3027, border: #382e27 },
         { canvas: #000000, surface: #121212, elevated: #1f1f1f, panel: #282828, border: #282828 },
     ];
-    private property <LanePalette> colors: light ? {
+    private property <OryvaPalette> colors: light ? {
         canvas: #e4e4e7, surface: #ffffff, elevated: #e6e6eb, panel: #dedee3, border: #d4d4d8
     } : custom ? {
         canvas: custom-seed.mix(#0c0d10, 0.05),
@@ -101,6 +101,7 @@ export component ChromeButton inherits Rectangle {
     callback wheel(float) -> EventResult;
     wheel(step) => { return reject; }
     out property <bool> focused: keys.has-focus;
+    out property <length> caption-width: caption-text.preferred-width;
     callback clicked;
     callback context-menu();
     width: 30px;
@@ -111,15 +112,13 @@ export component ChromeButton inherits Rectangle {
     accessible-action-default => { if enabled { root.clicked(); } }
 
     plate := Rectangle {
-        width: parent.width * (pointer.pressed ? 0.96 : root.expand-on-hover && root.hovered ? 1.05 : 1);
-        height: parent.height * (pointer.pressed ? 0.96 : root.expand-on-hover && root.hovered ? 1.05 : 1);
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        transform-scale-x: pointer.pressed ? 0.96 : root.expand-on-hover && root.hovered ? 1.05 : 1;
+        transform-scale-y: self.transform-scale-x;
         border-radius: root.radius;
         background: root.primary ? (Theme.light ? Theme.foreground : #f4f4f4) : root.enabled && !Shell.settings-open && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? (Theme.light ? Theme.panel : #292929) : root.rest;
         border-width: keys.has-focus && root.enabled ? 1px : 0px;
         border-color: Theme.secondary;
-        animate width, height { duration: 100ms; easing: ease-out; }
+        animate transform-scale-x { duration: 100ms; easing: ease-out; }
         animate background { duration: 150ms; }
 
         property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : 0.7;
@@ -131,7 +130,7 @@ export component ChromeButton inherits Rectangle {
             opacity: root.show-alternate == alternate ? plate.icon-opacity : 0;
             animate opacity { duration: 150ms; }
         }
-        Text {
+        caption-text := Text {
             x: root.caption-left + (root.show-caption ? 0px : -4px);
             width: root.nav ? 178px - self.x - 8px : max(0px, parent.width - self.x - 8px);
             text: root.caption;
@@ -171,7 +170,7 @@ export component ChromeButton inherits Rectangle {
     }
 }
 
-export component LaneSidebar inherits Rectangle {
+export component OryvaSidebar inherits Rectangle {
     in property <int> page;
     in property <[SidebarPin]> pins;
     out property <string> tooltip-text;
@@ -239,11 +238,10 @@ export component LaneSidebar inherits Rectangle {
     }
     logo := ChromeButton {
         x: 11px; y: 16px; height: 36px; width: parent.width - 22px;
-        icon: @image-url("icons/logo.svg"); icon-size: 34px; icon-left: 1px;
-        preserve-icon-color: true;
+        icon: @image-url("icons/oryva-symbol.svg"); icon-size: 34px; icon-left: 1px;
         selected: true; nav: true;
-        caption: "Lane"; caption-left: 43px;
-        caption-size: 14px; caption-weight: 600;
+        caption: "Oryva"; caption-size: 14px; caption-weight: 600; caption-left: 43px;
+        show-caption: Shell.expanded;
         label: Language.t(Shell.expanded ? "Collapse sidebar" : "Expand sidebar");
         property <bool> tooltip-active: self.hovered || self.focused;
         changed tooltip-active => { root.track-tooltip(self.tooltip-active, self.label, self.y + self.height / 2); }
@@ -431,7 +429,8 @@ export component WindowControls inherits Rectangle {
     width: fullscreen ? 90px : 86px;
     height: fullscreen ? 32px : 30px;
     border-radius: 8px;
-    background: fullscreen ? transparent : Theme.light ? Theme.elevated : #111113;
+    background: fullscreen ? transparent : Theme.light ? Theme.panel.transparentize(0.1) : #0008;
+    backdrop-blur: fullscreen ? 0px : 16px;
     HorizontalLayout {
         padding: 2px;
         padding-left: root.fullscreen ? 6px : 2px;

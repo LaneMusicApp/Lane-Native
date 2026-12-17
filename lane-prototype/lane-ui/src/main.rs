@@ -1,4 +1,4 @@
-//! Lane native prototype: Slint shell + Rust state, library, covers, My Vibe
+//! Oryva native prototype: Slint shell + Rust state, library, covers, My Vibe
 //! renderer and streaming audio.
 //!
 //! Profiling hooks (all optional, via environment):
@@ -32,7 +32,6 @@ mod history;
 mod home_snapshot;
 mod trends;
 mod track_search;
-mod track_tags;
 mod local_media;
 mod new_releases;
 mod library;
@@ -273,7 +272,6 @@ struct State {
     collections: collections::Collections,
     visible_likes: Vec<usize>,
     playable_likes: Vec<usize>,
-    tags: track_tags::Controller,
     local_media: local_media::View,
 }
 
@@ -353,7 +351,6 @@ impl State {
         ui.global::<App>().set_home_share_link("".into());
         self.lyrics_view.reset(ui);
         self.update_backdrop(ui, false);
-        self.tags.cancel();
         self.local_media.invalidate();
         ui.global::<App>().set_local_tracks(ModelRc::default());
         ui.global::<App>().set_local_count(0);
@@ -364,10 +361,6 @@ impl State {
         ui.global::<App>().set_local_remove_index(-1);
         ui.global::<App>().set_local_busy(false);
         ui.global::<App>().set_local_status("".into());
-        ui.global::<App>().set_tags_enabled(false);
-        ui.global::<App>().set_liked_tag(0);
-        ui.global::<App>().set_tag_counts(ModelRc::default());
-        ui.global::<App>().set_tag_status("".into());
         self.vibe_launch = None;
         self.vibe.reset();
         ui.global::<App>().set_vibe_image(slint::Image::default());
@@ -521,8 +514,8 @@ impl State {
         app.set_mix_tracks(ModelRc::default());
         app.set_mix_context("".into());
         app.set_mix_title("".into());
-        app.set_mix_duration("".into());
-        app.set_detail_duration("".into());
+        app.set_mix_duration(0);
+        app.set_detail_duration(0);
         app.set_detail_context("".into());
         app.set_detail_country("".into());
         app.set_playing_context("".into());
@@ -1006,10 +999,8 @@ mod liked_projection_tests {
 fn refresh_likes(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<App>();
     let query = track_search::Query::new(&app.get_liked_query());
-    // Original Lane sorts/filters by genre first; text search only projects the
-    // displayed rows. Keep playback independent of the text query.
+    // Desktop search projects the sorted list without filtering playback.
     let mut indices: Vec<_> = state.liked_rows().filter(|&index| state.track(index).is_some()).collect();
-    track_tags::counts_and_filter(ui, state, &mut indices);
     track_search::sort(&mut indices, app.get_liked_sort(), |i| state.track(i),
         |i| track_search::timestamp(state.track(i)?.liked_at.as_ref()));
     let (visible, playable) = liked_projection(
@@ -1244,7 +1235,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return provider_window::run().map_err(|_| "Provider window unavailable".into());
     }
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
-        println!("Lane Native {} ({})", option_env!("LANE_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        println!("Oryva {} ({})", option_env!("LANE_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),
             std::env::current_exe()?.display());
         return Ok(());
     }
@@ -1447,7 +1438,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         collections: collections::Collections::default(),
         visible_likes: Vec::new(),
         playable_likes: Vec::new(),
-        tags: track_tags::Controller::default(),
         local_media: local_media::View::default(),
     }));
 
@@ -1474,7 +1464,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             state.shown_history_signature = None;
             history::publish_fixture(&ui, &state);
         }
-        ui.global::<App>().set_tags_enabled(state.catalog.is_some() && state.desktop.player.preferences.tags_enabled);
         refresh_likes(&ui, &mut state);
         collections::library_rows(&ui, &state);
         let app = ui.global::<App>();
@@ -1843,7 +1832,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         "id" => "Indonesia",
         _ => language.label(),
     }.into());
-    app.set_vibe_playing(player.status == Status::Playing
+    app.set_vibe_playing(matches!(player.status, Status::Playing | Status::Loading)
         && vibe_taste::Character::from_context(queue.context()) == Some(character)
         && vibe_taste::Mood::from_context(queue.context()) == mood
         && vibe_language::Language::from_context(queue.context()) == language);
@@ -2406,16 +2395,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         move || if let Some(ui) = weak.upgrade() {
             ui.global::<App>().set_scroll_offset(0.0);
             let mut state = state.borrow_mut();
-            let app = ui.global::<App>();
-            let enabled = app.get_tags_enabled() && state.catalog.is_some();
-            if enabled != state.desktop.player.preferences.tags_enabled {
-                state.desktop.player.preferences.tags_enabled = enabled;
-                if enabled { state.tags.invalidate(); } else {
-                    state.tags.cancel();
-                    app.set_liked_tag(0);
-                    app.set_tag_status("".into());
-                }
-            }
             refresh_likes(&ui, &mut state);
         }
     });
@@ -2630,9 +2609,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                             let offset = if page == 0 { app.get_return_home_offset() } else { 0.0 };
                             if page == 1 {
                                 if let Ok(mut state) = state.try_borrow_mut() {
-                                    if !app.get_liked_query().is_empty() || app.get_liked_tag() != 0 {
+                                    if !app.get_liked_query().is_empty() {
                                         app.set_liked_query("".into());
-                                        app.set_liked_tag(0);
                                         refresh_likes(&ui, &mut state);
                                     } else {
                                         rebuild_grid(&ui, &mut state);
@@ -2753,8 +2731,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)) else { return };
             let prefs = &state.desktop.player.preferences;
             let artist = lane_core::player_state::Preferences::primary_recommendation_artist(track);
-            app.set_less_track(prefs.less_recommendation_tracks.contains(&track.id));
-            app.set_less_artist(prefs.less_recommendation_artists.contains(&vibe_taste::artist_key(track)));
             app.set_chart_track_hidden(prefs.hidden_recommendation_tracks.contains(&track.id));
             app.set_chart_artist_hidden(prefs.hidden_recommendation_artists.contains(&artist));
             app.set_chart_has_artist(!artist.is_empty());
@@ -2775,19 +2751,6 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             } else {
                 state.desktop.player.preferences.toggle_recommendation_track(&track.id);
             }
-            state.desktop.sync_vibe_votes();
-        });
-    }
-    {
-        let state = state.clone();
-        ui.global::<App>().on_vibe_feedback(move |index, action| {
-            let mut state = state.borrow_mut();
-            let Some(track) = state.track(index as usize) else { return };
-            let key = if action == 0 { track.id.clone() } else { vibe_taste::artist_key(track) };
-            if key.is_empty() { return; }
-            let prefs = &mut state.desktop.player.preferences;
-            let votes = if action == 0 { &mut prefs.less_recommendation_tracks } else { &mut prefs.less_recommendation_artists };
-            if !votes.remove(&key) { votes.insert(key); }
             state.desktop.sync_vibe_votes();
         });
     }
@@ -3050,13 +3013,14 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             } else if state.mirror.is_none() && vibe_taste::Character::from_context(state.desktop.player.queue().context()) == Some(character)
                 && vibe_taste::Mood::from_context(state.desktop.player.queue().context()) == mood
                 && vibe_language::Language::from_context(state.desktop.player.queue().context()) == language
-                && matches!(state.desktop.player.status, Status::Playing | Status::Paused)
+                && matches!(state.desktop.player.status, Status::Playing | Status::Loading | Status::Paused)
             {
                 state.desktop.toggle();
             } else if state.liked_indices.is_some() {
                 state.start_account_vibe(&ui);
             } else {
-                let mut indices: Vec<_> = state.liked_rows().collect();
+                // Desktop search projects the sorted list without filtering playback.
+    let mut indices: Vec<_> = state.liked_rows().collect();
                 fastrand::shuffle(&mut indices);
                 indices.truncate(50);
                 state.play_catalog(&indices, 0, "my-vibe");
@@ -3416,7 +3380,6 @@ fn install_timers(
             }
             if let Some(remote) = &state.mirror { remote.publish(&ui.global::<App>()); }
             lyrics::publish(&ui, &mut state);
-            track_tags::tick(&ui, &mut state);
             local_media::tick(&ui, &mut state);
             account::request_preview(&ui, &mut state);
             if last_history_flush.elapsed() >= Duration::from_secs(60) {

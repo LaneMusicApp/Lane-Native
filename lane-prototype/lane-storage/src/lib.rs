@@ -20,9 +20,9 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error("file is not a Lane snapshot database")]
+    #[error("file is not an Oryva snapshot database")]
     ForeignDatabase,
-    #[error("unsupported Lane snapshot schema version {0}")]
+    #[error("unsupported Oryva snapshot schema version {0}")]
     UnsupportedSchema(i32),
     #[error("unsupported legacy player snapshot version {0}")]
     UnsupportedPlayerVersion(u32),

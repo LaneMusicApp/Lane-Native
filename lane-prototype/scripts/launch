@@ -16,7 +16,7 @@ else
         esac
     done < <(git --git-dir="$git_dir" worktree list --porcelain -z)
     if [[ -z "$repo" ]]; then
-        echo "Lane Native: check out main or set LANE_NATIVE_CHECKOUT." >&2
+        echo "Oryva: check out main or set LANE_NATIVE_CHECKOUT." >&2
         exit 1
     fi
 fi
@@ -35,14 +35,15 @@ if [[ ${1:-} == --which ]]; then
     exit 0
 fi
 if [[ ! -x "$binary" ]]; then
-    echo "Lane Native: сборка отсутствует. Выполни: lane-native --build" >&2
+    echo "Oryva: сборка отсутствует. Выполни: lane-native --build" >&2
     exit 1
 fi
 if [[ -z ${LANE_NATIVE_CHECKOUT:-} ]]; then
     revision=$(git -C "$repo" describe --always --abbrev=12)
     version=$("$binary" --version)
-    if [[ "$version" != "Lane Native $revision ("* && "$version" != "Lane Native $revision-dirty ("* ]]; then
-        echo "Lane Native: нужна сборка main ($revision). Выполни: lane-native --build" >&2
+    if [[ "$version" != "Oryva $revision ("* && "$version" != "Oryva $revision-dirty ("* &&
+          "$version" != "Lane Native $revision ("* && "$version" != "Lane Native $revision-dirty ("* ]]; then
+        echo "Oryva: нужна сборка main ($revision). Выполни: lane-native --build" >&2
         exit 1
     fi
 fi

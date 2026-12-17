@@ -417,7 +417,7 @@ fn save_pin_order(ui: &MainWindow, state: &mut State, mut pins: Vec<Pin>, profil
     app.set_pin_status("Saving…".into());
     if commands.send(crate::account::Command::SavePins(pins)).is_err() {
         app.set_pin_busy(false);
-        app.set_pin_status("The account service could not start. Reopen Lane and try again.".into());
+        app.set_pin_status("The account service could not start. Reopen Oryva and try again.".into());
     }
 }
 
@@ -666,7 +666,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     app.set_detail_country(if target.kind == COUNTRY {
         crate::home::country_name(&target.id).unwrap_or(&target.id)
     } else { "" }.into());
-    app.set_detail_duration("".into());
+    app.set_detail_duration(0);
     app.set_detail_context("".into());
     update_saved_status(ui, state);
     app.set_detail_pinned(is_pinned(state, &target));
@@ -909,14 +909,10 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
     finish(ui, state, result);
 }
 
-pub(super) fn duration(state: &State, indices: &[usize]) -> SharedString {
-    let seconds = indices.iter().filter_map(|&index| state.track(index))
-        .map(|track| track.duration_ms).sum::<f64>() as u64 / 1000;
-    if seconds / 60 > 60 {
-        format!("{} hr {} min", seconds / 3600, seconds / 60 % 60)
-    } else {
-        format!("{} min {} sec", seconds / 60, seconds % 60)
-    }.into()
+pub(super) fn duration(state: &State, indices: &[usize]) -> i32 {
+    let ms = indices.iter().filter_map(|&index| state.track(index))
+        .map(|track| track.duration_ms).sum::<f64>();
+    (ms / 1000.0) as i32
 }
 
 fn set_tracks(ui: &MainWindow, state: &mut State, indices: Vec<usize>) {
@@ -1160,7 +1156,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         move |input| {
             let Some(ui) = weak.upgrade() else { return };
             let Some(id) = lane_platform::catalog::public_playlist_target(&input) else {
-                ui.global::<Auth>().set_message("Enter a playlist ID or a Lane playlist link.".into());
+                ui.global::<Auth>().set_message("Enter a playlist ID or an Oryva playlist link.".into());
                 return;
             };
             ui.global::<App>().set_creating_playlist(false);

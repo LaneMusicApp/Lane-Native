@@ -124,7 +124,7 @@ pub(super) fn auth_message(error: &Error) -> &'static str {
         Error::Http { status: 429, .. } => "Too many requests. Wait a bit and try again.",
         Error::Http {
             status: 500..=599, ..
-        } => "Lane's servers are having trouble right now. Please try again in a few minutes.",
+        } => "Oryva's servers are having trouble right now. Please try again in a few minutes.",
         _ => error.message(),
     }
 }

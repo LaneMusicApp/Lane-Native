@@ -72,7 +72,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_youtube_rows(sync_rows(settings.get_youtube_rows(), rows(&[
         (OptionId::AccountPlayback, "Play through your account", "Request YouTube audio with your signed-in account so streams are not blocked.", prefs.youtube_account_playback),
         (OptionId::Prompt, "Ask to sign in", "Show the sign-in card when YouTube blocks playback instead of skipping the track.", prefs.youtube_prompt),
-        (OptionId::SyncLibrary, "Sync library", "Show playlists from your YouTube account in the library next to Lane playlists.", prefs.youtube_library),
+        (OptionId::SyncLibrary, "Sync library", "Show playlists from your YouTube account in the library next to Oryva playlists.", prefs.youtube_library),
     ])));
     settings.set_discord_display(sync_rows(settings.get_discord_display(), rows(&[
         (OptionId::Format, "Status Format", "Choose what appears in Discord's 'Listening to...' status header.", false),
@@ -82,8 +82,8 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
         (OptionId::Paused, "Show when Paused", "Keep status visible on Discord with a paused indicator when music is paused.", d.paused),
     ])));
     settings.set_discord_buttons(sync_rows(settings.get_discord_buttons(), rows(&[
-        (OptionId::ListenButton, "Lane on GitHub", "Link to the Lane repository on GitHub.", d.listen_button),
-        (OptionId::DownloadButton, "'Get Lane' Button", "Add a button inviting people to the Lane Discord server.", d.download_button),
+        (OptionId::ListenButton, "Oryva on GitHub", "Link to the Oryva repository on GitHub.", d.listen_button),
+        (OptionId::DownloadButton, "'Get Oryva' Button", "Add a button inviting people to the Oryva Discord server.", d.download_button),
     ])));
     settings.set_show_presence(query.is_empty() || crate::locale::matches("Discord Rich Presence", query));
     settings.set_presence(d.enabled && settings.get_presence_available());
@@ -204,7 +204,7 @@ const APPEARANCE: &[Entry] = &[
     (
         SettingId::CustomColor,
         "Theme color",
-        "Pick a color. Lane softens it and adapts the rest of the palette.",
+        "Pick a color. Oryva softens it and adapts the rest of the palette.",
         "custom color hex цвет",
     ),
     (
@@ -261,7 +261,7 @@ const OVERLAY: &[Entry] = &[
     (
         SettingId::OverlayAutoShow,
         "Auto-show on minimize",
-        "Automatically show the overlay when Lane is minimized.",
+        "Automatically show the overlay when Oryva is minimized.",
         "свернуть",
     ),
     (
@@ -1007,7 +1007,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
             "спотифай импорт",
         ),
         SettingsPage::Connect => (
-            "Lane Connect",
+            "Oryva Connect",
             "Play on one device and control it from another signed in to the same account.",
             "devices sync remote устройства",
         ),
@@ -1602,7 +1602,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         if env!("CARGO_PKG_VERSION") == "0.0.0" {
             "Development build"
         } else {
-            concat!("Lane Native · ", env!("CARGO_PKG_VERSION"))
+            concat!("Oryva · ", env!("CARGO_PKG_VERSION"))
         }
         .into(),
     );

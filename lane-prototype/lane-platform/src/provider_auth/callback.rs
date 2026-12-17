@@ -134,7 +134,7 @@ fn receive(mut socket: TcpStream, host: &str, path: &str, state: &str) -> Option
     let (status, text) = match result {
         Some(Ok(_)) => (
             "200 OK",
-            "Return to Lane to finish signing in. Можно вернуться в Lane.",
+            "Return to Oryva to finish signing in. Можно вернуться в Oryva.",
         ),
         Some(Err(_)) => ("200 OK", "Sign-in cancelled. Вход отменён."),
         None => ("400 Bad Request", "Invalid request."),

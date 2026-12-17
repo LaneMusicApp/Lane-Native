@@ -244,7 +244,7 @@ pub struct Desktop {
     reopen_output: bool,
     output_retried: bool,
     // Some consumes the single expiry retry for this load; retain history intent.
-    expiry_retry_new_history: Option<bool>,
+    source_retry_new_history: Option<bool>,
     last_unmuted_volume: Option<f32>,
     pub sidebar_expanded: bool,
     pub liked_view: i32,
@@ -422,7 +422,7 @@ impl Desktop {
             return Ok(Self {
                 last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
                 output_retried: false,
-                expiry_retry_new_history: None,
+                source_retry_new_history: None,
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 providers: Default::default(),
@@ -479,7 +479,7 @@ impl Desktop {
             output_monitor: Default::default(),
             reopen_output: false,
             output_retried: false,
-            expiry_retry_new_history: None,
+            source_retry_new_history: None,
             last_unmuted_volume: None,
             player,
             catalog,
@@ -926,7 +926,7 @@ impl Desktop {
             if audio.failed() {
                 let device = audio.output_failed();
                 let submitted = audio.submitted_ms();
-                if audio.expired_read() && self.refresh_expired_audio(false) { return; }
+                if audio.needs_source_refresh() && self.refresh_audio_source(false) { return; }
                 if device && !self.output_retried && submitted > 0
                     && matches!(self.player.status, Status::Playing | Status::Paused)
                 {
@@ -986,7 +986,7 @@ impl Desktop {
         match effect {
             PlayerEffect::Load { session, position_ms } => {
                 let requested = Instant::now();
-                self.expiry_retry_new_history = None;
+                self.source_retry_new_history = None;
                 self.reopen_output = false;
                 self.output_retried = false;
                 self.checkpoint_history(true, true, false);
@@ -1204,13 +1204,13 @@ impl Desktop {
         }
     }
 
-    fn refresh_expired_audio(&mut self, new_history: bool) -> bool {
-        if self.expiry_retry_new_history.is_some()
+    fn refresh_audio_source(&mut self, new_history: bool) -> bool {
+        if self.source_retry_new_history.is_some()
             || !matches!(self.player.status, Status::Playing | Status::Loading) { return false; }
         let Some(track) = self.player.queue().current().cloned() else { return false };
         let session = self.player.queue().session();
-        self.expiry_retry_new_history = Some(new_history);
-        playback_debug(format_args!("stage=expired_stream_refresh session={session} position_ms={:.0}", self.player.position_ms));
+        self.source_retry_new_history = Some(new_history);
+        playback_debug(format_args!("stage=stream_refresh session={session} position_ms={:.0}", self.player.position_ms));
         if let Some(audio) = &self.audio { self.history.restarted_output(audio.submitted_ms()); }
         self.retire_audio();
         self.cancel_prefetch();
@@ -1256,7 +1256,7 @@ impl Desktop {
             }
             Err(error) => {
                 if error == lane_platform::streaming::EXPIRED_PROGRESSIVE_SOURCE
-                    && self.refresh_expired_audio(pending.new_history) { return; }
+                    && self.refresh_audio_source(pending.new_history) { return; }
                 self.history.update(0, true, true, false);
                 playback_debug(format_args!("stage=device_failed session={session} error={error}"));
                 self.player.update_from_audio(session, Status::Error, Some(error));
@@ -1465,7 +1465,7 @@ impl Desktop {
                 Ok(file) => {
                     let path = file.path().to_path_buf();
                     self.schedule_audio(session, self.player.position_ms, path, Some(file),
-                        self.expiry_retry_new_history.unwrap_or(true));
+                        self.source_retry_new_history.unwrap_or(true));
                 }
                 // A look-ahead only attempts directly playable ranges, so
                 // a miss resumes the full foreground chain exactly once.
@@ -1477,7 +1477,7 @@ impl Desktop {
                 }
                 Err(error) => {
                     eprintln!("Remote playback: {error}");
-                    if self.expiry_retry_new_history == Some(false) { self.history.update(0, true, true, false); }
+                    if self.source_retry_new_history == Some(false) { self.history.update(0, true, true, false); }
                     // Keep the requested track selected on terminal source
                     // failure. The listener can retry it or explicitly skip.
                     // Queue advancement is not a substitute for playback.
@@ -1582,15 +1582,15 @@ mod audio_download_tests {
         let session = desktop.player.queue().session();
         desktop.player.position_ms = 42_500.0;
         desktop.player.set_status(Status::Paused, None);
-        assert!(!desktop.refresh_expired_audio(false));
+        assert!(!desktop.refresh_audio_source(false));
         desktop.player.set_status(Status::Playing, None);
-        assert!(desktop.refresh_expired_audio(false));
+        assert!(desktop.refresh_audio_source(false));
         assert_eq!(desktop.player.position_ms, 42_500.0);
         assert_eq!(desktop.player.status, Status::Loading);
         let active = desktop.audio_downloads.active.as_ref().unwrap();
         assert_eq!(active.session, session);
         let cancelled = active.cancelled.clone();
-        assert!(!desktop.refresh_expired_audio(false));
+        assert!(!desktop.refresh_audio_source(false));
         desktop.apply(PlayerEffect::CancelLoad);
         assert!(cancelled.load(Ordering::Relaxed));
     }
