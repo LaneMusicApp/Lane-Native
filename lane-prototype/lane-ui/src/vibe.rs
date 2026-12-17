@@ -810,10 +810,17 @@ fn crop_silk(pixmap: &Pixmap) -> (SharedPixelBuffer<Rgba8Pixel>, [f32; 4]) {
     let mut top = h;
     let mut bottom = 0;
     for (y, row) in pixmap.data().chunks_exact(stride).enumerate() {
-        let mut pixels = row.chunks_exact(4);
-        if let Some(first) = pixels.position(|p| p[3] != 0) {
-            let last = pixels.rposition(|p| p[3] != 0)
-                .map_or(first, |last| first + 1 + last);
+        // Premultiplied transparent margins are all zero. Skip a cache line
+        // at a time, then resolve both edges to the exact original pixel.
+        let skip = row.chunks_exact(64).take_while(|block| **block == [0; 64]).count() * 64;
+        if skip == row.len() { continue; }
+        let tail = &row[skip..];
+        if let Some(first) = tail.chunks_exact(4).position(|p| p[3] != 0) {
+            let first = skip / 4 + first;
+            let trailing = tail.rchunks_exact(64).take_while(|block| **block == [0; 64]).count() * 64;
+            let edge = w - trailing / 4;
+            let last = row[first * 4..edge * 4].chunks_exact(4)
+                .rposition(|p| p[3] != 0).expect("first pixel is covered") + first;
             left = left.min(first);
             right = right.max(last + 1);
             top = top.min(y);
@@ -1211,6 +1218,23 @@ mod tests {
             let mean = sum as f64 / fast.pixmap.data().len() as f64;
             assert!(mean < 3.0, "mean channel error {mean}");
             assert!(fast.pixmap.data().chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        }
+    }
+
+    #[test]
+    fn silk_crop_matches_exact_edges_across_cache_lines() {
+        for width in [15, 16, 17, 47, 64, 129] {
+            let mut pixmap = Pixmap::new(width, 3).unwrap();
+            for x in 0..width {
+                let offset = ((width + x) * 4) as usize;
+                pixmap.data_mut()[offset + 3] = 1;
+                let (pixels, bounds) = crop_silk(&pixmap);
+                let start = x.saturating_sub(1);
+                let end = (x + 2).min(width);
+                assert_eq!(bounds, [start as f32 / width as f32, 0., (end - start) as f32 / width as f32, 1.]);
+                assert_eq!(pixels.as_bytes()[((end - start + x - start) * 4 + 3) as usize], 1);
+                pixmap.data_mut()[offset + 3] = 0;
+            }
         }
     }
 
