@@ -189,7 +189,7 @@ mod tests {
             assert!(release_date(i, "2024-02-29").contains("2024"));
         }
         assert_eq!(release_date(0, "2026-12-05"), "December 5, 2026");
-        assert_eq!(release_date(2, "2026-12-05").replace('\u{a0}', " "), "5 декабря 2026 г.");
+        assert_eq!(release_date(2, "2026-12-05"), "5 декабря 2026\u{202f}г.");
         assert_eq!(release_date(2, "2025-02-29"), "2025-02-29");
     }
 
