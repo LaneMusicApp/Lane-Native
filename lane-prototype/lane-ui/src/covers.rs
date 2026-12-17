@@ -110,6 +110,9 @@ pub struct CoverCache {
     entries: BTreeMap<CoverKey, Entry>,
     lru: VecDeque<CoverKey>,
     pending: HashSet<CoverKey>,
+    // A round portrait and a wide banner use different slots and decoders,
+    // but their original bytes are shared by the account's disk cache.
+    pending_originals: HashMap<CoverKey, (Arc<str>, bool)>,
     requested: usize,
     failed: HashMap<(usize, bool), Instant>,
     decoded_covers: Option<HashSet<usize>>,
@@ -235,6 +238,7 @@ impl CoverCache {
             entries: BTreeMap::new(),
             lru: VecDeque::new(),
             pending: HashSet::new(),
+            pending_originals: HashMap::new(),
             requested: 0,
             failed: HashMap::new(),
             decoded_covers: profile.then(HashSet::new),
@@ -272,14 +276,26 @@ impl CoverCache {
                 self.queue_full = true;
             } else {
                 let request = Request { key, source: source(), target, disk: self.disk.clone(), refresh: None };
-                match self.request_tx.try_send(request) {
-                    Ok(()) => {
-                        self.pending.insert(key);
-                        self.metrics.peak_pending = self.metrics.peak_pending.max(self.pending.len());
-                        self.requested += 1;
+                let original = match &request.source {
+                    CoverSource::Remote(url) | CoverSource::Banner(url)
+                        if request.disk.is_some() && !url.starts_with("data:") => Some(url.clone()),
+                    _ => None,
+                };
+                let waiting = original.as_ref().and_then(|url| self.pending_originals.values_mut()
+                    .find(|(pending, _)| pending == url));
+                if let Some((_, retry)) = waiting {
+                    *retry = true;
+                } else {
+                    match self.request_tx.try_send(request) {
+                        Ok(()) => {
+                            if let Some(url) = original { self.pending_originals.insert(key, (url, false)); }
+                            self.pending.insert(key);
+                            self.metrics.peak_pending = self.metrics.peak_pending.max(self.pending.len());
+                            self.requested += 1;
+                        }
+                        Err(TrySendError::Full(_)) => self.queue_full = true,
+                        Err(TrySendError::Disconnected(_)) => {}
                     }
-                    Err(TrySendError::Full(_)) => self.queue_full = true,
-                    Err(TrySendError::Disconnected(_)) => {}
                 }
             }
         }
@@ -300,6 +316,7 @@ impl CoverCache {
             self.entries.clear();
             self.lru.clear();
             self.failed.clear();
+            self.pending_originals.clear();
             self.deferred.clear();
             self.used = 0;
         }
@@ -319,6 +336,7 @@ impl CoverCache {
         let response = match completion {
             Completion::Deferred(key) => {
                 self.pending.remove(&key);
+                self.pending_originals.remove(&key);
                 self.metrics.deferred += 1;
                 if self.network_pending.load(Ordering::Relaxed) < NETWORK_LIMIT {
                     return Some((key, true));
@@ -341,6 +359,9 @@ impl CoverCache {
         self.metrics.corrupt = self.corrupt.load(Ordering::Relaxed);
         if !refresh { self.pending.remove(&key); }
         let mut retry = self.pending.len() < RETRY_BELOW && std::mem::take(&mut self.queue_full);
+        if !refresh && let Some((_, waiting)) = self.pending_originals.remove(&key) {
+            retry |= waiting;
+        }
         if network {
             self.network_pending.fetch_sub(1, Ordering::Relaxed);
             retry |= !self.deferred.is_empty();
@@ -584,6 +605,32 @@ mod tests {
         }
         assert_eq!(cache.metrics.network_requests, 0);
         println!("Offline inline artwork: {} images × 3 sizes", images.len());
+    }
+
+    #[test]
+    fn simultaneous_artist_portrait_and_banner_fetch_one_original() {
+        let root = std::env::temp_dir().join(format!("lane-artist-{:016x}", fastrand::u64(..)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = CoverCache::with_fetch(1024 * 1024, true, |_, _| {
+            let mut png = Cursor::new(Vec::new());
+            image::RgbaImage::new(192, 80).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            Ok(Some((png.into_inner(), String::new())))
+        }, move || { let _ = tx.send(()); });
+        cache.disk = Some(ArtworkCache::new(&root, "synthetic"));
+        let url = "https://example.invalid/artist";
+        let portrait = CoverKey { cover: 0, size: 64, corner_radius: 32, blurred: false };
+        let banner = CoverKey { cover: 1, size: 192, corner_radius: 0, blurred: false };
+        cache.get_or_request(portrait, || CoverSource::Remote(url.into()));
+        cache.get_or_request(banner, || CoverSource::Banner(url.into()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cache.poll(), Some((portrait, true)));
+        cache.get_or_request(banner, || CoverSource::Banner(url.into()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cache.poll().unwrap().0, banner);
+        assert_eq!(cache.pixels(banner).unwrap().height(), 80);
+        assert_eq!(cache.pixels(portrait).unwrap().height(), 64);
+        assert_eq!(cache.metrics.network_requests, 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
