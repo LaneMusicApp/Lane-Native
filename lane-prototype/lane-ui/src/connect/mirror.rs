@@ -55,6 +55,17 @@ impl Mirror {
         (self.position_ms + elapsed).min(self.queue[0].duration_ms)
     }
 
+    /// The remote device's authoritative transport for integrations such as
+    /// Discord RPC. The local player is deliberately paused while a mirror is
+    /// active, so its queue/status must never be used instead of this view.
+    pub(crate) fn now_playing(&self) -> (Track, bool, bool, f64, f32) {
+        (self.queue[0].clone(), self.playing, self.loading, self.position(), self.rate)
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(crate) fn publish(&self, app: &App) {
         let position = self.position();
         let duration = self.queue[0].duration_ms;
@@ -155,6 +166,19 @@ impl Mirror {
         self.dirty.set(true);
         self.commands.push(json!({"type":"reorder","fromIndex":from-1,"toIndex":to-1}));
     }
+}
+
+#[test]
+fn now_playing_exposes_remote_transport() {
+    let data = json!({"track":{"id":"phone:1","title":"Remote","artists":"Artist","durationMs":12000},
+        "positionMs":3000,"status":"playing","rate":1.5,"at":now()});
+    let mirror = Mirror::snapshot("phone", 1, &data).unwrap();
+    let (track, playing, loading, position, rate) = mirror.now_playing();
+    assert_eq!(track.id, "phone:1");
+    assert!(playing && !loading);
+    assert!(position >= 3000.0 && position <= 30100.0);
+    assert_eq!(rate, 1.5);
+    assert_eq!(mirror.id(), "phone");
 }
 
 #[test]

@@ -731,6 +731,12 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     assert_eq!(app.get_now_title(), "Remote track");
     assert!(app.get_playing());
     assert_eq!(state.mirror.as_ref().unwrap().queue.len(), 2);
+    // The phone is the active device: Discord must follow it, not the local
+    // queue that was paused when the snapshot arrived.
+    let (device, track, transport) = crate::discord::active_snapshot(state).expect("discord presence");
+    assert_eq!(device, "fixture");
+    assert_eq!(track, "fixture:phone");
+    assert_eq!(transport, crate::discord::PresenceState::Playing);
     let local_count = state.desktop.player.queue().entries().len();
     let local_session = state.desktop.player.queue().session();
     state.enqueue(&[0], true);
@@ -766,12 +772,17 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     paused["state"]["seq"] = json!(7);
     session.receive(ui, state, paused);
     assert!(!app.get_playing() && state.mirror.is_some());
+    let (device, track, transport) = crate::discord::active_snapshot(state).expect("discord presence");
+    assert_eq!(device, "fixture", "a paused phone must not fall back to the stale local player");
+    assert_eq!(track, "fixture:phone");
+    assert_eq!(transport, crate::discord::PresenceState::Paused);
     session.select(&settings, state, -1);
     let request = replies.try_recv().unwrap();
     assert_eq!(request["to"], "fixture");
     assert_eq!(request["action"], json!({"type":"transfer","to":local}));
     session.receive(ui, state, json!({"t":"bye","from":heartbeat}));
     assert!(state.mirror.is_none());
+    assert_eq!(crate::discord::active_snapshot(state).map(|(device, _, _)| device).as_deref(), Some("local"));
     session.receive(ui, state, json!({"t":"hello","from":peer}));
     assert!(
         session.peers.is_empty(),
