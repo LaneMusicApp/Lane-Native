@@ -1598,14 +1598,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             ])
             .collect(),
     ));
-    settings.set_version(
-        if env!("CARGO_PKG_VERSION") == "0.0.0" {
-            "Development build"
-        } else {
-            concat!("Oryva · ", env!("CARGO_PKG_VERSION"))
-        }
-        .into(),
-    );
+    settings.set_version(concat!("Oryva Native · ", env!("CARGO_PKG_VERSION")).into());
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
         settings.set_about_links_available(true);
@@ -2020,7 +2013,7 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
                         let _ = slint::spawn_local(async move {
                             let chosen = rfd::AsyncFileDialog::new()
                                 .add_filter("JSON report", &["json"])
-                                .set_file_name(format!("lane-connectivity-{}.json", time.format("%Y%m%d-%H%M%S")))
+                                .set_file_name(format!("oryva-connectivity-{}.json", time.format("%Y%m%d-%H%M%S")))
                                 .save_file()
                                 .await;
                             let settings = ui.global::<Settings>();

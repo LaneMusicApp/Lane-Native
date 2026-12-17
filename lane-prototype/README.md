@@ -33,7 +33,8 @@ install -m 755 scripts/launch ~/.local/opt/lane-native/launch
 ln -sfn "$(git rev-parse --path-format=absolute --git-common-dir)" ~/.local/opt/lane-native/repository
 ln -sfn ../opt/lane-native/launch ~/.local/bin/lane-native
 ln -sfn lane-native ~/.local/bin/oryva
-install -Dm644 lane-ui/ui/icons/oryva.png ~/.local/share/icons/hicolor/256x256/apps/oryva.png
+ln -sfn lane-native ~/.local/bin/oryva-native
+install -Dm644 lane-ui/ui/icons/oryva.png ~/.local/share/icons/hicolor/256x256/apps/oryva-native.png
 install -Dm644 scripts/lane-native.desktop ~/.local/share/applications/lane-native.desktop
 lane-native --which
 lane-native --build
