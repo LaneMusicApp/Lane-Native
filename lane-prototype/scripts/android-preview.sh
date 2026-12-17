@@ -12,8 +12,13 @@ out=$(realpath "$out")
 stage=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 export CARGO_PROFILE_DEV_DEBUG=0
-cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 -o "$stage/lib" \
-    rustc --locked -p lane-ui --lib --crate-type cdylib -j 2
+declare -A targets=([arm64-v8a]=aarch64-linux-android [armeabi-v7a]=armv7-linux-androideabi)
+for abi in arm64-v8a armeabi-v7a; do
+    # Skia's Android C++ bindings require API 26 (including strtod_l).
+    cargo ndk -t "$abi" -p 26 rustc --locked -p lane-ui --lib --crate-type cdylib -j 2
+    install -Dm755 "${CARGO_TARGET_DIR:-target}/${targets[$abi]}/debug/liblane_ui.so" \
+        "$stage/lib/$abi/liblane_ui.so"
+done
 mkdir -p "$stage/res/drawable"
 cp lane-ui/ui/icons/oryva.png "$stage/res/drawable/"
 "$tools/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"

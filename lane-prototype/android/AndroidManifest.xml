@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.oryva.nativepreview" android:versionCode="1" android:versionName="2.0.0-dev">
-    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35"/>
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <application android:hasCode="false" android:allowBackup="false"
         android:label="Oryva Native" android:icon="@drawable/oryva"
