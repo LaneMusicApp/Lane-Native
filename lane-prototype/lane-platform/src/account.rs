@@ -92,6 +92,8 @@ fn expiry_ms(value: &Value) -> Option<i64> {
 struct Session {
     backend: Backend,
     tokens: Tokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_deadline_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -293,9 +295,23 @@ impl AccountClient {
                 return Ok(None);
             };
             let saved = Zeroizing::new(saved);
-            self.session = Some(serde_json::from_str(&saved).map_err(|_| Error::InvalidResponse)?);
+            self.restore_saved(&saved, now_ms(), Instant::now())?;
         }
         self.me().map(Some)
+    }
+
+    fn restore_saved(&mut self, saved: &str, wall_ms: i64, now: Instant) -> Result<(), Error> {
+        let session: Session = serde_json::from_str(saved).map_err(|_| Error::InvalidResponse)?;
+        // A restart must not grant a fresh window. Keep even a spent marker
+        // so another timeout for the same token cannot start the timer again.
+        self.recovery_until = session.recovery_deadline_ms.map(|deadline| {
+            match deadline.saturating_sub(wall_ms) {
+                ms @ 1..=120_000 => now + Duration::from_millis(ms as u64),
+                _ => now,
+            }
+        });
+        self.session = Some(session);
+        Ok(())
     }
 
     pub fn login(&mut self, email: &str, password: &str) -> Result<User, Error> {
@@ -354,6 +370,7 @@ impl AccountClient {
         self.session = Some(Session {
             backend,
             tokens: response.tokens,
+            recovery_deadline_ms: None,
         });
         self.session_dirty = true;
         self.refresh_cooldown = None;
@@ -522,8 +539,15 @@ impl AccountClient {
             Err(error) => {
                 // A missing or malformed success body can hide server-side rotation.
                 // Match the server replay window, including repeated rejections.
-                if matches!(error, Error::Network | Error::Timeout | Error::InvalidResponse) {
-                    self.recovery_until.get_or_insert(now + Duration::from_secs(120));
+                if self.recovery_until.is_none()
+                    && matches!(error, Error::Network | Error::Timeout | Error::InvalidResponse)
+                {
+                    self.recovery_until = Some(now + Duration::from_secs(120));
+                    if let Some(session) = self.session.as_mut() {
+                        session.recovery_deadline_ms = Some(now_ms() + 120_000);
+                    }
+                    self.session_dirty = true;
+                    let _ = self.save_session();
                 }
                 let delay = match &error {
                     Error::Http {
@@ -547,6 +571,7 @@ impl AccountClient {
         }
         self.session = Some(Session {
             backend: session.backend,
+            recovery_deadline_ms: session.recovery_deadline_ms.filter(|_| self.recovery_until.is_some()),
             tokens,
         });
         self.session_dirty = true;
@@ -1578,6 +1603,7 @@ mod tests {
         client.session = Some(Session {
             backend: Backend::Hyprr,
             tokens: serde_json::from_value(json!({"accessToken":"a","refreshToken":"r"})).unwrap(),
+            recovery_deadline_ms: None,
         });
         client.session_dirty = true;
         client.save_session().unwrap();
@@ -1619,6 +1645,28 @@ mod tests {
         })));
         assert!(client.has_session());
         assert_eq!(client.refresh_cooldown.unwrap().0, now + Duration::from_secs(43));
+    }
+
+    #[test]
+    fn restart_preserves_only_remaining_refresh_recovery_time() {
+        let now = Instant::now();
+        let mut client = fixture_client();
+        let old = client.vault.get_password("", "").unwrap().unwrap();
+        client.restore_saved(&old, 0, now).unwrap();
+        assert!(client.recovery_until.is_none());
+        client.finish_refresh(Err(Error::Timeout), now).unwrap_err();
+        let saved = client.vault.get_password("", "").unwrap().unwrap();
+        let end = serde_json::from_str::<Session>(&saved).unwrap().recovery_deadline_ms.unwrap();
+        let mut restarted = fixture_client();
+        restarted.restore_saved(&saved, end - 5000, now).unwrap();
+        let denied = || rejection(401, ErrorCode::InvalidRefreshToken);
+        assert!(matches!(restarted.finish_refresh(denied(), now), Err(Error::Network)));
+        assert!(restarted.has_session());
+        restarted.restore_saved(&saved, end, now).unwrap();
+        restarted.finish_refresh(Err(Error::Timeout), now).unwrap_err();
+        assert!(matches!(restarted.finish_refresh(denied(), now), Err(Error::Expired)));
+        restarted.restore_saved(&saved, end - 120_001, now).unwrap();
+        assert!(matches!(restarted.finish_refresh(denied(), now), Err(Error::Expired)));
     }
 
     #[test]
@@ -1671,6 +1719,7 @@ mod tests {
         let saved = client.vault.get_password("", "").unwrap().unwrap();
         let restored: Session = serde_json::from_str(&saved).unwrap();
         assert!(restored.tokens.refresh_token == "s" && restored.tokens.access_token == "b");
+        assert!(restored.recovery_deadline_ms.is_none());
         assert!(client.refresh_cooldown.is_none() && client.recovery_until.is_none());
     }
 
