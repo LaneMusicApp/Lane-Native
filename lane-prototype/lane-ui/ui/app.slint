@@ -2748,8 +2748,13 @@ component FullscreenPlayer inherits Rectangle {
     property <bool> vertical;
     changed has-lyrics => { if !pending { self.vertical = has-lyrics; } }
     changed pending => { if !pending { self.vertical = has-lyrics; } }
-    property <length> cover-size: vertical ? min(self.width / 2 - 66px, self.height * 0.54, 460px) : min(self.height * 0.28, self.width * 0.26, 340px);
-    property <length> controls-width: vertical ? self.cover-size : min(self.width * 0.46, 544px);
+    // Queue width already animates. Only animate the lyrics transition here:
+    // independent lazy animations let the credits lag behind the artwork.
+    property <float> stack: vertical ? 1 : 0;
+    animate stack { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    property <length> cover-size: stack * min(self.width / 2 - 66px, self.height * 0.54, 460px)
+        + (1 - stack) * min(self.height * 0.28, self.width * 0.26, 340px);
+    property <length> controls-width: stack * self.cover-size + (1 - stack) * min(self.width * 0.46, 544px);
     property <length> gap: clamp(self.width * 0.04, 24px, 56px);
     background: #0a0a0a;
     clip: true;
@@ -2793,11 +2798,10 @@ component FullscreenPlayer inherits Rectangle {
         y: 54px; height: parent.height - 84px;
     }
     row := Rectangle {
-        x: (root.vertical ? (parent.width - 32px) / 2 - self.width : parent.width - self.width) / 2;
+        x: (parent.width - root.stack * (parent.width + 32px) / 2 - self.width) / 2;
         y: (parent.height - self.height) / 2 + 12px;
-        width: root.vertical ? root.cover-size : root.cover-size + root.controls-width + root.gap;
-        height: root.cover-size + (root.vertical ? 205px : 0px);
-        animate x, y { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        width: root.cover-size + (1 - root.stack) * (root.controls-width + root.gap);
+        height: root.cover-size + root.stack * 205px;
         // Slint multiplies the shadow by the source rectangle's alpha.
         // Cast it from an opaque plate, independent of the artwork placeholder.
         Rectangle {
@@ -2807,17 +2811,15 @@ component FullscreenPlayer inherits Rectangle {
         }
         art := CoverArt {
             x: 0px; y: 0px; width: root.cover-size; height: self.width;
-            animate width { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
             radius: 16px; cover-slot: root.cover-slot; background: #0003;
             if root.cover-slot == 0: Image {
                 source: @image-url("icons/music.svg"); width: 64px; height: 64px; colorize: #fff6;
             }
         }
         controls := Rectangle {
-            x: root.vertical ? 0px : root.cover-size + root.gap;
-            y: root.vertical ? root.cover-size + 24px : (parent.height - self.height) / 2;
-            width: root.controls-width; height: root.vertical ? 181px : 197px;
-            animate x, y, width { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            x: (1 - root.stack) * (root.cover-size + root.gap);
+            y: root.stack * (root.cover-size + 24px) + (1 - root.stack) * (root.cover-size - self.height) / 2;
+            width: root.controls-width; height: 197px - root.stack * 16px;
             TouchArea {}
             PlayerTitle {
                 x: 0px; y: 0px; width: parent.width - 52px; height: 27px;
