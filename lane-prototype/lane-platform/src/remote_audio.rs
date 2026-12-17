@@ -144,9 +144,7 @@ impl RemoteAudio {
         if length_hint.is_some_and(|len| len == 0 || len > MAX_BYTES) { return Err("Remote audio size is unsupported".into()); }
         // Unknown-length MP3s also reuse the decoder prefix. RFC 9110 permits
         // clipping the requested interval at the actual end of a short file.
-        let end = length_hint.map_or(STARTUP_BYTES - 1, |len| {
-            if len > STARTUP_BYTES { STARTUP_BYTES - 1 } else { 63.min(len.saturating_sub(1)) }
-        });
+        let end = length_hint.unwrap_or(STARTUP_BYTES).min(STARTUP_BYTES) - 1;
         for mode in [RangeMode::Header, RangeMode::Query] {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
             // Do not retry a refusal or rate-limit via an alternate request
@@ -166,7 +164,7 @@ impl RemoteAudio {
                 if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
                 let mut cached = RangeCache::new();
                 // A clipped prefix can already cover the entire recording.
-                if (end + 1 == STARTUP_BYTES || length_hint.is_none()) && let Some(cache) = cached.as_mut() {
+                if let Some(cache) = cached.as_mut() {
                     if cache.record(0, &prefix).is_err() { cached = None; }
                 }
                 crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={}", prefix.len(), cached.as_ref().is_some_and(|cache| !cache.covered.is_empty())));
@@ -788,17 +786,27 @@ mod tests {
 
     #[test]
     fn unknown_length_mp3_reuses_clipped_prefix() {
+        short_mp3_from_one_request(None, 65535);
+    }
+
+    #[test]
+    fn known_short_audio_survives_disconnect_after_probe() {
+        short_mp3_from_one_request(Some(6), 5);
+    }
+
+    fn short_mp3_from_one_request(hint: Option<u64>, end: u64) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/mp3", listener.local_addr().unwrap())).unwrap();
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let headers = BufReader::new(&socket).lines().map(Result::unwrap)
                 .take_while(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
-            assert!(headers.to_ascii_lowercase().contains("range: bytes=0-65535"));
+            let range = format!("range: bytes=0-{end}");
+            assert!(headers.lines().any(|line| line.eq_ignore_ascii_case(&range)));
             write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\nID3abc").unwrap();
         });
         let remote = RemoteAudio::probe(Client::builder().no_proxy().build().unwrap(), url,
-            "Lane test", None, &AtomicBool::new(false)).unwrap();
+            "Lane test", hint, &AtomicBool::new(false)).unwrap();
         server.join().unwrap();
         let mut data = Vec::new();
         remote.open(Default::default()).read_to_end(&mut data).unwrap();
