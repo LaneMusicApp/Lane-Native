@@ -2274,6 +2274,26 @@ mod menu_tests {
     }
 
     #[test]
+    fn public_announcement_dismisses_without_unlocking_or_navigating() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1100, 705));
+        ui.global::<Auth>().set_locked(true);
+        ui.global::<App>().set_page(3);
+        ui.show().unwrap();
+        ui.set_announcement_title("Service".into());
+        ui.set_announcement_text("Synthetic notice".into());
+        ui.set_announcement_visible(true);
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 1053., 94.);
+        assert!(!ui.get_announcement_visible());
+        assert!(ui.global::<Auth>().get_locked());
+        assert_eq!(ui.global::<App>().get_page(), 3);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn create_playlist_modal_handles_submit_busy_and_escape_without_navigation() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();

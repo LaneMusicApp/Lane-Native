@@ -12,6 +12,7 @@
 slint::include_modules!();
 
 mod account;
+mod announcements;
 mod audio_lifecycle;
 mod collections;
 mod backdrop;
@@ -1518,7 +1519,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if parity {
         prepare_parity(&ui, &state);
     }
-    let mut timers = install_timers(&ui, state.clone(), &options, stats.clone());
+    let mut timers = install_timers(&ui, state.clone(), &options, stats.clone(),
+        account_enabled && options.scenario == "idle");
     if options.scenario == "idle" && !parity {
         startup::install(&ui, &state);
     }
@@ -3349,6 +3351,7 @@ fn install_timers(
     state: Rc<RefCell<State>>,
     options: &Options,
     stats: Rc<RefCell<FrameStats>>,
+    online_desktop: bool,
 ) -> Vec<Timer> {
     let mut timers = Vec::new();
     let weak = ui.as_weak();
@@ -3393,8 +3396,10 @@ fn install_timers(
         let mut last_save = Instant::now();
         let mut last_reclaim = Instant::now();
         let mut last_history_flush = Instant::now();
+        let mut announcements = online_desktop.then(|| announcements::poller(ui));
         timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
             let Some(ui) = weak.upgrade() else { return };
+            if let Some(poll) = &mut announcements { poll(); }
             ui.set_window_visible(ui.window().is_visible() && !ui.window().is_minimized());
             let scale = ui.window().scale_factor();
             let width = ui.window().size().width as f32 / scale;
