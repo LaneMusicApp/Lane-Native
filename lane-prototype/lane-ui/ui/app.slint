@@ -7626,6 +7626,7 @@ export component MainWindow inherits Window {
         }
         login := LoginScreen {
             z: 4; visible: Auth.locked && !root.loading;
+            mobile: root.mobile;
             edge-to-edge: Shell.edge-to-edge;
             maximized: Shell.maximized;
             drag(double) => { root.drag-window(double); }

@@ -110,6 +110,7 @@ export component AccountButton inherits Rectangle {
 }
 
 component LoginField inherits Rectangle {
+    out property <bool> editing: self.visible && editor.has-focus;
     in property <string> label;
     in property <string> placeholder;
     in property <bool> secret;
@@ -193,6 +194,7 @@ component LoginField inherits Rectangle {
 }
 
 export component LoginScreen inherits Rectangle {
+    in property <bool> mobile;
     in property <bool> edge-to-edge;
     in property <bool> maximized;
     callback drag(bool);
@@ -272,7 +274,7 @@ export component LoginScreen inherits Rectangle {
         running: false; interval: 16ms;
         triggered => {
             self.stop();
-            if root.ready {
+            if root.ready && !root.mobile {
                 if root.profile { handle.activate(); }
                 else if root.verifying { code.activate(); }
                 else if root.changing { secret.activate(); }
@@ -316,8 +318,13 @@ export component LoginScreen inherits Rectangle {
     }
     Image { width: 100%; height: 100%; source: @image-url("icons/login-background.svg"); image-fit: fill; }
     Rectangle {
+        // NativeActivity can overlay the keyboard without resizing the surface.
+        // Keep the form high while editing rather than opening the IME on load.
+        property <bool> typing: root.mobile && (address.editing || secret.editing ||
+            confirmation.editing || handle.editing || display-name.editing || code.editing);
+        property <length> centered-y: (parent.height - self.height) / 2;
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 + (root.entering ? 8px : 0px);
+        y: (self.typing ? min(self.centered-y, 48px) : self.centered-y) + (root.entering ? 8px : 0px);
         width: min(780px, parent.width - 32px);
         height: max(398px, form.height + 68px);
         opacity: root.entering ? 0 : 1;
