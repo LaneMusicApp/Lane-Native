@@ -507,6 +507,7 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
     let mut step = 0;
     let mut paused_ms = 0;
     let mut resumed_ms = 0;
+    let mut before_reorder = None;
     let mut opened_at = Instant::now();
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(220), move || {
@@ -554,6 +555,12 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 assert_eq!(app.get_now_index(), 1);
             }
             6 if app.get_now_index() == 1 && playing && submitted >= 400 => {
+                assert_eq!(app.get_queue_position(), 1);
+                let first = state.borrow().desktop.audio.as_ref().unwrap().first_output_at().unwrap();
+                before_reorder = Some((first, submitted));
+                app.invoke_reorder_queue(1, 0);
+                assert_eq!(app.get_queue_position(), 0);
+                assert_eq!(app.get_now_index(), 1);
                 let shuffle = app.get_shuffle();
                 click(window, width - 277.0, player_y);
                 assert_ne!(app.get_shuffle(), shuffle, "mini shuffle");
@@ -577,6 +584,13 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 opened_at = Instant::now();
             }
             7 if opened_at.elapsed() > Duration::from_millis(350) && playing => {
+                let (first, prior_pcm) = before_reorder.unwrap();
+                assert_eq!(state.borrow().desktop.audio.as_ref().unwrap().first_output_at(), Some(first));
+                assert!(submitted > prior_pcm, "PCM stopped on active queue reorder");
+                assert_eq!(app.get_now_index(), 1);
+                app.invoke_reorder_queue(0, 1);
+                assert_eq!(app.get_queue_position(), 1);
+                println!("QUEUE_TRANSPORT_SMOKE_OK same_output=true pcm_advanced=true");
                 let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
                 let bounds: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
                 let x = bounds[0] + cover[0] + cover[2] + (bounds[2] * 0.04).clamp(24., 56.);
