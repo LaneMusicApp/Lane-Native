@@ -2,7 +2,8 @@
 use super::{cover, explicit, linked_artist, search_item, text, values};
 use crate::catalog::{Catalog, LANE_API, read_json, send, valid_id};
 use lane_core::catalog::{
-    Album, AlbumCredit, AlbumDetails, ApiTrack, Artist, ArtistCredit, ArtistDetails, ArtistRelease, DetailKind, Details, SearchResult,
+    Album, AlbumCredit, AlbumDetails, ApiTrack, Artist, ArtistCredit, ArtistDetails, ArtistRelease,
+    DetailKind, Details, SearchResult,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -138,57 +139,7 @@ fn shelves(body: &Value) -> Option<Shelves> {
             }
             _ => return,
         };
-        for card in values(&shelf["contents"]) {
-            let item = &card["musicTwoRowItemRenderer"];
-            let Some(title) = text(&item["title"]) else {
-                continue;
-            };
-            let Some(id) = item
-                .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
-                .or_else(|| item.pointer("/navigationEndpoint/browseEndpoint/browseId"))
-                .and_then(Value::as_str)
-                .filter(|id| {
-                    valid_id(id)
-                        && ["MPRE", "MPL", "OLAK"]
-                            .iter()
-                            .any(|prefix| id.starts_with(prefix))
-                })
-            else {
-                continue;
-            };
-            let parts = || {
-                values(&item["subtitle"]["runs"])
-                    .iter()
-                    .filter_map(|run| run["text"].as_str())
-            };
-            let year = parts()
-                .find_map(|s| (s.len() == 4).then(|| s.parse::<u16>().ok()).flatten())
-                .map(f64::from);
-            let release_date = item["releaseDate"]
-                .as_str()
-                .into_iter()
-                .chain(parts())
-                .find(|s| s.as_bytes().get(4) == Some(&b'-') && s.len() >= 10)
-                .map(str::to_owned);
-            let kind = if index == 0 {
-                "album"
-            } else if parts().any(|s| s.eq_ignore_ascii_case("ep")) {
-                "ep"
-            } else {
-                "single"
-            };
-            result[index].push(ArtistRelease {
-                id: id.into(),
-                title,
-                year,
-                release_date,
-                cover: cover(&item["thumbnailRenderer"]),
-                explicit: Some(explicit(item)),
-                total_tracks: None,
-                track_count: None,
-                release_type: Some(kind.into()),
-            });
-        }
+        result[index].extend(release_cards(&shelf["contents"], index));
     });
     result
         .iter()
@@ -196,56 +147,199 @@ fn shelves(body: &Value) -> Option<Shelves> {
         .then_some(result)
 }
 
+fn release_cards(items: &Value, index: usize) -> Vec<ArtistRelease> {
+    let mut releases = Vec::new();
+    for card in values(items) {
+        let item = &card["musicTwoRowItemRenderer"];
+        let Some(title) = text(&item["title"]) else {
+            continue;
+        };
+        let Some(id) = item
+            .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
+            .or_else(|| item.pointer("/navigationEndpoint/browseEndpoint/browseId"))
+            .and_then(Value::as_str)
+            .filter(|id| {
+                valid_id(id)
+                    && ["MPRE", "MPL", "OLAK"]
+                        .iter()
+                        .any(|prefix| id.starts_with(prefix))
+            })
+        else {
+            continue;
+        };
+        let parts = || {
+            values(&item["subtitle"]["runs"])
+                .iter()
+                .filter_map(|run| run["text"].as_str())
+        };
+        let year = parts()
+            .find_map(|s| (s.len() == 4).then(|| s.parse::<u16>().ok()).flatten())
+            .map(f64::from);
+        let release_date = item["releaseDate"]
+            .as_str()
+            .into_iter()
+            .chain(parts())
+            .find(|s| s.as_bytes().get(4) == Some(&b'-') && s.len() >= 10)
+            .map(str::to_owned);
+        let kind = if index == 0 {
+            "album"
+        } else if parts().any(|s| s.eq_ignore_ascii_case("ep")) {
+            "ep"
+        } else {
+            "single"
+        };
+        releases.push(ArtistRelease {
+            id: id.into(),
+            title,
+            year,
+            release_date,
+            cover: cover(&item["thumbnailRenderer"]),
+            explicit: Some(explicit(item)),
+            total_tracks: None,
+            track_count: None,
+            release_type: Some(kind.into()),
+        });
+    }
+    releases
+}
+
+fn compact_count(label: &str) -> Option<f64> {
+    let label = label.trim();
+    let end = label
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+        .unwrap_or(label.len());
+    let number = label[..end].replace(',', "").parse::<f64>().ok()?;
+    let multiplier = match label[end..]
+        .split_whitespace()
+        .next()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "k" | "thousand" => 1e3,
+        "m" | "million" => 1e6,
+        "b" | "billion" => 1e9,
+        _ => 1.,
+    };
+    Some(number * multiplier)
+}
+
 fn artist_tracks(shelf: &Value, artist: &Artist) -> Vec<ApiTrack> {
     let mut seen = std::collections::HashSet::new();
-    values(&shelf["contents"]).iter().filter_map(|item| {
-        let row = item.get("musicResponsiveListItemRenderer")?;
-        let SearchResult::Track { mut track, .. } = search_item(row, false)? else { return None };
-        if !seen.insert(track.id.clone()) { return None; }
-        if track.artists.is_empty() {
-            track.artists.push(ArtistCredit { id: artist.id.clone(), name: artist.name.clone() });
-        }
-        // Artist shelves put the album in its own column, unlike search.
-        if track.album.is_none() {
-            track.album = values(&row["flexColumns"]).iter().skip(2).find_map(|column| {
-                let run = column.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0")?;
-                let id = run.pointer("/navigationEndpoint/browseEndpoint/browseId")?.as_str()?;
-                if !valid_id(id) || !id.starts_with("MPRE") { return None; }
-                Some(AlbumCredit { id: id.into(), title: run["text"].as_str()?.into() })
-            });
-        }
-        Some(ApiTrack { track, kind: None, viewer: None })
-    }).collect()
+    values(&shelf["contents"])
+        .iter()
+        .filter_map(|item| {
+            let row = item.get("musicResponsiveListItemRenderer")?;
+            let SearchResult::Track { mut track, .. } = search_item(row, false)? else {
+                return None;
+            };
+            if !seen.insert(track.id.clone()) {
+                return None;
+            }
+            track.plays = values(&row["flexColumns"])
+                .iter()
+                .skip(2)
+                .find_map(|column| {
+                    let label = text(&column["musicResponsiveListItemFlexColumnRenderer"]["text"])?;
+                    label.ends_with(" plays").then(|| compact_count(&label))?
+                });
+            if track.artists.is_empty() {
+                track.artists.push(ArtistCredit {
+                    id: artist.id.clone(),
+                    name: artist.name.clone(),
+                });
+            }
+            // Artist shelves put the album in its own column, unlike search.
+            if track.album.is_none() {
+                track.album = values(&row["flexColumns"])
+                    .iter()
+                    .skip(2)
+                    .find_map(|column| {
+                        let run = column
+                            .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0")?;
+                        let id = run
+                            .pointer("/navigationEndpoint/browseEndpoint/browseId")?
+                            .as_str()?;
+                        if !valid_id(id) || !id.starts_with("MPRE") {
+                            return None;
+                        }
+                        Some(AlbumCredit {
+                            id: id.into(),
+                            title: run["text"].as_str()?.into(),
+                        })
+                    });
+            }
+            Some(ApiTrack {
+                track,
+                kind: None,
+                viewer: None,
+            })
+        })
+        .collect()
 }
 
 fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)> {
-    let header = ["musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer",
-        "musicHeaderRenderer", "musicResponsiveHeaderRenderer"].iter()
-        .find_map(|key| body["header"].get(key))?;
+    let header = [
+        "musicImmersiveHeaderRenderer",
+        "musicVisualHeaderRenderer",
+        "musicHeaderRenderer",
+        "musicResponsiveHeaderRenderer",
+    ]
+    .iter()
+    .find_map(|key| body["header"].get(key))?;
     let artist = Artist {
-        id: id.into(), name: text(&header["title"])?,
+        id: id.into(),
+        name: text(&header["title"])?,
         cover: cover(&header["thumbnail"]).or_else(|| cover(&header["foregroundThumbnail"])),
     };
     let mut tracks = Vec::new();
     let mut more = None;
     walk(&body["contents"], &mut |node| {
-        let Some(shelf) = node.get("musicShelfRenderer") else { return };
-        if !tracks.is_empty() { return; }
+        let Some(shelf) = node.get("musicShelfRenderer") else {
+            return;
+        };
+        if !tracks.is_empty() {
+            return;
+        }
         tracks = artist_tracks(shelf, &artist);
         let endpoint = &shelf["bottomEndpoint"]["browseEndpoint"];
-        if !tracks.is_empty() && endpoint["browseId"].as_str().is_some_and(|s| s.starts_with("VL") && valid_id(s)) {
+        if !tracks.is_empty()
+            && endpoint["browseId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("VL") && valid_id(s))
+        {
             more = Some(endpoint.clone());
         }
     });
     let [albums, singles] = shelves(body).unwrap_or_default();
-    Some((ArtistDetails {
-        artist, tracks, albums, singles, bio: text(&header["description"]),
-        monthly_listeners: text(&header["monthlyListenerCount"]).or_else(|| text(&header["subtitle"])),
-        verified: values(&header["badges"]).iter().any(|b| matches!(
-            b.pointer("/musicInlineBadgeRenderer/icon/iconType").and_then(Value::as_str),
-            Some("CHECK_CIRCLE_THICK" | "VERIFIED" | "OFFICIAL_ARTIST_BADGE"))),
-        genius_image_url: None, genius_aka: None, genius_username: None,
-    }, more))
+    let monthly = text(&header["monthlyListenerCount"])
+        .or_else(|| text(&header["subtitle"]).filter(|s| s.contains("monthly")));
+    // Oryva 1.8.21 marks Music artists with a monthly audience of at least 50k.
+    let popular = monthly
+        .as_deref()
+        .and_then(compact_count)
+        .is_some_and(|n| n >= 50_000.);
+    Some((
+        ArtistDetails {
+            artist,
+            tracks,
+            albums,
+            singles,
+            bio: text(&header["description"]),
+            monthly_listeners: monthly,
+            verified: popular
+                || values(&header["badges"]).iter().any(|b| {
+                    matches!(
+                        b.pointer("/musicInlineBadgeRenderer/icon/iconType")
+                            .and_then(Value::as_str),
+                        Some("CHECK_CIRCLE_THICK" | "VERIFIED" | "OFFICIAL_ARTIST_BADGE")
+                    )
+                }),
+            genius_image_url: None,
+            genius_aka: None,
+            genius_username: None,
+        },
+        more,
+    ))
 }
 
 fn description_day(description: &str) -> Option<String> {
@@ -379,15 +473,21 @@ impl Catalog {
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
         let mut retried = false;
         loop {
-            let request = self.client.post(url.clone())
+            let request = self
+                .client
+                .post(url.clone())
                 .header(reqwest::header::ACCEPT, "application/json")
                 .timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .json(&body);
             let response = send(request, "Music release")?;
             match read_json(response) {
                 Ok(value) => return Ok(value),
-                Err(error) if error.is_io() && !retried
-                    && deadline.saturating_duration_since(std::time::Instant::now()) > Duration::from_millis(500) => {
+                Err(error)
+                    if error.is_io()
+                        && !retried
+                        && deadline.saturating_duration_since(std::time::Instant::now())
+                            > Duration::from_millis(500) =>
+                {
                     retried = true;
                 }
                 Err(error) => {
@@ -404,28 +504,78 @@ impl Catalog {
 
     fn browse_music(&self, id: &str, params: Option<&str>) -> Result<Value, String> {
         let mut request = json!({
-                "browseId": id, "context": {"client": {"clientName":"WEB_REMIX",
-                    "clientVersion":"1.20260911.08.00", "hl":"en", "gl":"US"}}
-            });
-        if let Some(params) = params { request["params"] = params.into(); }
+            "browseId": id, "context": {"client": {"clientName":"WEB_REMIX",
+                "clientVersion":"1.20260911.08.00", "hl":"en", "gl":"US"}}
+        });
+        if let Some(params) = params {
+            request["params"] = params.into();
+        }
         self.release_request("browse", request)
     }
 
     pub(in crate::catalog) fn music_artist(&self, id: &str) -> Result<Details, String> {
-        let (mut page, more) = artist_page(id, &self.browse_release(id)?)
-            .ok_or("Music: artist unavailable")?;
-        // The linked playlist has durations and the full playback order. A
-        // broken playlist must not discard the artist or the original songs.
-        if let Some(endpoint) = more
-            && let Some(list) = endpoint["browseId"].as_str()
-            && let Ok(body) = self.browse_music(list, endpoint["params"].as_str()) {
-            walk(&body["contents"], &mut |node| {
-                if let Some(shelf) = node.get("musicPlaylistShelfRenderer") {
-                    let tracks = artist_tracks(shelf, &page.artist);
-                    if tracks.len() >= page.tracks.len() { page.tracks = tracks; }
+        let body = self.browse_release(id)?;
+        let (mut page, more) = artist_page(id, &body).ok_or("Music: artist unavailable")?;
+        let mut endpoints = [None, None];
+        walk(&body["contents"], &mut |node| {
+            let title = &node["musicCarouselShelfRenderer"]["header"]["musicCarouselShelfBasicHeaderRenderer"]
+                ["title"];
+            let Some(endpoint) = title.pointer("/runs/0/navigationEndpoint/browseEndpoint") else {
+                return;
+            };
+            let index = match text(title).as_deref() {
+                Some("Albums") => 0,
+                Some("Singles" | "Singles & EPs") => 1,
+                _ => return,
+            };
+            let Some(id) = endpoint["browseId"]
+                .as_str()
+                .filter(|s| valid_id(s) && s.starts_with("MPAD"))
+            else {
+                return;
+            };
+            endpoints[index] = Some((
+                id.to_owned(),
+                endpoint["params"].as_str().map(str::to_owned),
+            ));
+        });
+        std::thread::scope(|scope| {
+            let discs = endpoints.into_iter().enumerate().filter_map(|(index, endpoint)| {
+            let (id, params) = endpoint?;
+            Some((index, scope.spawn(move || {
+                let body = self.browse_music(&id, params.as_deref()).ok()?;
+                let items = body.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/gridRenderer/items")?;
+                Some(release_cards(items, index))
+            })))
+        }).collect::<Vec<_>>();
+            // The linked playlist has durations and the full playback order. A
+            // broken playlist must not discard the artist or the original songs.
+            if let Some(endpoint) = more
+                && let Some(list) = endpoint["browseId"].as_str()
+                && let Ok(body) = self.browse_music(list, endpoint["params"].as_str())
+            {
+                walk(&body["contents"], &mut |node| {
+                    if let Some(shelf) = node.get("musicPlaylistShelfRenderer") {
+                        let tracks = artist_tracks(shelf, &page.artist);
+                        if tracks.len() >= page.tracks.len() {
+                            page.tracks = tracks;
+                        }
+                    }
+                });
+            }
+            for (index, task) in discs {
+                let shelf = if index == 0 {
+                    &mut page.albums
+                } else {
+                    &mut page.singles
+                };
+                if let Ok(Some(items)) = task.join()
+                    && items.len() > shelf.len()
+                {
+                    *shelf = items;
                 }
-            });
-        }
+            }
+        });
         Ok(Details::Artist(page))
     }
 
@@ -500,21 +650,34 @@ mod tests {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut catalog = Catalog::new().unwrap();
-        catalog.client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
-        catalog.lane = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        catalog.client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        catalog.lane = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
         let server = std::thread::spawn(move || {
             for (status, body) in [(200, "{"), (200, "{}"), (429, "{}")] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&socket);
                 for line in reader.by_ref().lines() {
-                    if line.unwrap().is_empty() { break; }
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
                 }
                 reader.read_exact(&mut [0; 2]).unwrap();
                 write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}").unwrap();
             }
         });
-        assert_eq!(catalog.release_request("browse", json!({})).unwrap(), json!({}));
-        assert_eq!(catalog.release_request("browse", json!({})).unwrap_err(), "Music release: HTTP 429");
+        assert_eq!(
+            catalog.release_request("browse", json!({})).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            catalog.release_request("browse", json!({})).unwrap_err(),
+            "Music release: HTTP 429"
+        );
         server.join().unwrap();
     }
 
@@ -544,10 +707,13 @@ mod tests {
         let body = json!({"header":{"musicImmersiveHeaderRenderer":{
             "title":{"runs":[{"text":"Group"}]},
             "description":{"runs":[{"text":"Bio"}]},
-            "monthlyListenerCount":{"runs":[{"text":"12M monthly audience"}]}
+            "monthlyListenerCount":{"runs":[{"text":"12K monthly audience"}]}
         }}});
         let (page, more) = artist_page("UC123", &body).unwrap();
-        assert_eq!(page.monthly_listeners.as_deref(), Some("12M monthly audience"));
+        assert_eq!(
+            page.monthly_listeners.as_deref(),
+            Some("12K monthly audience")
+        );
         assert_eq!(page.bio.as_deref(), Some("Bio"));
         assert!(!page.verified);
         assert!(more.is_none() && page.tracks.is_empty());
@@ -558,12 +724,27 @@ mod tests {
     #[ignore = "public Music metadata and artwork; requires network"]
     fn live_artist_page() {
         let catalog = Catalog::new().unwrap();
-        let Details::Artist(page) = catalog.details(DetailKind::Artist, "UCOmHUn--16B90oW2L6FRR3A").unwrap() else { panic!() };
+        let Details::Artist(page) = catalog
+            .details(DetailKind::Artist, "UCOmHUn--16B90oW2L6FRR3A")
+            .unwrap()
+        else {
+            panic!()
+        };
         assert_eq!(page.artist.name, "BLACKPINK");
-        println!("songs={} albums={} singles={}", page.tracks.len(), page.albums.len(), page.singles.len());
+        assert!(page.verified && page.tracks[0].track.plays.is_some());
+        println!(
+            "songs={} albums={} singles={}",
+            page.tracks.len(),
+            page.albums.len(),
+            page.singles.len()
+        );
         assert!(page.tracks.len() > 5 && page.tracks[0].track.duration_ms > 0.);
         assert!(!page.albums.is_empty() && !page.singles.is_empty());
-        for cover in [page.artist.cover, page.albums[0].cover.clone(), page.tracks[0].track.cover.clone()] {
+        for cover in [
+            page.artist.cover,
+            page.albums[0].cover.clone(),
+            page.tracks[0].track.cover.clone(),
+        ] {
             assert!(!catalog.cover(&cover.unwrap().url).unwrap().is_empty());
         }
     }
