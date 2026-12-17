@@ -8,7 +8,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::sync::mpsc;
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 #[path = "desktop_output.rs"]
 mod desktop_output;
 use std::path::{Path, PathBuf};
@@ -503,7 +503,7 @@ enum OutputSink {
     #[cfg(test)]
     Test(Arc<Mutex<Vec<i16>>>),
     Pipe { stdin: Option<std::process::ChildStdin>, child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize },
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     Native(desktop_output::NativeOutput),
 }
 
@@ -523,9 +523,9 @@ impl OutputSink {
             let result = Self::open_pipe(child, rate, channels, shared);
             return result.map_err(|error| native_error.map_or(error.clone(), |native| format!("{native}; PipeWire fallback: {error}")));
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))]
         { let _ = child; return desktop_output::NativeOutput::open(rate, channels, shared.clone()).map(Self::Native); }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
         { let _ = (child, rate, channels, shared); Err("Audio output is not yet available on this platform".into()) }
     }
 
@@ -564,7 +564,7 @@ impl OutputSink {
                 shared.consumed_pcm();
                 Ok(true)
             }
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
             Self::Native(output) => output.write(samples, shared),
         }
     }
@@ -591,7 +591,7 @@ impl OutputSink {
             }
             #[cfg(not(target_os = "linux"))]
             Self::Pipe { .. } => { let _ = shared; }
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
             Self::Native(output) => output.reset(),
         }
         Ok(())
@@ -607,7 +607,7 @@ impl OutputSink {
                 }
                 wait_for_sink(child, shared)
             }
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
             Self::Native(output) => output.drain(shared),
         }
     }
@@ -1256,7 +1256,7 @@ mod tests {
         assert_eq!(samples.len() % channels, 0);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     #[test]
     #[ignore = "requires a configured output device (CI uses ALSA null)"]
     fn actual_output_transport() {
