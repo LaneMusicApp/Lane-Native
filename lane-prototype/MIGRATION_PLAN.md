@@ -78,6 +78,8 @@ CI Linux/Windows/macOS на точном коммите и проверка на
 
 ### Phase 4 — 17 декабря 2026
 
+Старый самостоятельный Android-прототип Kotlin/Compose (`app/`, корневой Gradle и workflow `android.yml`) удалён: его debug APK не являлся Rust-клиентом Oryva. Rust-адаптеры Android и проверки ARM64/ARMv7 в `rust.yml` сохранены. Полноценная мобильная сборка и проверка на устройствах по-прежнему открыты.
+
 [Матрица 98 пунктов и дополнения 1.8.21](PHASE_4.md). Публичная база
 `794a118`; локальная ветка `phase4-session-audio`. Выпуск 2.0.0 закрыт до
 проверок на устройствах, подтверждения обновления и отката и CI на том же SHA.
@@ -1066,8 +1068,8 @@ Geist зарегистрирован, но в эталоне не назначе
   deep links/share, connectivity diagnostics and safe log export.
 - [ ] E3 (95–97): updater and signed packages, cross-platform CI, migration.
   Android keep package identity/signing lineage (Android 13+ rotation vs
-  7–12 compatibility), iOS signing/entitlements. Existing Kotlin demo is not
-  native product; never ship over stable until verified install/upgrade.
+  7–12 compatibility), iOS signing/entitlements. The obsolete Kotlin demo has been removed;
+  never ship the Rust client over stable until verified install/upgrade.
 - [ ] E4 (98): keep shared backend/site and validate API/schema compatibility,
   release manifest/rollback and public download links; avoid speculative rewrite.
 

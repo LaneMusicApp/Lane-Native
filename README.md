@@ -11,4 +11,6 @@ Oryva is an independent project and is not affiliated with Lane (sklane.com). Ex
 Build and test instructions: [lane-prototype/README.md](lane-prototype/README.md).
 Migration and acceptance gates: [lane-prototype/MIGRATION_PLAN.md](lane-prototype/MIGRATION_PLAN.md).
 
+Android: the obsolete standalone Kotlin/Compose audio demo has been removed. The Rust Android ARM64/ARMv7 platform checks remain in Native Rust CI; they do not produce an installable Oryva APK.
+
 Offline fixtures are synthetic. Do not commit credentials, real account exports, audio downloads or private user data. The existing stable client and backend are unchanged.
