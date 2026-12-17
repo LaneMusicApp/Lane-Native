@@ -267,6 +267,37 @@ mod tests {
     }
 
     #[test]
+    fn account_save_status_strings_are_translated() {
+        for source in [
+            "Restoring session…",
+            "Syncing account…",
+            "Signing out…",
+            "Saving account settings…",
+            "Saving profile…",
+            "Saving playlist…",
+            "Saving playlist order…",
+            "Loading playlist…",
+            "Adding track…",
+            "Updating liked songs…",
+            "Updating Liked Songs…",
+            "Removing track…",
+            "Removing playlist cover…",
+            "Deleting playlist…",
+            "Uploading playlist cover…",
+            "Creating public link…",
+            "Saving…",
+            "Unable to reach the Oryva server. Check your connection and try again.",
+        ] {
+            let row = ROWS.get(source)
+                .unwrap_or_else(|| panic!("missing interface.tsv translation for {source}"));
+            assert_eq!(row.split('\t').count(), 18, "{source}");
+            for value in row.split('\t') {
+                assert!(!value.is_empty(), "{source}: empty translation");
+            }
+        }
+    }
+
+    #[test]
     fn home_titles_and_countries_follow_electron() {
         let sr = index("sr").unwrap();
         let heading = crate::home::heading(lookup(sr, "Country Mixes").into());
