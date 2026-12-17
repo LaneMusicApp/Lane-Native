@@ -140,7 +140,7 @@ impl HomeSnapshot {
         let releases = snapshot.releases.iter().map(|release| ShelfRow {
             title: release.title.as_str().into(),
             subtitle: release.artist.as_str().into(),
-            metadata: release_date_text(&release.release_date).into(),
+            metadata: release.release_date.as_str().into(),
             cover_slot: slots.get(release.cover_url.as_str()).copied().unwrap_or(0),
             explicit: release.explicit,
             index: -1,
@@ -190,20 +190,6 @@ pub fn format_play_stats(play_count: u64, played_duration_ms: Option<f64>) -> St
         }
     }
     formatted
-}
-
-pub(crate) fn release_date_text(date: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let parts: Vec<_> = date.split('-').collect();
-    if let [_, month, day] = parts.as_slice()
-        && let (Ok(month), Ok(day)) = (month.parse::<usize>(), day.parse::<u8>())
-        && let Some(month) = month.checked_sub(1).and_then(|index| MONTHS.get(index))
-    {
-        return format!("{month} {day}");
-    }
-    date.to_owned()
 }
 
 #[cfg(test)]

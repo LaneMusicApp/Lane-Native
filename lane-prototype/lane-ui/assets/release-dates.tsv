@@ -1,0 +1,18 @@
+en	January {d}, {y}	February {d}, {y}	March {d}, {y}	April {d}, {y}	May {d}, {y}	June {d}, {y}	July {d}, {y}	August {d}, {y}	September {d}, {y}	October {d}, {y}	November {d}, {y}	December {d}, {y}
+es	{d} de enero de {y}	{d} de febrero de {y}	{d} de marzo de {y}	{d} de abril de {y}	{d} de mayo de {y}	{d} de junio de {y}	{d} de julio de {y}	{d} de agosto de {y}	{d} de septiembre de {y}	{d} de octubre de {y}	{d} de noviembre de {y}	{d} de diciembre de {y}
+ru	{d} января {y} г.	{d} февраля {y} г.	{d} марта {y} г.	{d} апреля {y} г.	{d} мая {y} г.	{d} июня {y} г.	{d} июля {y} г.	{d} августа {y} г.	{d} сентября {y} г.	{d} октября {y} г.	{d} ноября {y} г.	{d} декабря {y} г.
+uk	{d} січня {y} р.	{d} лютого {y} р.	{d} березня {y} р.	{d} квітня {y} р.	{d} травня {y} р.	{d} червня {y} р.	{d} липня {y} р.	{d} серпня {y} р.	{d} вересня {y} р.	{d} жовтня {y} р.	{d} листопада {y} р.	{d} грудня {y} р.
+de	{d}. Januar {y}	{d}. Februar {y}	{d}. März {y}	{d}. April {y}	{d}. Mai {y}	{d}. Juni {y}	{d}. Juli {y}	{d}. August {y}	{d}. September {y}	{d}. Oktober {y}	{d}. November {y}	{d}. Dezember {y}
+it	{d} gennaio {y}	{d} febbraio {y}	{d} marzo {y}	{d} aprile {y}	{d} maggio {y}	{d} giugno {y}	{d} luglio {y}	{d} agosto {y}	{d} settembre {y}	{d} ottobre {y}	{d} novembre {y}	{d} dicembre {y}
+fr	{d} janvier {y}	{d} février {y}	{d} mars {y}	{d} avril {y}	{d} mai {y}	{d} juin {y}	{d} juillet {y}	{d} août {y}	{d} septembre {y}	{d} octobre {y}	{d} novembre {y}	{d} décembre {y}
+pl	{d} stycznia {y}	{d} lutego {y}	{d} marca {y}	{d} kwietnia {y}	{d} maja {y}	{d} czerwca {y}	{d} lipca {y}	{d} sierpnia {y}	{d} września {y}	{d} października {y}	{d} listopada {y}	{d} grudnia {y}
+tr	{d} Ocak {y}	{d} Şubat {y}	{d} Mart {y}	{d} Nisan {y}	{d} Mayıs {y}	{d} Haziran {y}	{d} Temmuz {y}	{d} Ağustos {y}	{d} Eylül {y}	{d} Ekim {y}	{d} Kasım {y}	{d} Aralık {y}
+pt	{d} de janeiro de {y}	{d} de fevereiro de {y}	{d} de março de {y}	{d} de abril de {y}	{d} de maio de {y}	{d} de junho de {y}	{d} de julho de {y}	{d} de agosto de {y}	{d} de setembro de {y}	{d} de outubro de {y}	{d} de novembro de {y}	{d} de dezembro de {y}
+cs	{d}. ledna {y}	{d}. února {y}	{d}. března {y}	{d}. dubna {y}	{d}. května {y}	{d}. června {y}	{d}. července {y}	{d}. srpna {y}	{d}. září {y}	{d}. října {y}	{d}. listopadu {y}	{d}. prosince {y}
+nl	{d} januari {y}	{d} februari {y}	{d} maart {y}	{d} april {y}	{d} mei {y}	{d} juni {y}	{d} juli {y}	{d} augustus {y}	{d} september {y}	{d} oktober {y}	{d} november {y}	{d} december {y}
+et	{d}. jaanuar {y}	{d}. veebruar {y}	{d}. märts {y}	{d}. aprill {y}	{d}. mai {y}	{d}. juuni {y}	{d}. juuli {y}	{d}. august {y}	{d}. september {y}	{d}. oktoober {y}	{d}. november {y}	{d}. detsember {y}
+sr	{d}. јануар {y}.	{d}. фебруар {y}.	{d}. март {y}.	{d}. април {y}.	{d}. мај {y}.	{d}. јун {y}.	{d}. јул {y}.	{d}. август {y}.	{d}. септембар {y}.	{d}. октобар {y}.	{d}. новембар {y}.	{d}. децембар {y}.
+hr	{d}. siječnja {y}.	{d}. veljače {y}.	{d}. ožujka {y}.	{d}. travnja {y}.	{d}. svibnja {y}.	{d}. lipnja {y}.	{d}. srpnja {y}.	{d}. kolovoza {y}.	{d}. rujna {y}.	{d}. listopada {y}.	{d}. studenoga {y}.	{d}. prosinca {y}.
+ro	{d} ianuarie {y}	{d} februarie {y}	{d} martie {y}	{d} aprilie {y}	{d} mai {y}	{d} iunie {y}	{d} iulie {y}	{d} august {y}	{d} septembrie {y}	{d} octombrie {y}	{d} noiembrie {y}	{d} decembrie {y}
+bg	{d} януари {y} г.	{d} февруари {y} г.	{d} март {y} г.	{d} април {y} г.	{d} май {y} г.	{d} юни {y} г.	{d} юли {y} г.	{d} август {y} г.	{d} септември {y} г.	{d} октомври {y} г.	{d} ноември {y} г.	{d} декември {y} г.
+ru-x-flip	{d} января {y} г.	{d} февраля {y} г.	{d} марта {y} г.	{d} апреля {y} г.	{d} мая {y} г.	{d} июня {y} г.	{d} июля {y} г.	{d} августа {y} г.	{d} сентября {y} г.	{d} октября {y} г.	{d} ноября {y} г.	{d} декабря {y} г.

@@ -3866,7 +3866,7 @@ component HomeShelfCard inherits Rectangle {
     Text {
         x: 0px; y: 223.5px;
         width: parent.width; height: 18px;
-        text: root.entry.metadata; color: Theme.tertiary;
+        text: Language.release-date(Language.selected, root.entry.metadata); color: Theme.tertiary;
         font-size: 12px; overflow: elide; vertical-alignment: center;
     }
     pending-open := Timer {

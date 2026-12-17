@@ -386,7 +386,7 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, toda
         let index = cards.len() as i32;
         let cover_slot = state.register_cover(&release.cover);
         cards.push(ShelfRow { title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
-            metadata: crate::home_snapshot::release_date_text(&release.date).into(),
+            metadata: release.date.as_str().into(),
             cover_slot, explicit: release.item.explicit.unwrap_or(false), index });
         targets.push(CollectionRow { kind: crate::collections::ALBUM, id: release.item.id.as_str().into(),
             title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),

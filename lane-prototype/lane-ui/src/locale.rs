@@ -65,6 +65,18 @@ fn media_count(language: usize, count: i32, tracks: bool) -> SharedString {
         .into()
 }
 
+// Intl.DateTimeFormat(dateStyle: "long").formatToParts in interface.tsv order.
+// Keep the catalog calendar day even when the device is west of UTC.
+fn release_date(language: usize, raw: &str) -> SharedString {
+    use chrono::Datelike;
+    let Ok(day) = raw.parse::<chrono::NaiveDate>() else { return raw.into() };
+    let formats = include_str!("../assets/release-dates.tsv");
+    let row = formats.lines().nth(language).unwrap_or_else(|| formats.lines().next().unwrap());
+    row.split('\t').nth(day.month() as usize).unwrap_or(raw)
+        .replace("{d}", &day.day().to_string())
+        .replace("{y}", &day.year().to_string()).into()
+}
+
 fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
     let Ok(value) = raw.parse::<u64>() else { return "—".into() };
     let code = COPY.lines().next().unwrap().split('\t').nth(language).unwrap_or("en");
@@ -113,6 +125,7 @@ pub(super) fn install(ui: &MainWindow) {
         .unwrap_or(0);
     let language = ui.global::<Language>();
     language.on_profile_stat(|i, raw, duration| profile_stat(i as usize, &raw, duration));
+    language.on_release_date(|i, raw| release_date(i as usize, &raw));
     language.on_song_count(|i, count| media_count(i as usize, count, false));
     language.on_track_count(|i, count| media_count(i as usize, count, true));
     language.on_match_count(|i, count, total| {
@@ -166,6 +179,19 @@ pub(super) fn install(ui: &MainWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_release_dates_follow_the_selected_language() {
+        for (i, code) in COPY.lines().next().unwrap().split('\t').enumerate() {
+            let row = include_str!("../assets/release-dates.tsv").lines().nth(i).unwrap();
+            assert_eq!(row.split('\t').next(), Some(code));
+            assert_eq!(row.split('\t').count(), 13);
+            assert!(release_date(i, "2024-02-29").contains("2024"));
+        }
+        assert_eq!(release_date(0, "2026-12-05"), "December 5, 2026");
+        assert_eq!(release_date(2, "2026-12-05").replace('\u{a0}', " "), "5 декабря 2026 г.");
+        assert_eq!(release_date(2, "2025-02-29"), "2025-02-29");
+    }
 
     #[test]
     fn locale_order_fallback_and_interpolation_are_consistent() {
