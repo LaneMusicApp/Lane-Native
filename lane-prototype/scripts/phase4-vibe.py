@@ -3,6 +3,7 @@
 Requires Weston GL, PipeWire with ALSA plugin, psutil. No microphone or
 system output recording: capture only a temporary named virtual sink.
 """
+import argparse
 import array
 import contextlib
 import math
@@ -43,9 +44,11 @@ def threads(process):
     return values
 
 
-def measure(folder, mode, env):
-    log = folder / f"{mode}.log"
-    options = dict(env, LANE_SLINT_DATA_DIR=str(folder / mode),
+def measure(folder, mode, env, seconds, run=""):
+    label = mode + run
+    log = folder / f"{label}.log"
+    options = dict(env, LANE_SLINT_DATA_DIR=str(folder / label),
+                   LANE_UI_DURATION_MS=str((seconds + 6) * 1000),
                    ALSA_CONFIG_PATH=str(folder / f"{mode}.conf"),
                    LANE_UI_SCENARIO="idle" if mode == "idle" else "vibe-playback")
     with log.open("w") as stream, worker(
@@ -57,10 +60,14 @@ def measure(folder, mode, env):
         start = time.monotonic()
         proc.cpu_percent()
         memory = []
-        for _ in range(30):
-            time.sleep(.2)
-            m = proc.memory_full_info()
-            memory.append((m.rss, m.pss, m.uss))
+        with (folder / f"{label}.tsv").open("w") as trace:
+            print("seconds\trss\tpss\tuss", file=trace)
+            interval = 1 if seconds > 60 else .2
+            while time.monotonic() - start < seconds:
+                time.sleep(interval)
+                m = proc.memory_full_info()
+                memory.append((m.rss, m.pss, m.uss))
+                print(round(time.monotonic() - start, 3), *memory[-1], sep="\t", file=trace, flush=True)
         total = proc.cpu_percent()
         elapsed = time.monotonic() - start
         cpu = {}
@@ -72,13 +79,17 @@ def measure(folder, mode, env):
     text = log.read_text()
     if mode != "idle" and ("stage=first_pcm" not in text or "cpal_alsa_out" not in cpu):
         raise RuntimeError(f"Missing native PCM callback: {log}")
-    print(mode, "CPU", total, "CPAL", round(cpu.get("cpal_alsa_out", 0), 2),
+    print(label, "CPU", total, "CPAL", round(cpu.get("cpal_alsa_out", 0), 2),
           "Vibe", round(cpu.get("lane-vibe-rende", 0), 2),
           "peak RSS/PSS/USS MiB", [round(max(col)/2**20, 1) for col in zip(*memory)],
           re.search(r"FRAME_STATS label=scenario-final .*", text)[0], flush=True)
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--soak", action="store_true", help="three sequential 30 minute clocked playback runs")
+    soak = parser.parse_args().soak
+    seconds = 1800 if soak else 6
     folder = Path(tempfile.mkdtemp(prefix="oryva-vibe-"))
     print(folder, flush=True)
     name = f"oryva_test_{os.getpid()}"
@@ -86,12 +97,13 @@ def main():
     env = dict(PATH=os.environ["PATH"], HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                PIPEWIRE_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"], WAYLAND_DISPLAY="bench",
                LANE_UI_WINDOW_SIZE="1200x780", LANE_UI_OFFLINE="1", LANE_UI_PROFILE="1",
-               LANE_UI_DURATION_MS="12000", LANE_PLAYBACK_DEBUG="1", LANE_UI_ASSETS=str(assets),
+               LANE_PLAYBACK_DEBUG="1", LANE_UI_ASSETS=str(assets),
                LANE_UI_HOME_SNAPSHOT=str(assets / "home-fixture"), LANE_UI_AUDIO_FILE=str(folder / "tone.wav"))
     with wave.open(env["LANE_UI_AUDIO_FILE"], "wb") as wav:
         wav.setparams((2, 2, 48000, 0, "NONE", "NONE"))
         tone = array.array("h", (int(4096 * math.sin(math.tau * 110 * (i//2) / 48000)) for i in range(96000)))
-        wav.writeframes(tone.tobytes() * 20)
+        for _ in range(seconds + 14):
+            wav.writeframesraw(tone.tobytes())
     for mode in ("idle", "null"):
         (folder / f"{mode}.conf").write_text("pcm.!default { type null }\n")
     (folder / "paced.conf").write_text(f'pcm.!default {{ type pipewire playback_node "{name}" }}\n')
@@ -108,27 +120,34 @@ def main():
             time.sleep(.1)
         else:
             raise RuntimeError("Missing Weston socket or virtual output")
-        measure(folder, "idle", env)
-        measure(folder, "null", env)
-        with tempfile.TemporaryFile() as raw, worker([
+        if not soak:
+            measure(folder, "idle", env, seconds)
+            measure(folder, "null", env, seconds)
+        for i in range(3 if soak else 1):
+            check_monitor(folder, name, env, seconds, f"-{i+1}" if soak else "")
+    (folder / "tone.wav").unlink()
+
+
+def check_monitor(folder, name, env, seconds, run):
+    with tempfile.TemporaryFile() as raw, worker([
             "pw-record", "--target", name, "-P", "{ stream.capture.sink=true node.dont-fallback=true }",
             "--raw", "--format", "s16", "--channels", "2", "--rate", "48000", "-"
-        ], stdout=raw) as recorder:
-            measure(folder, "paced", env)
-            recorder.terminate()
-            recorder.wait(timeout=3)
-            raw.seek(0)
-            samples = array.array("h", raw.read())[::2]
-            # Require several seconds of coherent 110 Hz at the sink monitor.
-            matches = 0
-            for start in range(0, len(samples)-47999, 48000):
-                block = samples[start:start+48000]
-                amplitude = abs(sum(x * math.sin(math.tau * 110 * i / 48000) for i, x in enumerate(block))
-                                + 1j * sum(x * math.cos(math.tau * 110 * i / 48000) for i, x in enumerate(block)))
-                matches += amplitude / 24000 > 100
-            print("110 Hz monitor blocks (1 s):", matches)
-            if matches < 5:
-                raise RuntimeError("Virtual output did not reproduce the test tone")
+    ], stdout=raw) as recorder:
+        measure(folder, "paced", env, seconds, run)
+        recorder.terminate()
+        recorder.wait(timeout=3)
+        raw.seek(0)
+        # Downsample the synthetic 110 Hz tone to 1 kHz to bound analysis cost.
+        basis = [complex(math.cos(math.tau * .11 * i), math.sin(math.tau * .11 * i))
+                 for i in range(1000)]
+        matches = 0
+        while len(data := raw.read(48000 * 4)) == 48000 * 4:
+            block = array.array("h", data)[::96]
+            amplitude = abs(sum(x * z for x, z in zip(block, basis))) / 500
+            matches += amplitude > 100
+        print("110 Hz monitor blocks (1 s):", matches, flush=True)
+        if matches < seconds:
+            raise RuntimeError("Virtual output did not reproduce the test tone")
 
 
 if __name__ == "__main__":
