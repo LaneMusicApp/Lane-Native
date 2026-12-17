@@ -389,6 +389,27 @@ impl SoundCloud {
         serde_json::from_str(&bounded_text(response, MAX_JSON)?).map_err(|_| "Invalid SoundCloud catalog response".into())
     }
 
+    pub(crate) fn artist_tracks(&self, user: u64) -> Result<(String, Vec<lane_core::client_track::Track>), String> {
+        #[derive(Deserialize)]
+        struct Results { collection: Vec<serde_json::Value> }
+        let url = api_url(&format!("/users/{user}/toptracks?limit=50")).ok_or("Invalid artist")?;
+        let result: Results = self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false))?;
+        let mut avatar = String::new();
+        let tracks = result.collection.into_iter()
+            .filter(|raw| raw["sharing"] != "private")
+            .filter_map(|raw| serde_json::from_value::<SearchTrack>(raw).ok())
+            .filter_map(|row| {
+                let owner = row.user.as_ref()?;
+                if owner.id != user { return None; }
+                if avatar.is_empty() && let Some(url) = owner.avatar_url.as_ref()
+                    && Url::parse(url).is_ok_and(|url| allowed(&url)) {
+                    avatar = url.replace("-large.", "-t500x500.");
+                }
+                row.into_client()
+            }).collect();
+        Ok((avatar, tracks))
+    }
+
     pub(crate) fn releases(&self, user: u64) -> Result<Vec<serde_json::Value>, String> {
         #[derive(Deserialize)]
         struct Results { collection: Vec<serde_json::Value> }

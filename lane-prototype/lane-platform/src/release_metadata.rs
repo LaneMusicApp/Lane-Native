@@ -2,7 +2,7 @@
 use super::{cover, explicit, linked_artist, search_item, text, values};
 use crate::catalog::{Catalog, LANE_API, read_json, send, valid_id};
 use lane_core::catalog::{
-    Album, AlbumCredit, AlbumDetails, ApiTrack, ArtistRelease, DetailKind, Details, SearchResult,
+    Album, AlbumCredit, AlbumDetails, ApiTrack, Artist, ArtistCredit, ArtistDetails, ArtistRelease, DetailKind, Details, SearchResult,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -196,6 +196,58 @@ fn shelves(body: &Value) -> Option<Shelves> {
         .then_some(result)
 }
 
+fn artist_tracks(shelf: &Value, artist: &Artist) -> Vec<ApiTrack> {
+    let mut seen = std::collections::HashSet::new();
+    values(&shelf["contents"]).iter().filter_map(|item| {
+        let row = item.get("musicResponsiveListItemRenderer")?;
+        let SearchResult::Track { mut track, .. } = search_item(row, false)? else { return None };
+        if !seen.insert(track.id.clone()) { return None; }
+        if track.artists.is_empty() {
+            track.artists.push(ArtistCredit { id: artist.id.clone(), name: artist.name.clone() });
+        }
+        // Artist shelves put the album in its own column, unlike search.
+        if track.album.is_none() {
+            track.album = values(&row["flexColumns"]).iter().skip(2).find_map(|column| {
+                let run = column.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0")?;
+                let id = run.pointer("/navigationEndpoint/browseEndpoint/browseId")?.as_str()?;
+                if !valid_id(id) || !id.starts_with("MPRE") { return None; }
+                Some(AlbumCredit { id: id.into(), title: run["text"].as_str()?.into() })
+            });
+        }
+        Some(ApiTrack { track, kind: None, viewer: None })
+    }).collect()
+}
+
+fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)> {
+    let header = ["musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer",
+        "musicHeaderRenderer", "musicResponsiveHeaderRenderer"].iter()
+        .find_map(|key| body["header"].get(key))?;
+    let artist = Artist {
+        id: id.into(), name: text(&header["title"])?,
+        cover: cover(&header["thumbnail"]).or_else(|| cover(&header["foregroundThumbnail"])),
+    };
+    let mut tracks = Vec::new();
+    let mut more = None;
+    walk(&body["contents"], &mut |node| {
+        let Some(shelf) = node.get("musicShelfRenderer") else { return };
+        if !tracks.is_empty() { return; }
+        tracks = artist_tracks(shelf, &artist);
+        let endpoint = &shelf["bottomEndpoint"]["browseEndpoint"];
+        if !tracks.is_empty() && endpoint["browseId"].as_str().is_some_and(|s| s.starts_with("VL") && valid_id(s)) {
+            more = Some(endpoint.clone());
+        }
+    });
+    let [albums, singles] = shelves(body).unwrap_or_default();
+    Some((ArtistDetails {
+        artist, tracks, albums, singles, bio: text(&header["description"]),
+        monthly_listeners: text(&header["monthlyListenerCount"]).or_else(|| text(&header["subtitle"])),
+        verified: values(&header["badges"]).iter().any(|b| matches!(
+            b.pointer("/musicInlineBadgeRenderer/icon/iconType").and_then(Value::as_str),
+            Some("CHECK_CIRCLE_THICK" | "VERIFIED" | "OFFICIAL_ARTIST_BADGE"))),
+        genius_image_url: None, genius_aka: None, genius_username: None,
+    }, more))
+}
+
 fn description_day(description: &str) -> Option<String> {
     description.lines().find_map(|line| {
         let (label, day) = line.split_once(':')?;
@@ -347,13 +399,34 @@ impl Catalog {
     }
 
     fn browse_release(&self, id: &str) -> Result<Value, String> {
-        self.release_request(
-            "browse",
-            json!({
+        self.browse_music(id, None)
+    }
+
+    fn browse_music(&self, id: &str, params: Option<&str>) -> Result<Value, String> {
+        let mut request = json!({
                 "browseId": id, "context": {"client": {"clientName":"WEB_REMIX",
                     "clientVersion":"1.20260911.08.00", "hl":"en", "gl":"US"}}
-            }),
-        )
+            });
+        if let Some(params) = params { request["params"] = params.into(); }
+        self.release_request("browse", request)
+    }
+
+    pub(in crate::catalog) fn music_artist(&self, id: &str) -> Result<Details, String> {
+        let (mut page, more) = artist_page(id, &self.browse_release(id)?)
+            .ok_or("Music: artist unavailable")?;
+        // The linked playlist has durations and the full playback order. A
+        // broken playlist must not discard the artist or the original songs.
+        if let Some(endpoint) = more
+            && let Some(list) = endpoint["browseId"].as_str()
+            && let Ok(body) = self.browse_music(list, endpoint["params"].as_str()) {
+            walk(&body["contents"], &mut |node| {
+                if let Some(shelf) = node.get("musicPlaylistShelfRenderer") {
+                    let tracks = artist_tracks(shelf, &page.artist);
+                    if tracks.len() >= page.tracks.len() { page.tracks = tracks; }
+                }
+            });
+        }
+        Ok(Details::Artist(page))
     }
 
     pub(in crate::catalog) fn music_album(&self, id: &str) -> Option<Details> {
@@ -392,10 +465,9 @@ impl Catalog {
         if self.lane.as_str().trim_end_matches('/') == LANE_API
             && id.starts_with("UC")
             && valid_id(id)
-            && let Ok(body) = self.browse_release(id)
-            && let Some(shelves) = shelves(&body)
         {
-            return Ok((name.into(), shelves));
+            let body = self.browse_release(id)?;
+            return Ok((name.into(), shelves(&body).unwrap_or_default()));
         }
         let Details::Artist(artist) = self.details(DetailKind::Artist, id)? else {
             return Err("Unexpected artist catalog response".into());
@@ -465,6 +537,35 @@ mod tests {
             "attributedDescription":{"content":"Song Released on: 2025-02-01\nReleased on: 2025-02-20\r\n"}}});
         assert_eq!(distributor_date(&data).as_deref(), Some("2025-02-20"));
         assert_eq!(distributor_date(&json!({"publishDate":"2025-03-01"})), None);
+    }
+
+    #[test]
+    fn artist_header_does_not_invent_audience_or_verification() {
+        let body = json!({"header":{"musicImmersiveHeaderRenderer":{
+            "title":{"runs":[{"text":"Group"}]},
+            "description":{"runs":[{"text":"Bio"}]},
+            "monthlyListenerCount":{"runs":[{"text":"12M monthly audience"}]}
+        }}});
+        let (page, more) = artist_page("UC123", &body).unwrap();
+        assert_eq!(page.monthly_listeners.as_deref(), Some("12M monthly audience"));
+        assert_eq!(page.bio.as_deref(), Some("Bio"));
+        assert!(!page.verified);
+        assert!(more.is_none() && page.tracks.is_empty());
+        assert!(artist_page("UC123", &json!({"error":{}})).is_none());
+    }
+
+    #[test]
+    #[ignore = "public Music metadata and artwork; requires network"]
+    fn live_artist_page() {
+        let catalog = Catalog::new().unwrap();
+        let Details::Artist(page) = catalog.details(DetailKind::Artist, "UCOmHUn--16B90oW2L6FRR3A").unwrap() else { panic!() };
+        assert_eq!(page.artist.name, "BLACKPINK");
+        println!("songs={} albums={} singles={}", page.tracks.len(), page.albums.len(), page.singles.len());
+        assert!(page.tracks.len() > 5 && page.tracks[0].track.duration_ms > 0.);
+        assert!(!page.albums.is_empty() && !page.singles.is_empty());
+        for cover in [page.artist.cover, page.albums[0].cover.clone(), page.tracks[0].track.cover.clone()] {
+            assert!(!catalog.cover(&cover.unwrap().url).unwrap().is_empty());
+        }
     }
 
     #[test]

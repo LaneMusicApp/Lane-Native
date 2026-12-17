@@ -750,6 +750,10 @@ impl Catalog {
     }
 
     pub fn details(&self, kind: catalog::DetailKind, id: &str) -> Result<catalog::Details, String> {
+        if kind == catalog::DetailKind::Artist && self.lane.as_str().trim_end_matches('/') == LANE_API
+            && id.starts_with("UC") && valid_id(id) {
+            return self.music_artist(id);
+        }
         if kind == catalog::DetailKind::Album && self.lane.as_str().trim_end_matches('/') == LANE_API
             && let Some(raw) = id.strip_prefix("sc_playlist_").and_then(|s| s.parse::<u64>().ok()) {
             return self.soundcloud_album(raw);
@@ -928,6 +932,11 @@ impl Catalog {
             }
         }
         require_country_tracks(tracks).map(|tracks| (tracks, source))
+    }
+
+    pub fn soundcloud_artist_tracks(&self, id: &str) -> Result<(String, Vec<Track>), String> {
+        let user = id.strip_prefix("sc_user_").and_then(|s| s.parse().ok()).ok_or("Invalid SoundCloud artist")?;
+        self.soundcloud.artist_tracks(user)
     }
 
     pub fn audius_collection(&self, kind: catalog::DetailKind, id: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
