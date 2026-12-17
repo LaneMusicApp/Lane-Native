@@ -108,6 +108,11 @@ fn country_request(id: String, title: String, catalog: Option<Catalog>) -> Count
         let entry = path
             .as_deref()
             .and_then(crate::trends::read_cache::<CountryEntry>)
+            .map(|mut entry| {
+                // Older v2 charts contain 30 ranked tracks.
+                entry.tracks.truncate(lane_platform::catalog::COUNTRY_TRACKS);
+                entry
+            })
             .filter(|entry| entry.at <= now_secs() && valid_country_tracks(&entry.tracks));
         if let Some(entry) = entry {
             let fresh = entry.fresh(now_secs());
@@ -153,7 +158,7 @@ mod country_cache_tests {
     fn country_hits_do_not_slide_the_network_expiry() {
         let entry = CountryEntry {
             at: 100,
-            tracks: (0..30)
+            tracks: (0..lane_platform::catalog::COUNTRY_TRACKS)
                 .map(|id| Track {
                     id: id.to_string(),
                     ..Default::default()
@@ -694,7 +699,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     if target.kind == COUNTRY {
         if state.catalog.is_none()
             && target.id == "RU"
-            && app.get_trends_russia().row_count() == lane_platform::catalog::COUNTRY_TRACKS
+            && app.get_trends_russia().row_count() >= lane_platform::catalog::COUNTRY_TRACKS
         {
             local_detail(
                 ui,
@@ -706,7 +711,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
         }
         state.collections.country = Some(country_request(
             target.id.to_string(),
-            target.title.to_string(),
+            crate::home::country_name(&target.id).unwrap_or(&target.title).to_string(),
             state.catalog.clone(),
         ));
         return;

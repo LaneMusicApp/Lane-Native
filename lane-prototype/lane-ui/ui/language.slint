@@ -5,6 +5,15 @@ export global Language {
     pure callback translate(int, string, string) -> string;
     pure callback song-count(int, int) -> string;
     pure callback profile-stat(int, string, bool) -> string;
+    pure callback play-count(int, string) -> string;
+    in property <int> country-size;
+    pure callback country-name(int, string, string) -> string;
+    public pure function country-badge() -> string {
+        return root.format("Top {count}", root.country-size);
+    }
+    public pure function country-title(code: string, fallback: string) -> string {
+        return root.country-badge() + " · " + root.country-name(root.selected, code, fallback);
+    }
     pure callback release-date(int, string) -> string;
     pure callback track-count(int, int) -> string;
     pure callback match-count(int, int, int) -> string;

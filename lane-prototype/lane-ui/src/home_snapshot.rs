@@ -141,6 +141,7 @@ impl HomeSnapshot {
             title: release.title.as_str().into(),
             subtitle: release.artist.as_str().into(),
             metadata: release.release_date.as_str().into(),
+            play_count: Default::default(),
             cover_slot: slots.get(release.cover_url.as_str()).copied().unwrap_or(0),
             explicit: release.explicit,
             index: -1,
@@ -156,7 +157,8 @@ impl HomeSnapshot {
                 cover_slot: item.track.cover.as_ref()
                     .and_then(|cover| slots.get(cover.url.as_str())).copied().unwrap_or(0),
                 explicit: item.track.explicit,
-                metadata: format_play_stats(item.play_count, item.played_duration_ms).into(),
+                play_count: item.play_count.to_string().into(),
+                metadata: play_duration_suffix(item.played_duration_ms).into(),
                 index: tracks.get(item.track.id.as_str()).copied().unwrap_or(-1),
             }).collect::<Vec<_>>();
             ModelRc::new(VecModel::from(rows))
@@ -171,16 +173,8 @@ impl HomeSnapshot {
     }
 }
 
-pub fn format_play_stats(play_count: u64, played_duration_ms: Option<f64>) -> String {
-    let plays = play_count.to_string();
+pub fn play_duration_suffix(played_duration_ms: Option<f64>) -> String {
     let mut formatted = String::new();
-    for (index, digit) in plays.chars().enumerate() {
-        if index > 0 && (plays.len() - index).is_multiple_of(3) {
-            formatted.push(',');
-        }
-        formatted.push(digit);
-    }
-    formatted.push_str(if play_count == 1 { " play" } else { " plays" });
     if let Some(milliseconds) = played_duration_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
         let seconds = (milliseconds / 1000.0) as u64;
         if seconds >= 3600 {
@@ -197,8 +191,8 @@ mod tests {
     use super::*;
     #[test]
     fn chart_stats_keep_server_duration_separate() {
-        assert_eq!(format_play_stats(1, None), "1 play");
-        assert_eq!(format_play_stats(1234, Some(3_661_000.0)), "1,234 plays · 1:01:01");
-        assert_eq!(format_play_stats(0, Some(f64::NAN)), "0 plays");
+        assert_eq!(play_duration_suffix(None), "");
+        assert_eq!(play_duration_suffix(Some(3_661_000.0)), " · 1:01:01");
+        assert_eq!(play_duration_suffix(Some(f64::NAN)), "");
     }
 }

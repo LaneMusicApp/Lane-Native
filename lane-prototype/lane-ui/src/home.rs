@@ -14,8 +14,16 @@ use crate::library::Library;
 
 const COUNTRY_TILES: &[(&str, [u32; 20])] = include!("country_tiles.rs");
 
-// Same editorial order as GROUP_COUNTRIES in vibeLanguages.ts. Native
-// currently uses the English Intl.DisplayNames labels.
+pub fn heading(title: SharedString) -> crate::HomeHeadingParts {
+    let text = title.as_str();
+    let (base, accent) = text.find(char::is_whitespace)
+        .filter(|&i| i > 0 && !text[i..].trim().is_empty())
+        .map_or(("", text), |i| text.split_at(i));
+    crate::HomeHeadingParts { base: base.into(), accent: accent.into() }
+}
+
+// Same editorial order as GROUP_COUNTRIES in vibeLanguages.ts.
+// English names are search fallbacks, separate from localized display names.
 const COUNTRY_GROUPS: [&str; 5] = [
     "RU:Russia|DE:Germany|FR:France|ES:Spain|IT:Italy|UA:Ukraine|PL:Poland|NL:Netherlands|SE:Sweden|NO:Norway|DK:Denmark|FI:Finland|GR:Greece|CZ:Czechia|RO:Romania|HU:Hungary|RS:Serbia|HR:Croatia|BG:Bulgaria|BY:Belarus|SK:Slovakia|LT:Lithuania|LV:Latvia|EE:Estonia|SI:Slovenia|AL:Albania|BA:Bosnia & Herzegovina|MK:North Macedonia|AD:Andorra",
     "JP:Japan|KR:South Korea|CN:China|IN:India|TR:Türkiye|ID:Indonesia|VN:Vietnam|PH:Philippines|TH:Thailand|SA:Saudi Arabia|IL:Israel|MY:Malaysia|IR:Iran|PK:Pakistan|BD:Bangladesh|KZ:Kazakhstan|IQ:Iraq|AZ:Azerbaijan|UZ:Uzbekistan|AM:Armenia|GE:Georgia|LK:Sri Lanka|NP:Nepal|MM:Myanmar (Burma)|MN:Mongolia|KH:Cambodia|KG:Kyrgyzstan|TJ:Tajikistan|LA:Laos|TM:Turkmenistan|AF:Afghanistan",

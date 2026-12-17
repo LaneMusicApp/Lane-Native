@@ -7,6 +7,10 @@ use std::{collections::HashMap, fs, sync::LazyLock};
 
 // Lane e88f753: options.tsx order, locale names, then English msgid + translations.
 const COPY: &str = include_str!("../assets/interface.tsv");
+static COUNTRIES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+    include_str!("../assets/country-names.tsv").lines()
+        .filter_map(|row| row.split_once('\t')).collect()
+});
 static ROWS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
     COPY.lines()
         .skip(2)
@@ -78,6 +82,12 @@ fn release_date(language: usize, raw: &str) -> SharedString {
 }
 
 fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
+    format_stat(language, raw, if duration { Stat::Minutes } else { Stat::Number })
+}
+
+enum Stat { Number, Minutes, Plays }
+
+fn format_stat(language: usize, raw: &str, stat: Stat) -> SharedString {
     let Ok(value) = raw.parse::<u64>() else { return "—".into() };
     let code = COPY.lines().next().unwrap().split('\t').nth(language).unwrap_or("en");
     let code = if code == "ru-x-flip" { "ru" } else { code };
@@ -96,7 +106,7 @@ fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
         }
         digits
     };
-    if !duration { return number(value).into(); }
+    if matches!(stat, Stat::Number) { return number(value).into(); }
     let rules = PluralRules::try_new_cardinal(code.parse::<Locale>().unwrap().into()).ok();
     let unit = |n: u64, name: &str| {
         let form = match rules.as_ref().map(|r| r.category_for(n)) {
@@ -107,10 +117,16 @@ fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
         };
         let key = format!("{name} {form}");
         let suffix = if language == 0 {
-            if name == "hour" { "hr" } else { "min" }
+            match name {
+                "hour" => "hr",
+                "play" if n == 1 => "play",
+                "play" => "plays",
+                _ => "min",
+            }
         } else { lookup(language, &key) };
         format!("{} {suffix}", number(n))
     };
+    if matches!(stat, Stat::Plays) { return unit(value, "play").into(); }
     let minutes = unit(value % 60, "minute");
     if value < 60 { minutes.into() } else { format!("{} {minutes}", unit(value / 60, "hour")).into() }
 }
@@ -124,7 +140,13 @@ pub(super) fn install(ui: &MainWindow) {
         .or_else(|| sys_locale::get_locales().find_map(|code| index(&code)))
         .unwrap_or(0);
     let language = ui.global::<Language>();
+    language.set_country_size(lane_platform::catalog::COUNTRY_TRACKS as i32);
+    language.on_country_name(|i, code, fallback| {
+        COUNTRIES.get(code.as_str()).and_then(|row| row.split('\t').nth(i as usize))
+            .map(SharedString::from).unwrap_or(fallback)
+    });
     language.on_profile_stat(|i, raw, duration| profile_stat(i as usize, &raw, duration));
+    language.on_play_count(|i, raw| format_stat(i as usize, &raw, Stat::Plays));
     language.on_release_date(|i, raw| release_date(i as usize, &raw));
     language.on_song_count(|i, count| media_count(i as usize, count, false));
     language.on_track_count(|i, count| media_count(i as usize, count, true));
@@ -213,6 +235,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn home_titles_and_countries_follow_electron() {
+        let sr = index("sr").unwrap();
+        let heading = crate::home::heading(lookup(sr, "Country Mixes").into());
+        assert_eq!(heading.base, "Миксеви");
+        assert_eq!(heading.accent, " по земљама");
+        assert_eq!(crate::home::heading("Trending".into()).accent, "Trending");
+        assert_eq!(COUNTRIES["DE"].split('\t').nth(sr), Some("Немачка"));
+        use slint::Model;
+        for group in 0..5 {
+            for country in crate::home::country_group(group).iter() {
+                assert_eq!(COUNTRIES[country.code.as_str()].split('\t').count(), 18);
+            }
+        }
+    }
+
+    #[test]
+    fn chart_counts_follow_the_selected_locale() {
+        let plays = |code, raw| format_stat(index(code).unwrap(), raw, Stat::Plays);
+        assert_eq!(plays("sr", "3"), "3 слушања");
+        assert_eq!(plays("sr", "11"), "11 слушања");
+        assert_eq!(plays("sr", "21"), "21 слушање");
+        assert_eq!(plays("ru", "742"), "742 прослушивания");
+        assert_eq!(plays("ru", "12"), "12 прослушиваний");
+        assert_eq!(plays("en", "1234"), "1,234 plays");
+        assert_eq!(plays("en", "1"), "1 play");
     }
 
     #[test]

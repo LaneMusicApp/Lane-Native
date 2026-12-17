@@ -2,12 +2,9 @@ import { Shell, Theme } from "chrome.slint";
 
 export component MenuSurface inherits Rectangle {
     border-radius: 12px;
-    clip: true;
-    background: Theme.elevated.transparentize(Theme.light ? 0.22 : 0.18);
-    backdrop-blur: 28px;
-    drop-shadow-color: Theme.light ? #0002 : #0005;
-    drop-shadow-blur: 18px;
-    drop-shadow-offset-y: 5px;
+    border-width: 1px;
+    border-color: Theme.hover;
+    background: Theme.light ? Theme.surface : #141416;
 }
 
 // Coordinates are local to the trigger's parent. Clamp against the window,
@@ -17,7 +14,8 @@ export component OryvaMenu inherits PopupWindow {
     in property <length> anchor-x;
     in property <length> anchor-y;
     in property <length> trigger-height: 0px;
-    width: 210px;
+    in property <length> inset: 6px;
+    width: 184px;
     height: rows.preferred-height;
     x: clamp(origin.x + anchor-x, 8px, max(8px, Shell.window-width - self.width - 8px)) - origin.x;
     y: clamp(origin.y + anchor-y + self.height > Shell.window-height - 8px
@@ -27,6 +25,8 @@ export component OryvaMenu inherits PopupWindow {
 
     MenuSurface {
         rows := VerticalLayout {
+            padding: root.inset;
+            spacing: 2px;
             @children
         }
     }
@@ -37,33 +37,33 @@ export component MenuItem inherits Rectangle {
     in property <image> icon;
     in property <bool> destructive;
     private property <color> ink: root.destructive ? (Theme.light ? #d92d20 : #ff6259) : Theme.foreground;
-    in property <color> icon-color: root.ink;
+    in property <color> icon-color: root.destructive ? root.ink : Theme.secondary;
     in property <bool> enabled: true;
     in property <bool> separator: false;
-    in property <length> row-height: 40px;
+    in property <length> row-height: 34px;
     callback clicked();
-    height: row-height + (separator ? 7px : 0px);
+    height: row-height + (separator ? 11px : 0px);
     accessible-role: button;
     accessible-label: text;
     accessible-enabled: enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
 
-    if root.separator || root.y > 0px: Rectangle {
-        y: 0px; height: root.separator ? 7px : 1px;
-        background: Theme.ink.transparentize(root.separator ? 0.92 : 0.86);
+    if root.separator: Rectangle {
+        x: 4px; y: 5px; width: parent.width - 8px; height: 1px;
+        background: Theme.ink.transparentize(0.86);
     }
     Rectangle {
         y: parent.height - self.height; height: root.row-height;
-        background: root.enabled && (hit.has-hover || keys.has-focus) ? root.ink.transparentize(0.90) : transparent;
-        animate background { duration: 150ms; }
+        border-radius: 7px;
+        background: root.enabled && (hit.has-hover || keys.has-focus) ? Theme.hover : transparent;
         opacity: root.enabled ? 1 : 0.4;
         Image {
-            x: parent.width - self.width - 14px; width: 17px; height: 17px;
+            x: 8px; width: 16px; height: 16px;
             source: root.icon; colorize: root.icon-color;
         }
         Text {
-            x: 14px; width: parent.width - 54px;
-            text: root.text; color: root.ink; font-size: 14px;
+            x: 32px; width: parent.width - 40px;
+            text: root.text; color: root.ink; font-size: 13px;
             vertical-alignment: center; overflow: elide;
         }
         keys := FocusScope {

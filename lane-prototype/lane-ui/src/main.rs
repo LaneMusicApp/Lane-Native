@@ -2330,6 +2330,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     }
     ui.global::<App>().on_mix_tile_color(mix_tile_color);
     ui.global::<App>().on_country_group(home::country_group);
+    ui.global::<App>().on_home_heading(home::heading);
     ui.global::<App>().on_pick_trend_region({
         let weak = weak.clone();
         let state = state.clone();
@@ -3267,11 +3268,11 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
                 let mut indices = Vec::with_capacity(entries.len());
                 let mut shelf = Vec::with_capacity(entries.len());
                 for entry in entries {
-                    let stats = home_snapshot::format_play_stats(entry.track.play_count as u64, entry.played_duration_ms);
                     let row = ShelfRow {
                         title: entry.track.title.as_str().into(),
                         subtitle: entry.track.artists.as_str().into(),
-                        metadata: stats.into(),
+                        play_count: (entry.track.play_count as u64).to_string().into(),
+                        metadata: home_snapshot::play_duration_suffix(entry.played_duration_ms).into(),
                         cover_slot: state.register_cover(&entry.track.cover_url),
                         explicit: entry.track.explicit.unwrap_or(false),
                         index: -1,

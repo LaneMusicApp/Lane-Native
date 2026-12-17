@@ -1,7 +1,7 @@
 //! Public daily charts; all HTTP and catalog matching run off the UI thread.
 use crate::{App, Auth, MainWindow, State, TrendRow};
 use lane_core::client_track::Track;
-use lane_platform::catalog::{AppleSong, COUNTRY_TRACKS, Catalog};
+use lane_platform::catalog::{AppleSong, TREND_TRACKS, Catalog};
 use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::collections::{HashMap, HashSet};
@@ -134,7 +134,7 @@ fn merge(charts: Vec<Vec<AppleSong>>) -> Vec<AppleSong> {
     scores.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
     scores
         .into_iter()
-        .take(COUNTRY_TRACKS)
+        .take(TREND_TRACKS)
         .map(|(song, _, _)| song)
         .collect()
 }
@@ -148,7 +148,7 @@ fn fetch(catalog: &Catalog, world: bool, retry: MarketResults) -> Feed {
                 return Feed::default();
             }
         };
-        feed.songs.truncate(COUNTRY_TRACKS);
+        feed.songs.truncate(TREND_TRACKS);
         return Feed {
             songs: feed.songs,
             markets: 1,
@@ -338,12 +338,12 @@ struct Saved {
 }
 
 fn complete(songs: &[AppleSong]) -> bool {
-    songs.len() == COUNTRY_TRACKS && valid_market(songs)
+    songs.len() == TREND_TRACKS && valid_market(songs)
 }
 
 fn valid_market(songs: &[AppleSong]) -> bool {
     let mut ids = HashSet::new();
-    (COUNTRY_TRACKS..=100).contains(&songs.len())
+    (TREND_TRACKS..=100).contains(&songs.len())
         && songs.iter().all(|song| {
             !song.id.trim().is_empty() && !song.title.trim().is_empty() && ids.insert(&song.id)
         })

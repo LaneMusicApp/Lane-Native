@@ -27,6 +27,12 @@ export global Theme {
     out property <bool> light: preset == 8 || (preset == 9 && Palette.color-scheme != ColorScheme.dark);
     private property <bool> custom: preset == 10;
     out property <color> accent: custom ? custom-seed.mix(#bfc0c9, 0.25) : foreground;
+    private property <[color]> heading-colors: [
+        #ff3b3b, #ff3b3b, #a78bfa, #38bdf8, #f87171, #facc15, #d6b59a, #1ed760
+    ];
+    out property <color> heading-accent: light ? #ff4d4d.mix(foreground, 0.65)
+        : custom ? custom-seed.mix(#fff, 0.78)
+        : preset >= 0 && preset < heading-colors.length ? heading-colors[preset] : #ff3b3b;
     private property <color> custom-surface: custom-seed.mix(#111216, 0.08);
     private property <[OryvaPalette]> palettes: [
         { canvas: #000000, surface: #000000, elevated: #09090b, panel: #0b0b0d, border: #161619 },

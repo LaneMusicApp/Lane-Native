@@ -1282,7 +1282,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 assert_eq!(collection_enqueues.get(), 1, "Daily Mix queue action");
                 app.invoke_nav(0);
                 app.invoke_open_collection(crate::CollectionRow {
-                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 30 · Russia".into(),
+                    kind: crate::collections::COUNTRY, id: "RU".into(), title: "Top 25 · Russia".into(),
                     ..Default::default()
                 });
             }
@@ -1298,7 +1298,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             0 => {
                 assert_eq!(app.get_page(), 0);
                 assert_eq!(app.get_track_count(), 1850);
-                assert_eq!(app.get_trends_russia().row_count(), lane_platform::catalog::COUNTRY_TRACKS);
+                assert_eq!(app.get_trends_russia().row_count(), lane_platform::catalog::TREND_TRACKS);
                 assert_eq!(app.get_trends_world().row_count(), 30);
                 assert_eq!(app.get_release_model().row_count(), 12);
                 assert_eq!(app.get_weekly_chart().row_count(), 12);
@@ -2784,7 +2784,8 @@ mod menu_tests {
         assert_eq!(reordered.get(), (0, 1), "queue drag must reorder selected occurrence");
         right_click(ui.window(), 820.0, 135.0);
         assert_eq!(app.get_queue_context_position(), 0, "queue context menu");
-        click(ui.window(), 860.0, 325.0);
+        // Five preceding rows, two section dividers and the menu inset.
+        click(ui.window(), 860.0, 336.0);
         assert_eq!(removed.get(), 0, "queue context remove must target selected row");
         assert_eq!(app.get_queue_context_position(), -1);
         let queued = Rc::new(Cell::new(-1));
@@ -2799,7 +2800,7 @@ mod menu_tests {
         app.set_chart_has_album(true);
         right_click(ui.window(), 820.0, 205.0);
         assert_eq!(app.get_queue_context_position(), 1);
-        click(ui.window(), 860.0, 375.0);
+        click(ui.window(), 860.0, 395.0);
         assert_eq!(album.get(), 1, "album action keeps the selected queue track");
         assert!(!app.get_fullscreen_player(), "album navigation dismisses fullscreen");
         app.set_chart_has_album(false);

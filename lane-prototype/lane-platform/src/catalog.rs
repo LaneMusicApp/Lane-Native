@@ -43,7 +43,8 @@ fn upgrades_only_small_square_yandex_artwork() {
     }
     assert!(yandex_full_cover("https://cdn.invalid/get-music-content/a/50x50").is_none());
 }
-pub const COUNTRY_TRACKS: usize = 30;
+pub const COUNTRY_TRACKS: usize = 25;
+pub const TREND_TRACKS: usize = 30;
 
 #[derive(Debug)]
 pub struct AppleFeed {
@@ -399,18 +400,18 @@ impl Catalog {
         let primary_direct = self.lane.as_str().trim_end_matches('/') == LANE_API;
         let primary = load(if primary_direct { direct() } else { proxy() });
         match primary {
-            Ok(ref feed) if !feed.stale && feed.songs.len() >= COUNTRY_TRACKS => primary,
+            Ok(ref feed) if !feed.stale && feed.songs.len() >= TREND_TRACKS => primary,
             Err(ref error) if is_rate_limited(error) => primary,
             _ => {
                 let other = load(if primary_direct { proxy() } else { direct() });
                 match (&primary, &other) {
                     (Ok(first), Ok(second))
                         if (
-                            first.songs.len() >= COUNTRY_TRACKS,
+                            first.songs.len() >= TREND_TRACKS,
                             !first.stale,
                             first.songs.len(),
                         ) >= (
-                            second.songs.len() >= COUNTRY_TRACKS,
+                            second.songs.len() >= TREND_TRACKS,
                             !second.stale,
                             second.songs.len(),
                         ) =>
@@ -1982,9 +1983,9 @@ mod audio_transport_tests {
         let mut tracks = Vec::new();
         extend_country(&mut tracks, [track(3), track(2), Track::default(), track(3)]);
         extend_country(&mut tracks, (1..50).map(track));
-        assert_eq!(tracks.len(), 30);
+        assert_eq!(tracks.len(), 25);
         assert_eq!(tracks.iter().take(4).map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3", "2", "1", "4"]);
-        assert_eq!(tracks.last().unwrap().id, "30");
+        assert_eq!(tracks.last().unwrap().id, "25");
     }
 
     /// An isolated loopback provider: no account, public service or licensed

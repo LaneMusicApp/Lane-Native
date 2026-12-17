@@ -107,6 +107,8 @@ export struct MixRow {
     artists: string,
 }
 
+export struct HomeHeadingParts { base: string, accent: string }
+
 export struct CountryMixRow {
     code: string,
     name: string,
@@ -127,6 +129,7 @@ export struct ShelfRow {
     title: string,
     subtitle: string,
     metadata: string,
+    play-count: string,
     cover-slot: int,
     explicit: bool,
     index: int,
@@ -365,6 +368,7 @@ export global App {
     pure callback cover-for(int, length, length, bool, int, int) -> image;
     pure callback mix-tile-color(int, int) -> color;
     pure callback country-group(int) -> [CountryMixRow];
+    pure callback home-heading(string) -> HomeHeadingParts;
     pure callback country-tile(string, int) -> color;
     in-out property <int> library-tab;
     in-out property <string> library-query;
@@ -719,6 +723,7 @@ component TrackActions inherits VerticalLayout {
         Shell.search-open = false;
     }
     height: self.preferred-height;
+    spacing: 2px;
     if root.available && App.chart-can-share: MenuItem {
         text: Language.t("Start station"); row-height: 30px; icon: @image-url("icons/radio.svg");
         clicked => { let index = root.index; root.dismiss(); App.play-chart(index); }
@@ -804,7 +809,7 @@ component TrackMenu inherits Rectangle {
     in property <bool> removable;
     callback remove();
     callback play();
-    property <length> menu-width: root.mix ? 244px : 280px;
+    property <length> menu-width: root.mix ? 220px : 242px;
     property <length> menu-x;
     property <length> menu-y;
     property <length> menu-trigger-height;
@@ -832,6 +837,7 @@ component TrackMenu inherits Rectangle {
         origin: root.absolute-position;
         anchor-x: root.menu-x; anchor-y: root.menu-y; trigger-height: root.menu-trigger-height;
         width: root.menu-width;
+        inset: 4px;
         TrackActions {
             mix: root.mix; recent-key: root.recent-key;
             index: root.index; remove-like: root.remove-like; local-actions: root.local-actions;
@@ -1422,7 +1428,7 @@ component MixCover inherits Rectangle {
             Text {
                 x: 0px;
                 width: parent.width - (root.compact ? 9px : clamp(22px, parent.width * 0.15, 54px));
-                text: root.daily ? "Mix " + (root.mix-index < 10 ? "0" : "") + root.mix-index : "Top 30";
+                text: root.daily ? Language.t("Mix") + " " + (root.mix-index < 10 ? "0" : "") + root.mix-index : Language.country-badge();
                 color: Theme.foreground;
                 font-size: root.text-size;
                 font-weight: 700;
@@ -1441,7 +1447,7 @@ component MixCover inherits Rectangle {
         }
         Rectangle { height: root.content-box * 0.05; }
         if !root.compact: Text {
-            text: root.daily ? "Daily" : root.country.name;
+            text: root.daily ? Language.t("Daily") : Language.country-name(Language.selected, root.country.code, root.country.name);
             color: Theme.foreground;
             font-size: root.text-size;
             font-weight: 600;
@@ -3495,7 +3501,7 @@ component DailyMixCard inherits Rectangle {
     height: 222px;
     background: transparent;
     accessible-role: button;
-    accessible-label: mix.title;
+    accessible-label: Language.format("Daily Mix {count}", mix.index);
     accessible-action-default => { App.open-mix(mix.index); }
 
     MixCover {
@@ -3509,7 +3515,7 @@ component DailyMixCard inherits Rectangle {
         y: parent.width + 8px;
         width: parent.width;
         height: 21px;
-        text: root.mix.title;
+        text: root.accessible-label;
         color: Theme.foreground;
         font-size: 14px;
         overflow: elide;
@@ -3554,6 +3560,9 @@ component DailyMixCard inherits Rectangle {
 
 component HomeSectionHeading inherits HorizontalLayout {
     in property <string> title;
+    private property <HomeHeadingParts> parts: App.home-heading(title);
+    accessible-role: text;
+    accessible-label: title;
     in property <image> icon;
     in property <color> icon-tint: Theme.foreground;
     in property <length> text-size: 20px;
@@ -3565,15 +3574,18 @@ component HomeSectionHeading inherits HorizontalLayout {
         width: 20px;
         height: 20px;
         source: root.icon;
-        colorize: root.icon-tint;
+        colorize: Theme.light ? root.icon-tint.darker(0.43) : root.icon-tint;
     }
-    Text {
-        text: root.title;
-        color: Theme.foreground;
-        font-size: root.text-size;
-        font-weight: 600;
-        letter-spacing: -0.4px;
-        vertical-alignment: center;
+    HorizontalLayout {
+        spacing: 0px;
+        for part[i] in [root.parts.base, root.parts.accent]: Text {
+            text: part;
+            color: i == 0 ? Theme.foreground : Theme.heading-accent;
+            font-size: root.text-size;
+            font-weight: 600;
+            letter-spacing: -0.4px;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -3637,6 +3649,7 @@ component DailyMixSection inherits Rectangle {
         height: 24px;
         title: Language.t("Daily Mixes");
         icon: @image-url("icons/sparkles.svg");
+        icon-tint: #be9aff;
     }
     CarouselArrows {
         x: parent.width - self.width - 32px;
@@ -3696,7 +3709,7 @@ component CountryMixCard inherits Rectangle {
         y: 183px;
         width: parent.width;
         height: 20px;
-        text: "Top 30 · " + root.country.name;
+        text: Language.country-title(root.country.code, root.country.name);
         color: Theme.foreground;
         font-size: 14px;
         vertical-alignment: center;
@@ -3723,6 +3736,7 @@ component CountryMixSection inherits Rectangle {
         height: 30px;
         title: Language.t("Country Mixes");
         icon: @image-url("icons/globe.svg");
+        icon-tint: #45c8bd;
     }
     filters := Flickable {
         x: heading.x + heading.preferred-width + 16px;
@@ -3745,14 +3759,14 @@ component CountryMixSection inherits Rectangle {
                 border-radius: 8px;
                 background: root.group == index ? transparent : Theme.elevated;
                 accessible-role: button;
-                accessible-label: name;
+                accessible-label: Language.t(name);
                 accessible-checkable: true;
                 accessible-checked: root.group == index;
                 accessible-action-default => { root.group = index; }
                 changed x => { if root.group == index { selection.x = self.x; } }
                 changed width => { if root.group == index { selection.width = self.width; } }
                 label := Text {
-                    text: name;
+                    text: Language.t(name);
                     font-size: 12px;
                     font-weight: 600;
                     color: root.group == index ? #000000 : pill-hit.has-hover ? Theme.foreground : Theme.secondary;
@@ -3870,7 +3884,9 @@ component HomeShelfCard inherits Rectangle {
     Text {
         x: 0px; y: 223.5px;
         width: parent.width; height: 18px;
-        text: Language.release-date(Language.selected, root.entry.metadata); color: Theme.tertiary;
+        text: root.track-actions ? Language.play-count(Language.selected, root.entry.play-count) + root.entry.metadata
+            : Language.release-date(Language.selected, root.entry.metadata);
+        color: Theme.tertiary;
         font-size: 12px; overflow: elide; vertical-alignment: center;
     }
     pending-open := Timer {
@@ -4175,7 +4191,7 @@ component HomeTrends inherits Rectangle {
         height: 32px;
         title: Language.t("Trending"); text-size: 21px;
         icon: @image-url("icons/fire-fill.svg");
-        icon-tint: #ff6a3d;
+        icon-tint: #ff7347;
     }
     HorizontalLayout {
         x: parent.width - self.width - 32px;
@@ -4340,7 +4356,7 @@ component VisibleHome inherits Rectangle {
             near-viewport: self.y + App.scroll-offset < root.height + 100px
                 && self.y + self.height + App.scroll-offset > -100px;
             open(country) => {
-                App.open-collection({ kind: 5, id: country.code, title: "Top 30 · " + country.name, subtitle: "Country Mix" });
+                App.open-collection({ kind: 5, id: country.code, title: Language.country-title(country.code, country.name), subtitle: Language.t("Country Mixes") });
             }
         }
         if !root.vibe-expanded && (App.trends-loading || App.trends-status != "" || App.trends-russia.length > 0 || App.trends-world.length > 0): HomeTrends {
@@ -4360,7 +4376,7 @@ component VisibleHome inherits Rectangle {
             bleed: root.sidebar-bleed;
             title: Language.t("New releases");
             icon: @image-url("icons/album-fill.svg");
-            icon-tint: #38bdf8;
+            icon-tint: #36bceb;
             empty-text: Language.t(App.release-status != "" ? App.release-status : "No releases this week from artists in your liked songs.");
             loading: App.release-loading; releases: true;
             cards: App.release-model;
@@ -4379,9 +4395,9 @@ component VisibleHome inherits Rectangle {
             track-actions: true;
             visible: !root.vibe-expanded && (chart.length > 0 || self.loading);
             height: self.visible ? 304px : 0px;
-            title: index == 0 ? "Listening right now" : "Most listened of all time";
+            title: Language.t(index == 0 ? "Listening right now" : "Most listened of all time");
             icon: index == 0 ? @image-url("icons/fire-fill.svg") : @image-url("icons/trophy-fill.svg");
-            icon-tint: index == 0 ? #f59e0b : #eab308;
+            icon-tint: index == 0 ? #ffb53b : #f5c53f;
             cards: chart;
             near-viewport: self.visible && self.y + App.scroll-offset < root.height + 100px
                 && self.y + self.height + App.scroll-offset > -100px;
@@ -4405,7 +4421,8 @@ component VisibleHome inherits Rectangle {
 component HomeCollection inherits Rectangle {
     in property <bool> daily: false;
     property <bool> mix: daily || App.detail.kind == 5;
-    property <string> title: daily ? App.mix-title : App.detail.title;
+    property <string> title: daily ? Language.format("Daily Mix {count}", App.active-mix)
+        : root.mix ? Language.country-title(App.detail.id, App.detail-country) : App.detail.title;
     property <string> context: daily ? App.mix-context : App.detail-context;
     property <bool> active: context != "" && App.playing-context == context && App.playing;
     property <[TrackRow]> tracks: daily ? App.mix-tracks : App.detail-tracks;
@@ -4723,7 +4740,7 @@ component RecentMenuButton inherits ChromeButton {
     clicked => { recent-actions.show(); }
     recent-actions := OryvaMenu {
         origin: root.absolute-position; anchor-x: -164px; anchor-y: 34px;
-        width: 196px;
+        width: 196px; inset: 4px;
         VerticalLayout {
             MenuItem { text: Language.t("Open"); icon: @image-url("icons/arrow-right.svg"); clicked => { recent-actions.close(); App.open-search-item(root.history-key); } }
             MenuItem { text: Language.t("Remove"); destructive: true; icon: @image-url("icons/trash.svg"); clicked => { recent-actions.close(); App.remove-search-item(root.history-key); } }
@@ -7393,7 +7410,7 @@ export component MainWindow inherits Window {
                 }
             }
             MenuSurface {
-                width: 210px;
+                width: 184px;
                 height: daily-actions.preferred-height;
                 x: clamp(App.daily-context-x, 8px, max(8px, parent.width - self.width - 8px));
                 y: clamp(App.daily-context-y + self.height > parent.height - 8px
@@ -7401,6 +7418,7 @@ export component MainWindow inherits Window {
                     8px, max(8px, parent.height - self.height - 8px));
                 TouchArea {}
                 daily-actions := VerticalLayout {
+                    padding: 6px; spacing: 2px;
                     MenuItem {
                         text: Language.t("Play"); icon: @image-url("icons/play.svg");
                         clicked => {
@@ -7435,13 +7453,14 @@ export component MainWindow inherits Window {
             library-menu := MenuSurface {
                 property <bool> can-pin: App.library-context-entry.id != ""
                     && App.library-context-entry.kind >= 1 && App.library-context-entry.kind <= 5;
-                width: 210px; height: library-actions.preferred-height;
+                width: 184px; height: library-actions.preferred-height;
                 x: clamp(App.library-context-x, 8px, max(8px, parent.width - self.width - 8px));
                 y: clamp(App.library-context-y + self.height > parent.height - 8px
                     ? App.library-context-y - self.height - 8px : App.library-context-y,
                     8px, max(8px, parent.height - self.height - 8px));
                 TouchArea {}
                 library-actions := VerticalLayout {
+                    padding: 6px; spacing: 2px;
                     MenuItem {
                         text: Language.t("Open"); icon: @image-url("icons/arrow-right.svg");
                         clicked => {
@@ -7478,14 +7497,14 @@ export component MainWindow inherits Window {
             MenuSurface {
                 property <int> position: App.queue-context-position;
                 property <int> index: self.position >= 0 && self.position < root.queue-model.length ? root.queue-model[self.position].index : -1;
-                width: 280px; height: queue-actions.preferred-height;
+                width: 242px; height: queue-actions.preferred-height + 8px;
                 x: clamp(App.queue-context-x, 8px, max(8px, parent.width - self.width - 8px));
                 y: clamp(App.queue-context-y + self.height > parent.height - 8px
                     ? App.queue-context-y - self.height - 8px : App.queue-context-y,
                     8px, max(8px, parent.height - self.height - 8px));
                 TouchArea {}
                 queue-actions := TrackActions {
-                    x: 0px; y: 0px; width: parent.width;
+                    x: 4px; y: 4px; width: parent.width - 8px;
                     index: parent.index; queue: true; removable: true; available: self.index >= 0;
                     dismiss => { App.queue-context-position = -1; shortcuts.focus(); }
                     play => { App.play-queue-row(parent.position); }
