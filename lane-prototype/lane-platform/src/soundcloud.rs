@@ -278,15 +278,10 @@ impl SoundCloud {
         crate::catalog::playback_debug(format_args!("stage=sc_discovery_scripts count={}", scripts.len()));
         if scripts.is_empty() { return Err("SoundCloud home contained no recognized public scripts".into()); }
         for (index, url) in scripts.into_iter().rev().take(24).enumerate() {
-            let time = remaining(deadline, cancelled)?;
             let started = Instant::now();
-            let response = match self.client.get(url).header("accept", "*/*")
-                .header("accept-encoding", "identity").timeout(time.min(Duration::from_secs(4))).send() {
-                Ok(response) => response,
-                Err(_) => {
-                    crate::catalog::playback_debug(format_args!("stage=sc_script_failed index={index} elapsed_ms={}", started.elapsed().as_millis()));
-                    continue;
-                }
+            let Some(response) = self.discovery_script(url, index, deadline, cancelled)? else {
+                crate::catalog::playback_debug(format_args!("stage=sc_script_failed index={index} elapsed_ms={}", started.elapsed().as_millis()));
+                continue;
             };
             let status = response.status();
             crate::catalog::playback_debug(format_args!("stage=sc_script index={index} status={} elapsed_ms={}", status.as_u16(), started.elapsed().as_millis()));
@@ -301,6 +296,24 @@ impl SoundCloud {
             }
         }
         Err("SoundCloud public client identifier unavailable".into())
+    }
+
+    fn discovery_script(&self, url: Url, index: usize, deadline: Instant, cancelled: &AtomicBool)
+        -> Result<Option<Response>, String>
+    {
+        // The last bundle often contains the only public ID. A single lost
+        // connection here otherwise scans unrelated bundles and cools down
+        // all playback for a minute. Never replay an HTTP response or redirect.
+        for attempt in 0..=1 {
+            let time = remaining(deadline, cancelled)?;
+            match self.client.get(url.clone()).header("accept", "*/*")
+                .header("accept-encoding", "identity").timeout(time.min(Duration::from_secs(4))).send() {
+                Ok(response) => return Ok(Some(response)),
+                Err(e) if index == 0 && attempt == 0 && (e.is_timeout() || e.is_connect()) => continue,
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     fn observe_rate_limit(&self, response: &Response) {
@@ -671,6 +684,28 @@ fn assemble_hls(media: &[Url], output: &mut std::fs::File, mut total: u64,
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn discovery_retries_first_bundle_timeout_but_respects_http_refusal() {
+        use std::{io::{BufRead, BufReader}, net::TcpListener};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/bundle.js", server.local_addr().unwrap())).unwrap();
+        let worker = std::thread::spawn(move || {
+            // Hold the first connection open until the caller times out.
+            let (_stalled, _) = server.accept().unwrap();
+            let (mut second, _) = server.accept().unwrap();
+            for line in BufReader::new(&second).lines() {
+                if line.unwrap().is_empty() { break; }
+            }
+            second.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let mut sc = SoundCloud::new().unwrap();
+        sc.client = Client::builder().no_proxy().build().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let response = sc.discovery_script(url, 0, deadline, &AtomicBool::new(false)).unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn hls_restarts_truncated_body_once_without_splicing_or_retrying_refusals() {
