@@ -15,6 +15,10 @@ on:
       - '.github/workflows/rust.yml'
   workflow_dispatch:
     inputs:
+      desktop_previews:
+        description: Keep unsigned Windows and macOS test archives for seven days
+        type: boolean
+        default: false
       authenticated_smoke:
         description: Run read-only account acceptance with configured test credentials
         type: boolean
@@ -456,6 +460,25 @@ jobs:
       - if: always() && runner.os == 'Linux' && steps.home_account.outcome == 'failure'
         name: Require live account smoke when credentials are configured
         run: exit 1
+      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os != 'Linux'
+        name: Package Oryva development client (no release or update feed)
+        working-directory: lane-prototype
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            python3 scripts/desktop-preview.py
+          else
+            python scripts/desktop-preview.py
+          fi
+      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os != 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Oryva-Native-dev-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          path: lane-prototype/target/preview/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
   windows-snap:
     runs-on: windows-2022
     steps:
