@@ -103,6 +103,11 @@ fn cover(thumbnail: &Value) -> Option<Cover> {
     values(&root["thumbnails"])
         .iter()
         .filter_map(|item| {
+            // The desktop artwork decoder caps both axes at 2048. Music
+            // immersive headers also offer a 2880-wide original.
+            if ["width", "height"].iter().any(|key| item[key].as_u64().is_some_and(|px| px > 2048)) {
+                return None;
+            }
             let url = item["url"].as_str()?;
             let parsed = Url::parse(url).ok()?;
             if parsed.scheme() != "https" {
@@ -155,6 +160,10 @@ fn explicit(value: &Value) -> bool {
 }
 
 fn search_item(row: &Value, is_card: bool) -> Option<SearchResult> {
+    music_item(row, is_card, false)
+}
+
+fn music_item(row: &Value, is_card: bool, album_track: bool) -> Option<SearchResult> {
     let columns = &row["flexColumns"];
     let title_field = if is_card {
         &row["title"]
@@ -247,7 +256,9 @@ fn search_item(row: &Value, is_card: bool) -> Option<SearchResult> {
         "/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType"
     ).and_then(Value::as_str)
     });
-    if is_video(video_type, artwork.as_ref()) {
+    // Some official releases (e.g. BORN PINK) are served entirely as
+    // official videos in the album's numbered track list.
+    if is_video(video_type, artwork.as_ref()) && !(album_track && video_type == Some("MUSIC_VIDEO_TYPE_OMV")) {
         return None;
     }
     if artists.is_empty()

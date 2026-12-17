@@ -367,7 +367,7 @@ fn album(id: &str, body: &Value) -> Option<AlbumDetails> {
                 continue;
             };
             count += 1;
-            if let Some(SearchResult::Track { track, .. }) = search_item(row, false) {
+            if let Some(SearchResult::Track { track, .. }) = super::music_item(row, false, true) {
                 tracks.push(ApiTrack {
                     track,
                     kind: None,
@@ -731,6 +731,7 @@ mod tests {
             panic!()
         };
         assert_eq!(page.artist.name, "BLACKPINK");
+        assert!(page.artist.cover.as_ref().is_some_and(|c| (1024.0..=2048.0).contains(&c.width)));
         assert!(page.verified && page.tracks[0].track.plays.is_some());
         println!(
             "songs={} albums={} singles={}",
@@ -740,6 +741,9 @@ mod tests {
         );
         assert!(page.tracks.len() > 5 && page.tracks[0].track.duration_ms > 0.);
         assert!(!page.albums.is_empty() && !page.singles.is_empty());
+        let release = page.albums.iter().find(|r| r.title == "BORN PINK").unwrap();
+        let Details::Album(album) = catalog.details(DetailKind::Album, &release.id).unwrap() else { panic!() };
+        assert_eq!(album.tracks.len(), 8);
         for cover in [
             page.artist.cover,
             page.albums[0].cover.clone(),
