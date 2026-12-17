@@ -331,6 +331,7 @@ export component LoginScreen inherits Rectangle {
         drop-shadow-blur: 44px;
         TouchArea {}
         brand := Rectangle {
+            visible: root.width >= 680px;
             x: 10px; y: 10px;
             width: (parent.width - 30px) * 0.41;
             height: parent.height - 20px;
@@ -357,8 +358,8 @@ export component LoginScreen inherits Rectangle {
             }
         }
         form := Rectangle {
-            x: brand.x + brand.width + 36px;
-            width: parent.width - self.x - 36px;
+            x: brand.visible ? brand.x + brand.width + 36px : 16px;
+            width: parent.width - self.x - (brand.visible ? 36px : 16px);
             y: (parent.height - self.height) / 2;
             height: self.button-y + (root.email-flow ? 48px : 44px);
             private property <length> first-y: root.registering ? 116px : root.reset-done ? 85px + status.preferred-height : 82px;

@@ -1310,6 +1310,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let ui = MainWindow::new()?;
+    ui.set_mobile(cfg!(target_os = "android"));
     locale::install(&ui);
     ui.global::<App>().set_backdrop_grain(backdrop::grain());
     if let Some((width, height)) = std::env::var("LANE_UI_WINDOW_SIZE").ok()
@@ -1324,16 +1325,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         attach_frame_stats(&ui, stats.clone());
     }
 
+    #[cfg(all(target_os = "android", feature = "android-fixture"))]
+    let audio_fixture = {
+        let directory = desktop::profile_dir()?;
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join("fixture.wav");
+        std::fs::write(&path, include_bytes!("../assets/data/lane-fixture.wav"))?;
+        Some(path)
+    };
+    #[cfg(not(all(target_os = "android", feature = "android-fixture")))]
     let audio_fixture = std::env::var_os("LANE_UI_AUDIO_FILE").map(PathBuf::from)
         .or_else(|| matches!(options.scenario.as_str(), "playback" | "vibe-playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
             .then(|| options.assets.join("data/lane-fixture.wav")));
     let parity = std::env::var("LANE_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("LANE_UI_HOME_SNAPSHOT").map(PathBuf::from);
-    let remote_enabled = !parity && (!options.profile || matches!(options.scenario.as_str(), "login" | "account-smoke" | "account-profile" | "home-account-smoke" | "settings-account-smoke"))
+    let remote_enabled = !cfg!(all(target_os = "android", feature = "android-fixture"))
+        && !parity && (!options.profile || matches!(options.scenario.as_str(), "login" | "account-smoke" | "account-profile" | "home-account-smoke" | "settings-account-smoke"))
         && matches!(options.scenario.as_str(), "idle" | "catalog-smoke" | "login" | "account-smoke" | "account-profile" | "home-account-smoke" | "settings-account-smoke")
         && explicit_home_snapshot.is_none()
         && std::env::var("LANE_UI_OFFLINE").as_deref() != Ok("1");
-    let account_enabled = cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos"))
+    let account_enabled = cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))
         && remote_enabled && options.scenario != "catalog-smoke";
     let settings_smoke = options.scenario == "settings-smoke";
     if settings_smoke && std::env::var_os("LANE_SLINT_DATA_DIR").is_none() {

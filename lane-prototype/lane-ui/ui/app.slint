@@ -6133,7 +6133,8 @@ export component MainWindow inherits Window {
     title: "Oryva";
     icon: @image-url("icons/oryva.png");
     preferred-width: 1200px; preferred-height: 780px;
-    min-width: 1100px; min-height: 705px;
+    in property <bool> mobile;
+    min-width: mobile ? 0px : 1100px; min-height: mobile ? 0px : 705px;
     no-frame: true;
     resize-border-width: Shell.maximized ? 0px : 5px;
     background: transparent;
@@ -7536,6 +7537,7 @@ export component MainWindow inherits Window {
             }
         }
         window-controls := WindowControls {
+            visible: !root.mobile;
             z: 5; fullscreen: App.fullscreen-player && !Auth.locked;
             property <length> inset: self.fullscreen ? 0px : Auth.locked || Shell.edge-to-edge ? 12px : 18px;
             animate inset { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
