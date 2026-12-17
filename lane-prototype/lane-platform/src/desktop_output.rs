@@ -121,11 +121,37 @@ impl NativeOutput {
     }
 }
 
+// Observe the resampled frames actually removed from the device queue, not
+// the decoder's next packet (up to 200 ms ahead). Never wait on the analyser.
+fn consume<T: SizedSample + FromSample<f32>>(
+    queue: &mut VecDeque<f32>, output: &mut [T], channels: usize, rate: u32, shared: &Shared,
+) {
+    let count = queue.len().min(output.len()) / channels * channels;
+    output[count..].fill(T::EQUILIBRIUM);
+    if count == 0 { return; }
+    let mut window = shared.vibe_window.try_lock().ok();
+    for frame in output[..count].chunks_exact_mut(channels) {
+        let mut sum = 0.0;
+        for sample in frame {
+            let value = queue.pop_front().unwrap_or_default();
+            *sample = T::from_sample(value);
+            sum += value;
+        }
+        if let Some(window) = &mut window {
+            window.push_frame(sum / channels.min(2) as f32);
+        }
+    }
+    if let Some(mut window) = window { window.finish_block(rate); }
+    shared.consumed_pcm();
+}
+
 fn build_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device, config: &StreamConfig,
     queue: Arc<Mutex<VecDeque<f32>>>, failed: Arc<AtomicBool>, shared: Arc<Shared>,
 ) -> Result<cpal::Stream, String> {
     let error_state = shared.clone();
+    let channels = usize::from(config.channels);
+    let rate = config.sample_rate.0;
     device.build_output_stream(
         config,
         move |output: &mut [T], _| {
@@ -135,9 +161,7 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
                 return;
             }
             if let Ok(mut queue) = queue.try_lock() {
-                let consumed = !queue.is_empty() && !output.is_empty();
-                for sample in output { *sample = T::from_sample(queue.pop_front().unwrap_or(0.0)); }
-                if consumed { shared.consumed_pcm(); }
+                consume(&mut queue, output, channels, rate, &shared);
             } else {
                 output.fill(T::EQUILIBRIUM);
             }
@@ -198,6 +222,28 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn analyser_follows_device_not_queued_future_pcm_and_never_blocks_output() {
+        let shared = Shared::new();
+        let mut queue = VecDeque::from(vec![0.0; 2048]);
+        for i in 0..1024 {
+            let x = (std::f32::consts::TAU * i as f32 * 2.0 / 1024.0).sin();
+            queue.extend([x, x]);
+        }
+        let mut out = [1.0f32; 2048];
+        let levels = || shared.spectrum.lock().unwrap().levels(&shared.vibe_window.lock().unwrap());
+        consume(&mut queue, &mut out, 2, 48000, &shared);
+        assert_eq!(levels(), (0., 0.));
+        assert_eq!(queue.len(), 2048);
+        consume(&mut queue, &mut out, 2, 48000, &shared);
+        assert!(levels().0 > 0.);
+        let _busy = shared.vibe_window.lock().unwrap();
+        queue.extend([0.25, -0.5]);
+        consume(&mut queue, &mut out, 2, 48000, &shared);
+        assert_eq!(&out[..2], &[0.25, -0.5]);
+        assert!(out[2..].iter().all(|&x| x == 0.));
+    }
+
     #[test]
     fn same_rate_stereo_and_mono_mapping() {
         let mut r = Resampler::new(48000, 48000, 2, 2);

@@ -1,8 +1,9 @@
-# Oryva
+# Oryva Native — Rust workspace
 
 Native Rust workspace for Oryva with a Slint interface.
+Existing crate names, executable names, file paths and environment variables are retained for compatibility.
 It is a sibling of the existing Electron, Tauri and Capacitor clients and does
-not change or replace them. In Oryva, this workspace builds independently
+not change or replace them. In Oryva Native, this workspace builds independently
 of the web client; no checkout of the original application is required.
 
 ```
@@ -77,7 +78,7 @@ tracks from the public Oryva radio API when they run out.
 | Яндекс Музыка | Подтвердите доступ в окне Яндекс ID. Привязка синхронизируется с Oryva, после подключения можно импортировать понравившиеся треки. |
 | YouTube | Зарегистрируйте **Desktop app** в [Google Cloud](https://console.cloud.google.com/auth/clients), включите YouTube Data API v3 и настройте экран согласия и тестовых пользователей. Положите JSON клиента в `~/.lane-native/youtube-client.json` (Windows: `%LOCALAPPDATA%\.lane-native\youtube-client.json`) или задайте `LANE_YOUTUBE_CLIENT_JSON` с путём к нему. Иначе при входе откроется выбор файла. Нажмите **Войти** и подтвердите доступ в системном браузере (PKCE, автоматический порт на `127.0.0.1`). Для настроенного входа по коду приоритет имеет регистрация **TVs and Limited Input devices**: `LANE_YOUTUBE_TV_CLIENT_ID` и `LANE_YOUTUBE_TV_CLIENT_SECRET` в окружении процесса. Реквизиты храните вне репозитория. |
 
-Oryva использует локальную сессию Google для воспроизведения от имени аккаунта и чтения библиотеки без Electron. При включённой синхронизации загружаются собственные плейлисты и понравившиеся видео, а при доступности YouTube Music — также сохранённые списки. Изменения в YouTube не отправляются.
+Oryva Native использует локальную сессию Google для воспроизведения от имени аккаунта и чтения библиотеки без Electron. При включённой синхронизации загружаются собственные плейлисты и понравившиеся видео, а при доступности YouTube Music — также сохранённые списки. Изменения в YouTube не отправляются.
 
 Для кода действует срок Google (до 30 минут), для локального перенаправления — три минуты. Сеансы Google сохраняются в системном
 хранилище паролей отдельно для каждой пары «аккаунт Oryva — сервис».
@@ -138,7 +139,7 @@ LANE_UI_OFFLINE=1 LANE_UI_SCENARIO=playback LANE_UI_DURATION_MS=1800000 \
   LANE_UI_PROFILE=1 bash run.sh 2>&1 | tee playback.log
 ```
 
-The previous external profiling helper scripts are not included in Oryva.
+The previous external profiling helper scripts are not included in Oryva Native.
 Use the printed metrics and Linux procfs (e.g. /proc/PID/smaps_rollup) for
 resource measurements. The runtime checks require a desktop session and audio
 sink; CI compilation does not validate real audio output.

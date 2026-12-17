@@ -16,7 +16,7 @@ rand = "0.8"
 regex = "1"
 sha2 = "0.10"
 ring = "0.17"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "default-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 symphonia-adapter-libopus = "=0.2.9"
@@ -27,6 +27,13 @@ path = "../lane-core"
 
 [dependencies.lane-audio]
 path = "../lane-audio"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The NDK does not expose a system libssl. Use Rustls with bundled roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }

@@ -12,6 +12,7 @@
 //! can be built and tested without a real audio backend.
 
 pub mod account;
+pub mod client_policy;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub mod provider_auth;
 pub mod audio_cache;

@@ -6222,6 +6222,14 @@ export component MainWindow inherits Window {
     out property <length> liked-grid-height: max(0px, surface.height - 204px);
     out property <length> vibe-height: vibe-expanded ? max(400px, surface.height) : 400px;
     in property <bool> window-visible: true;
+    in property <string> announcement-title;
+    in property <string> announcement-text;
+    in-out property <bool> announcement-visible;
+    Timer {
+        interval: 15s;
+        running: root.announcement-visible && root.window-visible;
+        triggered => { root.announcement-visible = false; }
+    }
     private property <length> home-scroll: App.page == 0 ? App.scroll-offset : 0px;
     changed home-scroll => { if App.page == 0 { vibe-resume.restart(); } }
     vibe-resume := Timer {
@@ -7577,6 +7585,33 @@ export component MainWindow inherits Window {
                     if Auth.crop.width == 0: ProfileSettings {}
                 }
                 if Settings.page == SettingsPage.Audio: PlayerEqualizer {}
+            }
+        }
+        if root.announcement-visible: Rectangle {
+            z: 10;
+            width: min(420px, parent.width - 32px);
+            height: notice.preferred-height;
+            x: parent.width - self.width - 16px; y: 58px;
+            border-radius: 16px; background: Theme.elevated.transparentize(0.06);
+            backdrop-blur: 24px; drop-shadow-blur: 20px; drop-shadow-color: #00000055;
+            TouchArea {}
+            notice := HorizontalLayout {
+                padding: 16px; spacing: 12px;
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: root.announcement-title; color: Theme.ink;
+                        font-size: 15px; font-weight: 600; wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.announcement-text; color: Theme.secondary;
+                        font-size: 13px; wrap: word-wrap;
+                    }
+                }
+                AccountButton {
+                    width: 30px; height: 30px; label: "×";
+                    clicked => { root.announcement-visible = false; }
+                }
             }
         }
         if Settings.youtube-notice && !Auth.locked: Rectangle {

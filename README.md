@@ -1,6 +1,12 @@
-# Oryva
+<p align="center">
+  <img src="https://raw.githubusercontent.com/OryvaMusicApp/.github/main/profile/assets/banner.svg" width="100%" alt="Oryva Native">
+</p>
 
-Oryva is the native Rust/Slint client for existing Lane accounts. This development snapshot is not a production release.
+# Oryva Native
+
+Experimental native Rust/Slint client for Oryva. This development snapshot is not a production release.
+
+Oryva is an independent project and is not affiliated with Lane (sklane.com). Existing release links and technical identifiers remain valid during the transition.
 
 Build and test instructions: [lane-prototype/README.md](lane-prototype/README.md).
 Migration and acceptance gates: [lane-prototype/MIGRATION_PLAN.md](lane-prototype/MIGRATION_PLAN.md).

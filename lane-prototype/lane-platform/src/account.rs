@@ -23,6 +23,9 @@ const ACCOUNT_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
 const LEGACY_API: &str = "https://lane-app.site";
 const VAULT_SERVICE: &str = "site.lane-app.native";
 const VAULT_ENTRY: &str = "account-session-v1";
+// Same version-client convention as 1.8.21. Development builds report the
+// actual crate version rather than claiming the pending stable release.
+const CLIENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -243,7 +246,8 @@ pub struct AccountClient {
     refresh_cooldown: Option<(Instant, Error)>,
     forget_pending: bool,
     session_dirty: bool,
-    refresh_uncertain: bool,
+    // Scoped to the current refresh token. Never extend on successive failures.
+    recovery_until: Option<Instant>,
 }
 
 pub mod comments;
@@ -272,7 +276,7 @@ impl AccountClient {
             refresh_cooldown: None,
             forget_pending: false,
             session_dirty: false,
-            refresh_uncertain: false,
+            recovery_until: None,
         })
     }
 
@@ -353,7 +357,7 @@ impl AccountClient {
         });
         self.session_dirty = true;
         self.refresh_cooldown = None;
-        self.refresh_uncertain = false;
+        self.recovery_until = None;
         // Login works for this run even if an otherwise working desktop has a
         // locked keyring. The caller reports the failure and offers a retry.
         Ok(response.user)
@@ -387,7 +391,7 @@ impl AccountClient {
     pub fn logout(&mut self) -> Result<(), Error> {
         self.delete_saved()?;
         self.refresh_cooldown = None;
-        self.refresh_uncertain = false;
+        self.recovery_until = None;
         let Some(session) = self.session.take() else {
             return Ok(());
         };
@@ -470,6 +474,8 @@ impl AccountClient {
     fn expire<T>(&mut self) -> Result<T, Error> {
         self.session = None;
         self.refresh_cooldown = None;
+        self.recovery_until = None;
+        self.session_dirty = false;
         self.delete_saved()?;
         Err(Error::Expired)
     }
@@ -481,30 +487,44 @@ impl AccountClient {
             }
         }
         let session = self.session.as_ref().ok_or(Error::Expired)?;
-        let mut tokens: Tokens = match send(
+        let response = send(
             &self.http,
             Method::POST,
             endpoint(session.backend.origin(), &["v1", "auth", "refresh"]),
             None,
             Some(json!({ "refreshToken": session.tokens.refresh_token })),
-        ) {
+        );
+        self.finish_refresh(response, Instant::now())
+    }
+
+    fn finish_refresh(&mut self, response: Result<Tokens, Error>, now: Instant) -> Result<(), Error> {
+        let session = self.session.as_ref().ok_or(Error::Expired)?;
+        let mut tokens = match response.and_then(|tokens| {
+            if tokens.access_token.is_empty() {
+                Err(Error::InvalidResponse)
+            } else {
+                Ok(tokens)
+            }
+        }) {
             Ok(tokens) => tokens,
             Err(Error::Http {
-                code: Some(ErrorCode::InvalidRefreshToken),
-                ..
-            }) if std::mem::take(&mut self.refresh_uncertain) => {
-                self.refresh_cooldown =
-                    Some((Instant::now() + Duration::from_secs(30), Error::Network));
-                return Err(Error::Network);
-            }
-            Err(Error::Http {
+                status: 401 | 403,
                 code: Some(ErrorCode::InvalidRefreshToken | ErrorCode::RefreshSessionExpired),
                 ..
             }) => {
+                if let Some(until) = self.recovery_until.filter(|until| *until > now) {
+                    let retry = until.min(now + Duration::from_secs(10));
+                    self.refresh_cooldown = Some((retry, Error::Network));
+                    return Err(Error::Network);
+                }
                 return self.expire();
             }
             Err(error) => {
-                self.refresh_uncertain |= matches!(error, Error::Network | Error::Timeout);
+                // A missing or malformed success body can hide server-side rotation.
+                // Match the server replay window, including repeated rejections.
+                if matches!(error, Error::Network | Error::Timeout | Error::InvalidResponse) {
+                    self.recovery_until.get_or_insert(now + Duration::from_secs(120));
+                }
                 let delay = match &error {
                     Error::Http {
                         status: 429 | 500..=599,
@@ -513,17 +533,17 @@ impl AccountClient {
                     } => retry_after.unwrap_or(Duration::from_secs(30)),
                     _ => Duration::from_secs(5),
                 };
-                self.refresh_cooldown = Some((Instant::now() + delay, error.clone()));
+                self.refresh_cooldown = Some((now + delay, error.clone()));
                 return Err(error);
             }
         };
-        if tokens.access_token.is_empty() {
-            return Err(Error::InvalidResponse);
-        }
         if tokens.refresh_token.is_empty() {
             tokens
                 .refresh_token
                 .clone_from(&session.tokens.refresh_token);
+        }
+        if tokens.refresh_token != session.tokens.refresh_token {
+            self.recovery_until = None;
         }
         self.session = Some(Session {
             backend: session.backend,
@@ -531,7 +551,6 @@ impl AccountClient {
         });
         self.session_dirty = true;
         self.refresh_cooldown = None;
-        self.refresh_uncertain = false;
         // Keep the rotated tokens in memory even if the keyring is temporarily
         // locked. The next synchronization retries storing them.
         let _ = self.save_session();
@@ -1364,6 +1383,7 @@ fn send<T: DeserializeOwned>(
     let mut request = client
         .request(method, url)
         .header("Accept", "application/json")
+        .header("x-client-version", CLIENT_VERSION)
         .header("x-platform", std::env::consts::OS);
     if let Some(bearer) = bearer {
         request = request.bearer_auth(bearer);
@@ -1535,6 +1555,124 @@ fn solve(challenge: Challenge) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct TestVault(std::sync::Mutex<Option<String>>);
+
+    impl KeyringAdapter for TestVault {
+        fn set_password(&self, _: &str, _: &str, value: &str) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(value.into());
+            Ok(())
+        }
+        fn get_password(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn delete_password(&self, _: &str, _: &str) -> Result<(), String> {
+            self.0.lock().unwrap().take();
+            Ok(())
+        }
+    }
+
+    fn fixture_client() -> AccountClient {
+        let mut client = AccountClient::with_vault(Box::<TestVault>::default()).unwrap();
+        client.session = Some(Session {
+            backend: Backend::Hyprr,
+            tokens: serde_json::from_value(json!({"accessToken":"a","refreshToken":"r"})).unwrap(),
+        });
+        client.session_dirty = true;
+        client.save_session().unwrap();
+        client
+    }
+
+    fn rejection(status: u16, code: ErrorCode) -> Result<Tokens, Error> {
+        Err(Error::Http {
+            status,
+            code: Some(code),
+            retry_after: Some(Duration::from_secs(41)),
+        })
+    }
+
+    #[test]
+    fn account_transport_reports_native_build_and_honors_rate_limit_over_body() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/v1/auth/refresh", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let headers: Vec<_> = BufReader::new(&socket).lines()
+                .map(|line| line.unwrap().to_ascii_lowercase())
+                .take_while(|line| !line.is_empty()).collect();
+            let body = r#"{"code":"INVALID_REFRESH_TOKEN"}"#;
+            write!(socket, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nRetry-After: 43\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            headers
+        });
+        let http = Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let response = send(&http, Method::POST, url, None, None);
+        let headers = server.join().unwrap();
+        assert!(headers.contains(&format!("x-platform: {}", std::env::consts::OS)));
+        assert!(headers.contains(&format!("x-client-version: {}-native", env!("CARGO_PKG_VERSION"))));
+        let mut client = fixture_client();
+        let now = Instant::now();
+        assert!(matches!(client.finish_refresh(response, now), Err(Error::Http {
+            status: 429, code: Some(ErrorCode::InvalidRefreshToken), ..
+        })));
+        assert!(client.has_session());
+        assert_eq!(client.refresh_cooldown.unwrap().0, now + Duration::from_secs(43));
+    }
+
+    #[test]
+    fn ambiguous_refresh_has_one_bounded_replay_window() {
+        for failure in [Error::Timeout, Error::Network, Error::InvalidResponse] {
+            let mut client = fixture_client();
+            let start = Instant::now();
+            let at = |s| start + Duration::from_secs(s);
+            client.finish_refresh(Err(failure), start).unwrap_err();
+            client.finish_refresh(Err(Error::Network), at(8)).unwrap_err();
+            for (s, code) in [(20, ErrorCode::InvalidRefreshToken), (119, ErrorCode::RefreshSessionExpired)] {
+                assert!(matches!(client.finish_refresh(rejection(401, code), at(s)), Err(Error::Network)));
+                assert!(client.has_session());
+                assert!(client.vault.get_password("", "").unwrap().is_some());
+            }
+            assert_eq!(client.refresh_cooldown.as_ref().unwrap().0, at(120));
+            let revoked = rejection(403, ErrorCode::RefreshSessionExpired);
+            assert!(matches!(client.finish_refresh(revoked, at(120)), Err(Error::Expired)));
+            assert!(!client.has_session());
+            assert!(client.vault.get_password("", "").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn transient_http_status_overrides_rejection_body() {
+        let mut client = fixture_client();
+        let now = Instant::now();
+        for status in [429, 500, 503] {
+            client.finish_refresh(rejection(status, ErrorCode::InvalidRefreshToken), now).unwrap_err();
+            assert_eq!(client.refresh_cooldown.as_ref().unwrap().0, now + Duration::from_secs(41));
+            assert!(matches!(client.refresh(), Err(Error::Http { status: s, .. }) if s == status));
+        }
+        for status in [401, 403] {
+            client.finish_refresh(rejection(status, ErrorCode::Other), now).unwrap_err();
+            assert!(client.has_session());
+        }
+        let denied = rejection(401, ErrorCode::InvalidRefreshToken);
+        assert!(matches!(client.finish_refresh(denied, now), Err(Error::Expired)));
+    }
+
+    #[test]
+    fn malformed_success_then_rotation_saves_new_pair_and_resets_recovery() {
+        let mut client = fixture_client();
+        let now = Instant::now();
+        let empty = serde_json::from_value(json!({"accessToken":""})).unwrap();
+        assert!(matches!(client.finish_refresh(Ok(empty), now), Err(Error::InvalidResponse)));
+        assert!(client.recovery_until.is_some());
+        let next = serde_json::from_value(json!({"accessToken":"b","refreshToken":"s"})).unwrap();
+        client.finish_refresh(Ok(next), now).unwrap();
+        let saved = client.vault.get_password("", "").unwrap().unwrap();
+        let restored: Session = serde_json::from_str(&saved).unwrap();
+        assert!(restored.tokens.refresh_token == "s" && restored.tokens.access_token == "b");
+        assert!(client.refresh_cooldown.is_none() && client.recovery_until.is_none());
+    }
 
     #[test]
     fn email_receipts_bound_cooldown_and_validate_challenge_before_use() {

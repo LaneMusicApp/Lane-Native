@@ -1,9 +1,10 @@
 //! Web Audio AnalyserNode settings from Electron's audioAnalyser.ts.
-//! Decoder only copies mono PCM; a visible visualizer pulls the latest window.
+//! Output copies mono PCM; a visible visualizer pulls the latest window.
 use std::{f32::consts::TAU, time::Instant};
 
 const N: usize = 1024;
 
+#[derive(Clone)]
 pub struct Window {
     pcm: [f32; N],
     next: usize,
@@ -23,15 +24,22 @@ impl Default for Window {
 }
 
 impl Window {
+    pub fn push_frame(&mut self, mono: f32) {
+        self.pcm[self.next] = mono;
+        self.next = (self.next + 1) % N;
+    }
+
+    pub fn finish_block(&mut self, rate: u32) {
+        self.rate = rate;
+        self.at = Some(Instant::now());
+    }
+
     pub fn push(&mut self, pcm: &[i16], channels: usize, rate: u32) {
         let start = pcm.len().saturating_sub(N * channels);
         for frame in pcm[start..].chunks_exact(channels) {
-            self.pcm[self.next] =
-                frame.iter().map(|&x| x as f32).sum::<f32>() / (channels as f32 * 32768.);
-            self.next = (self.next + 1) % N;
+            self.push_frame(frame.iter().map(|&x| x as f32).sum::<f32>() / (channels as f32 * 32768.));
         }
-        self.rate = rate;
-        self.at = Some(Instant::now());
+        self.finish_block(rate);
     }
 }
 

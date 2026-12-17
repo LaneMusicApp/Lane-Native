@@ -16,6 +16,51 @@ fn entry(id: &str, title: &str) -> (Track, TrackDate) {
 }
 
 #[test]
+fn large_paginated_snapshot_survives_restart_and_rejects_late_pages_after_account_switch() {
+    for size in [1850usize, 10_000] {
+        let mut library = LikedLibrary::default();
+        library.set_owner("primary:one".into());
+        let token = library.begin_refresh(Some("v1".into()));
+        for start in (0..size).step_by(100) {
+            let end = (start + 100).min(size);
+            let cursor = (start > 0).then(|| start.to_string());
+            let next = (end < size).then(|| end.to_string());
+            let result = library.push_page(
+                token,
+                cursor.as_deref(),
+                next,
+                (start..end).map(|id| entry(&id.to_string(), "Synthetic")),
+            );
+            assert_eq!(result, if end == size { PageResult::Complete } else { PageResult::Progress });
+        }
+        let saved = serde_json::to_vec(library.snapshot().unwrap()).unwrap();
+        let mut reopened = LikedLibrary::default();
+        reopened.set_owner("primary:one".into());
+        let refresh = reopened.begin_refresh(Some("v2".into()));
+        assert!(reopened.restore(refresh, serde_json::from_slice(&saved).unwrap()));
+        assert_eq!(reopened.visible().len(), size);
+        assert!(reopened.visible().iter().enumerate().all(|(i, row)| row.id == i.to_string()));
+        reopened.cancel_refresh(refresh);
+        assert_eq!(reopened.snapshot().unwrap().revision(), Some("v1"));
+        let obsolete = reopened.begin_refresh(None);
+        reopened.set_owner("legacy:one".into());
+        let current = reopened.begin_refresh(None);
+        assert_eq!(
+            reopened.push_page(obsolete, None, None, [entry("old", "Stale")]),
+            PageResult::Stale
+        );
+        assert!(!reopened.restore(obsolete, serde_json::from_slice(&saved).unwrap()));
+        assert!(reopened.visible().is_empty());
+        assert_eq!(
+            reopened.push_page(current, None, None, [entry("new", "New")]),
+            PageResult::Complete
+        );
+        assert_eq!(reopened.visible().len(), 1);
+        assert_eq!(reopened.visible()[0].id, "new");
+    }
+}
+
+#[test]
 fn replaces_completed_snapshot_only_at_end_and_fills_missing_metadata() {
     let mut library = LikedLibrary::default();
     library.set_owner("legacy:owner".into());
