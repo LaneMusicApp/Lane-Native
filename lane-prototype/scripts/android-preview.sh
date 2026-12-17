@@ -5,6 +5,12 @@ cd "$(dirname "$0")/.."
 sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
 export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$sdk/ndk/28.2.13676358"}
 export ANDROID_NDK="$ANDROID_NDK_HOME"
+llvm="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64"
+export LIBCLANG_PATH="$llvm/lib"
+export BINDGEN_EXTRA_CLANG_ARGS="-resource-dir=$("$llvm/bin/clang" -print-resource-dir)"
+# Precompiled Skia may require a newer libc++ than this NDK. A successful
+# link then fails in NativeActivity before android_main can report an error.
+export FORCE_SKIA_BUILD=1
 tools="$sdk/build-tools/35.0.0"
 out=${CARGO_TARGET_DIR:-"$PWD/target"}/android-preview
 mkdir -p "$out"
@@ -12,10 +18,18 @@ out=$(realpath "$out")
 stage=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 export CARGO_PROFILE_DEV_DEBUG=0
+package=app.oryva.nativepreview
+name=oryva-native-preview
+features=()
+if [[ ${1:-} == --fixture ]]; then
+    package+=.fixture
+    name+=-fixture
+    features=(--features android-fixture)
+fi
 declare -A targets=([arm64-v8a]=aarch64-linux-android [armeabi-v7a]=armv7-linux-androideabi)
 for abi in arm64-v8a armeabi-v7a; do
     # Skia's Android C++ bindings require API 26 (including strtod_l).
-    cargo ndk -t "$abi" -p 26 rustc --locked -p lane-ui --lib --crate-type cdylib -j 2
+    cargo ndk -t "$abi" -p 26 rustc --locked -p lane-ui "${features[@]}" --lib --crate-type cdylib -j 2
     install -Dm755 "${CARGO_TARGET_DIR:-target}/${targets[$abi]}/debug/liblane_ui.so" \
         "$stage/lib/$abi/liblane_ui.so"
 done
@@ -23,11 +37,15 @@ mkdir -p "$stage/res/drawable"
 cp lane-ui/ui/icons/oryva.png "$stage/res/drawable/"
 "$tools/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"
 "$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" \
-    --manifest android/AndroidManifest.xml -o "$stage/base.apk" "$stage/res.zip"
+    --manifest android/AndroidManifest.xml --rename-manifest-package "$package" -o "$stage/base.apk" "$stage/res.zip"
 cd "$stage"
 for abi in arm64-v8a armeabi-v7a; do
     readelf -Ws "lib/$abi/liblane_ui.so" > "$abi.symbols"
     grep -Eq 'GLOBAL +DEFAULT +[0-9]+ ANativeActivity_onCreate$' "$abi.symbols"
+    if grep -E 'UND +_ZNSt6__ndk1' "$abi.symbols"; then
+        echo "Unresolved Android libc++ dependency in $abi" >&2
+        exit 1
+    fi
 done
 zip -q -r base.apk lib
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk
@@ -35,4 +53,4 @@ keytool -genkeypair -keystore preview.p12 -alias preview -keyalg RSA -validity 3
     -storepass android -keypass android -dname "CN=Disposable Android Debug"
 "$tools/apksigner" sign --ks preview.p12 --ks-pass pass:android --out preview.apk aligned.apk
 "$tools/apksigner" verify --verbose preview.apk
-mv preview.apk "$out/oryva-native-preview.apk"
+mv preview.apk "$out/$name.apk"

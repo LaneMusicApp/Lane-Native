@@ -8,6 +8,9 @@ build = "build.rs"
 default-run = "lane-native"
 autobins = false
 
+[features]
+android-fixture = []
+
 [lib]
 path = "src/main.rs"
 doctest = false
