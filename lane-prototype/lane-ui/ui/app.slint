@@ -4,7 +4,7 @@
 
 import { Button, CheckBox, Slider, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 import { ChromeButton, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
-import { OryvaMenu, MenuItem, MenuSurface } from "menu.slint";
+import { OryvaMenu, SortPopup, MenuItem, MenuSurface } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
@@ -376,6 +376,10 @@ export global App {
     in-out property <length> library-offset;
     in property <[CollectionRow]> library-rows;
     in-out property <bool> library-context-open: false;
+    callback update-library(CollectionRow, bool);
+    callback cache-playlist(CollectionRow);
+    in property <bool> cache-busy;
+    in-out property <string> cache-status;
     in-out property <CollectionRow> library-context-entry;
     in-out property <length> library-context-x;
     in-out property <length> library-context-y;
@@ -799,6 +803,7 @@ component TrackActions inherits VerticalLayout {
 }
 
 component TrackMenu inherits Rectangle {
+    in property <bool> frost;
     in property <bool> context-only;
     in property <bool> mix;
     in property <string> recent-key;
@@ -823,8 +828,15 @@ component TrackMenu inherits Rectangle {
         actions.show();
     }
     out property <bool> hovering: menu-button.hovered || menu-button.focused;
-    width: 32px; height: 32px;
+    width: root.frost ? 28px : 32px; height: self.width;
     menu-button := ChromeButton {
+        width: parent.width; height: parent.height;
+        frost: root.frost;
+        radius: root.frost ? 14px : 8px;
+        rest: root.frost ? #0000008c : transparent;
+        hover-background: root.frost ? #000000a6 : transparent;
+        icon-size: root.frost ? 18px : 19px;
+        tint: root.frost ? white : self.hovered || actions.is-open ? Theme.foreground : Theme.secondary;
         visible: !root.context-only;
         icon: @image-url("icons/more-vertical.svg"); label: Language.t("Track options");
         context-menu => { self.clicked(); }
@@ -1069,7 +1081,8 @@ component PlaylistToolbarButton inherits ChromeButton {
     icon-size: 16px;
     caption-color: self.primary ? (Theme.light ? #fff : #000) : Theme.foreground;
     rest: Theme.panel;
-    hover-background: Theme.panel.mix(Theme.ink, 0.88);
+    // Electron secondary buttons only brighten by 5% on hover.
+    hover-background: Theme.panel.mix(Theme.ink, 0.95);
 }
 
 component PlayAllButton inherits PlaylistToolbarButton {
@@ -1706,9 +1719,8 @@ component TrackOptions inherits PlaylistToolbarButton {
     icon: root.reordering ? @image-url("icons/check.svg") : @image-url("icons/sort.svg");
     label: Language.t(root.reordering ? "Done" : "Sort by");
     clicked => { if root.reordering { root.reorder(); } else { options.show(); } }
-    options := OryvaMenu {
-        origin: root.absolute-position; width: 252px;
-        anchor-x: root.width - self.width; anchor-y: root.height + 4px; trigger-height: root.height;
+    options := SortPopup {
+        origin: root.absolute-position; trigger-width: root.width; trigger-height: root.height;
         for i in [0, 1, 2, 4, 5]: MenuItem {
             text: Language.t(i == 0 ? "Default" : i == 1 ? "By date added" : i == 2 ? "Alphabetical (A-Z)"
                 : i == 4 ? "By duration" : "By popularity"); row-height: 30px;
@@ -1718,29 +1730,29 @@ component TrackOptions inherits PlaylistToolbarButton {
                 : i == 2 ? @image-url("icons/music.svg")
                 : i == 4 ? @image-url("icons/clock.svg")
                 : @image-url("icons/rank-up.svg");
-            clicked => { options.close(); root.sort = i; root.filter(); }
+            clicked => { options.dismiss(); root.sort = i; root.filter(); }
         }
         MenuItem {
             text: Language.t("List"); separator: true;
             icon: App.view-mode == 1 ? @image-url("icons/check.svg") : @image-url("icons/list.svg");
-            clicked => { options.close(); App.set-view(1); }
+            clicked => { options.dismiss(); App.set-view(1); }
         }
         MenuItem {
             text: Language.t("Grid");
             icon: App.view-mode == 0 ? @image-url("icons/check.svg") : @image-url("icons/grid.svg");
-            clicked => { options.close(); App.set-view(0); }
+            clicked => { options.dismiss(); App.set-view(0); }
         }
         if !App.mirroring && root.can-select: MenuItem {
             text: Language.t("Select tracks"); separator: true;
             icon: @image-url("icons/list-check.svg");
             clicked => {
-                options.close();
+                options.dismiss();
                 App.start-selection();
             }
         }
         if root.can-reorder: MenuItem {
             text: Language.t("Reorder tracks"); icon: @image-url("icons/reorder.svg");
-            clicked => { options.close(); root.reorder(); }
+            clicked => { options.dismiss(); root.reorder(); }
         }
     }
 }
@@ -1943,6 +1955,8 @@ component QueueTrack inherits Rectangle {
         }
     }
     queue-options := ChromeButton {
+        hover-background: transparent;
+        tint: self.hovered || App.queue-context-position == root.position ? Theme.foreground : Theme.secondary;
         x: parent.width - 40px;
         width: 32px; height: 32px; icon-size: 19px;
         icon: @image-url("icons/more-vertical.svg");
@@ -2395,16 +2409,23 @@ component QueuePanel inherits Rectangle {
         x: 16px; y: 56px;
         width: parent.width - 32px; height: 35px;
         border-radius: 12px; background: Theme.elevated;
-        property <length> tab-width: root.show-comments ? (self.width - 16px) / 3 : (self.width - 12px) / 2;
+        property <length> available: self.width - (root.show-comments ? 16px : 12px);
+        property <length> first-width: max(self.available / (root.show-comments ? 3 : 2),
+            min(queue-label.preferred-width + 16px, self.available - (root.show-comments ? 160px : 80px)));
+        property <length> tab-width: (self.available - self.first-width) / (root.show-comments ? 2 : 1);
+        pure function tab-x(i: int) -> length {
+            return i == 0 ? 4px : 8px + self.first-width + (i - 1) * (self.tab-width + 4px);
+        }
+        queue-label := Text { visible: false; text: Language.t("Queue"); font-size: 13px; font-weight: 500; }
         Rectangle {
-            x: 4px + root.tab * (tabs.tab-width + 4px);
-            y: 4px; width: tabs.tab-width; height: 27px;
+            x: tabs.tab-x(root.tab);
+            y: 4px; width: root.tab == 0 ? tabs.first-width : tabs.tab-width; height: 27px;
             border-radius: 8px; background: Theme.hover;
             animate x { duration: 260ms; easing: cubic-bezier(0.2, 0.85, 0.35, 1); }
         }
         for label[index] in (root.show-comments ? ["Queue", "Lyrics", "Comments"] : ["Queue", "Lyrics"]): Rectangle {
-            x: 4px + index * (tabs.tab-width + 4px);
-            y: 4px; width: tabs.tab-width; height: 27px;
+            x: tabs.tab-x(index);
+            y: 4px; width: index == 0 ? tabs.first-width : tabs.tab-width; height: 27px;
             accessible-role: AccessibleRole.tab;
             accessible-label: Language.t(label);
             accessible-action-default => { root.tab = index; }
@@ -3745,10 +3766,45 @@ component CountryMixSection inherits Rectangle {
         height: 30px;
         content-width: max(self.width, pills.preferred-width);
         content-height: self.height;
+        // Backgrounds, sliding selection and labels are separate layers so the
+        // selection glides over neighbouring backgrounds but under the labels,
+        // matching the Electron layoutId pill.
         pills := HorizontalLayout {
             x: 0px;
             y: 0px;
+            z: 1;
+            width: self.preferred-width;
+            height: parent.height;
+            spacing: 8px;
+            alignment: start;
+            for name[index] in ["Europe", "Asia", "Americas", "Africa", "Oceania"]: Rectangle {
+                width: measure.preferred-width + 24px;
+                height: 30px;
+                border-radius: 8px;
+                background: Theme.elevated;
+                measure := Text {
+                    visible: false;
+                    text: Language.t(name);
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+            }
+        }
+        first-label := Text { visible: false; text: Language.t("Europe"); font-size: 12px; font-weight: 600; }
+        selection := Rectangle {
+            property <bool> moved-by-user;
+            x: 0px;
+            width: first-label.preferred-width + 24px;
+            height: parent.height;
+            border-radius: 8px;
+            background: #f4f4f4;
             z: 2;
+            animate x, width { duration: selection.moved-by-user ? 280ms : 0ms; easing: cubic-bezier(0.2, 0.85, 0.35, 1); }
+        }
+        labels := HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            z: 3;
             width: self.preferred-width;
             height: parent.height;
             spacing: 8px;
@@ -3756,13 +3812,17 @@ component CountryMixSection inherits Rectangle {
             for name[index] in ["Europe", "Asia", "Americas", "Africa", "Oceania"]: Rectangle {
                 width: label.preferred-width + 24px;
                 height: 30px;
-                border-radius: 8px;
-                background: root.group == index ? transparent : Theme.elevated;
                 accessible-role: button;
                 accessible-label: Language.t(name);
                 accessible-checkable: true;
                 accessible-checked: root.group == index;
-                accessible-action-default => { root.group = index; }
+                function select-region() {
+                    selection.moved-by-user = true;
+                    selection.x = self.x;
+                    selection.width = self.width;
+                    root.group = index;
+                }
+                accessible-action-default => { self.select-region(); }
                 changed x => { if root.group == index { selection.x = self.x; } }
                 changed width => { if root.group == index { selection.width = self.width; } }
                 label := Text {
@@ -3772,27 +3832,13 @@ component CountryMixSection inherits Rectangle {
                     color: root.group == index ? #000000 : pill-hit.has-hover ? Theme.foreground : Theme.secondary;
                     horizontal-alignment: center;
                     vertical-alignment: center;
-                    z: 2;
                 }
                 pill-hit := TouchArea {
-                    z: 3;
+                    z: 2;
                     mouse-cursor: MouseCursor.pointer;
-                    clicked => {
-                        selection.x = parent.x;
-                        selection.width = parent.width;
-                        root.group = index;
-                    }
+                    clicked => { parent.select-region(); }
                 }
             }
-        }
-        selection := Rectangle {
-            x: 0px;
-            width: 65px;
-            height: parent.height;
-            border-radius: 8px;
-            background: #f4f4f4;
-            z: 1;
-            animate x, width { duration: 260ms; easing: cubic-bezier(0.2, 0.85, 0.35, 1); }
         }
     }
     arrows := CarouselArrows {
@@ -3836,7 +3882,7 @@ component HomeShelfCard inherits Rectangle {
     in property <bool> release-actions;
     in property <bool> valid-release: release-actions && entry.index >= 0 && entry.index < App.release-targets.length;
     callback album-options(CollectionRow, length, length);
-    property <bool> show-options: hit.has-hover || artist-link.has-hover;
+    property <bool> show-options: hit.has-hover || artist-link.has-hover || options.hovering || album-button.hovered || album-button.focused;
     callback open;
     function open-track-menu(x: length, y: length) {
         pending-open.stop();
@@ -3854,9 +3900,19 @@ component HomeShelfCard inherits Rectangle {
         cover-slot: root.entry.cover-slot;
         Rectangle {
             border-radius: parent.radius;
-            background: #ffffff;
-            opacity: hit.has-hover ? 0.1 : 0;
+            background: root.release-actions ? black : white;
+            opacity: root.show-options ? (root.release-actions ? 0.15 : 0.1) : 0;
             animate opacity { duration: 300ms; easing: ease; }
+        }
+        if root.valid-release && !root.busy: Rectangle {
+            x: parent.width - 44px; y: parent.height - 44px;
+            width: 36px; height: 36px; border-radius: 18px; background: white;
+            opacity: root.show-options ? 1 : 0;
+            animate opacity { duration: 150ms; easing: ease; }
+            Image {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                width: 18px; height: 18px; source: @image-url("icons/play.svg"); colorize: black;
+            }
         }
     }
     Text {
@@ -3930,11 +3986,13 @@ component HomeShelfCard inherits Rectangle {
         }
     }
     if root.busy: Rectangle { x: 0px; y: 0px; width: 175px; height: 175px; border-radius: 6px; background: #0009; Text { text: Language.t("Loading…"); color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; } }
-    if root.valid-release && !root.busy: ChromeButton {
+    album-button := ChromeButton {
+        visible: root.valid-release && !root.busy;
         x: parent.width - 36px; y: 8px; width: 28px; height: 28px; radius: 14px;
         icon: @image-url("icons/more-vertical.svg"); label: "Album options";
-        rest: #141416db;
-        opacity: root.show-options || self.hovered || self.focused ? 1 : 0;
+        frost: true; rest: #0000008c; hover-background: #000000a6; tint: white;
+        opacity: root.show-options ? 1 : 0;
+        animate opacity { duration: 150ms; }
         clicked => {
             root.album-options(App.release-targets[root.entry.index], self.absolute-position.x, self.absolute-position.y + self.height + 4px);
         }
@@ -3942,7 +4000,9 @@ component HomeShelfCard inherits Rectangle {
     options := TrackMenu {
         visible: root.track-actions && root.entry.index >= 0;
         opening => { pending-open.stop(); }
-        x: parent.width - 36px; y: 4px; index: root.entry.index; opacity: root.show-options || self.hovering ? 1 : 0;
+        frost: true;
+        x: parent.width - 36px; y: 8px; index: root.entry.index; opacity: root.show-options ? 1 : 0;
+        animate opacity { duration: 150ms; }
         play => { root.open(); }
     }
 }
@@ -4499,9 +4559,9 @@ component HomeCollection inherits Rectangle {
                     height: root.mix ? 132px : 40px;
                     play := PlaylistToolbarButton {
                         x: 0px; y: root.mix ? 8px : 4px; height: 36px; width: root.mix ? parent.width : 108px;
-                        enabled: root.ready; primary: true; label: root.active ? "Pause" : "Play all";
+                        enabled: root.ready; primary: true; label: Language.t(root.active ? "Pause" : "Play all");
                         caption: self.label; show-caption: true; caption-size: 13.5px;
-                        icon-left: (self.width - 68px) / 2; caption-left: self.icon-left + 22px;
+                        icon-left: max(4px, (self.width - self.caption-width - 22px) / 2); caption-left: self.icon-left + 22px;
                         icon: root.active ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
                         clicked => { App.collection-play-all(); }
                     }
@@ -4511,8 +4571,8 @@ component HomeCollection inherits Rectangle {
                         width: root.mix ? parent.width : self.preferred-width;
                         PlaylistToolbarButton {
                             height: 36px; width: root.mix ? 236px : 136px; enabled: root.ready;
-                            label: "Add to queue"; caption: self.label; show-caption: true;
-                            icon-left: (self.width - 110px) / 2; caption-left: self.icon-left + 22px;
+                            label: Language.t("Add to queue"); caption: self.label; show-caption: true;
+                            icon-left: max(4px, (self.width - self.caption-width - 22px) / 2); caption-left: self.icon-left + 22px;
                             icon: root.added ? @image-url("icons/check.svg") : @image-url("icons/add.svg");
                             tint: root.added ? #34d399 : Theme.foreground;
                             clicked => { App.collection-enqueue(); root.added = true; feedback.restart(); }
@@ -4637,7 +4697,7 @@ component CollectionTile inherits Rectangle {
     }
     tile-name := Text {
         x: root.list-layout ? 72px : 0px; y: root.list-layout ? 12px : root.tile-size + 8px;
-        width: parent.width - self.x - (root.artist-grid ? 0px : 8px); overflow: elide;
+        width: parent.width - self.x - (root.library-actions && !root.list-layout ? 0px : 8px); overflow: elide;
         horizontal-alignment: root.artist-grid ? center : left;
         text: root.entry.kind == 7 && root.library-actions ? Language.t("On this device") :
             root.entry.kind == 0 || root.entry.kind == 7 || root.entry.kind == 8 ? Language.t(root.entry.title) : root.entry.title;
@@ -4648,8 +4708,9 @@ component CollectionTile inherits Rectangle {
         } ]
     }
     Text {
-        x: root.list-layout ? 72px : 0px; y: root.list-layout ? 34px : root.tile-size + 34px;
-        width: parent.width - self.x - (root.artist-grid ? 0px : 8px); overflow: elide;
+        x: root.list-layout ? 72px : 0px; y: root.list-layout ? 34px : root.tile-size + (root.library-actions ? 29px : 34px);
+        width: parent.width - self.x - (root.library-actions && !root.list-layout ? 0px : 8px); overflow: elide;
+        height: 19.5px; vertical-alignment: center;
         horizontal-alignment: root.artist-grid ? center : left;
         property <int> count: root.entry.has-count ? root.entry.count : root.entry.kind == 0 ? App.track-count : App.local-count;
         text: root.entry.kind == 7 && !root.library-actions ? Language.t(root.entry.subtitle) :
@@ -5001,7 +5062,7 @@ component LibraryIndex inherits Rectangle {
         vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
         for line in ceil(root.entries.length / root.stride): Rectangle {
             property <length> inset: line == 0 ? root.header-height + 4px : 0px;
-            height: self.inset + (root.list-layout ? 68px : root.tile-width + 68px)
+            height: self.inset + (root.list-layout ? 68px : root.tile-width + 8px + 21px + 19.5px + 24px)
                 + (line + 1 == ceil(root.entries.length / root.stride) ? 80px : 0px);
             for column in min(root.stride, root.entries.length - line * root.stride): CollectionTile {
                 entry: root.entries[line * root.stride + column];
@@ -5685,8 +5746,8 @@ component DeviceRow inherits Rectangle {
     in property <bool> local;
     in property <bool> playing;
     callback clicked;
-    height: 56px; border-radius: 12px;
-    background: hit.has-hover || keys.has-focus ? Theme.hover : transparent;
+    height: 59px; border-radius: 12px;
+    background: hit.has-hover || keys.has-focus ? Theme.ink.transparentize(0.86) : transparent;
     accessible-role: button; accessible-label: name;
     accessible-action-default => { root.clicked(); }
     Image {
@@ -5699,7 +5760,7 @@ component DeviceRow inherits Rectangle {
         color: root.playing ? Theme.accent : Theme.foreground;
     }
     Text {
-        x: 44px; y: 30px; height: 17px; width: parent.width - 56px;
+        x: 44px; y: 31px; height: 18px; width: parent.width - 56px;
         text: Language.t(root.playing ? "Playing" : root.local ? "This device" : "Tap to play here");
         color: Theme.tertiary; font-size: 12px; overflow: elide;
     }
@@ -5746,8 +5807,9 @@ component DevicePicker inherits Rectangle {
                 local: true; name: Settings.device-name; playing: Settings.playing-peer < 0;
                 clicked => { if !self.playing { Settings.transfer(-1); } App.devices-open = false; }
             }
-            for peer[i] in Settings.peers: DeviceRow {
+            for peer[i] in (Settings.connect-linked ? Settings.peers : []): DeviceRow {
                 name: peer; phone: Settings.peer-phones[i]; playing: i == Settings.playing-peer;
+                // Keep transfer progress/errors visible until the peer confirms.
                 clicked => { if !self.playing { Settings.transfer(i); } else { App.devices-open = false; } }
             }
             if Settings.pairing-status != "" && Settings.pairing-status != "Connected": Rectangle {
@@ -5988,7 +6050,7 @@ component PlaybackRuler inherits Rectangle {
         Rectangle {
             height: 38px;
             accessible-role: slider; accessible-label: Language.t(root.label); accessible-value: root.value-text;
-            border-radius: 6px; border-width: keys.has-focus ? 1px : 0px; border-color: #ffffff80;
+            border-radius: 6px;
             keys := FocusScope {
                 key-pressed(event) => {
                     if event.text == Key.RightArrow || event.text == Key.UpArrow { root.nudge(1); return accept; }
@@ -7358,7 +7420,7 @@ export component MainWindow inherits Window {
             TouchArea { clicked => { App.devices-open = false; } }
             DevicePicker {
                 x: clamp(surface.x + surface.width - 109px - self.width / 2,
-                    surface.x + 8px, surface.x + surface.width - self.width - 8px);
+                    10px, parent.width - self.width - 10px);
                 y: root.player-top - self.height - 10px;
             }
         }
@@ -7440,6 +7502,16 @@ export component MainWindow inherits Window {
         }
         // A virtualized collection tile must not own a native popup: recycling
         // or a platform-specific pointer grab can swallow the menu click.
+        if root.library-menu-allowed && (App.cache-busy || App.cache-status != ""): Rectangle {
+            z: 7; y: surface.y + surface.height - self.height - 16px;
+            width: min(parent.width - 32px, cache-notice.preferred-width + 40px); height: 40px;
+            border-radius: 12px; background: Theme.elevated;
+            cache-notice := Text {
+                text: App.cache-busy ? Language.t("Saving to cache…") : App.cache-status;
+                color: Theme.foreground; font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
+            }
+            Timer { running: !App.cache-busy; interval: 4000ms; triggered => { App.cache-status = ""; } }
+        }
         if root.library-menu-allowed && App.library-context-open: Rectangle {
             z: 8;
             TouchArea {
@@ -7453,7 +7525,9 @@ export component MainWindow inherits Window {
             library-menu := MenuSurface {
                 property <bool> can-pin: App.library-context-entry.id != ""
                     && App.library-context-entry.kind >= 1 && App.library-context-entry.kind <= 5;
-                width: 184px; height: library-actions.preferred-height;
+                property <bool> regular: self.can-pin && App.library-context-entry.kind <= 4;
+                property <bool> confirming;
+                width: self.regular ? 294px : 184px; height: library-actions.preferred-height;
                 x: clamp(App.library-context-x, 8px, max(8px, parent.width - self.width - 8px));
                 y: clamp(App.library-context-y + self.height > parent.height - 8px
                     ? App.library-context-y - self.height - 8px : App.library-context-y,
@@ -7461,7 +7535,7 @@ export component MainWindow inherits Window {
                 TouchArea {}
                 library-actions := VerticalLayout {
                     padding: 6px; spacing: 2px;
-                    MenuItem {
+                    if !library-menu.regular: MenuItem {
                         text: Language.t("Open"); icon: @image-url("icons/arrow-right.svg");
                         clicked => {
                             let entry = App.library-context-entry;
@@ -7469,14 +7543,44 @@ export component MainWindow inherits Window {
                             App.open-collection(entry);
                         }
                     }
-                    if library-menu.can-pin: MenuItem {
-                        destructive: App.library-context-entry.pinned;
+                    if !library-menu.confirming && (App.library-context-entry.kind == 1 || App.library-context-entry.kind == 4): MenuItem {
+                        text: Language.t(App.cache-busy ? "Saving to cache…" : "Save playlist to cache");
+                        enabled: !App.cache-busy; icon: @image-url("icons/download.svg");
+                        clicked => {
+                            App.cache-playlist(App.library-context-entry);
+                            App.library-context-open = false; shortcuts.focus();
+                        }
+                    }
+                    if library-menu.can-pin && !library-menu.confirming: MenuItem {
                         text: Language.t(App.library-context-entry.pinned ? "Unpin from menu" : "Pin to menu");
                         icon: @image-url("icons/pin.svg"); enabled: !App.pin-busy && !Auth.busy;
                         clicked => {
                             let entry = App.library-context-entry;
                             App.library-context-open = false; shortcuts.focus();
                             App.pin-collection(entry);
+                        }
+                    }
+                    if library-menu.confirming: Text {
+                        text: App.library-context-entry.title; color: Theme.foreground;
+                        font-size: 14px; font-weight: 600; overflow: elide; height: 28px;
+                    }
+                    if library-menu.confirming: Text {
+                        text: Language.t(App.library-context-entry.kind == 4
+                            ? "This playlist will be permanently deleted." : "This item will be removed from your library.");
+                        wrap: word-wrap; color: Theme.secondary; font-size: 13px;
+                    }
+                    if library-menu.confirming: MenuItem {
+                        text: Language.t("Cancel"); icon: @image-url("icons/arrow-left.svg");
+                        clicked => { App.library-context-open = false; shortcuts.focus(); }
+                    }
+                    if library-menu.regular: MenuItem {
+                        text: Language.t(library-menu.confirming && App.library-context-entry.kind == 4 ? "Delete" : "Remove from library");
+                        destructive: true; icon: @image-url("icons/trash.svg"); enabled: !Auth.busy && !App.pin-busy;
+                        clicked => {
+                            if library-menu.confirming {
+                                App.update-library(App.library-context-entry, false);
+                                App.library-context-open = false; shortcuts.focus();
+                            } else { library-menu.confirming = true; }
                         }
                     }
                 }

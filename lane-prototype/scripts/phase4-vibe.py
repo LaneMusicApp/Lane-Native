@@ -88,7 +88,9 @@ def measure(folder, mode, env, seconds, run=""):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--soak", action="store_true", help="three sequential 30 minute clocked playback runs")
-    soak = parser.parse_args().soak
+    parser.add_argument("--paced-only", action="store_true", help="omit unclocked diagnostics")
+    args = parser.parse_args()
+    soak = args.soak
     seconds = 1800 if soak else 6
     folder = Path(tempfile.mkdtemp(prefix="oryva-vibe-"))
     print(folder, flush=True)
@@ -120,7 +122,7 @@ def main():
             time.sleep(.1)
         else:
             raise RuntimeError("Missing Weston socket or virtual output")
-        if not soak:
+        if not soak and not args.paced_only:
             measure(folder, "idle", env, seconds)
             measure(folder, "null", env, seconds)
         for i in range(3 if soak else 1):

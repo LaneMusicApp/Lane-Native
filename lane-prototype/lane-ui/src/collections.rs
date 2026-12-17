@@ -203,6 +203,7 @@ mod country_cache_tests {
 
 #[derive(Default)]
 pub struct Collections {
+    cache_job: Option<CacheJob>,
     tab_queries: [SharedString; 4],
     cached_count: Option<i32>,
     cached_scan: Option<Receiver<Option<i32>>>,
@@ -560,7 +561,14 @@ fn all_library_rows(state: &State) -> Vec<CollectionRow> {
                 let title = row.title.to_lowercase();
                 match row.provider.as_str() {
                     "yandex" => 4,
-                    "spotify" if title.contains("liked songs") || title.contains("likes songs") => 5,
+                    "spotify" if state.electron_art.get(row.id.as_str()).is_some_and(|art| {
+                        art.spotify_likes && art.updated == state.playlists[row.position as usize].updated_at
+                    }) || ["liked songs", "likes songs"].iter().any(|name| {
+                        title.match_indices(name).any(|(i, part)| {
+                            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                            !title[..i].ends_with(word) && !title[i + part.len()..].starts_with(word)
+                        })
+                    }) => 5,
                     _ => 6,
                 }
             }
@@ -583,7 +591,7 @@ pub fn search_library_rows(state: &State, query: &crate::track_search::Query, li
     }).take(limit).collect()
 }
 
-pub fn enter_library(ui: &MainWindow, state: &mut State) {
+fn scan_cached_count(state: &mut State) {
     // Count unique playable tracks, not cache files (one track can have
     // several qualities). The receiver is dropped on account changes.
     if state.desktop.player.preferences.show_cached_collection
@@ -596,6 +604,10 @@ pub fn enter_library(ui: &MainWindow, state: &mut State) {
             let _ = send.send(cache.tracks().ok().map(|tracks| tracks.len() as i32));
         });
     }
+}
+
+pub fn enter_library(ui: &MainWindow, state: &mut State) {
+    scan_cached_count(state);
     state.collections.tab_queries = Default::default();
     ui.global::<App>().set_library_query("".into());
     crate::settings::restore_library(ui, state);
@@ -606,6 +618,12 @@ pub fn library_rows(ui: &MainWindow, state: &State) {
     let tab = app.get_library_tab();
     let query = app.get_library_query().trim().to_lowercase();
     let mut rows = all_library_rows(state);
+    let locale = ui.global::<crate::Language>().get_selected() as usize;
+    for row in &mut rows {
+        if row.kind == OWNED && let Some(title) = crate::locale::imported_title(locale, &row.provider, &row.title) {
+            row.title = title.into();
+        }
+    }
     let prefs = &state.desktop.player.preferences;
     rows.retain(|row| {
         if row.kind == OWNED && (prefs.hide_yandex_imports || prefs.hide_spotify_imports) {
@@ -724,8 +742,13 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
         local_detail(ui, state, &target, "This collection is unavailable offline.");
         return;
     };
+    state.collections.pending = Some(request_collection(state, &target, catalog, None));
+}
+
+fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalog, cache_guard: Option<&Arc<()>>)
+    -> Receiver<Result<Collection, String>>
+{
     let (sender, receiver) = mpsc::sync_channel(1);
-    state.collections.pending = Some(receiver);
     let target_kind = target.kind;
     let target_id = target.id.to_string();
     let title = target.title.to_string();
@@ -735,7 +758,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
     let youtube = state.desktop.youtube.clone().filter(|_| target_kind == PLAYLIST &&
         state.youtube_playlists.iter().any(|tile| tile.id == target.id));
     let youtube = youtube.map(|access| {
-        let guard = state.collections.youtube_request.insert(Arc::new(()));
+        let guard = cache_guard.unwrap_or_else(|| state.collections.youtube_request.insert(Arc::new(())));
         (access, Arc::downgrade(guard))
     });
     std::thread::spawn(move || {
@@ -785,6 +808,7 @@ fn load(ui: &MainWindow, state: &mut State, target: CollectionRow) {
         };
         let _ = sender.send(result);
     });
+    receiver
 }
 
 fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, error: &str) {
@@ -813,7 +837,85 @@ fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, erro
     set_tracks(ui, state, indices);
 }
 
+struct CacheJob {
+    _youtube: Arc<()>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    result: Receiver<(usize, usize)>,
+}
+
+impl Drop for CacheJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn cache_playlist(state: &mut State, target: &CollectionRow) -> Option<CacheJob> {
+    if state.desktop.player.preferences.audio_cache_limit_gb == 0 { return None; }
+    let owner = state.desktop.account_owner()?.to_owned();
+    let catalog = state.catalog.clone()?;
+    let cache = state.desktop.audio_cache.clone()?;
+    let generation = cache.generation();
+    let quality = state.desktop.player.preferences.audio_quality;
+    let guard = Arc::new(());
+    let load: Box<dyn FnOnce() -> Option<Vec<Track>> + Send> = match target.kind {
+        OWNED => {
+            let (send, receive) = mpsc::sync_channel(1);
+            state.account_commands.as_ref()?.send(crate::account::Command::CachePlaylist(
+                owner, target.id.to_string(), send,
+            )).ok()?;
+            Box::new(move || receive.recv().ok())
+        }
+        PLAYLIST => {
+            let receive = request_collection(state, target, catalog.clone(), Some(&guard));
+            Box::new(move || receive.recv().ok()?.ok().map(|collection| collection.tracks))
+        }
+        _ => return None,
+    };
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let (send, result) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("lane-playlist-cache".into()).spawn(move || {
+        let Some(tracks) = load() else { return };
+        let cancelled = || flag.load(std::sync::atomic::Ordering::Acquire) || cache.generation() != generation;
+        let mut seen = HashSet::new();
+        let mut saved = 0;
+        for track in tracks {
+            if cancelled() { return; }
+            if track.id.is_empty() || track.id.starts_with("local:") || track.only_on_device.is_some()
+                || track.catalog_unavailable == Some(true) || !seen.insert(track.id.clone()) { continue; }
+            if cache.contains(&track.id, quality) {
+                saved += 1;
+            } else if let Ok((audio, actual)) = catalog.download_track_audio_with_quality(&track, quality, &flag)
+                && !cancelled()
+                && cache.for_track(&track).put(&track.id, actual, &audio, generation).is_ok()
+                && cache.contains(&track.id, actual)
+            {
+                saved += 1;
+            }
+        }
+        let _ = send.send((saved, seen.len()));
+    }).ok()?;
+    Some(CacheJob { _youtube: guard, cancel, result })
+}
+
 pub fn poll(ui: &MainWindow, state: &mut State) {
+    if let Some(job) = &state.collections.cache_job {
+        let result = job.result.try_recv();
+        if !matches!(result, Err(TryRecvError::Empty)) {
+            state.collections.cache_job = None;
+            let app = ui.global::<App>();
+            app.set_cache_busy(false);
+            let locale = ui.global::<crate::Language>().get_selected() as usize;
+            let message = match result {
+                Ok((saved, total)) if total > 0 =>
+                    crate::locale::lookup(locale, "Saved {saved} of {total} tracks to cache")
+                        .replace("{saved}", &saved.to_string()).replace("{total}", &total.to_string()),
+                _ => crate::locale::lookup(locale, "Could not save to cache").to_owned(),
+            };
+            app.set_cache_status(message.into());
+            if app.get_page() == 3 { scan_cached_count(state); }
+        }
+    }
     if let Some(scan) = &state.collections.cached_scan {
         match scan.try_recv() {
             Ok(count) => {
@@ -1358,28 +1460,57 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             toggle_pin(&ui, &mut state.borrow_mut(), target);
         }
     });
+    app.on_cache_playlist({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |target| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let mut state = state.borrow_mut();
+            if ui.global::<Auth>().get_locked() || state.collections.cache_job.is_some() { return; }
+            state.collections.cache_job = cache_playlist(&mut state, &target);
+            app.set_cache_busy(state.collections.cache_job.is_some());
+            app.set_cache_status(if app.get_cache_busy() { "".into() } else {
+                crate::locale::lookup(ui.global::<crate::Language>().get_selected() as usize, "Could not save to cache").into()
+            });
+        }
+    });
     app.on_save_detail_playlist({
         let weak = ui.as_weak();
         let state = state.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
-            let state = state.borrow();
-            let Some(target) = state.collections.current.as_ref().filter(|target| matches!(target.kind, PLAYLIST | ALBUM | ARTIST)) else { return };
-            let Some(commands) = &state.account_commands else { return };
+            let Some(target) = state.borrow().collections.current.clone()
+                .filter(|target| matches!(target.kind, PLAYLIST | ALBUM | ARTIST)) else { return };
             if !app.get_detail_saved() && !app.get_detail_ready() { return; }
-            let saved = !app.get_detail_saved();
+            app.invoke_update_library(target, !app.get_detail_saved());
+        }
+    });
+    app.on_update_library({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |target, saved| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let state = state.borrow();
+            let Some(commands) = &state.account_commands else { return };
+            if ui.global::<Auth>().get_locked() || target.id.is_empty() { return; }
             let cover = (!target.cover_url.is_empty()).then(|| lane_core::catalog::Cover {
                 url: target.cover_url.to_string(), width: 0.0, height: 0.0, fallback_url: None,
             });
             let id = target.id.to_string();
             let title = target.title.to_string();
             let command = match target.kind {
+                OWNED if !saved && state.playlists.iter().any(|p| p.id == id) => {
+                    let Some(owner) = state.desktop.account_owner() else { return };
+                    crate::account::Command::DeletePlaylist(owner.into(), id)
+                }
                 PLAYLIST => crate::account::Command::SavePlaylist(lane_core::catalog::Playlist {
                     id, title, author: (!target.subtitle.is_empty()).then(|| target.subtitle.to_string()), cover,
                 }, saved),
                 ALBUM => {
-                    let artists = app.get_detail_related().iter().filter(|row| row.kind == ARTIST)
+                    let artists = app.get_detail_related().iter().filter(|row| saved && row.kind == ARTIST)
                         .map(|row| lane_core::catalog::ArtistCredit { id: row.id.to_string(), name: row.title.to_string() }).collect();
                     crate::account::Command::SaveCollection(SearchResult::Album(lane_core::catalog::Album {
                         id, title, artists, year: None, cover,

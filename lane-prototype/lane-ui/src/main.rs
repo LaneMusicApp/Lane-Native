@@ -460,6 +460,10 @@ impl State {
         app.set_library_list(false);
         app.set_library_query("".into());
         app.set_library_rows(ModelRc::default());
+        app.set_library_context_open(false);
+        app.set_library_context_entry(Default::default());
+        app.set_cache_busy(false);
+        app.set_cache_status("".into());
         settings::publish(ui, &self.desktop.player.preferences);
         app.set_search_collections(ModelRc::default());
         app.set_account_profile(Default::default());
@@ -840,8 +844,9 @@ impl State {
             return;
         }
         let result = result.map(|(profile, mut tracks)| {
-            profile.set_exclusions(vibe_session::Exclusions::from_preferences(&self.desktop.player.preferences));
-            tracks.retain(|track| self.desktop.player.preferences.can_recommend(track));
+            let exclusions = vibe_session::Exclusions::from_preferences(&self.desktop.player.preferences);
+            tracks.retain(|track| exclusions.allows(track));
+            profile.set_exclusions(exclusions);
             (profile, tracks)
         });
         if result.as_ref().is_none_or(|(profile, tracks)| tracks.is_empty() && profile.unavailable()) {
@@ -2765,11 +2770,10 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let app = ui.global::<App>();
             let state = state.borrow();
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)) else { return };
-            let prefs = &state.desktop.player.preferences;
-            let artist = lane_core::player_state::Preferences::primary_recommendation_artist(track);
-            app.set_chart_track_hidden(prefs.hidden_recommendation_tracks.contains(&track.id));
-            app.set_chart_artist_hidden(prefs.hidden_recommendation_artists.contains(&artist));
-            app.set_chart_has_artist(!artist.is_empty());
+            let exclusions = vibe_session::Exclusions::from_preferences(&state.desktop.player.preferences);
+            app.set_chart_track_hidden(exclusions.track_hidden(track));
+            app.set_chart_artist_hidden(exclusions.artist_hidden(track));
+            app.set_chart_has_artist(!vibe_session::primary(track).is_empty());
             app.set_chart_has_album(!track.id.starts_with("local:") && track.album.as_ref().is_some_and(|a| !a.id.is_empty()));
             app.set_chart_track_liked(state.liked_ids.contains(&track.id));
             app.set_chart_can_share(!["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| track.id.starts_with(*prefix)));
@@ -2777,17 +2781,14 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         });
     }
     {
+        let weak = weak.clone();
         let state = state.clone();
         ui.global::<App>().on_toggle_chart_recommendation(move |index, artist| {
+            let Some(ui) = weak.upgrade() else { return };
             let mut state = state.borrow_mut();
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)).cloned() else { return };
-            if artist {
-                let key = lane_core::player_state::Preferences::primary_recommendation_artist(&track);
-                state.desktop.player.preferences.toggle_recommendation_artist(&key);
-            } else {
-                state.desktop.player.preferences.toggle_recommendation_track(&track.id);
-            }
-            state.desktop.sync_vibe_votes();
+            state.desktop.toggle_recommendation(&track, artist);
+            state.save_playback_preferences(&ui);
         });
     }
     {

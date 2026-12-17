@@ -79,6 +79,7 @@ export struct SidebarPin {
 }
 
 export component ChromeButton inherits Rectangle {
+    in property <bool> frost;
     in property <image> icon;
     in property <image> alternate-icon;
     in property <bool> show-alternate: false;
@@ -121,13 +122,14 @@ export component ChromeButton inherits Rectangle {
         transform-scale-x: pointer.pressed ? 0.96 : root.expand-on-hover && root.hovered ? 1.05 : 1;
         transform-scale-y: self.transform-scale-x;
         border-radius: root.radius;
+        backdrop-blur: root.frost ? 10px : 0px;
         background: root.primary ? (Theme.light ? Theme.foreground : #f4f4f4) : root.enabled && !Shell.settings-open && (root.hovered || keys.has-focus) ? root.hover-background : root.selected && !root.nav ? (Theme.light ? Theme.panel : #292929) : root.rest;
         border-width: keys.has-focus && root.enabled ? 1px : 0px;
         border-color: Theme.secondary;
         animate transform-scale-x { duration: 100ms; easing: ease-out; }
         animate background { duration: 150ms; }
 
-        property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : 0.7;
+        property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected || root.frost ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : 0.7;
         for alternate in [false, true]: Image {
             x: root.icon-left; y: (parent.height - self.height) / 2;
             width: root.icon-size; height: root.icon-size;

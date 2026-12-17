@@ -24,8 +24,6 @@ component FrequencyBand inherits VerticalLayout {
         slider := Rectangle {
             width: 18px; height: parent.height;
             border-radius: 4px;
-            border-width: keys.has-focus && !hit.pressed ? 1px : 0px;
-            border-color: Theme.secondary;
             accessible-role: AccessibleRole.slider; accessible-label: root.frequency + " Hz";
             accessible-orientation: vertical;
             accessible-description: "Gain (dB)";

@@ -35,6 +35,26 @@ pub(super) fn lookup(index: usize, source: &str) -> &str {
         .unwrap_or(source)
 }
 
+pub(super) fn imported_title(locale: usize, provider: &str, title: &str) -> Option<&'static str> {
+    let key = match provider {
+        "spotify" => "Liked Songs from Spotify",
+        "yandex" => "Music from Yandex",
+        _ => return None,
+    };
+    let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let title = normalize(title);
+    let legacy = provider == "spotify" && {
+        let parts = title.split_once(['|', '-', '–', '—', ':']);
+        let name = match parts {
+            Some((a, b)) if a.trim() == "spotify" => b.trim(),
+            Some((a, b)) if b.trim() == "spotify" => a.trim(),
+            _ => title.strip_suffix(" from spotify").unwrap_or(&title),
+        };
+        matches!(name, "liked songs" | "likes songs" | "liked tracks" | "likes tracks" | "liked music" | "likes music")
+    };
+    (legacy || ROWS.get(key)?.split('\t').any(|s| normalize(s) == title)).then(|| lookup(locale, key))
+}
+
 pub(super) fn matches(source: &str, query: &str) -> bool {
     !source.is_empty()
         && ROWS.get(source).is_some_and(|row| {
@@ -187,7 +207,7 @@ pub(super) fn install(ui: &MainWindow) {
         };
         ui.global::<Language>().set_selected(i);
         let app = ui.global::<crate::App>();
-        if app.get_page() == 3 && !app.get_library_query().is_empty() {
+        if app.get_page() == 3 {
             app.invoke_filter_library();
         }
         if let Some(path) = &path {
@@ -213,6 +233,15 @@ mod tests {
         assert_eq!(release_date(0, "2026-12-05"), "December 5, 2026");
         assert_eq!(release_date(2, "2026-12-05"), "5 декабря 2026\u{202f}г.");
         assert_eq!(release_date(2, "2025-02-29"), "2025-02-29");
+    }
+
+    #[test]
+    fn imported_defaults_follow_locale_without_renaming_custom_playlists() {
+        let sr = index("sr").unwrap();
+        assert_eq!(imported_title(sr, "spotify", "Likes Songs | Spotify"), Some("Омиљене песме са Spotify-а"));
+        assert_eq!(imported_title(sr, "yandex", "Music from Yandex"), Some("Музика из Yandex-а"));
+        assert_eq!(imported_title(sr, "", "Music from Yandex"), None);
+        assert_eq!(imported_title(sr, "spotify", "Liked Songs · Morning"), None);
     }
 
     #[test]

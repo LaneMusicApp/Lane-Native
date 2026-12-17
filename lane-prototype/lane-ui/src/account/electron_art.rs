@@ -12,6 +12,7 @@ struct Entry {
     updated_at: String,
     track_count: Option<i32>,
     source: Option<String>,
+    source_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -30,6 +31,7 @@ pub(super) struct Selected {
     pub urls: Vec<String>,
     pub count: Option<i32>,
     pub spotify: bool,
+    pub spotify_likes: bool,
 }
 
 pub(super) type Artwork = HashMap<String, Selected>;
@@ -49,6 +51,11 @@ fn select(export: Export, owner: &str, playlists: &[UserPlaylist]) -> Artwork {
         let custom = export.lane_playlist_covers_v1.get(&p.id).filter(|s| valid(s));
         let metadata = export.lane_imported_playlists_v1.get(&p.id);
         let spotify = metadata.and_then(|m| m.source.as_deref()) == Some("spotify");
+        // Retain only the priority flag, never the imported URL or query.
+        let spotify_likes = spotify && metadata.and_then(|m| m.source_url.as_deref()).is_some_and(|url| {
+            url.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/')
+                .to_ascii_lowercase().ends_with("/collection/tracks")
+        });
         let imported = metadata.and_then(|e| e.cover_url.as_ref()).filter(|s| valid(s));
         let image = custom.or_else(|| imported.filter(|_| super::playlist_cover(desc).is_none()));
         let preview = export.previews.get(&p.id)
@@ -58,7 +65,7 @@ fn select(export: Export, owner: &str, playlists: &[UserPlaylist]) -> Artwork {
         let count = preview.and_then(|e| e.track_count).filter(|n| *n >= 0);
         if image.is_some() || !urls.is_empty() || count.is_some() || spotify {
             result.insert(p.id.clone(), Selected {
-                updated: p.updated_at.clone(), image: image.cloned(), urls, count, spotify,
+                updated: p.updated_at.clone(), image: image.cloned(), urls, count, spotify, spotify_likes,
             });
         }
     }
@@ -70,7 +77,8 @@ fn limits_local_art_to_confirmed_owner_and_current_playlists() {
     let export = || serde_json::from_value(serde_json::json!({
         "owner":"fixture:a",
         "lane_playlist_covers_v1":{"p":"data:image/png;base64,AAAA","missing":"https://example.invalid/a"},
-        "lane_imported_playlists_v1":{"p":{"source":"spotify","coverUrl":"https://example.invalid/b"}},
+        "lane_imported_playlists_v1":{"p":{"source":"spotify","coverUrl":"https://example.invalid/b",
+            "sourceUrl":"https://example.invalid/collection/tracks/?fixture=1"}},
         "liner:playlist-covers-v2":{"p":{"updatedAt":"today","trackCount":27,"coverUrls":["file:///private","https://example.invalid/c"]}}
     })).unwrap();
     let mut lists = vec![UserPlaylist {
@@ -82,6 +90,7 @@ fn limits_local_art_to_confirmed_owner_and_current_playlists() {
     assert_eq!(selected.len(), 1);
     assert_eq!(selected["p"].image.as_deref(), Some("data:image/png;base64,AAAA"));
     assert!(selected["p"].spotify);
+    assert!(selected["p"].spotify_likes);
     assert_eq!(selected["p"].urls, ["https://example.invalid/c"]);
     assert_eq!(selected["p"].count, Some(27));
     lists[0].updated_at = "tomorrow".into();

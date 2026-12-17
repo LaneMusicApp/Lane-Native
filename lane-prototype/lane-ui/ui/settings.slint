@@ -280,6 +280,7 @@ export component SettingButton inherits Rectangle {
 }
 
 export component SettingSwitch inherits Rectangle {
+    in property <float> disabled-opacity: 0.4;
     in property <string> label;
     in property <bool> checked;
     in property <bool> enabled: true;
@@ -294,7 +295,7 @@ export component SettingSwitch inherits Rectangle {
     border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
     border-color: Theme.foreground;
     background: root.tint;
-    opacity: root.enabled ? 1 : 0.4;
+    opacity: root.enabled ? 1 : root.disabled-opacity;
     accessible-role: checkbox;
     accessible-label: root.label;
     accessible-checked: root.checked;
@@ -1199,6 +1200,12 @@ export component ProfileCrop inherits VerticalLayout {
 
 export component ProfilePrivacy inherits Rectangle {
     in property <PrivacyOption> option;
+    // Animate immediately in both directions. The server model remains
+    // authoritative once the request completes (including on failure).
+    private property <bool> saving: Auth.busy;
+    private property <bool> pending;
+    private property <bool> requested;
+    changed saving => { if !self.saving { self.pending = false; } }
     background: Theme.ink.transparentize(0.93); border-radius: 16px;
     VerticalLayout {
         padding: 4px; padding-top: 10px; padding-bottom: 10px;
@@ -1206,8 +1213,15 @@ export component ProfilePrivacy inherits Rectangle {
             title: Language.t(root.option.title);
             description: Language.t(root.option.description);
             SettingSwitch {
-                label: Language.t(root.option.title); enabled: !Auth.busy; checked: root.option.checked;
-                toggled(value) => { Auth.set-privacy(root.option.key, value); }
+                label: Language.t(root.option.title); enabled: !Auth.busy && !Auth.locked;
+                checked: root.pending && root.saving ? root.requested : root.option.checked;
+                disabled-opacity: 1;
+                toggled(value) => {
+                    root.requested = value;
+                    root.pending = true;
+                    Auth.set-privacy(root.option.key, value);
+                    if !Auth.busy { root.pending = false; }
+                }
             }
         }
     }
@@ -1812,17 +1826,28 @@ export component SettingsDialog inherits Rectangle {
                                 height: 340px; border-radius: 20px; background: Theme.hover;
                                 VerticalLayout {
                                     padding: 28px; spacing: 12px;
-                                    Image {
-                                        width: 78px; height: 93px; source: @image-url("icons/oryva-stacked.svg");
-                                        colorize: Theme.foreground; accessible-label: "Oryva";
+                                    VerticalLayout {
+                                        alignment: start; spacing: 2px;
+                                        Image {
+                                            width: 48px; height: 48px; source: @image-url("icons/oryva-symbol.svg");
+                                            colorize: Theme.foreground; accessible-label: "Oryva";
+                                        }
+                                        Text {
+                                            text: "Oryva"; color: Theme.foreground; font-size: 22px; font-weight: 600;
+                                        }
                                     }
                                     Rectangle { vertical-stretch: 1; }
                                     HorizontalLayout {
                                         spacing: 12px;
-                                        ActionButton {
-                                            width: 188px; label: Language.t("Check for updates");
+                                        update-button := ActionButton {
+                                            width: max(188px, update-measure.preferred-width + 62px);
+                                            label: Language.t("Check for updates");
                                             icon: @image-url("icons/reset.svg"); centered-icon: true;
                                             clicked => { Settings.open-about-link(4); }
+                                        }
+                                        update-measure := Text {
+                                            visible: false; text: update-button.label;
+                                            font-size: 14px; font-weight: 500;
                                         }
                                         Text { text: Settings.about-message; font-size: 13px; wrap: word-wrap; color: Theme.secondary; vertical-alignment: center; horizontal-stretch: 1; }
                                     }
@@ -1830,6 +1855,7 @@ export component SettingsDialog inherits Rectangle {
                                         spacing: 8px;
                                         for label[index] in ["Channel", "Support", "GitHub"]: SettingButton {
                                             label: Language.t(label); height: 38px; horizontal-stretch: 1;
+                                            corner-radius: 12px;
                                             background: Theme.hover; centered-icon: true; text-color: Theme.foreground;
                                             icon-size: 15px; icon: index == 0 ? @image-url("icons/share.svg") : index == 1 ? @image-url("icons/settings-info.svg") : @image-url("icons/github.svg");
                                             clicked => { Settings.open-about-link(index); }
@@ -1838,12 +1864,12 @@ export component SettingsDialog inherits Rectangle {
                                 }
                                 Rectangle {
                                     x: parent.width - self.width - 28px; y: 28px;
-                                    width: 164px; height: 34px; border-radius: 17px;
+                                    width: version-text.preferred-width + 44px; height: 34px; border-radius: 17px;
                                     background: Theme.ink.transparentize(0.90);
-                                    Rectangle { x: 14px; width: 8px; height: 8px; border-radius: 4px; background: #35cf94; }
-                                    Text {
-                                        x: 30px; width: parent.width - 42px; height: parent.height;
-                                        text: Settings.version; color: Theme.foreground; font-size: 13px;
+                                    Rectangle { x: 14px; y: (parent.height - self.height) / 2; width: 8px; height: 8px; border-radius: 4px; background: #34d399; }
+                                    version-text := Text {
+                                        x: 30px; width: parent.width - 44px; height: parent.height;
+                                        text: Settings.version; color: Theme.foreground; font-size: 14px;
                                         font-weight: 600; vertical-alignment: center; overflow: elide;
                                     }
                                 }

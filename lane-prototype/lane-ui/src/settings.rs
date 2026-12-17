@@ -1598,7 +1598,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             ])
             .collect(),
     ));
-    settings.set_version(concat!("Oryva Native · ", env!("CARGO_PKG_VERSION")).into());
+    settings.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
         settings.set_about_links_available(true);

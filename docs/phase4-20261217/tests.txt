@@ -1,0 +1,400 @@
+Linux x86_64 · 0d2658e · cargo test --locked --workspace -j 2
+T1: equalizer::tests::flat_eq_is_bypass PASS
+T2: limiter::tests::limiter_clips_peaks PASS
+T3: equalizer::tests::sample_rate_changes_and_invalid_gains_are_bounded PASS
+T4: equalizer::tests::stereo_channels_do_not_share_filter_history PASS
+T5: pitch_shifter::tests::dry_passthrough_when_pitch_zero PASS
+T6: equalizer::tests::gain_clamping PASS
+T7: engine::tests::engine_idle_by_default PASS
+T8: limiter::tests::output_is_bounded PASS
+T9: engine::tests::idle_and_paused_render_silence_without_panicking PASS
+T10: limiter::tests::matches_electron_soft_knee_and_is_monotonic PASS
+T11: engine::tests::empty_loop_stops_and_clears_buffer PASS
+T12: pitch_shifter::tests::output_stays_in_range PASS
+T13: engine::tests::seek_updates_position PASS
+T14: reverb::tests::reverb_output_is_finite PASS
+T15: engine::tests::loop_mode_restarts PASS
+T16: rate::tests::dry_is_exact_and_short_tail_has_expected_duration PASS
+T17: rate::tests::tempo_pitch_and_link_are_independent PASS
+T18: account::tests::flat_artwork_survives_catalog_shaped_imports PASS
+T19: account::tests::older_account_snapshots_keep_the_track_and_artwork PASS
+T20: mixes::tests::primary_artist_prefers_credit_list_and_strips_features PASS
+T21: account::tests::privacy_patch_omits_fields_not_selected_by_the_user PASS
+T22: player_state::transport_tests::electron_speed_pitch_link_is_bidirectional_and_rounded PASS
+T23: mixes::tests::rank_artists_sums_weight_per_primary_artist PASS
+T24: player_state::recommendation_tests::hidden_recommendations_roundtrip_and_match_all_artist_credits PASS
+T25: player_state::transport_tests::electron_double_click_preference_round_trips_and_defaults_to_play PASS
+T26: player_state::transport_tests::electron_dsp_preferences_survive_serialization PASS
+T27: player_state::transport_tests::resume_without_source_enters_loading_before_async_result PASS
+T28: mixes::tests::no_seeds_builds_no_mixes PASS
+T29: mixes::tests::mixes_group_top_artists_and_keep_artist_names_unique PASS
+T30: player_state::transport_tests::search_history_migrates_query_only_and_stores_selected_entities PASS
+T31: player_state::transport_tests::search_history_dedups_caps_and_roundtrips PASS
+T32: queue::tests::reorder_updates_cursor PASS
+T33: queue::tests::repeat_all_wraps PASS
+T34: tests::player_state_default_is_idle PASS
+T35: tests::track_serialization_roundtrip PASS
+T36: queue::tests::play_and_skip_next PASS
+T37: player_state::transport_tests::empty_queue_cannot_resume_playing PASS
+T38: track_tags::tests::exact_tempo_boundaries_and_unknown PASS
+T39: tests::repeat_mode_serialization PASS
+T40: player_state::transport_tests::track_change_resets_speed_only_when_requested PASS
+T41: track_tags::tests::multi_genre_and_filter_indices PASS
+T42: mixes::tests::short_artist_clusters_do_not_absorb_unrelated_tracks PASS
+T43: mixes::tests::daily_mix_boundaries_ignore_duplicate_ids_and_cap_at_fifty PASS
+T44: manual_add_and_move_preserve_unselected_cursor_and_playing_occurrence PASS
+T45: client_track_keeps_legacy_keys_and_date_representations PASS
+T46: shuffle_restores_master_order_with_manual_insertions PASS
+T47: catalog_results_keep_discriminants_and_track_metadata PASS
+T48: library_wire_models_keep_item_identity_and_nullable_fields PASS
+T49: confirmed_writes_keep_unrelated_likes_and_force_the_next_reconciliation PASS
+T50: progressive_results_and_disk_reads_are_scoped_to_account_and_cursor PASS
+T51: replaces_completed_snapshot_only_at_end_and_fills_missing_metadata PASS
+T52: this_device_and_remote_uploads_take_precedence_without_copying_metadata PASS
+T53: large_paginated_snapshot_survives_restart_and_rejects_late_pages_after_account_switch PASS
+T54: empty_start_discards_the_queue_without_discarding_preferences PASS
+T55: queue_actions_drive_timeline_and_ignore_status_updates_from_a_prior_track PASS
+T56: hydrates_legacy_player_session_paused_without_losing_cursor_or_preferences PASS
+T57: recommendations_respect_playback_session_and_manual_occurrences PASS
+T58: removing_current_occurrence_plays_successor_and_never_resurrects_it PASS
+T59: discarding_a_source_purges_duplicates_without_restarting_surviving_audio PASS
+T60: restored_cursor_is_positional_and_snapshot_keeps_current_track_separate PASS
+T61: account::tests::account_ids_are_single_path_segments PASS
+T62: account::comments::comment_routes_match_supported_track_ids_only PASS
+T63: account::tests::saved_playlists_accept_both_server_shapes PASS
+T64: audio_adapter::tests::stub_starts_and_stops PASS
+T65: account::tests::email_receipts_bound_cooldown_and_validate_challenge_before_use PASS
+T66: account::tests::saved_collections_accept_current_and_legacy_snapshots PASS
+T67: catalog::audio_transport_tests::authenticated_media_urls_are_limited_to_known_https_services PASS
+T68: catalog::audio_transport_tests::country_results_fill_gaps_without_reordering_the_chart PASS
+T69: catalog::audio_transport_tests::direct_aac_selection_respects_quality_and_rejects_untrusted_media PASS
+T70: account::tests::expiry_accepts_seconds_milliseconds_and_iso PASS
+T71: audio_cache::tests::replacing_an_entry_does_not_evict_unrelated_audio PASS
+T72: audio_cache::tests::lowering_limit_drops_oversized_entries_before_evicting_by_recent_use PASS
+T73: artwork_cache::cache_survives_reopen_isolates_accounts_and_evicts PASS
+T74: audio_cache::tests::only_a_complete_exact_budget_stream_can_displace_cached_audio PASS
+T75: catalog::audio_transport_tests::source_ids_are_validated_without_reinterpreting_explicit_provider PASS
+T76: audio_cache::tests::unlimited_and_off_have_distinct_stream_and_eviction_behavior PASS
+T77: catalog::chart_tests::original_chart_windows_and_statistics PASS
+T78: audio_cache::tests::clear_only_removes_account_entries_and_rejects_late_stream_commits PASS
+T79: catalog::music_search::releases::tests::only_artist_release_carousels_supply_cards PASS
+T80: account::tests::proof_uses_the_server_memory_kib_field PASS
+T81: catalog::audio_transport_tests::guest_context_and_player_summary_are_bounded_and_do_not_expose_urls PASS
+T82: catalog::music_search::releases::tests::soundcloud_single_preserves_provider_identity_and_release_day PASS
+T83: catalog::music_search::releases::tests::uses_distributor_day_not_upload_or_description_mentions PASS
+T84: catalog::country_mix_tests::country_mix_requires_thirty_tracks_and_caps_extra_results PASS
+T85: catalog::public_profile_tests::original_username_search_validates_exact_and_partial_queries PASS
+T86: catalog::music_search::tests::video_thumbnail_is_a_fallback_when_music_type_is_missing PASS
+T87: audio_cache::tests::invalid_cached_audio_is_a_miss_and_a_valid_replacement_works PASS
+T88: chart_match::tests::cyrillic_aliases_and_explicit_prefix_match PASS
+T89: chart_match::tests::exact_recording_beats_presentation_variant PASS
+T90: catalog::music_search::tests::keeps_music_found_only_in_mixed_and_promotes_matching_songs PASS
+T91: chart_match::tests::playback_search_clean_title_preserves_recording_variant PASS
+T92: account::tests::playlist_edits_preserve_local_tracks_and_import_metadata PASS
+T93: chart_match::tests::rejects_different_recordings_and_unrelated_artist PASS
+T94: catalog::public_profile_tests::public_card_keeps_music_and_nullable_statistics PASS
+T95: chart_match::tests::presentation_suffixes_and_collaborators_match PASS
+T96: chart_match::tests::playback_standins_reject_versions_previews_and_duplicates PASS
+T97: connect::both_directions_must_succeed_on_one_relay PASS
+T98: client_policy::tests::only_explicit_legacy_channels_have_a_stable_upgrade_target PASS
+T99: connect::electron_manual_pairing_wire_fixture PASS
+T100: connect::electron_account_channel_is_separate_from_manual_pairing PASS
+T101: client_policy::tests::malformed_policy_or_oversized_announcement_is_ignored PASS
+T102: account::tests::local_marker_matches_original_and_preserves_other_markers PASS
+T103: connect::pairing_and_aead_reject_wrong_code_and_tampering PASS
+T104: integrations::profile_tests::continuation_error_is_not_a_successful_partial_library PASS
+T105: integrations::profile_tests::provider_profiles_keep_only_trusted_avatar_addresses PASS
+T106: integrations::profile_tests::account_tracks_follow_appended_pages_in_order_without_replaying_duplicates PASS
+T107: integrations::youtube_library::disabled_api_and_denied_consent_have_different_remedies PASS
+T108: integrations::youtube_library::playlist_uses_video_identity_and_artist_not_playlist_owner PASS
+T109: local_media::tests::rejects_traversal_and_arbitrary_local_ids PASS
+T110: integrations::yandex::tests::callback_requires_exact_origin_path_fragment_and_unique_state PASS
+T111: lyrics::tests::custom_lrc_accepts_bom_spaced_tags_offsets_and_fraction_formats PASS
+T112: lyrics::tests::language_sample_preserves_instrumental_and_rejects_mismatches PASS
+T113: lyrics::tests::empty_outro_and_word_cues_prevent_false_timing_downgrades PASS
+T114: lyrics::tests::lrc_multi_timestamps_offset_order_and_invalid PASS
+T115: lyrics::tests::matches_track_and_downgrades_wrong_duration_to_plain PASS
+T116: output_device::tests::pausing_discards_in_flight_device_probe PASS
+T117: provider_auth::callback::tests::accepts_only_one_matching_state_code_host_and_path PASS
+T118: connect::relay_limit_keeps_the_current_track_and_accounts_for_utf8 PASS
+T119: catalog::upgrades_only_small_square_yandex_artwork PASS
+T120: provider_auth::youtube::tests::forbidden_channel_lookup_needs_youtube_grant_and_verified_google_identity PASS
+T121: provider_auth::youtube::tests::only_display_safe_codes PASS
+T122: provider_auth::tests::youtube_page_and_disconnect_are_scoped_to_the_current_owner PASS
+T123: provider_auth::youtube::tests::pending_backoff_and_terminal_errors PASS
+T124: provider_auth::youtube::tests::owner_and_brand_channels PASS
+T125: audio_cache::tests::cache_partitions_by_account_and_quality_and_rejects_stale_writes PASS
+T126: connect::identity_is_leased_per_installation_and_owner PASS
+T127: remote_audio::tests::progressive_expiry_requires_an_unambiguous_absolute_provider_deadline PASS
+T128: remote_audio::tests::sidx_rejects_hierarchical_and_invalid_ranges PASS
+T129: remote_audio::tests::sparse_cache_only_returns_received_bytes_and_merges_holes PASS
+T130: local_media::tests::imports_wav_atomically_and_reopens PASS
+T131: provider_auth::callback::tests::loopback_flow_ignores_stale_redirect_and_binds_pkce_to_browser_request PASS
+T132: soundcloud::hls::tests::truncated_tail_is_an_error_and_cancellation_does_not_wait_for_transfer PASS
+T133: soundcloud::tests::aac_playback_cdn_is_media_only_and_exact PASS
+T134: soundcloud::tests::clear_hls_playlist_preserves_order_and_rejects_restricted_layouts PASS
+T135: soundcloud::tests::hls_publishes_contiguous_prefix_before_slow_failed_segment PASS
+T136: soundcloud::tests::hls_rejects_empty_or_unterminated_initialization_uri PASS
+T137: soundcloud::tests::hls_restarts_truncated_body_once_without_splicing_or_retrying_refusals PASS
+T138: soundcloud::tests::original_id_contract_and_host_boundaries PASS
+T139: soundcloud::tests::playlist_mime_with_known_audio_preset_is_eligible_only_for_clear_hls PASS
+T140: catalog::audio_transport_tests::apple_feed_skips_invalid_rows_and_preserves_staleness PASS
+T141: soundcloud::tests::progressive_before_clear_hls_and_opus PASS
+T142: soundcloud::tests::public_transcoding_paths_resolve_like_desktop_without_allowing_other_origins PASS
+T143: soundcloud::tests::respects_preview_block_and_streamable_policy PASS
+T144: soundcloud::tests::search_maps_full_progressive_tracks_and_excludes_preview PASS
+T145: streaming::desktop_output::tests::analyser_follows_device_not_queued_future_pcm_and_never_blocks_output PASS
+T146: streaming::desktop_output::tests::interpolation_continuity_across_packets_and_reset PASS
+T147: streaming::desktop_output::tests::same_rate_stereo_and_mono_mapping PASS
+T148: streaming::tests::closed_pipe_reports_output_failure_without_losing_position PASS
+T149: account::tests::transient_http_status_overrides_rejection_body PASS
+T150: soundcloud::tests::public_discovery_accepts_quote_styles_and_rejects_other_hosts PASS
+T151: streaming::tests::dry_pcm_is_bit_exact_and_eq_keeps_channels_separate PASS
+T152: account::tests::malformed_success_then_rotation_saves_new_pair_and_resets_recovery PASS
+T153: streaming::tests::fragmented_mp4_incremental_probe_decodes_and_seeks PASS
+T154: remote_audio::tests::expired_read_serves_cached_bytes_and_refusals_override_refresh PASS
+T155: streaming::tests::hls_decodes_before_tail_arrives_then_seeks_across_fragments PASS
+T156: streaming::tests::native_decoder_accepts_synthetic_webm_opus PASS
+T157: streaming::tests::preflight_requires_decodable_pcm_not_just_a_mime_type PASS
+T158: streaming::tests::queued_samples_are_not_device_consumption PASS
+T159: streaming::tests::native_decoder_accepts_synthetic_ogg_opus PASS
+T160: provider_auth::tests::sessions_are_isolated_and_a_late_login_cannot_undo_disconnect PASS
+T161: tests::app_paths_stub_exists PASS
+T162: tests::stub_backend_produces_silence PASS
+T163: streaming::tests::sink_drain_can_be_interrupted_by_seek PASS
+T164: vibe_spectrum::separates_bass_midrange_and_out_of_band_pcm PASS
+T165: remote_audio::tests::unknown_length_mp3_reuses_clipped_prefix PASS
+T166: account::tests::account_transport_reports_native_build_and_honors_rate_limit_over_body PASS
+T167: track_tags::tests::exact_title_wins_and_empty_is_not_match PASS
+T168: remote_audio::tests::progressive_range_reads_and_seeks_without_staging_the_file PASS
+T169: streaming::tests::wav_seek_while_paused_decodes_requested_samples_at_volume PASS
+T170: catalog::audio_transport_tests::rate_limit_stops_quality_and_provider_fallback PASS
+T171: streaming::tests::sink_exit_status_is_not_decoder_eof PASS
+T172: catalog::audio_transport_tests::corrupt_preferred_response_falls_back_to_valid_audio_and_actual_quality PASS
+T173: catalog::audio_transport_tests::high_quality_relay_uses_supported_aac_and_reports_actual_quality PASS
+T174: catalog::audio_transport_tests::rate_limit_does_not_trigger_another_chart_request PASS
+T175: catalog::audio_transport_tests::rejects_partial_media_and_cancelled_requests PASS
+T176: catalog::music_search::releases::tests::interrupted_release_body_is_retried_but_rate_limit_is_terminal PASS
+T177: streaming::tests::indexed_mp4_seeks_directly_to_fragment_and_back PASS
+T178: connect::loopback_relay_reports_first_failure_and_rejects_html_streams PASS
+T179: artwork_cache::conditional_get_round_trips_only_owner_scoped_validators PASS
+T180: account::tests::ambiguous_refresh_has_one_bounded_replay_window PASS
+T181: remote_audio::tests::interrupted_range_resumes_after_gateway_failure_but_stops_on_rate_limit PASS
+T182: remote_audio::tests::stalled_headers_leave_time_for_a_second_request_at_the_same_position PASS
+T183: streaming::tests::decoder_rate_changes_pcm_duration_not_track_timeline PASS
+T184: tests::invalid_owner_and_local_tracks_fail_before_staging PASS
+T185: tests::marked_profile_with_missing_database_is_not_reinitialized PASS
+T186: tests::competing_empty_directory_blocks_publication_and_rolls_back_only_pending PASS
+T187: tests::trailing_separator_does_not_hide_a_profile_symlink PASS
+T188: tests::matching_receipt_does_not_authorize_another_owner_or_changed_bytes PASS
+T189: tests::staged_player_reopens_paused_for_one_owner_without_overwriting PASS
+T190: tests::interrupted_renames_require_a_complete_profile_before_acknowledgement PASS
+T191: tests::abandoned_stage_is_ignored_and_advanced_snapshot_is_never_replaced PASS
+T192: tests::verify_never_creates_and_rollback_preserves_a_retryable_archive PASS
+T193: tests::rollback_refuses_foreign_schema_sidecars_and_extra_data PASS
+T194: track_lyrics_survive_reopen_without_colliding_across_accounts_or_ids PASS
+T195: explicit_import_preserves_unknown_settings_and_never_replaces_native_data PASS
+T196: account_playback_snapshots_do_not_replace_fixture_or_other_accounts PASS
+T197: rejects_unknown_schema_and_unrelated_databases PASS
+T198: snapshot_versions_prevent_stale_writes_across_connections_and_reopen PASS
+T199: account::signup::tests::match_electron_email_and_password_boundaries PASS
+T200: account::mixed::tests::stale_membership_cannot_create_rows_or_reorder_catalog PASS
+T201: account::electron_art::limits_local_art_to_confirmed_owner_and_current_playlists PASS
+T202: audio_lifecycle::tests::cancellation_discards_unaccepted_result PASS
+T203: account::playlist_tests::filtered_positions_keep_duplicate_occurrences_and_full_playable_context PASS
+T204: comments::overlapping_comment_pages_keep_order_and_remove_only_acknowledged_id PASS
+T205: connect::replay::tests::legacy_snapshot_uses_capture_time_not_delivery_order PASS
+T206: connect::mirror::delayed_snapshot_and_command_backpressure_preserve_transport_order PASS
+T207: collections::country_cache_tests::country_cache_rejects_partial_duplicate_and_unplayable_tracks PASS
+T208: covers::tests::rounded_cover_keeps_the_center_and_masks_all_four_corners PASS
+T209: desktop::audio_download_tests::cancelled_slow_worker_does_not_block_latest_or_publish_stale_result PASS
+T210: audio_lifecycle::tests::result_is_consumed_once PASS
+T211: account::signup::tests::registration_suggests_only_usable_handles PASS
+T212: desktop::audio_download_tests::rapid_skips_are_bounded_and_resume_when_any_worker_finishes PASS
+T213: account::mixed::tests::every_drag_round_trips_through_catalog_and_local_order PASS
+T214: desktop::audio_download_tests::delivered_worker_remains_counted_until_cache_copy_finishes PASS
+T215: account::mixed::tests::placements_are_scoped_by_backend_owner_and_playlist_and_corruption_is_preserved PASS
+T216: desktop::cache_limits_preserve_disabled_snapshots_and_require_explicit_unlimited PASS
+T217: desktop::audio_download_tests::upcoming_download_is_adopted_for_current_session PASS
+T218: connect::replay::tests::replay_does_not_repeat_skip_or_takeover PASS
+T219: connect::replay::tests::reconnect_heartbeat_does_not_replace_state_watermark PASS
+T220: desktop::synthetic_fixture_tests::autoplay_prefetch_appends_without_restarting_playback_and_discards_stale_results PASS
+T221: desktop::audio_download_tests::source_failure_keeps_requested_track_and_does_not_skip_queue PASS
+T222: collections::country_cache_tests::country_hits_do_not_slide_the_network_expiry PASS
+T223: connect::theme::theme_clocks_survive_restart_and_resolve_independently PASS
+T224: desktop::audio_download_tests::expiry_refresh_preserves_position_is_bounded_and_cancels_on_pause PASS
+T225: desktop::audio_download_tests::expired_adopted_prefetch_retires_pending_worker_without_waiting_for_it PASS
+T226: discord::tests::ready_user_uses_only_valid_discord_cdn_paths PASS
+T227: discord::tests::paused_format_and_private_artwork PASS
+T228: effects::tests::band_edits_enable_eq_and_preserve_other_bands PASS
+T229: effects::tests::original_presets_and_apply_enable_eq PASS
+T230: discord::tests::pause_marker_is_preserved_in_all_formats PASS
+T231: global_shortcuts::tests::validates_global_modifiers_and_allows_unmodified_function_keys PASS
+T232: history::tests::native_and_electron_sources_are_compatible PASS
+T233: effects::tests::custom_preset_cap_dedup_validation_and_delete PASS
+T234: history::tests::absorbs_short_detour_but_not_long_detour PASS
+T235: history::tests::recent_shortcut_deduplicates_album_contexts PASS
+T236: history::tests::days_and_source_folders_are_separate PASS
+T237: home_snapshot::tests::chart_stats_keep_server_duration_separate PASS
+T238: history::tests::refresh_updates_duration_without_losing_older_pages PASS
+T239: history::tests::repeats_count_but_group_tracks_are_unique PASS
+T240: effects::tests::saving_the_same_name_replaces_in_place_even_at_capacity PASS
+T241: imports::exportify_quotes_ids_and_artist_separators PASS
+T242: imports::import_lost_create_reply_rechecks_the_same_operation_and_resumes_prefix PASS
+T243: imports::import_resume_reconciles_ambiguous_add_and_retries_only_the_failed_like PASS
+T244: liked_projection_tests::text_search_does_not_change_ordered_playback_context PASS
+T245: imports::yandex_check_never_launches_login_and_disconnect_uses_current_revision PASS
+T246: imports::youtube_disconnect_never_adopts_another_clients_revision PASS
+T247: desktop::media_race_does_not_wait_for_a_stalled_source PASS
+T248: locale::tests::full_release_dates_follow_the_selected_language PASS
+T249: local_media::importer::tests::folder_import_and_cancellation_keep_committed_audio PASS
+T250: local_media::importer::tests::retry_skips_exact_matches_but_preserves_distinct_names_and_changed_audio PASS
+T251: locale::tests::profile_statistics_follow_the_selected_locale PASS
+T252: local_media::importer::tests::failed_files_do_not_abort_or_duplicate_successes_on_retry PASS
+T253: lyrics::custom::tests::custom_text_and_timing_are_isolated_and_can_be_cleared_independently PASS
+T254: desktop::synthetic_fixture_tests::background_session_writer_preserves_account_and_order PASS
+T255: locale::tests::song_counts_use_the_reference_cardinal_forms PASS
+T256: lyrics::custom::tests::normalizes_bom_and_newlines_without_silently_truncating_input PASS
+T257: lyrics::tests::enhanced_lrc_keeps_word_times_across_repeated_lines_and_offsets PASS
+T258: lyrics::tests::flow_respects_cue_spacing_without_singing_through_breaks PASS
+T259: lyrics::tests::flow_weights_words_and_rewinds_without_splitting_graphemes PASS
+T260: new_releases::tests::exact_dates_accept_leap_day_and_cross_year_week PASS
+T261: new_releases::tests::single_candidate_never_autoplays_known_multi_track_or_ep PASS
+T262: playback_history::tests::background_ack_does_not_remove_newer_checkpoint PASS
+T263: new_releases::tests::names_with_ids_are_not_queried_twice PASS
+T264: playback_history::tests::repeat_one_preserves_playback_id_and_accumulates_pcm PASS
+T265: playback_history::tests::playback_ids_and_listening_ids_are_account_scoped PASS
+T266: playback_history::tests::seek_does_not_inflate_listened_duration PASS
+T267: profile::tests::private_or_mismatched_social_response_cannot_publish_public_card PASS
+T268: profile::tests::relationships_are_scoped_to_the_viewers_service PASS
+T269: profile::tests::inline_and_repeated_lane_shares_preserve_surrounding_text PASS
+T270: playback_history::tests::only_latest_checkpoint_is_sent_and_newer_revision_survives_ack PASS
+T271: covers::tests::remote_artwork_reopens_offline_bypasses_saturated_http_and_repairs_corruption PASS
+T272: provider_accounts::tests::cancelled_and_previous_owner_results_do_not_replace_the_active_card PASS
+T273: provider_accounts::tests::transient_verification_failure_allows_retry_and_local_sign_out PASS
+T274: desktop::synthetic_fixture_tests::vibe_survives_100_sequential_skips_without_replaying_or_clustering PASS
+T275: provider_window::spotify_login_is_restricted_to_https_provider_origins PASS
+T276: remote::search_tests::username_overrides_selected_filter_and_library_never_needs_network PASS
+T277: remote::tests::slow_obsolete_search_does_not_block_new_result PASS
+T278: settings::linux_connect_name_prefers_short_distro_and_handles_missing_fields PASS
+T279: covers::tests::stale_artwork_paints_first_and_only_valid_changes_replace_it PASS
+T280: covers::tests::narrow_artwork_uses_the_center_in_both_orientations PASS
+T281: settings::tests::shortcut_labels_distinguish_recording_text_from_platform_keycaps PASS
+T282: catalog_reclaim_tests::queue_cursor_update_preserves_row_order_and_content PASS
+T283: startup::tests::late_artwork_restarts_quiet_period_without_reversing_progress PASS
+T284: track_search::tests::highlights_original_unicode_spans_and_merges_overlapping_words PASS
+T285: track_search::tests::stable_order_uses_occurrence_dates_and_natural_titles PASS
+T286: track_search::tests::searches_all_words_across_title_artist_and_album PASS
+T287: trends::tests::global_scores_combine_market_names_not_ids PASS
+T288: trends::tests::movement_keeps_previous_day_on_same_day_refresh PASS
+T289: settings::tests::search_matches_individual_controls_and_hides_other_rows PASS
+T290: trends::tests::switching_regions_and_partial_updates_never_replace_complete_history PASS
+T291: settings::tests::shortcut_search_tracks_rebindings_and_only_offers_an_available_alternate PASS
+T292: trends::tests::restart_preserves_complete_display_and_expiry_after_timeout PASS
+T293: vibe::tests::cropped_silk_retains_every_painted_pixel_and_filter_border PASS
+T294: settings::tests::search_keeps_reference_group_order_and_matches_russian_keywords PASS
+T295: settings::tests::shortcut_search_uses_localized_titles_descriptions_and_scope_labels PASS
+T296: catalog_reclaim_tests::reclamation_preserves_live_and_recent_tracks_and_removes_lookup PASS
+T297: vibe::tests::conic_closed_stroke_never_accumulates_at_arc_joins PASS
+T298: trends::tests::restart_after_brazil_failure_only_requests_brazil PASS
+T299: trends::tests::world_retries_only_missing_stale_or_expired_markets_without_renewing_hits PASS
+T300: settings::tests::shortcut_filter_prioritizes_local_actions_and_preserves_settings_volume_search PASS
+T301: vibe::tests::dirty_scratch_does_not_change_stroke_output PASS
+T302: vibe::tests::quality_changes_only_after_sustained_load_and_recovers_slowly PASS
+T303: vibe::tests::silk_crop_matches_exact_edges_across_cache_lines PASS
+T304: backdrop::interrupted_transition_starts_at_the_visible_eased_color PASS
+T305: vibe_blur::tests::blur_preserves_the_premultiplied_bound_and_symmetry PASS
+T306: vibe_language::tests::original_filters_and_region_aliases PASS
+T307: vibe_language_filter::tests::instrumental_pool_does_not_make_vocal_songs_instrumental PASS
+T308: vibe_language_filter::tests::known_wrong_language_never_passes_even_in_language_pool PASS
+T309: vibe_language_filter::tests::no_vocals_accepts_explicit_version_but_not_partial_title_or_known_lyrics PASS
+T310: vibe_session::tests::artist_vote_matches_normalized_secondary_credits_and_can_be_reversed PASS
+T311: locale::tests::locale_order_fallback_and_interpolation_are_consistent PASS
+T312: local_media::importer::tests::bounded_queue_counts_overflow_separately_from_duplicate_events PASS
+T313: vibe::tests::native_frames_follow_twenty_fps_cadence PASS
+T314: vibe_session::tests::language_and_mood_queries_preserve_original_pools PASS
+T315: vibe_session::tests::original_early_skip_and_confirmed_like_feedback PASS
+T316: vibe_session::tests::radio_ignores_duplicates_unavailable_and_excluded_tracks PASS
+T317: vibe_taste::tests::diverse_candidates_beyond_cutoff_break_up_a_dominant_artist PASS
+T318: vibe_taste::tests::explicit_votes_demote_without_hiding_and_preserve_unrelated_seeds PASS
+T319: vibe_taste::tests::fresh_selection_dedupes_rejects_videos_and_limits_familiar PASS
+T320: vibe_taste::tests::heavy_listener_skips_still_demote_other_songs_by_the_same_artist PASS
+T321: vibe_taste::tests::history_repeats_and_session_votes_change_taste PASS
+T322: vibe_taste::tests::mood_context_round_trip PASS
+T323: vibe_taste::tests::mood_pool_is_preferred_over_equal_affinity_candidates PASS
+T324: vibe::tests::retimed_renderer_does_not_double_count_frame_remainder PASS
+T325: vibe_taste::tests::seeds_prefer_distinct_artists PASS
+T326: vibe_taste::tests::pooled_seeds_keep_a_personal_match_without_reusing_a_recent_or_demoted_like PASS
+T327: vibe::tests::live_silence_never_triggers_fallback_and_level_is_independent_of_bass PASS
+T328: desktop::synthetic_fixture_tests::bundled_home_fixture_matches_synthetic_library PASS
+T329: covers::tests::inline_playlist_art_decodes_without_network_or_catalog PASS
+T330: vibe::tests::banded_strokes_cover_the_full_raster_even_at_clipped_edges PASS
+T331: lyrics::tests::unreadable_custom_lyrics_leave_cached_and_provider_fallback_available PASS
+T332: vibe_session::tests::cached_mood_and_favorite_refills_share_votes_only_with_their_own_profile PASS
+T333: vibe_session::tests::favorite_mood_blends_each_profiles_own_likes_with_the_same_fresh_pool PASS
+T334: vibe_session::tests::cold_favorite_and_unfamiliar_can_start_from_the_popular_pool PASS
+T335: account::signup::tests::reset_reuses_only_the_issued_address_and_never_resubmits_while_busy PASS
+T336: desktop::synthetic_fixture_tests::synthetic_library_is_deterministic_and_has_expected_size PASS
+T337: lyrics::tests::custom_text_survives_discovery_and_chooser_resets_on_track_change PASS
+T338: vibe_language::tests::classifies_lyrics_instead_of_latin_names PASS
+T339: comments::photo_preview_composites_transparency_and_preserves_aspect_ratio PASS
+T340: visible_smoke::menu_tests::daily_mix_menu_selects_and_dismisses_in_window PASS
+T341: visible_smoke::menu_tests::public_announcement_dismisses_without_unlocking_or_navigating PASS
+T342: visible_smoke::menu_tests::uppercase_bio_reaches_worker_and_rejects_late_profile_result PASS
+T343: visible_smoke::menu_tests::sidebar_drag_reorders_without_opening_and_create_button_targets_playlists PASS
+T344: vibe::tests::native_bloom_contains_visible_strands PASS
+T345: visible_smoke::menu_tests::create_playlist_modal_handles_submit_busy_and_escape_without_navigation PASS
+T346: vibe::tests::normal_hero_retains_silk_resolution_with_bounded_stage PASS
+T347: local_media::importer::tests::drop_batches_persist_every_track_and_report_progress PASS
+T348: visible_smoke::menu_tests::slow_pointer_release_after_opening_devices_must_not_dismiss_it PASS
+T349: visible_smoke::menu_tests::filtered_playlist_never_paints_the_first_tracks_art_while_another_is_loading PASS
+T350: visible_smoke::menu_tests::library_restores_list_after_data_arrives_and_ignores_filtered_scroll PASS
+T351: visible_smoke::menu_tests::grouped_search_pointer_targets_and_library_menu_are_clickable PASS
+T352: vibe::tests::fast_soft_composite_preserves_reference_frame PASS
+T353: visible_smoke::menu_tests::player_buttons_and_fullscreen_queue_are_clickable PASS
+T354: vibe::tests::layered_frames_preserve_composite_and_reuse_soft_texture PASS
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test account::tests::live_account_contract ... ignored, makes live requests to production with no real account
+test account::tests::live_keyring_roundtrip ... ignored, requires an unlocked OS credential store
+test catalog::audio_transport_tests::actual_output_transport_http_cache_and_playback ... ignored, requires a configured output device (CI uses ALSA null)
+test catalog::live_home_catalog_smoke ... ignored, requires public network; no credentials or account writes
+test catalog::live_music_search_smoke ... ignored, public catalog metadata only; requires network access
+test connect::streaming_cooldown_preserves_commands_and_coalesces_state ... ignored, real-time loopback: includes a 31-second Retry-After
+test streaming::tests::actual_output_transport ... ignored, requires a configured output device (CI uses ALSA null)
+test result: ok. 123 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 7.30s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test trends::tests::live_public_top_thirty ... ignored, public chart metadata only; requires network access
+test vibe_session::tests::public_instrumental_cold_start ... ignored, read-only public catalog and LRCLIB metadata; no audio or account
+test result: ok. 156 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 7.60s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Extra tests (Linux bcb06f0)
+
+running 2 tests
+test vibe_session::tests::public_instrumental_cold_start ... ok
+test trends::tests::live_public_top_thirty ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 156 filtered out; finished in 4.33s
+
+
+running 3 tests
+test catalog::live_music_search_smoke ... ok
+test catalog::live_home_catalog_smoke ... ok
+test connect::streaming_cooldown_preserves_commands_and_coalesces_state ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 127 filtered out; finished in 31.65s
+
+test catalog::audio_transport_tests::actual_output_transport_http_cache_and_playback ... ok
+test streaming::tests::actual_output_transport ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 128 filtered out; finished in 2.73s

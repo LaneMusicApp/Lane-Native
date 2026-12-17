@@ -1606,7 +1606,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             30 => {
                 assert!(app.get_library_context_open());
-                click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 58.0);
+                click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 22.0);
                 assert!(pinned_collection.get(), "Library context menu must pin the selected collection");
                 assert!(!app.get_library_context_open(), "Library context menu must dismiss after pinning");
                 app.invoke_nav(1);
@@ -2574,9 +2574,32 @@ mod menu_tests {
         let y = smoke_target_y(&ui, 145.0, 120..350, "first", -1);
         right_click(ui.window(), 145.0, y);
         assert!(app.get_library_context_open());
-        click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 58.0);
+        click(ui.window(), app.get_library_context_x() + 60.0, app.get_library_context_y() + 22.0);
         assert_eq!(&*pinned.borrow(), "first");
         assert!(!app.get_library_context_open());
+        let playlist = crate::CollectionRow {
+            kind: crate::collections::OWNED, id: "owned".into(), title: "Test playlist".into(),
+            ..Default::default()
+        };
+        app.set_library_rows(slint::ModelRc::new(slint::VecModel::from(vec![playlist])));
+        let cached = Rc::new(Cell::new(false));
+        app.on_cache_playlist({
+            let cached = cached.clone();
+            move |entry| cached.set(entry.id == "owned")
+        });
+        let removed = Rc::new(Cell::new(false));
+        app.on_update_library({
+            let removed = removed.clone();
+            move |entry, save| removed.set(entry.id == "owned" && !save)
+        });
+        right_click(ui.window(), 145.0, y);
+        click(ui.window(), 205.0, y + 22.0);
+        assert!(cached.get() && !app.get_library_context_open());
+        right_click(ui.window(), 145.0, y);
+        click(ui.window(), 205.0, y + 94.0);
+        assert!(app.get_library_context_open() && !removed.get(), "delete requires confirmation");
+        click(ui.window(), 600.0, y);
+        assert!(!app.get_library_context_open() && !removed.get());
         ui.hide().unwrap();
     }
 

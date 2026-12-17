@@ -51,21 +51,21 @@ fn pool_queries(character: Character, mood: Mood, language: Language) -> Vec<Str
     else { en.iter().map(|q| format!("{} {q}", language.query())).collect() }
 }
 
-/// Electron recommendationPreferences keys. The caller owns persistence per account.
+/// Separate sets keep the native snapshot format without Electron's id:/name: prefixes.
 #[derive(Clone, Default)]
 pub struct Exclusions {
     less_tracks: HashSet<String>,
     less_artists: HashSet<String>,
-    pub tracks: HashSet<String>,
-    pub artists: HashSet<String>,
+    tracks: HashSet<String>,
+    artists: HashSet<String>,
 }
 
 fn name_key(name: &str) -> String {
     let normalized = icu_normalizer::ComposingNormalizer::new_nfc().normalize(name);
-    format!("name:{}", normalized.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+    lane_core::player_state::Preferences::recommendation_artist_key(&normalized)
 }
 
-fn primary(track: &Track) -> &str {
+pub fn primary(track: &Track) -> &str {
     track.artist_list.as_ref().and_then(|list| list.first())
         .map(|credit| credit.name.trim()).filter(|name| !name.is_empty())
         .unwrap_or_else(|| track.artists.split(',').next().unwrap_or_default().trim())
@@ -74,15 +74,20 @@ fn primary(track: &Track) -> &str {
 impl Exclusions {
     pub fn from_preferences(prefs: &lane_core::player_state::Preferences) -> Self {
         Self {
-            tracks: prefs.hidden_recommendation_tracks.iter().map(|id| format!("id:{id}")).collect(),
+            tracks: prefs.hidden_recommendation_tracks.clone(),
             artists: prefs.hidden_recommendation_artists.iter().map(|name| name_key(name)).collect(),
             less_tracks: prefs.less_recommendation_tracks.clone(),
             less_artists: prefs.less_recommendation_artists.clone(),
         }
     }
 
+    pub fn save_hidden(&self, prefs: &mut lane_core::player_state::Preferences) {
+        prefs.hidden_recommendation_tracks.clone_from(&self.tracks);
+        prefs.hidden_recommendation_artists.clone_from(&self.artists);
+    }
+
     pub fn track_hidden(&self, track: &Track) -> bool {
-        !self.tracks.is_empty() && self.tracks.contains(&format!("id:{}", track.id))
+        self.tracks.contains(&track.id)
     }
 
     pub fn artist_hidden(&self, track: &Track) -> bool {
@@ -92,8 +97,7 @@ impl Exclusions {
     /// Returns the new hidden state.
     pub fn toggle_track(&mut self, track: &Track) -> bool {
         if track.id.trim().is_empty() { return false; }
-        let key = format!("id:{}", track.id);
-        !self.tracks.remove(&key) && self.tracks.insert(key)
+        !self.tracks.remove(&track.id) && self.tracks.insert(track.id.clone())
     }
 
     pub fn toggle_artist(&mut self, track: &Track) -> bool {

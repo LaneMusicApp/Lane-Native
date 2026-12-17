@@ -153,6 +153,30 @@ mod synthetic_fixture_tests {
         assert!(snapshot.tracks().iter().all(|track| track.cover_url.starts_with("https://example.invalid/")));
     }
     #[test]
+    fn recommendation_menu_roundtrips_votes_and_matches_guest_credits() {
+        use crate::vibe_session::Exclusions;
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let song = Track { id: "one".into(), artists: "Cafe\u{301}  Club".into(), ..Default::default() };
+        let duet = Track { id: "two".into(), artists: "Guest, CAFÉ Club".into(),
+            artist_list: Some(vec![]), ..Default::default() };
+        desktop.toggle_recommendation(&song, true);
+        desktop.toggle_recommendation(&song, false);
+        let saved = serde_json::to_vec(&desktop.player.preferences).unwrap();
+        desktop.player.preferences = serde_json::from_slice(&saved).unwrap();
+        let menu = Exclusions::from_preferences(&desktop.player.preferences);
+        assert!(menu.track_hidden(&song));
+        assert!(menu.artist_hidden(&song));
+        assert!(!menu.artist_hidden(&duet));
+        assert!(!menu.allows(&duet));
+        desktop.toggle_recommendation(&song, true);
+        let menu = Exclusions::from_preferences(&desktop.player.preferences);
+        assert!(menu.allows(&duet));
+        assert!(!menu.allows(&song));
+        desktop.toggle_recommendation(&song, false);
+        assert!(Exclusions::from_preferences(&desktop.player.preferences).allows(&song));
+    }
+
+    #[test]
     fn vibe_survives_100_sequential_skips_without_replaying_or_clustering() {
         use crate::vibe_taste::{Character, Mood, Taste};
         use std::collections::HashSet;
@@ -686,9 +710,16 @@ impl Desktop {
         if let Some(profile) = &self.vibe_profile { profile.update_likes(ids, tracks); }
     }
 
-    pub fn sync_vibe_votes(&self) {
+    pub fn toggle_recommendation(&mut self, track: &Track, artist: bool) {
+        let mut exclusions = crate::vibe_session::Exclusions::from_preferences(&self.player.preferences);
+        if artist {
+            exclusions.toggle_artist(track);
+        } else {
+            exclusions.toggle_track(track);
+        }
+        exclusions.save_hidden(&mut self.player.preferences);
         if let Some(profile) = &self.vibe_profile {
-            profile.set_exclusions(crate::vibe_session::Exclusions::from_preferences(&self.player.preferences));
+            profile.set_exclusions(exclusions);
         }
     }
 
@@ -1204,7 +1235,8 @@ impl Desktop {
         }
         match result {
             Ok(mut tracks) => {
-                tracks.retain(|track| self.player.preferences.can_recommend(track));
+                let exclusions = crate::vibe_session::Exclusions::from_preferences(&self.player.preferences);
+                tracks.retain(|track| exclusions.allows(track));
                 let autoplay = self.player.preferences.autoplay_similar;
                 let _ = self.player.edit_queue(0.0, |queue| {
                     queue.finish_refill(refill.request, tracks, autoplay, |track| track.catalog_unavailable != Some(true));

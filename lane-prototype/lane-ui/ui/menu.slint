@@ -4,7 +4,13 @@ export component MenuSurface inherits Rectangle {
     border-radius: 12px;
     border-width: 1px;
     border-color: Theme.hover;
-    background: Theme.light ? Theme.surface : #141416;
+    clip: true;
+
+    background: Theme.elevated.transparentize(
+        Theme.light ? 0.22 : 0.18
+    );
+
+    backdrop-blur: 24px;
 }
 
 // Coordinates are local to the trigger's parent. Clamp against the window,
@@ -30,6 +36,44 @@ export component OryvaMenu inherits PopupWindow {
             @children
         }
     }
+}
+
+// Capture outside clicks ourselves so the surface survives the exit transition.
+export component SortPopup inherits PopupWindow {
+    in property <Point> origin;
+    in property <length> trigger-width;
+    in property <length> trigger-height;
+    x: -origin.x; y: -origin.y;
+    width: Shell.window-width; height: Shell.window-height;
+    close-policy: close-on-click-outside;
+    public function dismiss() {
+        surface.closing = true;
+        exit-delay.start();
+    }
+    TouchArea {
+        pointer-event(event) => { if event.kind == PointerEventKind.down { root.dismiss(); } }
+    }
+    surface := MenuSurface {
+        property <bool> above: root.origin.y + root.trigger-height + self.height + 12px > Shell.window-height;
+        property <bool> closing;
+        property <bool> entered;
+        width: 252px; height: rows.preferred-height;
+        x: clamp(root.origin.x + root.trigger-width - self.width, 8px, Shell.window-width - self.width - 8px);
+        y: max(8px, root.origin.y + (self.above ? -self.height - 4px : root.trigger-height + 4px))
+            + (self.above ? 5px : -5px) * (1 - self.transform-scale-x) / 0.04;
+        opacity: self.entered && !self.closing ? 1 : 0;
+        transform-scale-x: self.closing ? 0.98 : self.entered ? 1 : 0.96;
+        transform-scale-y: self.transform-scale-x;
+        animate opacity, transform-scale-x {
+            duration: surface.closing ? 110ms : 190ms;
+            easing: surface.closing ? ease-in : cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        Timer { interval: 16ms; running: !surface.entered; triggered => { surface.entered = true; } }
+        TouchArea {}
+        rows := VerticalLayout { padding: 6px; spacing: 2px; @children }
+        if self.closing: TouchArea {}
+    }
+    exit-delay := Timer { interval: 110ms; running: false; triggered => { self.stop(); root.close(); } }
 }
 
 export component MenuItem inherits Rectangle {

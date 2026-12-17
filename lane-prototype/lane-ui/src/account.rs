@@ -65,6 +65,7 @@ pub(crate) enum Command {
     },
     EditPlaylist(String, String, String, bool),
     DeletePlaylist(String, String),
+    CachePlaylist(String, String, mpsc::SyncSender<Vec<Track>>),
     PlaylistCover(String, Option<std::path::PathBuf>),
     SharePlaylist(String, String),
     ShareCatalog(String, String, String, String, String),
@@ -506,6 +507,15 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 let _ = events.send(event);
                 continue;
             }
+            Command::CachePlaylist(owner, id, reply) => {
+                if owner == account_owner && !owner.is_empty() && client.has_session()
+                    && let Ok(details) = client.playlist(&id)
+                    && details.playlist.id == id
+                {
+                    let _ = reply.send(details.items.into_iter().map(|item| item.track.into()).collect());
+                }
+                continue;
+            }
             Command::Preview(owner, id, updated) => {
                 if owner != account_owner || !client.has_session() { continue; }
                 let preview = client.playlist(&id).ok().filter(|d| d.playlist.id == id && d.playlist.updated_at == updated)
@@ -933,6 +943,7 @@ pub(super) struct LocalArtwork {
     pub slots: Vec<i32>,
     pub count: Option<i32>,
     pub spotify: bool,
+    pub spotify_likes: bool,
 }
 
 pub(super) struct PlaylistPreview {
@@ -2043,10 +2054,10 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         Event::Playlists(owner, playlists, artwork) => {
             if app.get_account_profile().owner != owner.as_str() { return; }
             state.electron_art.clear();
-            for (id, electron_art::Selected { updated, image, urls, count, spotify }) in artwork {
+            for (id, electron_art::Selected { updated, image, urls, count, spotify, spotify_likes }) in artwork {
                 let custom = image.map_or(0, |url| state.register_cover(&url));
                 let slots = urls.iter().map(|url| state.register_cover(url)).collect();
-                state.electron_art.insert(id, LocalArtwork { updated, custom, slots, count, spotify });
+                state.electron_art.insert(id, LocalArtwork { updated, custom, slots, count, spotify, spotify_likes });
             }
             // The original client uses a hidden carrier playlist for local-file likes.
             // Never render it as a normal playlist or offer it as a destination.
