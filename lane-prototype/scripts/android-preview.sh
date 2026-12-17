@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
 export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$sdk/ndk/28.2.13676358"}
+export ANDROID_NDK="$ANDROID_NDK_HOME"
 tools="$sdk/build-tools/35.0.0"
 out=${CARGO_TARGET_DIR:-"$PWD/target"}/android-preview
 mkdir -p "$out"
