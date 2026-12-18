@@ -2282,7 +2282,7 @@ mod menu_tests {
             sent.send(token.to_string()).unwrap();
             serde_json::from_str(r#"{"backend":"liner","username":"fixture"}"#).ok()
         }, |_| 0);
-        let bio = "https://ORYVA-APP.SITE/s/abcdefghijklmnopqrst-_?from=bio";
+        let bio = "https://LANE-APP.SITE/s/abcdefghijklmnopqrst-_?from=bio";
         let mut card = crate::ProfileCard { owner: "liner:first".into(), bio: bio.into(), ..Default::default() };
         app.set_public_profile(card.clone());
         app.invoke_resolve_bio(false, card.owner.clone(), bio.into());

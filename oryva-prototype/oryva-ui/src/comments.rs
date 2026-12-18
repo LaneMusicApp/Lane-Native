@@ -163,14 +163,14 @@ impl Discussion {
                                         .avatar
                                         .as_deref()
                                         .map(|url| {
-                                            url.strip_prefix("https://oryva-app.site").unwrap_or(url)
+                                            url.strip_prefix("https://lane-app.site").unwrap_or(url)
                                         })
                                         .filter(|path| {
                                             path.starts_with("/v1/") && !path.contains(['?', '#'])
                                         })
                                         .map_or(0, |path| {
                                             state.register_cover(&format!(
-                                                "https://oryva-app.site{path}"
+                                                "https://lane-app.site{path}"
                                             ))
                                         }),
                                     body: c.text.as_str().into(),

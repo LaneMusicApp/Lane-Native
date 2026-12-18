@@ -76,7 +76,7 @@ pub fn fetch() -> Option<Policy> {
         .build()
         .ok()?;
     let response = client
-        .get("https://oryva-app.site/v1/client-policy")
+        .get("https://lane-app.site/v1/client-policy")
         .send()
         .ok()?;
     if !response.status().is_success() {

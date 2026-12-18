@@ -18,8 +18,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-const ORYVA_API: &str = "https://oryva-account-api.nidenseekn.workers.dev";
-const ORYVA_PUBLIC_API: &str = "https://oryva-app.site";
+use crate::account::{ACCOUNT_API as ORYVA_API, LEGACY_API as ORYVA_PUBLIC_API};
 const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
@@ -162,7 +161,7 @@ pub fn encode_id(id: &str) -> String {
 pub fn public_playlist_target(input: &str) -> Option<String> {
     let input = input.trim();
     if let Ok(url) = Url::parse(input) {
-        if !matches!(url.scheme(), "http" | "https") || url.host_str() != Some("oryva-app.site") {
+        if !matches!(url.scheme(), "http" | "https") || url.host_str() != Some("lane-app.site") {
             return None;
         }
         if let Some(token) = url.path().strip_prefix("/s/").filter(|token| valid_id(token)) {
@@ -345,7 +344,7 @@ impl Catalog {
             .build().map_err(|_| "Could not initialize connectivity checks")?;
         let public = [
             ("Cover service", "https://covers.tryliner.fun/"),
-            ("Share service", "https://oryva-app.site/health"),
+            ("Share service", "https://lane-app.site/health"),
             ("YouTube Music", "https://music.youtube.com/"),
             ("SoundCloud", "https://soundcloud.com/"),
         ];
@@ -592,7 +591,7 @@ impl Catalog {
             kind: String,
             profile: PublicProfile,
         }
-        let response = self.client.get(format!("https://oryva-app.site/v1/public/shares/{token}"))
+        let response = self.client.get(format!("https://lane-app.site/v1/public/shares/{token}"))
             .send().ok()?.error_for_status().ok()?;
         let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024))).ok()?;
         let mut profile = share.profile;
@@ -612,7 +611,7 @@ impl Catalog {
         if !matches!(backend, "liner" | "hyprr") || !valid_profile_query(username, exact) { return Ok(None); }
         #[derive(Deserialize)]
         struct Share { #[serde(rename = "type")] kind: String, profile: Option<PublicProfile> }
-        let mut request = self.client.get("https://oryva-app.site/v1/public/profile-by-username")
+        let mut request = self.client.get("https://lane-app.site/v1/public/profile-by-username")
             .query(&[("username", username), ("backend", backend)])
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CACHE_CONTROL, "no-store");
@@ -780,19 +779,19 @@ impl Catalog {
             entity_id: String,
         }
         let id = if let Some(token) = id.strip_prefix("share:") {
-            let url = format!("https://oryva-app.site/v1/public/shares/{}", encode_id(token));
+            let url = format!("https://lane-app.site/v1/public/shares/{}", encode_id(token));
             let share: Share = json(self.client.get(url), "Shared playlist")?;
             if share.kind != "playlist" { return Err("This link does not point to a playlist.".into()); }
             share.entity_id
         } else {
             id.to_owned()
         };
-        let url = format!("https://oryva-app.site/v1/public/playlists/{}", encode_id(&id));
+        let url = format!("https://lane-app.site/v1/public/playlists/{}", encode_id(&id));
         let mut detail: oryva_core::account::UserPlaylistDetails = json(self.client.get(url), "Public playlist")?;
         for item in &mut detail.items {
             item.track.map_cover_url(|value| {
                 if value.starts_with('/') && !value.starts_with("//") {
-                    format!("https://oryva-app.site{value}")
+                    format!("https://lane-app.site{value}")
                 } else {
                     self.media_url(value)
                 }
@@ -1298,7 +1297,7 @@ impl Catalog {
     ) -> Option<AudioFile> {
         use crate::provider_auth::{Attempt, youtube::{TV_AGENT, TV_VERSION}};
         let id = youtube_video_id(&track.id)?;
-        if cancelled.load(Ordering::Relaxed) || !matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://oryva-app.site") {
+        if cancelled.load(Ordering::Relaxed) || !matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://lane-app.site") {
             return None;
         }
         let (access, page, _) = Attempt::youtube_access(owner)?;
@@ -1510,7 +1509,7 @@ impl Catalog {
             // The desktop client resolves a direct stream first. Keep explicit
             // catalog overrides (including loopback tests) isolated from it.
             let mut direct_error = None;
-            if matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://oryva-app.site") {
+            if matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://lane-app.site") {
                 match self.download_direct_youtube(id, quality, cancelled_flag, progressive, prefetch, alternate_deadline) {
                     Ok(audio) => return Ok(audio),
                     Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
@@ -1526,7 +1525,7 @@ impl Catalog {
             if progressive && direct_error.as_deref().is_some_and(youtube_unavailable) {
                 return Err(direct_error.expect("checked direct error"));
             }
-            // The browser reference uses oryva-app.site for its public relay,
+            // The browser reference uses lane-app.site for its public relay,
             // not the account-worker origin. Keep configured overrides intact.
             let mut relays = vec![self.oryva.clone()];
             if self.oryva.as_str().trim_end_matches('/') == ORYVA_API {
@@ -1761,8 +1760,8 @@ fn liner_media_url(url: &Url) -> bool {
         && url.password().is_none()
         && url.port_or_known_default() == Some(443)
         && url.host_str().is_some_and(|host| host == "r2.cloudflarestorage.com"
-            || host.ends_with(".r2.cloudflarestorage.com") || host == "oryva-app.site"
-            || host == "oryva-account-api.nidenseekn.workers.dev")
+            || host.ends_with(".r2.cloudflarestorage.com") || host == "lane-app.site"
+            || host == "lane-account-api.nidenseekn.workers.dev")
 }
 
 pub fn youtube_video_id(id: &str) -> Option<&str> {
@@ -2068,10 +2067,10 @@ mod audio_transport_tests {
 
     #[test]
     fn authenticated_media_urls_are_limited_to_known_https_services() {
-        for allowed in ["https://bucket.r2.cloudflarestorage.com/audio?fixture=1", "https://oryva-app.site/media"] {
+        for allowed in ["https://bucket.r2.cloudflarestorage.com/audio?fixture=1", "https://lane-app.site/media"] {
             assert!(liner_media_url(&Url::parse(allowed).unwrap()));
         }
-        for blocked in ["http://bucket.r2.cloudflarestorage.com/audio", "https://r2.cloudflarestorage.com.evil.invalid/audio", "https://user@oryva-app.site/audio", "https://127.0.0.1/audio"] {
+        for blocked in ["http://bucket.r2.cloudflarestorage.com/audio", "https://r2.cloudflarestorage.com.evil.invalid/audio", "https://user@lane-app.site/audio", "https://127.0.0.1/audio"] {
             assert!(!liner_media_url(&Url::parse(blocked).unwrap()));
         }
         assert_eq!(youtube_video_id("yt:abcdefghijk"), Some("abcdefghijk"));

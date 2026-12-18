@@ -177,7 +177,7 @@ impl Loaded {
     }
 }
 
-const SHARE_PREFIX: &str = "https://oryva-app.site/s/";
+const SHARE_PREFIX: &str = "https://lane-app.site/s/";
 
 fn bio_token(line: &str) -> Option<&str> {
     let line = line.trim();
@@ -559,7 +559,7 @@ mod tests {
     #[test]
     fn inline_and_repeated_oryva_shares_preserve_surrounding_text() {
         let token = "abcdefghijklmnopqrst-_";
-        let link = format!("https://oryva-app.site/s/{token}");
+        let link = format!("https://lane-app.site/s/{token}");
         assert_eq!(bio_token(&link), Some(token));
         let bio = format!("Друзья: {link} {link} здесь\n{link}/extra");
         assert_eq!(bio_parts(&bio), ["Друзья:", &link, &link, "здесь", &format!("{link}/extra")]);
@@ -572,8 +572,8 @@ mod tests {
         assert!(preview_tokens(&format!("{} {link}", "🙂".repeat(250))).is_empty());
         assert_eq!(bio_token(&uppercase_prefix), Some(token));
         assert_eq!(bio_parts(&format!("{link}?from=profile {link}/")), [link.as_str(), "?from=profile", link.as_str(), "/"]);
-        assert_eq!(bio_token(&link.replace("oryva-app.site", "example.invalid")), None);
-        assert_eq!(bio_token("https://oryva-app.site/s/short"), None);
+        assert_eq!(bio_token(&link.replace("lane-app.site", "example.invalid")), None);
+        assert_eq!(bio_token("https://lane-app.site/s/short"), None);
     }
 
     #[test]

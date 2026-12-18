@@ -19,8 +19,9 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{KeyringAdapter, KeyringImpl};
 
-const ACCOUNT_API: &str = "https://oryva-account-api.nidenseekn.workers.dev";
-const LEGACY_API: &str = "https://oryva-app.site";
+// Deployed service origins, independent of the desktop product name.
+pub(crate) const ACCOUNT_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
+pub(crate) const LEGACY_API: &str = "https://lane-app.site";
 const VAULT_SERVICE: &str = "site.oryva-app.native";
 const VAULT_ENTRY: &str = "account-session-v1";
 // Same version-client convention as 1.8.21. Development builds report the
@@ -981,7 +982,7 @@ impl AccountClient {
         let description = latest.description.as_deref().unwrap_or_default();
         let next = edit_playlist_description(description, &playlist_description(description), cover.as_deref())?;
         let playlist = if next == description { latest } else { self.update_playlist(id, json!({ "description": next }))? };
-        if jpeg.is_none() && playlist_cover(previous).is_some_and(|cover| cover.starts_with("https://oryva-app.site/v1/playlist-artwork/")) {
+        if jpeg.is_none() && playlist_cover(previous).is_some_and(|cover| cover.starts_with("https://lane-app.site/v1/playlist-artwork/")) {
             match self.request::<Value>(Method::DELETE, url, None) {
                 Ok(_) | Err(Error::Http { status: 404, .. }) => {}
                 Err(error) => return Err(error),
@@ -1112,7 +1113,7 @@ impl AccountClient {
         let mut url = self.api_url(&path)?;
         let mut details: oryva_core::catalog::Details = match self.get(url.clone()) {
             Ok(details) => details,
-            Err(Error::Http { status: 404, .. }) if url.host_str() != Some("oryva-app.site") => {
+            Err(Error::Http { status: 404, .. }) if url.host_str() != Some("lane-app.site") => {
                 url = endpoint(LEGACY_API, &path);
                 self.get(url.clone())?
             }
@@ -1813,17 +1814,17 @@ mod tests {
         let direct = saved_playlist(&snapshot, &url).unwrap();
         let wrapped = saved_playlist(&json!({"playlist": snapshot}), &url).unwrap();
         assert_eq!(direct, wrapped);
-        assert_eq!(direct.cover.unwrap().url, "https://oryva-app.site/covers/example.jpg");
+        assert_eq!(direct.cover.unwrap().url, "https://lane-app.site/covers/example.jpg");
         assert_eq!(saved_playlist(&json!({"id": "pl-older"}), &url).unwrap().title, "pl-older");
     }
 
     #[test]
     fn playlist_edits_preserve_local_tracks_and_import_metadata() {
-        let original = "Before\n\n\u{2063}oryva-local:abc\u{2063}oryva-source:spotify\u{2063}oryva-cover:https://oryva-app.site/old";
+        let original = "Before\n\n\u{2063}oryva-local:abc\u{2063}oryva-source:spotify\u{2063}oryva-cover:https://lane-app.site/old";
         assert_eq!(playlist_description(original), "Before");
         let edited = edit_playlist_description(original, "After", playlist_cover(original)).unwrap();
         assert_eq!(playlist_description(&edited), "After");
-        assert_eq!(playlist_cover(&edited), Some("https://oryva-app.site/old"));
+        assert_eq!(playlist_cover(&edited), Some("https://lane-app.site/old"));
         let reset = edit_playlist_description(&edited, "After", None).unwrap();
         assert_eq!(reset, "After\n\n\u{2063}oryva-local:abc\u{2063}oryva-source:spotify");
         assert!(matches!(edit_playlist_description(&reset, &"😀".repeat(1000), None),
