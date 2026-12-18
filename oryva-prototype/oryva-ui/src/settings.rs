@@ -1247,7 +1247,11 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
             let weak = weak.clone();
             let _ = std::thread::Builder::new().name("oryva-local-folder".into()).spawn(move || {
                 if !crate::local_media::root().is_some_and(|path| open_music_folder(&path)) {
-                    let _ = weak.upgrade_in_event_loop(|ui| ui.global::<Settings>().set_local_usage("Could not open the music folder.".into()));
+                    let _ = weak.upgrade_in_event_loop(|ui| {
+                        let settings = ui.global::<Settings>();
+                        settings.set_imported_count(-1);
+                        settings.set_local_usage("Could not open the music folder.".into());
+                    });
                 }
             });
         }
@@ -1314,6 +1318,9 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
             displayed_owner = owner.map(str::to_owned);
             settings.set_cache_usage("".into());
             settings.set_cache_size("".into());
+            settings.set_freed_size("".into());
+            settings.set_cached_count(0);
+            settings.set_imported_count(0);
             settings.set_local_usage("".into());
             settings.set_download_size("".into());
             settings.set_local_size("".into());
@@ -1338,22 +1345,11 @@ pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Tim
                     settings.set_total_size(format_bytes(total).into());
                     settings.set_music_fraction(music as f32 / total.max(1) as f32);
                     settings.set_free_space(usage.free.map(format_bytes).unwrap_or_default().into());
-                    settings.set_local_usage(
-                        format!("{} tracks · {}", usage.local.0, format_bytes(usage.local.1))
-                            .into(),
-                    );
-                    settings.set_cache_usage(
-                        usage
-                            .cache
-                            .map_or_else(String::new, |(count, bytes)| {
-                                let current = format!("{count} cached files · {}", format_bytes(bytes));
-                                match usage.cleared {
-                                    Some(freed) => format!("Freed {} · {current}", format_bytes(freed)),
-                                    None => current,
-                                }
-                            })
-                            .into(),
-                    );
+                    settings.set_imported_count(usage.local.0 as i32);
+                    settings.set_local_usage(format_bytes(usage.local.1).into());
+                    settings.set_cache_usage("".into());
+                    settings.set_cached_count(usage.cache.unwrap_or_default().0 as i32);
+                    settings.set_freed_size(usage.cleared.map(format_bytes).unwrap_or_default().into());
                     settings.set_cache_has_files(usage.cache.is_some_and(|(count, _)| count > 0));
                     settings.set_cache_size(usage.cache.map_or_else(String::new, |(_, bytes)| format_bytes(bytes)).into());
                 } else {

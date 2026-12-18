@@ -167,7 +167,6 @@ export struct ProfileCard {
     can-follow: bool,
     following: bool,
     can-share: bool,
-    link: string,
     artist: CollectionRow,
     tracks: [TrackRow],
 }
@@ -5571,6 +5570,7 @@ component ProfileStat inherits Rectangle {
 
 component ProfileView inherits VerticalLayout {
     in property <bool> own;
+    property <string> active-field;
     property <bool> picking;
     private property <ProfileCard> card: root.own ? App.account-profile : App.public-profile;
     private property <string> bio: root.card.bio;
@@ -5584,6 +5584,11 @@ component ProfileView inherits VerticalLayout {
     spacing: root.own ? 28px : 32px;
     Rectangle {
         background: Theme.ink.transparentize(0.95); border-radius: 16px; clip: true;
+        blur-target := FocusScope {}
+        TouchArea {
+            enabled: root.active-field != "";
+            clicked => { blur-target.focus(); }
+        }
         VerticalLayout {
             Rectangle {
                 height: 228px;
@@ -5647,14 +5652,18 @@ component ProfileView inherits VerticalLayout {
             VerticalLayout {
                 padding-left: Shell.mobile ? 10px : 22px; padding-right: self.padding-left; padding-bottom: 24px; spacing: 4px;
                 ProfileField {
+                    active-field <=> root.active-field;
                     label: root.own ? Language.t("Display Name") : root.card.username != "" ? root.card.username : "Oryva";
                     value: root.card.display-name; field: "displayName"; editable: root.own;
                 }
                 if root.own || root.card.username != "": ProfileField {
+                    active-field <=> root.active-field;
                     label: Language.t("Username (@handle)"); value: root.card.username;
                     field: "username"; editable: root.own;
                 }
                 if root.own || root.card.bio != "": ProfileField {
+                    active-field <=> root.active-field;
+                    count(text) => { return App.utf16-length(text); }
                     label: Language.t("Bio"); value: root.card.bio; field: "bio"; editable: root.own;
                     preview: root.card.bio-lines.length > 0;
                     for part in root.card.bio-lines: VerticalLayout {
@@ -5678,10 +5687,6 @@ component ProfileView inherits VerticalLayout {
                             }
                         }
                     }
-                }
-                if root.card.link != "": LineEdit {
-                    read-only: true; text: root.card.link;
-                    init => { self.focus(); self.select-all(); }
                 }
                 Rectangle { height: 16px; }
                 Rectangle { height: 1px; background: Theme.ink.transparentize(0.93); }
@@ -6703,6 +6708,15 @@ component AudioPopover inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    public function copy-profile-link(url: string) {
+        if url != "" {
+            profile-copy.text = url;
+            profile-copy.select-all();
+            profile-copy.copy();
+            profile-copy.text = "";
+            copied.restart();
+        }
+    }
     callback audio-ready();
     property <int> discussion-track: App.now-index;
     changed discussion-track => { if Comments.active { Comments.refresh(); } }
@@ -7853,6 +7867,14 @@ export component MainWindow inherits Window {
                 }
                 LyricsPanel { x: 15px; y: 52px; width: parent.width - 30px; height: parent.height - 65px; }
             }
+        }
+        profile-copy := TextInput { visible: false; read-only: true; }
+        copied := Timer { running: false; interval: 2200ms; triggered => { self.stop(); } }
+        if copied.running: Rectangle {
+            z: 9; y: root.player-top - 52px; width: copied-label.preferred-width + 50px; height: 38px;
+            border-radius: 12px; background: Theme.elevated;
+            Image { x: 12px; width: 16px; height: 16px; source: @image-url("icons/check.svg"); colorize: #21c45d; }
+            copied-label := Text { x: 36px; text: Language.t("Link copied"); color: Theme.foreground; font-size: 13px; font-weight: 600; }
         }
         draft-layer := Rectangle {
             z: 8;

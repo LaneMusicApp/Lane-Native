@@ -114,9 +114,6 @@ pub fn privacy(app: &App, privacy: &Privacy) {
     if let Some(public) = privacy.is_public {
         let mut card = app.get_account_profile();
         card.can_share = public;
-        if !public {
-            card.link = "".into();
-        }
         app.set_account_profile(card);
     }
 }

@@ -1,4 +1,4 @@
-import { LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
+import { LineEdit, ScrollView, Slider } from "std-widgets.slint";
 import { ChromeButton, Shell, Theme } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption } from "login.slint";
 import { OryvaMenu, MenuItem } from "menu.slint";
@@ -101,6 +101,9 @@ export global Settings {
     in property <string> cache-usage;
     in property <string> cache-size;
     in property <string> local-usage;
+    in property <int> imported-count;
+    in property <int> cached-count;
+    in property <string> freed-size;
     in property <[IntegrationRow]> youtube-rows;
     in property <[IntegrationRow]> discord-display;
     in property <[IntegrationRow]> discord-buttons;
@@ -852,20 +855,26 @@ component Quota inherits Rectangle {
     in property <bool> downloads;
     private property <int> limit: root.downloads ? Settings.download-limit : Settings.cache-limit;
     private property <[int]> choices: root.downloads ? [2, 5, 20, 255] : [0, 1, 3, 10, 255];
-    width: (root.choices.length - 1) * 50px + 84px; height: 27px;
+    off := Text { visible: false; text: Language.t("Off"); font-size: 11px; font-weight: 500; }
+    unlimited := Text { visible: false; text: Language.t("No limit"); font-size: 11px; font-weight: 500; }
+    private property <length> extra: root.downloads ? 0px : max(0px, off.preferred-width + 16px - 46px);
+    private property <length> last: unlimited.preferred-width + 20px;
+    pure function start(i: int) -> length { return i * 50px + (i == 0 ? 0px : root.extra); }
+    pure function span(gb: int) -> length { return gb == 255 ? root.last : gb == 0 ? 46px + root.extra : 46px; }
+    width: root.start(root.choices.length - 1) + root.last; height: 27px;
     for gb[i] in root.choices: Rectangle {
-        x: i * 50px; width: gb == 255 ? 84px : 46px; border-radius: 9px; background: Theme.hover;
+        x: root.start(i); width: root.span(gb); border-radius: 14px; background: Theme.hover;
     }
     Rectangle {
         x: root.limit == 255 ? parent.width - self.width : root.limit == root.choices[0] ? 0px
-            : root.limit == root.choices[1] ? 50px : root.limit == root.choices[2] ? 100px : 150px;
-        width: root.limit == 255 ? 84px : 46px; border-radius: 9px; background: Theme.foreground;
+            : root.limit == root.choices[1] ? root.start(1) : root.limit == root.choices[2] ? root.start(2) : root.start(3);
+        width: root.span(root.limit); border-radius: 14px; background: Theme.foreground;
         opacity: Settings.cache-available && !Settings.cache-busy ? 1 : 0.4;
         animate x, width { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     }
     for gb[i] in root.choices: SettingButton {
-        x: i * 50px;
-        width: gb == 255 ? 84px : 46px; height: 27px; corner-radius: 9px;
+        x: root.start(i);
+        width: root.span(gb); height: 27px; corner-radius: 14px;
         label: gb == 255 ? Language.t("No limit") : gb == 0 ? Language.t("Off") : gb + " GB";
         selected: gb == root.limit; draw-selection: false;
         text-color: self.selected ? Theme.surface : Theme.secondary;
@@ -900,9 +909,32 @@ component UsageSummary inherits VerticalLayout {
     }
 }
 
+component StorageAction inherits SettingButton {
+    in property <bool> downloads;
+    in-out property <string> pending;
+    private property <string> action: root.downloads ? "Remove" : "Clear";
+    private property <string> amount: root.downloads ? Settings.download-size : Settings.cache-size;
+    private property <bool> armed: root.pending == root.action;
+    width: 88px; height: 26px; corner-radius: 13px; font-size: 11px;
+    enabled: !Settings.cache-busy && (root.downloads ? root.amount != "" && root.amount != "0 B" : Settings.cache-has-files);
+    background: root.armed ? #ef4444 : Theme.hover;
+    text-color: root.armed ? white : Theme.secondary;
+    label: root.armed ? Language.t(root.action) : root.amount == "" ? "0 B" : root.amount;
+    description: Language.format(root.downloads ? "Remove {size}?" : "Clear {size}?", root.amount);
+    changed enabled => { if !self.enabled && self.armed { self.pending = ""; } }
+    changed focused => { if !self.focused && self.armed { self.pending = ""; } }
+    Timer { running: root.armed; interval: 8s; triggered => { root.pending = ""; } }
+    clicked => {
+        if root.armed {
+            root.pending = "";
+            if root.downloads { Settings.remove-downloads(); } else { Settings.clear-cache(); }
+        } else { root.pending = root.action; }
+    }
+}
+
 component DownloadSettings inherits VerticalLayout {
     callback open-files();
-    property <bool> confirm;
+    in-out property <string> pending;
     spacing: 8px;
     SectionHeading { text: Language.t("Downloads"); }
     SettingCard {
@@ -911,13 +943,7 @@ component DownloadSettings inherits VerticalLayout {
             description: !Settings.download-likes ? Language.t("Automatic downloads are off") : Language.t(Settings.download-status);
             HorizontalLayout {
                 spacing: 8px;
-                if root.confirm: SettingButton { width: 72px; height: 28px; label: Language.t("Cancel"); clicked => { root.confirm = false; } }
-                SettingButton {
-                    width: root.confirm ? 144px : 88px; height: 28px; background: Theme.hover; font-size: 11px;
-                    label: root.confirm ? Language.format("Remove {size}?", Settings.download-size) : Settings.download-size;
-                    enabled: !Settings.cache-busy && Settings.download-size != "" && Settings.download-size != "0 B";
-                    clicked => { if root.confirm { Settings.remove-downloads(); } root.confirm = !root.confirm; }
-                }
+                StorageAction { downloads: true; pending <=> root.pending; }
                 VerticalLayout {
                     alignment: center;
                     SettingSwitch {
@@ -929,7 +955,9 @@ component DownloadSettings inherits VerticalLayout {
         }
         for entry in Settings.storage-entries: VerticalLayout {
             if entry.id == SettingId.LocalFiles: SettingRow {
-                title: Language.t("Imported files"); description: Settings.local-usage;
+                title: Language.t("Imported files");
+                description: Settings.imported-count < 0 || Settings.local-usage == "" ? Language.t(Settings.local-usage) :
+                    Language.track-count(Language.selected, Settings.imported-count) + " · " + Settings.local-usage;
                 glyph: @image-url("icons/music.svg"); font-family: Settings.shortcut-font;
                 HorizontalLayout {
                     spacing: 6px;
@@ -1105,23 +1133,33 @@ export component ProfileField inherits VerticalLayout {
     in property <string> field;
     in property <string> value;
     in property <bool> editable;
-    property <bool> editing;
+    in-out property <string> active-field;
+    pure callback count(string) -> int;
+    private property <bool> editing: root.active-field == root.field;
+    private property <bool> multiline: root.field == "bio";
+    private property <length> size: root.field == "displayName" ? 36px : 14px;
+    private property <int> weight: root.field == "displayName" ? 800 : 400;
     property <string> draft;
-    changed value => { self.editing = false; self.draft = ""; }
+    changed value => { if self.editing { self.active-field = ""; } self.draft = ""; }
     Rectangle {
         visible: !root.editing;
+        height: root.editing ? 0px : display.preferred-height;
         hit := TouchArea {
-            enabled: root.editable && !Auth.busy;
+            enabled: root.editable && !Auth.busy && !Auth.locked && !root.editing;
             mouse-cursor: text;
-            clicked => { root.draft = root.value; root.editing = true; }
+            clicked => {
+                if root.active-field != "" { focus-target.focus(); }
+                else { root.draft = root.value; root.active-field = root.field; }
+            }
         }
-        VerticalLayout {
+        focus-target := FocusScope {}
+        display := VerticalLayout {
             padding: 4px; spacing: 5px;
             if !root.preview: Text {
                 text: root.value == "" ? root.label : (root.field == "username" ? "@" : "") + root.value;
                 color: root.field == "displayName" ? Theme.foreground : root.field == "username" ? Theme.tertiary : Theme.secondary;
-                font-size: root.field == "displayName" ? 36px : 14px;
-                font-weight: root.field == "displayName" ? 800 : 400;
+                font-size: root.size;
+                font-weight: root.weight;
                 horizontal-alignment: center;
                 wrap: root.field == "bio" ? word-wrap : no-wrap;
                 overflow: elide;
@@ -1130,33 +1168,53 @@ export component ProfileField inherits VerticalLayout {
         }
     }
     if root.editing: VerticalLayout {
-        padding: 16px; spacing: 8px;
-        Text { text: root.label; color: Theme.foreground; font-size: 13.5px; font-weight: 500; }
-        if root.field != "bio": LineEdit {
-            init => { self.focus(); }
-            text <=> root.draft; enabled: !Auth.busy;
-            accepted => { root.save(); }
-        }
-        if root.field == "bio": TextEdit {
-            init => { self.focus(); }
-            height: 80px; text <=> root.draft; read-only: Auth.busy;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: 8px; alignment: end;
-            AccountButton {
-                width: 96px; height: 32px; label: Language.t("Cancel"); enabled: !Auth.busy;
-                clicked => { root.editing = false; }
+        spacing: 6px;
+        Rectangle {
+            height: root.multiline ? max(72px, editor.preferred-height + 10px) : root.size * 1.25 + 10px;
+            Rectangle {
+                width: root.multiline ? parent.width : min(parent.width, max(root.size * 5, editor.preferred-width + 24px));
+                background: Theme.ink.transparentize(0.86); border-radius: 8px;
+                editor := TextInput {
+                    width: parent.width - 24px; height: parent.height - 10px;
+                    init => { self.text = root.draft; self.focus(); }
+                    accessible-label: root.label; read-only: Auth.busy;
+                    color: Theme.foreground; font-size: root.multiline ? 16px : root.size; font-weight: root.weight;
+                    single-line: !root.multiline; wrap: root.multiline ? word-wrap : no-wrap;
+                    horizontal-alignment: center; vertical-alignment: root.multiline ? top : center;
+                    edited => {
+                        if root.multiline && root.count(self.text) > 500 { self.text = root.draft; }
+                        else { root.draft = self.text; }
+                    }
+                    key-pressed(event) => {
+                        if event.text == Key.Escape {
+                            if !Auth.busy { root.active-field = ""; }
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    accepted => { if !root.multiline { root.save(); } }
+                    changed has-focus => { if !self.has-focus { root.save(); } }
+                }
             }
-            AccountButton {
-                width: 96px; height: 32px; label: Language.t("Save"); primary: true; enabled: !Auth.busy;
-                clicked => { root.save(); }
-            }
+        }
+        if root.multiline: Text {
+            text: root.count(root.draft) + " / 500"; horizontal-alignment: center;
+            font-size: 11px; color: Theme.tertiary;
+        }
+        if !Auth.busy && Auth.message != "": Text {
+            text: Language.t(Auth.message); color: Theme.secondary; font-size: 12px;
+            horizontal-alignment: center; wrap: word-wrap;
         }
     }
     function save() {
-        if root.draft == root.value { root.editing = false; }
-        else { Auth.update-profile(root.field, root.draft); }
+        if root.editing && !Auth.busy && !Auth.locked {
+            if root.draft == root.value { root.active-field = ""; }
+            else {
+                Auth.message = "";
+                Auth.update-profile(root.field, root.draft);
+                if !Auth.busy && Auth.message == "" { root.active-field = ""; }
+            }
+        }
     }
 }
 
@@ -1372,7 +1430,7 @@ export component SettingsDialog inherits Rectangle {
     public function outside-click() {
         if Auth.crop.width > 0 { Auth.crop = @image-url(""); scope.focus(); }
         else if root.confirm-shortcut-reset { root.confirm-shortcut-reset = false; scope.focus(); }
-        else if body.confirm-cache-clear { body.confirm-cache-clear = false; scope.focus(); }
+        else if body.pending-storage != "" { body.pending-storage = ""; scope.focus(); }
         else if Shell.mobile && self.detail { self.detail = false; scope.focus(); }
         else { root.dismiss(); }
     }
@@ -1413,7 +1471,7 @@ export component SettingsDialog inherits Rectangle {
             }
             return reject;
         }
-        TouchArea { clicked => { root.cancel-recording(); } }
+        TouchArea { clicked => { root.cancel-recording(); body.pending-storage = ""; scope.focus(); } }
         if Shell.mobile: HorizontalLayout {
             y: 0px; height: 48px; padding-left: 6px; spacing: 6px;
             ChromeButton {
@@ -1531,11 +1589,9 @@ export component SettingsDialog inherits Rectangle {
                     }
                     x: 0px; y: 0px; width: parent.width; height: parent.height;
                     property <SettingsPage> page: Settings.page;
-                    property <bool> confirm-cache-clear;
+                    property <string> pending-storage;
                     property <string> query: Settings.query;
-                    changed query => { self.confirm-cache-clear = false; }
-                    property <bool> has-files: Settings.cache-has-files;
-                    changed has-files => { if !self.has-files { self.confirm-cache-clear = false; } }
+                    changed query => { self.pending-storage = ""; }
                     states [
                         entering when root.entering-page: { opacity: 0; y: 7px; }
                         settled when !root.entering-page: {
@@ -1551,7 +1607,7 @@ export component SettingsDialog inherits Rectangle {
                     changed page => {
                         if self.page != SettingsPage.Profile { Auth.crop = @image-url(""); }
                         self.content-y = 0px;
-                        self.confirm-cache-clear = false;
+                        self.pending-storage = "";
                         root.entering-page = true;
                         entry-animation.stop(); entry-animation.start();
                         if self.page != SettingsPage.Shortcuts
@@ -1646,6 +1702,7 @@ export component SettingsDialog inherits Rectangle {
                         }
                         if Settings.page == SettingsPage.Storage && Settings.query == "": UsageSummary {}
                         if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0 && Settings.storage-entries[0].id == SettingId.LocalFiles: DownloadSettings {
+                            pending <=> body.pending-storage;
                             open-files => { root.open-local-tracks(); }
                         }
                         if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0 && (Settings.storage-entries.length > 1 || Settings.storage-entries[0].id != SettingId.LocalFiles): VerticalLayout {
@@ -1662,30 +1719,14 @@ export component SettingsDialog inherits Rectangle {
                             if entry.id != SettingId.LocalFiles: SettingRow {
                                 title: Language.t(entry.title); font-family: Settings.shortcut-font;
                                 description: entry.id == SettingId.AudioCache ? (!Settings.cache-available ? Language.t("Sign in to use the account audio cache.") :
-                                        Settings.cache-usage != "" ? Settings.cache-usage : Language.t(entry.description)) :
+                                        Settings.cache-usage != "" ? Language.t(Settings.cache-usage) :
+                                        Settings.cache-size == "" ? Language.t(entry.description) :
+                                        (Settings.freed-size == "" ? "" : Language.format("Freed {size}", Settings.freed-size) + " · ") +
+                                        Language.song-count(Language.selected, Settings.cached-count) + " · " + Settings.cache-size) :
                                     entry.id == SettingId.CacheLimit && Settings.cache-available && Settings.cache-limit == 255 ?
                                         Language.t("No size limit has been set for cached songs.") : Settings.cache-limit == 0 ? Language.t("Off") :
                                         Language.format("About {count} songs. Least recently played songs are removed first.", "" + Settings.cache-limit * 256);
-                                if entry.id == SettingId.AudioCache: HorizontalLayout {
-                                    spacing: 6px;
-                                    if body.confirm-cache-clear: AccountButton {
-                                        width: 90px; height: 32px; label: Language.t("Cancel");
-                                        clicked => { body.confirm-cache-clear = false; }
-                                    }
-                                    AccountButton {
-                                        width: body.confirm-cache-clear ? 172px : 112px; height: 32px;
-                                        label: body.confirm-cache-clear ? Language.format("Clear {size}?", Settings.cache-size) : Settings.cache-size == "" ? "0 B" : Settings.cache-size;
-                                        enabled: Settings.cache-has-files && !Settings.cache-busy;
-                                        clicked => {
-                                            if body.confirm-cache-clear {
-                                                body.confirm-cache-clear = false;
-                                                Settings.clear-cache();
-                                            } else {
-                                                body.confirm-cache-clear = true;
-                                            }
-                                        }
-                                    }
-                                }
+                                if entry.id == SettingId.AudioCache: StorageAction { pending <=> body.pending-storage; }
                                 if entry.id == SettingId.CacheLimit: Quota {}
                             }
                             }

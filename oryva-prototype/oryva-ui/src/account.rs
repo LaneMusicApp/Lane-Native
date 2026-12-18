@@ -2428,10 +2428,9 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message("".into());
         }
         Event::ProfileShared(own, owner, url) => {
-            let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
+            let card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner == owner.as_str() && card.can_share {
-                card.link = url.into();
-                if own { app.set_account_profile(card); } else { app.set_public_profile(card); }
+                ui.invoke_copy_profile_link(url.into());
             }
             auth.set_busy(false);
             auth.set_message("".into());
