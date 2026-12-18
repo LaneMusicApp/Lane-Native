@@ -1535,3 +1535,9 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Android now uses app-private account locking, audio scratch space and a Keystore-backed vault. The JNI adapter relies on android-activity 0.6's Application context and the APK must include the DEX bridge. The process-only vault had no persistent records to migrate. Verify write/read after process death, deletion and owner isolation on hardware.
 - Refresh replay metadata is optional for older vault records. Restart retains the remaining interval, not a new 120 seconds. Regression tests use a synthetic vault; live refresh rotation remains open.
 - Synthetic data exported by the 1.8.21 renderer passed import, verify, rollback and re-import (1850 paused tracks). This covers the player export, not an installed-client upgrade. Keep original Electron data intact.
+
+### Desktop artist pages — 2026-12-18
+
+- Music search merges matching artist-filtered results with the top result and mixed shelf by ID. The artist page uses localized catalog text, public play counts, an immersive banner, expandable release shelves and track selection. The most recent artist is cached for up to three minutes in account-scoped state.
+- Linux desktop, isolated test account: BLACKPINK search and artist page, BORN PINK navigation, follow/unfollow, and two selected tracks added to a new playlist. Reopened the playlist to check its contents, then deleted the temporary playlist. Live Music test covered the decodable banner, artwork, extended track list and eight album tracks.
+- Compare against Electron after artwork and supplemental catalog data settle. Electron may initially show provider album order; Native sorts newest first. Extra Native actions, menu positioning and the playlist picker still differ. No Windows/macOS, real-device playback or other provider sign-off from this check.

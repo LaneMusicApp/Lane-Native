@@ -1546,7 +1546,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             24 => {
                 let visible = ui.invoke_search_display_rows(ui.get_search_model(), app.get_search_collections(),
-                    app.get_search_active_filter(), ui.global::<crate::Language>().get_selected(), app.get_search_prefix());
+                    app.get_search_active_filter(), ui.global::<crate::Language>().get_selected(), app.get_search_prefix(), app.get_search_text());
                 let ids: Vec<_> = visible.iter().filter(|row| row.kind == crate::SearchDisplayKind::Collection)
                     .map(|row| row.collection.id.to_string()).collect();
                 assert_eq!(ids, ["first", "second"], "grouped collections must have distinct rows in catalog order");

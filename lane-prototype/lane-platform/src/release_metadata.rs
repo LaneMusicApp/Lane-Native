@@ -132,19 +132,22 @@ fn shelves(body: &Value) -> Option<Shelves> {
         else {
             return;
         };
-        let index = match label.to_lowercase().as_str() {
-            "albums" | "album" | "альбомы" | "альбом" => 0,
-            "singles" | "singles & eps" | "singles and eps" | "синглы" | "синглы и ep" | "eps" => {
-                1
-            }
-            _ => return,
-        };
+        let Some(index) = shelf_index(&label) else { return };
         result[index].extend(release_cards(&shelf["contents"], index));
     });
     result
         .iter()
         .any(|items| !items.is_empty())
         .then_some(result)
+}
+
+fn shelf_index(label: &str) -> Option<usize> {
+    match label.to_lowercase().as_str() {
+        "albums" | "album" | "альбомы" | "альбом" => Some(0),
+        "singles" | "singles & eps" | "singles and eps" | "синглы" | "синглы и ep"
+        | "синглы и выпуски" | "eps" => Some(1),
+        _ => None,
+    }
 }
 
 fn release_cards(items: &Value, index: usize) -> Vec<ArtistRelease> {
@@ -203,6 +206,18 @@ fn release_cards(items: &Value, index: usize) -> Vec<ArtistRelease> {
     releases
 }
 
+fn catalog_count(label: &str) -> String {
+    // The artist header uses the same catalog locale as search. Expanded
+    // shelves can still return English counts.
+    let label = label.replace('\u{a0}', " ");
+    let Some((number, unit)) = label.split_once(" слушател").map(|(n, _)| (n, "monthly audience"))
+        .or_else(|| label.split_once(" прослуш").map(|(n, _)| (n, "plays")))
+    else { return label };
+    let number = number.replace(',', ".").replace("тыс.", "K").replace("млн", "M")
+        .replace("млрд", "B").replace(' ', "");
+    format!("{number} {unit}")
+}
+
 fn compact_count(label: &str) -> Option<f64> {
     let label = label.trim();
     let end = label
@@ -240,7 +255,9 @@ fn artist_tracks(shelf: &Value, artist: &Artist) -> Vec<ApiTrack> {
                 .skip(2)
                 .find_map(|column| {
                     let label = text(&column["musicResponsiveListItemFlexColumnRenderer"]["text"])?;
-                    label.ends_with(" plays").then(|| compact_count(&label))?
+                    if label.ends_with(" plays") { compact_count(&label) }
+                    else if label.contains("прослуш") { compact_count(&catalog_count(&label)) }
+                    else { None }
                 });
             if track.artists.is_empty() {
                 track.artists.push(ArtistCredit {
@@ -312,7 +329,8 @@ fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)>
     });
     let [albums, singles] = shelves(body).unwrap_or_default();
     let monthly = text(&header["monthlyListenerCount"])
-        .or_else(|| text(&header["subtitle"]).filter(|s| s.contains("monthly")));
+        .or_else(|| text(&header["subtitle"]).filter(|s| s.contains("monthly")))
+        .map(|s| catalog_count(&s));
     // Oryva 1.8.21 marks Music artists with a monthly audience of at least 50k.
     let popular = monthly
         .as_deref()
@@ -505,7 +523,7 @@ impl Catalog {
     fn browse_music(&self, id: &str, params: Option<&str>) -> Result<Value, String> {
         let mut request = json!({
             "browseId": id, "context": {"client": {"clientName":"WEB_REMIX",
-                "clientVersion":"1.20260911.08.00", "hl":"en", "gl":"US"}}
+                "clientVersion":"1.20260911.08.00", "hl": if id.starts_with("UC") { "ru" } else { "en" }, "gl":"US"}}
         });
         if let Some(params) = params {
             request["params"] = params.into();
@@ -523,11 +541,7 @@ impl Catalog {
             let Some(endpoint) = title.pointer("/runs/0/navigationEndpoint/browseEndpoint") else {
                 return;
             };
-            let index = match text(title).as_deref() {
-                Some("Albums") => 0,
-                Some("Singles" | "Singles & EPs") => 1,
-                _ => return,
-            };
+            let Some(index) = text(title).as_deref().and_then(shelf_index) else { return };
             let Some(id) = endpoint["browseId"]
                 .as_str()
                 .filter(|s| valid_id(s) && s.starts_with("MPAD"))
@@ -556,8 +570,16 @@ impl Catalog {
             {
                 walk(&body["contents"], &mut |node| {
                     if let Some(shelf) = node.get("musicPlaylistShelfRenderer") {
-                        let tracks = artist_tracks(shelf, &page.artist);
+                        let mut tracks = artist_tracks(shelf, &page.artist);
                         if tracks.len() >= page.tracks.len() {
+                            // The expanded playlist supplies durations, but its
+                            // English titles can differ from the artist shelf.
+                            for item in &mut tracks {
+                                if let Some(original) = page.tracks.iter().find(|t| t.track.id == item.track.id) {
+                                    item.track.title.clone_from(&original.track.title);
+                                    item.track.plays = item.track.plays.or(original.track.plays);
+                                }
+                            }
                             page.tracks = tracks;
                         }
                     }
@@ -700,6 +722,15 @@ mod tests {
             "attributedDescription":{"content":"Song Released on: 2025-02-01\nReleased on: 2025-02-20\r\n"}}});
         assert_eq!(distributor_date(&data).as_deref(), Some("2025-02-20"));
         assert_eq!(distributor_date(&json!({"publishDate":"2025-03-01"})), None);
+    }
+
+    #[test]
+    fn artist_localized_shelves_and_counts() {
+        assert_eq!(catalog_count("137\u{a0}млн слушателей в месяц"), "137M monthly audience");
+        assert_eq!(compact_count(&catalog_count("4,6\u{a0}млрд прослушиваний")), Some(4.6e9));
+        assert_eq!(shelf_index("Синглы и выпуски"), Some(1));
+        assert!(explicit(&json!({"subtitleBadges":[{"musicInlineBadgeRenderer":{
+            "icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}]})));
     }
 
     #[test]

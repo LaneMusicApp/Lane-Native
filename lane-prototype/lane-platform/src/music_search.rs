@@ -151,7 +151,7 @@ fn duration_ms(text: &str) -> Option<f64> {
 }
 
 fn explicit(value: &Value) -> bool {
-    values(&value["badges"]).iter().any(|badge| {
+    values(&value["badges"]).iter().chain(values(&value["subtitleBadges"])).any(|badge| {
         badge
             .pointer("/musicInlineBadgeRenderer/icon/iconType")
             .and_then(Value::as_str)
@@ -385,6 +385,24 @@ fn normalized(text: &str) -> String {
         .collect()
 }
 
+// Keep the top result, then matching artist-filtered hits, then the mixed shelf.
+// Deduplicate by catalog ID: unrelated artists can share a display name.
+pub(super) fn merge_artists(query: &str, mixed: Vec<SearchResult>, artists: Vec<SearchResult>) -> Vec<SearchResult> {
+    if artists.is_empty() { return mixed; }
+    let query = normalized(query);
+    let mut seen = HashSet::new();
+    let mut mixed = mixed.into_iter();
+    let top = mixed.next();
+    top.into_iter().chain(artists.into_iter().filter(|item| {
+        let SearchResult::Artist(artist) = item else { return false };
+        let name = normalized(&artist.name);
+        query.split_whitespace().all(|word| name.contains(word))
+    })).chain(mixed).filter(|item| match item {
+        SearchResult::Artist(artist) => seen.insert(artist.id.clone()),
+        _ => true,
+    }).collect()
+}
+
 pub(super) fn ordered_music(
     query: &str,
     songs: Vec<SearchResult>,
@@ -482,6 +500,25 @@ pub(super) fn ordered_music(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artist_search_keeps_top_and_distinct_namesakes() {
+        let hit = |id: &str, name: &str| SearchResult::Artist(Artist {
+            id: id.into(), name: name.into(), cover: None,
+        });
+        let rows = merge_artists("Band", vec![hit("1", "Band"), hit("3", "Related")],
+            vec![hit("2", "BAND"), hit("1", "Band"), hit("4", "Other")]);
+        assert_eq!(rows.iter().map(|r| identity(r).1).collect::<Vec<_>>(), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn artist_cover_uses_largest_decodable_banner() {
+        let image = cover(&json!({"thumbnails":[
+            {"width":1920,"height":800,"url":"https://example.org/banner"},
+            {"width":2880,"height":1200,"url":"https://example.org/original"}
+        ]})).unwrap();
+        assert_eq!(image.url, "https://example.org/banner");
+    }
 
     fn row(id: &str, title: &str, artist: &str, kind: &str) -> Value {
         json!({"musicResponsiveListItemRenderer": {

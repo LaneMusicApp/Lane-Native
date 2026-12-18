@@ -1714,6 +1714,7 @@ pub fn install(
             let app = ui.global::<App>();
             if auth.get_busy() || auth.get_locked() || target.id.is_empty() { return; }
             let kind = match target.kind {
+                collections::ARTIST => "artist",
                 collections::ALBUM => "album",
                 collections::PLAYLIST => "playlist",
                 _ => return,
@@ -1725,6 +1726,7 @@ pub fn install(
                     target.subtitle.to_string(), target.cover_url.to_string()), "Creating public link…");
         }
     };
+    ui.global::<App>().on_share_collection(share_collection.clone());
     ui.global::<App>().on_share_release({
         let weak = ui.as_weak();
         let share = share_collection.clone();

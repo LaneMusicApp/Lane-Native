@@ -944,7 +944,7 @@ impl AccountClient {
 
     /// Public links for catalog tracks and albums, using the same share service as playlists.
     pub fn share_catalog_entity(&mut self, kind: &str, id: &str, title: &str, subtitle: &str, cover_url: &str) -> Result<String, Error> {
-        if !matches!(kind, "track" | "album") || id.is_empty()
+        if !matches!(kind, "track" | "album" | "artist") || id.is_empty()
             || ["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| id.starts_with(*prefix)) {
             return Err(Error::InvalidResponse);
         }

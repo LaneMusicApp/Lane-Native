@@ -107,6 +107,17 @@ fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
 
 enum Stat { Number, Minutes, Plays }
 
+pub(super) fn artist_plays(language: usize, count: f64) -> SharedString {
+    for (unit, suffix) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] {
+        if count >= unit {
+            let value = (count / unit * 10.).round() / 10.;
+            let plays = if language == 0 { "plays" } else { lookup(language, "play many") };
+            return format!("{value}{suffix} {plays}").into();
+        }
+    }
+    format_stat(language, &(count as u64).to_string(), Stat::Plays)
+}
+
 fn format_stat(language: usize, raw: &str, stat: Stat) -> SharedString {
     let Ok(value) = raw.parse::<u64>() else { return "—".into() };
     let code = COPY.lines().next().unwrap().split('\t').nth(language).unwrap_or("en");

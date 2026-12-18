@@ -620,10 +620,19 @@ impl State {
                         self.track_cover_slots.set_row_data(index, slot);
                     }
                     self.remote_tracks.insert(index, track);
-                } else if old.cover_url.is_empty() && !track.cover_url.is_empty() {
-                    let slot = self.register_cover(&track.cover_url);
-                    self.track_cover_slots.set_row_data(index, slot);
-                    self.remote_tracks.get_mut(&index).expect("registered track").cover_url = track.cover_url;
+                } else {
+                    // Search cards can register a song before its duration is
+                    // available. Enrich that identity without replacing likes.
+                    let needs_cover = old.cover_url.is_empty() && !track.cover_url.is_empty();
+                    let old = self.remote_tracks.get_mut(&index).expect("registered track");
+                    if old.duration_ms <= 0. && track.duration_ms > 0. {
+                        old.duration_ms = track.duration_ms;
+                    }
+                    if needs_cover {
+                        old.cover_url.clone_from(&track.cover_url);
+                        let slot = self.register_cover(&track.cover_url);
+                        self.track_cover_slots.set_row_data(index, slot);
+                    }
                 }
                 return index;
             }
@@ -1974,6 +1983,7 @@ fn search_display_rows(
     filter: i32,
     language: i32,
     prefix: SearchPrefix,
+    query: SharedString,
 ) -> ModelRc<SearchDisplayRow> {
     use collections::{ALBUM, ARTIST, COUNTRY, LOCAL, OWNED, PLAYLIST, USER};
     let track_rows = || tracks.iter().map(|track| SearchDisplayRow {
@@ -1997,10 +2007,17 @@ fn search_display_rows(
             .chain(track_rows().take(local_tracks)).collect());
         let remaining = || collections.iter().skip(local_collections);
         group("People", remaining().filter(|row| row.kind == USER).map(collection_row).collect());
+        let query = query.trim().to_lowercase();
+        let mut artists: Vec<_> = remaining().filter(|row| row.kind == ARTIST).collect();
+        if filter == 0 && !query.is_empty() && artists.iter().any(|row| row.title.to_lowercase() == query) {
+            let music_match = artists.iter().any(|row| row.id.starts_with("UC") && row.title.to_lowercase() == query);
+            artists.sort_by_cached_key(|row| (music_match && !row.id.starts_with("UC"), row.title.to_lowercase() != query));
+            group("Artists", artists.drain(..).map(collection_row).collect());
+        }
         if filter != 2 { group("Songs", track_rows().skip(local_tracks).collect()); }
         let playlists = || remaining().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect();
         if filter == 2 { group("Playlists", playlists()); }
-        group("Artists", remaining().filter(|row| row.kind == ARTIST).map(collection_row).collect());
+        group("Artists", artists.into_iter().map(collection_row).collect());
         group("Albums", remaining().filter(|row| row.kind == ALBUM).map(collection_row).collect());
         if filter != 2 { group("Playlists", playlists()); }
         if filter == 2 { group("Songs", track_rows().collect()); }

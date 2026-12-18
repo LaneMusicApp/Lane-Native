@@ -486,17 +486,22 @@ impl Catalog {
     }
 
     pub fn search_music(&self, query: &str, mixed: bool) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
-        let (songs, general) = std::thread::scope(|scope| {
+        let (songs, general, artists) = std::thread::scope(|scope| {
             let songs = scope.spawn(|| self.search_catalog(query, "track"));
+            let artists = (mixed && self.lane.as_str().trim_end_matches('/') == LANE_API)
+                .then(|| scope.spawn(|| self.search_catalog(query, "artist")));
             let general = if mixed { self.search_catalog(query, "all") } else { Ok(Vec::new()) };
-            (songs.join().unwrap_or_else(|_| Err("Music search stopped".into())), general)
+            let artists = artists.and_then(|task| task.join().ok()?.ok()).unwrap_or_default();
+            (songs.join().unwrap_or_else(|_| Err("Music search stopped".into())), general, artists)
         });
         let (songs, general) = match (songs, general) {
             (Ok(songs), Ok(general)) => (songs, general),
             (Ok(songs), Err(_)) => (songs, Vec::new()),
             (Err(_), Ok(general)) if mixed => (Vec::new(), general),
+            (Err(_), Err(_)) if !artists.is_empty() => (Vec::new(), Vec::new()),
             (Err(error), _) => return Err(error),
         };
+        let general = music_search::merge_artists(query, general, artists);
         let (songs, collections) = music_search::ordered_music(query, songs, general);
         Ok((songs.into_iter().map(|track| self.lane_track(track)).collect(), collections))
     }
