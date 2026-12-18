@@ -16,13 +16,14 @@ use oryva_core::{
     client_track::{Track, TrackDate},
     library::LikedLibrary,
 };
-use oryva_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX, LOCAL_LIKES_TITLE, read_local_entries, playlist_cover, playlist_description};
+use oryva_platform::account::{AccountClient, Error, LocalEntry, LOCAL_ITEM_PREFIX, is_local_likes, read_local_entries, playlist_cover, playlist_description};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 mod mixed;
 mod electron_art;
 mod signup;
+mod library_cache;
 
 use crate::{
     App, Auth, MainWindow, PrivacyOption, Shell, State, home::MixCard,
@@ -117,7 +118,7 @@ enum Event {
     History(oryva_core::account::Page<HistoryItem>, crate::history::PageMode, bool),
     HistoryFailed(&'static str),
     Mixes(Vec<DailyMix>),
-    Playlists(String, Vec<UserPlaylist>, electron_art::Artwork),
+    Playlists(String, Vec<UserPlaylist>, electron_art::Artwork, Vec<library_cache::Preview>),
     PlaylistSaved(Playlist, bool),
     SavedCollections(DetailKind, Vec<(SearchResult, i64)>),
     CollectionSaved(SearchResult, bool),
@@ -324,6 +325,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
     let mut library = LikedLibrary::default();
     let mut account_id = String::new();
     let mut account_owner = String::new();
+    let mut cache = library_cache::LibraryCache::default();
     let mut playback_delivery = crate::playback_history::DeliveryState::default();
     let mut batch = cfg!(target_os = "android").then_some(Command::Restore);
     loop {
@@ -338,6 +340,13 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         };
         let had_session = client.has_session();
         let restoring = matches!(command, Command::Restore);
+        if matches!(command, Command::ImportStep { .. } | Command::CreatePlaylist { .. }
+            | Command::EditPlaylist(..) | Command::DeletePlaylist(..) | Command::PlaylistCover(..)
+            | Command::AddPlaylistTrack(..) | Command::RemovePlaylistItem(..)
+            | Command::MovePlaylistItem(..) | Command::Selection { .. } | Command::SetLiked(..)
+            | Command::SaveCollection(..) | Command::SavePlaylist(..) | Command::BulkLikes { .. }) {
+            cache.invalidate_index();
+        }
         let user = match command {
             #[cfg(target_os = "android")]
             Command::ActivityDestroyed => break,
@@ -547,7 +556,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             Command::CachePlaylist(owner, id, reply) => {
                 if owner == account_owner && !owner.is_empty() && client.has_session()
-                    && let Ok(details) = client.playlist(&id)
+                    && let Ok(details) = cache.playlist(&mut client, &id)
                     && details.playlist.id == id
                 {
                     let _ = reply.send(details.items.into_iter().map(|item| item.track.into()).collect());
@@ -556,7 +565,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             Command::Preview(owner, id, updated) => {
                 if owner != account_owner || !client.has_session() { continue; }
-                let preview = client.playlist(&id).ok().filter(|d| d.playlist.id == id && d.playlist.updated_at == updated)
+                let preview = cache.playlist(&mut client, &id).ok().filter(|d| d.playlist.id == id && d.playlist.updated_at == updated)
                     .map(|details| {
                         let count = details.items.len();
                         let mut covers = Vec::new();
@@ -567,6 +576,10 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                                 if covers.len() == 4 { break; }
                             }
                         }
+                        cache.save(&format!("preview:{id}"), &library_cache::Preview {
+                            id: id.clone(), updated: updated.clone(), revision: details.playlist.revision,
+                            count, covers: covers.clone(),
+                        });
                         (count, covers)
                     });
                 if !client.has_session() {
@@ -609,7 +622,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     | Command::AddPlaylistTrack(owner, ..) | Command::RemovePlaylistItem(owner, ..)
                     | Command::MovePlaylistItem(owner, ..)
                         if owner.is_empty() || owner != account_owner || !client.has_session() => continue,
-                    Command::Playlist(_, id) => client.playlist(&id).map(|d| playlist_event(&account_owner, d)),
+                    Command::Playlist(_, id) => cache.playlist(&mut client, &id).map(|d| playlist_event(&account_owner, d)),
                     Command::SetLiked(track, liked) if track.id.starts_with("local:") => {
                         let entry = if liked {
                             match local_entry(&track.id) {
@@ -636,6 +649,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                             )
                         });
                         library.confirm_like(*track, liked_at);
+                        if let Some(snapshot) = library.snapshot() { cache.save("likes", snapshot); }
                         Event::Likes(library.visible().to_vec(), true)
                     }).or_else(|error| {
                         if client.has_session() { Ok(Event::LikesFailed(error.message(), true)) } else { Err(error) }
@@ -721,6 +735,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                             batch = Some(Command::BulkLikes { owner, liked, remaining, local });
                             continue;
                         }
+                        if let Some(snapshot) = library.snapshot() { cache.save("likes", snapshot); }
                         match result {
                             Err(error) if !client.has_session() => Err(error),
                             result => Ok(Event::BulkLikes(library.visible().to_vec(), local, result.err().map(|e| e.message()))),
@@ -843,8 +858,16 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 }
             };
         }
+        if library.owner() != account_owner {
+            library.set_owner(account_owner.clone());
+            cache = library_cache::LibraryCache::open(&account_owner);
+            cache.restore(&mut library, &events);
+        }
         match client.update_likes(&id, &mut library) {
             Ok(changed) => {
+                if changed && let Some(snapshot) = library.snapshot() {
+                    cache.save("likes", snapshot);
+                }
                 let event = if changed { Event::Likes(library.visible().to_vec(), false) } else { Event::LikesCurrent };
                 if events.send(event).is_err() { return; }
             }
@@ -859,12 +882,12 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
         }
         read_section!("Playlists", client.playlists(), |value: Vec<UserPlaylist>| {
-            let art = electron_art::read(&account_owner, &value);
-            Some(Event::Playlists(account_owner.clone(), value, art))
+            cache.index(value, &account_owner)
         });
-        read_section!("Saved playlists", client.saved_collections(DetailKind::Playlist), |value| Some(Event::SavedCollections(DetailKind::Playlist, value)));
-        read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| Some(Event::SavedCollections(DetailKind::Album, value)));
-        read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| Some(Event::SavedCollections(DetailKind::Artist, value)));
+        read_section!("Saved playlists", client.saved_collections(DetailKind::Playlist), |value| cache.saved(DetailKind::Playlist, value));
+        read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| cache.saved(DetailKind::Album, value));
+        read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| cache.saved(DetailKind::Artist, value));
+        if issues.is_empty() { cache.synced(); }
         if let Err(error) = load_history_days(&mut client, &events, None) {
             if !client.has_session() {
                 library = LikedLibrary::default();
@@ -986,6 +1009,7 @@ pub(super) struct LocalArtwork {
 
 pub(super) struct PlaylistPreview {
     updated: String,
+    revision: f64,
     retry_at: Option<Instant>,
     pub slots: Vec<i32>,
     pub count: Option<usize>,
@@ -1920,7 +1944,7 @@ pub fn install(
             {
                 println!("ACCOUNT_SYNC_READY_MS={}", started.elapsed().as_millis());
             }
-            // A late restore must not restart the eight-second startup deadline.
+            // A late restore must not restart the startup deadline.
             if matches!(&event, Event::User(_, _, false)) && auth.get_locked() {
                 crate::startup::begin(&ui, &state);
             }
@@ -2108,16 +2132,26 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let Some(p) = state.playlists.iter().find(|p| p.id == id && p.updated_at == updated) else { return };
             if state.playlist_previews.get(&id).is_some_and(|p| p.count.is_some()) { return; }
             let local = read_local_entries(p.description.as_deref().unwrap_or_default()).unwrap_or_default().len();
+            let revision = p.revision;
             let count = result.as_ref().map(|(n, _)| n + local);
             let slots = result.into_iter().flat_map(|(_, urls)| urls).map(|url| state.register_cover(&url)).collect();
             let retry_at = count.is_none().then(|| Instant::now() + Duration::from_secs(30));
             let pinned = state.pins.iter().any(|pin| pin.id == id);
-            state.playlist_previews.insert(id, PlaylistPreview { updated, slots, count, retry_at });
+            state.playlist_previews.insert(id, PlaylistPreview { updated, revision, slots, count, retry_at });
             if pinned { collections::refresh_pin_art(ui, state); }
             collections::library_rows(ui, state);
         }
-        Event::Playlists(owner, playlists, artwork) => {
+        Event::Playlists(owner, playlists, artwork, previews) => {
             if app.get_account_profile().owner != owner.as_str() { return; }
+            for preview in previews {
+                let Some(row) = playlists.iter().find(|p| p.id == preview.id) else { continue };
+                let local = read_local_entries(row.description.as_deref().unwrap_or_default()).unwrap_or_default().len();
+                let slots = preview.covers.iter().map(|url| state.register_cover(url)).collect();
+                state.playlist_previews.insert(preview.id, PlaylistPreview {
+                    updated: preview.updated, revision: preview.revision, slots,
+                    count: Some(preview.count.saturating_add(local)), retry_at: None,
+                });
+            }
             state.electron_art.clear();
             for (id, electron_art::Selected { updated, image, urls, count, spotify, spotify_likes }) in artwork {
                 let custom = image.map_or(0, |url| state.register_cover(&url));
@@ -2126,7 +2160,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
             // The original client uses a hidden carrier playlist for local-file likes.
             // Never render it as a normal playlist or offer it as a destination.
-            if let Some(carrier) = playlists.iter().find(|playlist| playlist.title == LOCAL_LIKES_TITLE) {
+            let previous = std::mem::take(&mut state.local_likes);
+            if let Some(carrier) = playlists.iter().find(|playlist| is_local_likes(&playlist.title)) {
                 if !carrier.is_public {
                     match read_local_entries(carrier.description.as_deref().unwrap_or_default()) {
                         Ok(entries) => state.local_likes = resolve_local_entries(entries),
@@ -2137,9 +2172,9 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                     app.set_likes_error("The local likes metadata playlist is not private".into());
                 }
             } else { state.local_likes.clear(); }
-            state.playlists = playlists.into_iter().filter(|playlist| playlist.title != LOCAL_LIKES_TITLE).collect();
+            state.playlists = playlists.into_iter().filter(|playlist| !is_local_likes(&playlist.title)).collect();
             publish_playlists(ui, state);
-            publish_combined_likes(ui, state);
+            if previous != state.local_likes { publish_combined_likes(ui, state); }
         }
         Event::SavedCollections(kind, entries) => {
             let kind_id = match kind {
@@ -2206,7 +2241,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let local = read_local_entries(playlist.description.as_deref().unwrap_or_default());
             let count = tracks.len() + local.as_ref().map_or(0, Vec::len);
             state.playlist_previews.insert(playlist.id.clone(), PlaylistPreview {
-                updated: playlist.updated_at.clone(), slots, count: Some(count), retry_at: None,
+                updated: playlist.updated_at.clone(), revision: playlist.revision, slots, count: Some(count), retry_at: None,
             });
             if state.playlist_id != playlist.id {
                 update_playlist_summary(ui, state, playlist, false);
@@ -2552,7 +2587,7 @@ fn show_playlist_summary(ui: &MainWindow, state: &mut State, playlist: &UserPlay
 
 fn publish_playlists(ui: &MainWindow, state: &mut State) {
     state.playlist_previews.retain(|id, preview| preview.count.is_some()
-        && state.playlists.iter().any(|p| p.id == *id && p.updated_at == preview.updated));
+        && state.playlists.iter().any(|p| p.id == *id && p.updated_at == preview.updated && p.revision == preview.revision));
     for cover in state.playlists.iter().filter_map(|playlist| playlist_cover(playlist.description.as_deref().unwrap_or_default()))
         .map(str::to_owned).collect::<Vec<_>>()
     {

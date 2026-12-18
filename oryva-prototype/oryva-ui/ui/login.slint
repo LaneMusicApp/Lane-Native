@@ -316,7 +316,8 @@ export component LoginScreen inherits Rectangle {
         WindowMoveArea { enabled: !root.maximized; }
         double-clicked => { root.drag(true); }
     }
-    Image { width: 100%; height: 100%; source: @image-url("icons/login-background.svg"); image-fit: fill; }
+    Image { width: 100%; height: 100%; source: @image-url("icons/auth-sunset.png"); image-fit: cover; image-rendering: pixelated; }
+    Rectangle { background: #10030145; }
     Rectangle {
         // NativeActivity can overlay the keyboard without resizing the surface.
         // Keep the form high while editing rather than opening the IME on load.
@@ -344,8 +345,9 @@ export component LoginScreen inherits Rectangle {
             height: parent.height - 20px;
             clip: true;
             border-radius: 14px;
-            background: #303033;
-            Image { width: 100%; height: 100%; source: @image-url("icons/login-brand.svg"); image-fit: fill; }
+            background: #35110a;
+            Image { width: 100%; height: 100%; source: @image-url("icons/auth-sunset.png"); image-fit: cover; image-rendering: pixelated; }
+            Rectangle { background: @linear-gradient(180deg, #18060366, #18060326 40%, #180603e6); }
             Image { x: 28px; y: 24px; width: 118px; height: 30px; source: @image-url("icons/oryva-horizontal.svg"); accessible-label: "Oryva"; }
             AppearancePicker {
                 x: 28px; y: 54px + (headline.y - 54px - self.height) / 3;

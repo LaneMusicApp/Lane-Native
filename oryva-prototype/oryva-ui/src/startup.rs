@@ -4,7 +4,7 @@ use crate::{App, Auth, MainWindow, State, poll_catalog};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
 
-const LIMIT: Duration = Duration::from_secs(8);
+const LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Progress {
@@ -55,6 +55,7 @@ pub(super) fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
             let (Some(ui), Some(state)) = (weak.upgrade(), state.upgrade()) else { return };
             let mut state = state.borrow_mut();
             let auth = ui.global::<Auth>();
+            // Secondary sync, charts and offscreen covers must not block navigation.
             if finished || started.elapsed() >= LIMIT || (auth.get_locked() && !auth.get_busy()) {
                 ui.set_loading(false);
                 state.startup.as_ref().unwrap().stop();
@@ -62,6 +63,12 @@ pub(super) fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
             }
             poll_catalog(&ui, &mut state);
             let app = ui.global::<App>();
+            if !auth.get_locked() && app.get_likes_ready() {
+                ui.set_load_percent(100);
+                ui.set_load_label("Ready".into());
+                finished = true;
+                return;
+            }
             let stage = if auth.get_locked() {
                 Some((10, "Restoring session…"))
             } else if auth.get_busy() && !app.get_likes_ready() && app.get_likes_error().is_empty() {
@@ -70,8 +77,6 @@ pub(super) fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
                 Some((46, "Syncing library and profile…"))
             } else if state.home_pending != 0 || app.get_trends_loading() {
                 Some((62, "Loading charts…"))
-            } else if app.get_likes_ready() && app.get_release_loading() {
-                Some((72, "Checking new releases…"))
             } else if app.get_page() == 0 && app.get_vibe_image().size().width == 0 {
                 Some((78, "Preparing My Vibe…"))
             } else {

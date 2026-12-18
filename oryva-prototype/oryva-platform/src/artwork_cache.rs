@@ -12,7 +12,7 @@ const BUDGET: u64 = 256 * 1024 * 1024;
 static USAGE: std::sync::Mutex<Option<(PathBuf, u64)>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct ArtworkCache(PathBuf);
+pub struct ArtworkCache(PathBuf, usize);
 
 pub struct Artwork {
     pub bytes: Vec<u8>,
@@ -82,29 +82,46 @@ fn digest(key: &str) -> String {
 
 impl ArtworkCache {
     pub fn new(root: &Path, owner: &str) -> Self {
-        Self(root.join("artwork-v1").join(digest(owner)))
+        Self(root.join("artwork-v1").join(digest(owner)), MAX_ENTRY)
+    }
+
+    /// Separate budget and larger entries for complete library snapshots.
+    pub fn library(root: &Path, owner: &str) -> Self {
+        Self(root.join("library-v1").join(digest(owner)), 32 * 1024 * 1024)
     }
 
     pub fn read(&self, key: &str, ttl: Duration) -> Option<Vec<u8>> {
         self.lookup(key, ttl).map(|entry| entry.bytes)
     }
 
+    pub fn lookup_cover(&self, key: &str) -> Option<Artwork> {
+        self.lookup(key, Duration::MAX).or_else(|| {
+            let root = self.0.parent()?.parent()?;
+            if !root.ends_with("oryva-slint") || !self.0.parent()?.ends_with("artwork-v1") { return None; }
+            let old = root.with_file_name("lane-slint").join("artwork-v1").join(self.0.file_name()?);
+            let entry = Self(old, MAX_ENTRY).lookup(key, Duration::MAX)?;
+            let _ = self.store_artwork(key, &entry.bytes, &entry.validator);
+            Some(entry)
+        })
+    }
+
     pub fn lookup(&self, key: &str, ttl: Duration) -> Option<Artwork> {
         let file = fs::File::open(self.0.join(digest(key))).ok()?;
         let meta = file.metadata().ok()?;
         let age = meta.modified().ok()?.elapsed().unwrap_or(Duration::MAX);
-        let limit = (MAX_ENTRY + PREFIX.len() + MAX_VALIDATOR + 1) as u64;
+        let limit = (self.1 + PREFIX.len() + MAX_VALIDATOR + 1) as u64;
         if meta.len() > limit || age > ttl { return None; }
         let mut bytes = Vec::new();
         file.take(limit + 1).read_to_end(&mut bytes).ok()?;
         let mut validator = String::new();
-        if let Some(rest) = bytes.strip_prefix(PREFIX) {
+        if let Some(rest) = bytes.strip_prefix(PREFIX).or_else(|| bytes.strip_prefix(b"\0LaneArt1:")) {
+            let prefix_len = bytes.len() - rest.len();
             let n = rest.iter().take(MAX_VALIDATOR + 1).position(|b| *b == 0)?;
             validator = std::str::from_utf8(&rest[..n]).ok()?.to_owned();
             condition(&validator)?;
-            bytes.drain(..PREFIX.len() + n + 1);
+            bytes.drain(..prefix_len + n + 1);
         }
-        (bytes.len() <= MAX_ENTRY).then_some(Artwork { bytes, validator, age })
+        (bytes.len() <= self.1).then_some(Artwork { bytes, validator, age })
     }
 
     pub fn validated(&self, key: &str, validator: &str) {
@@ -128,8 +145,18 @@ impl ArtworkCache {
         self.store_artwork(key, bytes, "")
     }
 
+    pub fn store_if_changed(&self, key: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let guard = USAGE.lock().unwrap();
+        if self.read(key, Duration::MAX).as_deref() == Some(bytes) {
+            return fs::OpenOptions::new().write(true).open(self.0.join(digest(key)))?
+                .set_modified(std::time::SystemTime::now());
+        }
+        drop(guard);
+        self.store(key, bytes)
+    }
+
     pub fn store_artwork(&self, key: &str, bytes: &[u8], validator: &str) -> std::io::Result<()> {
-        if bytes.is_empty() || bytes.len() > MAX_ENTRY {
+        if bytes.is_empty() || bytes.len() > self.1 {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         fs::create_dir_all(&self.0)?;
@@ -180,6 +207,21 @@ impl ArtworkCache {
         if total > budget { return Err(std::io::Error::other("Artwork cache full")); }
         Ok(total)
     }
+}
+
+#[test]
+fn upgrades_pre_rename_artwork_only_for_the_same_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = ArtworkCache::new(&dir.path().join("lane-slint"), "fixture:a");
+    let root = dir.path().join("oryva-slint");
+    let key = "https://example.invalid/cover";
+    old.store(key, b"\0LaneArt1:\"rev1\"\0pixels").unwrap();
+    assert!(ArtworkCache::new(&root, "fixture:b").lookup_cover(key).is_none());
+    let current = ArtworkCache::new(&root, "fixture:a");
+    let entry = current.lookup_cover(key).unwrap();
+    assert_eq!(entry.bytes, b"pixels");
+    assert_eq!(entry.validator, "\"rev1\"");
+    assert_eq!(current.read(key, Duration::MAX).unwrap(), b"pixels");
 }
 
 #[test]

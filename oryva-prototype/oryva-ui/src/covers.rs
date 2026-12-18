@@ -20,7 +20,7 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 const MAX_PENDING: usize = 48;
 const RETRY_BELOW: usize = MAX_PENDING * 3 / 4;
 const NETWORK_LIMIT: usize = 12; // four active, at most eight waiting when saturated
-const FRESH: Duration = Duration::from_secs(3600);
+const FRESH: Duration = Duration::from_secs(24 * 3600);
 const REFRESH_RETRY: Duration = Duration::from_secs(60);
 type Fetch = Result<Option<(Vec<u8>, String)>, String>; // None = HTTP 304
 
@@ -169,7 +169,7 @@ impl CoverCache {
                 }
                 if let Some(cache) = &request.disk
                     && let Some(url) = request.source.url()
-                    && let Some(entry) = cache.lookup(url, Duration::MAX)
+                    && let Some(entry) = cache.lookup_cover(url)
                 {
                     let mut hit = decode(&request, &local_fetch, Some(&entry.bytes));
                     if hit.decoded.is_ok() {

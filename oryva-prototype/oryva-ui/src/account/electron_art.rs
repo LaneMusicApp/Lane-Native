@@ -19,7 +19,9 @@ struct Entry {
 #[serde(default)]
 struct Export {
     owner: String,
+    #[serde(alias = "lane_playlist_covers_v1")]
     oryva_playlist_covers_v1: HashMap<String, String>,
+    #[serde(alias = "lane_imported_playlists_v1")]
     oryva_imported_playlists_v1: HashMap<String, Entry>,
     #[serde(rename = "liner:playlist-covers-v2")]
     previews: HashMap<String, Entry>,
@@ -46,7 +48,7 @@ fn select(export: Export, owner: &str, playlists: &[UserPlaylist]) -> Artwork {
     if owner.is_empty() || export.owner != owner { return Artwork::new(); }
     let mut result = Artwork::new();
     for p in playlists {
-        if p.title == super::LOCAL_LIKES_TITLE || p.id.is_empty() { continue; }
+        if super::is_local_likes(&p.title) || p.id.is_empty() { continue; }
         let desc = p.description.as_deref().unwrap_or_default();
         let custom = export.oryva_playlist_covers_v1.get(&p.id).filter(|s| valid(s));
         let metadata = export.oryva_imported_playlists_v1.get(&p.id);

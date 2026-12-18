@@ -167,6 +167,10 @@ pub(super) fn install(ui: &MainWindow) {
     let selected = path
         .as_ref()
         .and_then(|path| fs::read_to_string(path).ok())
+        .or_else(|| {
+            let root = path.as_ref()?.parent()?.parent()?;
+            fs::read_to_string(root.join("lane-slint/locale")).ok()
+        })
         .and_then(|code| index(code.trim()))
         .or_else(|| sys_locale::get_locales().find_map(|code| index(&code)))
         .unwrap_or(0);

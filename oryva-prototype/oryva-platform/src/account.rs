@@ -783,6 +783,33 @@ impl AccountClient {
         Ok(page)
     }
 
+    /// Only for display. Writes, reconciliation and imports always use playlist().
+    pub fn display_playlist(&mut self, summary: &UserPlaylist, cache: &crate::artwork_cache::ArtworkCache)
+        -> Result<UserPlaylistDetails, Error>
+    {
+        let url = self.api_url(&["v1", "me", "playlists", &summary.id])?;
+        let key = format!("playlist:{}", summary.id);
+        let mut page = if let Some(page) = cache.read(&key, Duration::MAX)
+            .and_then(|bytes| serde_json::from_slice::<UserPlaylistDetails>(&bytes).ok())
+            .filter(|page| page.playlist.id == summary.id && page.playlist.revision == summary.revision
+                && page.playlist.updated_at == summary.updated_at && !summary.updated_at.is_empty())
+        {
+            page
+        } else {
+            // Preserve the wire shape of both catalog and imported tracks.
+            let raw: Value = self.get(url.clone())?;
+            let bytes = serde_json::to_vec(&raw).map_err(|_| Error::InvalidResponse)?;
+            let page: UserPlaylistDetails = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+            if page.playlist.id != summary.id { return Err(Error::InvalidResponse); }
+            let _ = cache.store(&key, &bytes);
+            page
+        };
+        for item in &mut page.items {
+            resolve_cover(&url, &mut item.track);
+        }
+        Ok(page)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_playback(&mut self, playback_id: &str, listening_id: &str, listened_at_ms: u64,
         track: &Track, context: Option<&str>, played_ms: u64, duration_ms: u64,
@@ -877,7 +904,7 @@ impl AccountClient {
     }
 
     pub fn set_local_like(&mut self, track_id: &str, entry: Option<LocalEntry>) -> Result<Vec<LocalEntry>, Error> {
-        let mut carriers = self.playlists()?.into_iter().filter(|playlist| playlist.title == LOCAL_LIKES_TITLE);
+        let mut carriers = self.playlists()?.into_iter().filter(|playlist| is_local_likes(&playlist.title));
         let existing = carriers.next();
         if carriers.next().is_some() { return Err(Error::InvalidResponse); }
         let playlist = match (existing, entry.is_some()) {
@@ -886,7 +913,7 @@ impl AccountClient {
             (None, true) => self.create_playlist(LOCAL_LIKES_TITLE)?,
         };
         let current = self.playlist(&playlist.id)?.playlist;
-        if current.title != LOCAL_LIKES_TITLE || current.is_public { return Err(Error::InvalidResponse); }
+        if !is_local_likes(&current.title) || current.is_public { return Err(Error::InvalidResponse); }
         let previous = current.description.as_deref().unwrap_or_default();
         let mut entries = read_local_entries(previous)?;
         entries.retain(|entry| entry.id != track_id);
@@ -899,7 +926,7 @@ impl AccountClient {
 
     pub fn set_local_playlist_track(&mut self, id: &str, track_id: &str, entry: Option<LocalEntry>) -> Result<(), Error> {
         let current = self.playlist(id)?.playlist;
-        if current.title == LOCAL_LIKES_TITLE { return Err(Error::InvalidResponse); }
+        if is_local_likes(&current.title) { return Err(Error::InvalidResponse); }
         let previous = current.description.as_deref().unwrap_or_default();
         let mut entries = read_local_entries(previous)?;
         entries.retain(|entry| entry.id != track_id);
@@ -1241,6 +1268,9 @@ fn saved_playlist(entry: &Value, url: &Url) -> Option<Playlist> {
 }
 
 pub const LOCAL_LIKES_TITLE: &str = "\u{2063}oryva:liked-files";
+pub fn is_local_likes(title: &str) -> bool {
+    matches!(title, LOCAL_LIKES_TITLE | "\u{2063}lane:liked-files")
+}
 pub const LOCAL_ITEM_PREFIX: &str = "oryva-local:";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1294,7 +1324,7 @@ fn with_local_entries(previous: &str, entries: &[LocalEntry]) -> Result<String, 
 
 fn playlist_markers() -> &'static regex::Regex {
     static MARKERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\s*\u{2063}oryva-(cover|local|source):([^\s\u{2063}]+)").unwrap()
+        regex::Regex::new(r"\s*\u{2063}(?:oryva|lane)-(cover|local|source):([^\s\u{2063}]+)").unwrap()
     });
     &MARKERS
 }
@@ -1754,6 +1784,21 @@ mod tests {
         assert_eq!(art.url, "https://cdn.invalid/a");
         assert!(art.fallback_url.unwrap().ends_with("/b"));
         assert_eq!(saved_artwork(&json!({"avatarUrl":"data:image/png;base64,AAAA"}), &url).unwrap().url, "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn pre_rename_playlists_keep_private_carrier_art_and_import_source() {
+        assert!(is_local_likes("\u{2063}lane:liked-files"));
+        assert!(is_local_likes(LOCAL_LIKES_TITLE));
+        assert!(!is_local_likes("My liked-files"));
+        let desc = "Mix\n\n\u{2063}lane-cover:https://example.invalid/a.png\u{2063}lane-source:spotify\u{2063}lane-local:W10";
+        assert_eq!(playlist_description(desc), "Mix");
+        assert_eq!(playlist_source(desc), Some("spotify"));
+        assert_eq!(playlist_cover(desc), Some("https://example.invalid/a.png"));
+        assert!(read_local_entries(desc).unwrap().is_empty());
+        let edited = edit_playlist_description(desc, "New", Some("https://example.invalid/b")).unwrap();
+        assert_eq!(playlist_source(&edited), Some("spotify"));
+        assert_eq!(playlist_cover(&edited), Some("https://example.invalid/b"));
     }
 
     #[test]

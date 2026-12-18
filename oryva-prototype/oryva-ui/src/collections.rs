@@ -240,7 +240,7 @@ impl Collections {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct ArtistInfo {
     verified: bool,
     releases: [Vec<ArtistRelease>; 2],
@@ -248,7 +248,7 @@ struct ArtistInfo {
     warning: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Collection {
     artist: ArtistInfo,
     playlist_id: Option<String>,
@@ -648,6 +648,7 @@ fn scan_cached_count(state: &mut State) {
         let (send, receive) = mpsc::sync_channel(1);
         state.collections.cached_scan = Some(receive);
         std::thread::spawn(move || {
+            let _ = cache.reuse_previous_profile();
             let _ = send.send(cache.tracks().ok().map(|tracks| tracks.len() as i32));
         });
     }
@@ -833,7 +834,20 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
         let guard = cache_guard.unwrap_or_else(|| state.collections.youtube_request.insert(Arc::new(())));
         (access, Arc::downgrade(guard))
     });
+    // Keep provider sessions and revocable share links out of persistent snapshots.
+    let cache = state.desktop.account_owner().filter(|_| youtube.is_none()
+        && matches!(target_kind, ALBUM | PLAYLIST | ARTIST)
+        && !target_id.is_empty() && !target_id.starts_with("share:"))
+        .and_then(|owner| crate::desktop::profile_dir().ok().map(|dir|
+            oryva_platform::artwork_cache::ArtworkCache::library(&dir, owner)));
     std::thread::spawn(move || {
+        let key = format!("collection:{target_kind}:{target_id}");
+        if let Some(bytes) = cache.as_ref().and_then(|disk| disk.read(&key, std::time::Duration::from_secs(180)))
+            && let Ok(collection) = serde_json::from_slice::<Collection>(&bytes)
+        {
+            let _ = sender.send(Ok(collection));
+            return;
+        }
         let result = if let Some((access, request)) = youtube {
             access.tracks_until(&target_id, || request.upgrade().is_none()).map_err(str::to_owned)
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new(), artist: ArtistInfo::default() })
@@ -892,6 +906,12 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
             };
             result.map(|details| from_details(&catalog, details))
         };
+        if let (Some(disk), Ok(collection)) = (cache, &result)
+            && collection.artist.warning.is_empty() && !collection.tracks.is_empty()
+            && let Ok(bytes) = serde_json::to_vec(collection)
+        {
+            let _ = disk.store_if_changed(&key, &bytes);
+        }
         let _ = sender.send(result);
     });
     receiver

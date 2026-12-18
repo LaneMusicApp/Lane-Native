@@ -266,10 +266,50 @@ impl AudioCache {
         self.trim(config.limit, None)
     }
 
+    /// Reuse complete native cache entries once after the profile rename.
+    /// Hard links never replace newer files and do not duplicate audio bytes.
+    pub fn reuse_previous_profile(&self) -> io::Result<()> {
+        let Some(profile) = self.root.parent().and_then(Path::parent) else { return Ok(()) };
+        if !profile.ends_with("oryva-slint") { return Ok(()); }
+        let marker = self.root.join(".profile-migrated");
+        if marker.exists() { return Ok(()); }
+        let mut old = self.clone();
+        old.root = profile.with_file_name("lane-slint").join("stream-cache").join(self.root.file_name().unwrap());
+        if !old.root.symlink_metadata().is_ok_and(|m| m.is_dir()) { return Ok(()); }
+        let config = self.config.lock().expect("cache lock");
+        if config.limit == 0 || config.generation != 0 { return Ok(()); }
+        fs::create_dir_all(&self.root)?;
+        old.visit_entries(|name, meta| {
+            if meta.len() == 0 || meta.len() > config.limit { return Ok(()); }
+            let path = old.root.join(&name);
+            let Some(track) = Self::metadata(&path) else { return Ok(()) };
+            if ![AudioQuality::Low, AudioQuality::Standard, AudioQuality::High]
+                .into_iter().any(|q| old.path(&track.id, q) == path) { return Ok(()); }
+            let dest = self.root.join(name);
+            match fs::hard_link(&path, &dest) {
+                Ok(()) => {
+                    if let Err(error) = fs::hard_link(path.with_extension("json"), dest.with_extension("json")) {
+                        let _ = fs::remove_file(dest);
+                        if error.kind() != ErrorKind::AlreadyExists { return Err(error); }
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            Ok(())
+        })?;
+        self.trim(config.limit, None)?;
+        File::create_new(marker).map(drop)
+    }
+
     pub fn clear(&self) -> io::Result<()> {
         let mut config = self.config.lock().expect("cache lock");
         config.generation = config.generation.wrapping_add(1);
-        self.trim(0, None)
+        self.trim(0, None)?;
+        if self.root.is_dir() {
+            let _ = File::create_new(self.root.join(".profile-migrated"));
+        }
+        Ok(())
     }
 
     pub fn usage(&self) -> io::Result<(usize, u64)> {
@@ -377,6 +417,28 @@ mod tests {
         file.write_all(bytes).unwrap();
         file.rewind().unwrap();
         file
+    }
+
+    #[test]
+    fn renamed_cache_reuses_only_current_owner_and_respects_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = AudioCache::new(&dir.path().join("lane-slint"), "fixture:a", 1024)
+            .for_track(&Track { id: "one".into(), ..Default::default() });
+        fs::create_dir_all(&old.root).unwrap();
+        let path = old.path("one", AudioQuality::Standard);
+        fs::write(&path, b"fixture").unwrap();
+        old.write_metadata(&path).unwrap();
+        let new = |owner| AudioCache::new(&dir.path().join("oryva-slint"), owner, 1024);
+        let other = new("fixture:b");
+        other.reuse_previous_profile().unwrap();
+        assert!(other.tracks().unwrap().is_empty());
+        let current = new("fixture:a");
+        current.reuse_previous_profile().unwrap();
+        assert_eq!(current.tracks().unwrap()[0].id, "one");
+        current.clear().unwrap();
+        new("fixture:a").reuse_previous_profile().unwrap();
+        assert!(current.tracks().unwrap().is_empty());
+        assert!(path.exists());
     }
 
     #[test]

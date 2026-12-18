@@ -1925,7 +1925,7 @@ component LibraryPage inherits Rectangle {
         if App.visible-liked-count > 0: Rectangle {
             vertical-stretch: 1;
             border-top-left-radius: 14px; border-top-right-radius: 14px;
-            clip: true; background: Theme.light ? #00000008 : #ffffff0a; backdrop-blur: 24px;
+            clip: true; background: Theme.light ? #00000008 : #ffffff0a;
             // Repeat rows, not all cards. Slint instantiates only rows near the viewport.
             if App.view-mode == 0: ListView {
                 x: 0px; y: 20px; width: parent.width; height: parent.height - self.y;
@@ -5909,7 +5909,7 @@ component ArtistPage inherits Rectangle {
         hero := Rectangle {
             x: 0px; y: 0px; width: root.width;
             height: max(root.width < 700px ? 300px : 380px, info.height + 84px);
-            clip: true; background: Theme.elevated;
+            clip: true; background: Theme.surface;
             property <float> progress: clamp(root.offset / 260px, 0, 1);
             photo := Image {
                 property <bool> panoramic: self.source.width > 2 * self.source.height;
@@ -5925,10 +5925,9 @@ component ArtistPage inherits Rectangle {
                 opacity: self.source.width > 0 ? 1 : 0;
                 animate opacity { duration: 250ms; easing: ease-out; }
             }
-            if hero.progress > 0 && root.offset < hero.height: Rectangle { backdrop-blur: hero.progress * 14px; }
             Rectangle {
                 background: @linear-gradient(180deg, transparent 0%, Theme.surface.transparentize(0.66) 42%,
-                    Theme.surface.transparentize(0.51) 50%, Theme.surface.transparentize(0.12) 76%, Theme.surface 100%);
+                    Theme.surface.transparentize(0.51) 50%, Theme.surface.transparentize(0.12) 76%, Theme.surface 96%);
             }
             info := VerticalLayout {
                 x: root.inset; width: parent.width - self.x * 2;
@@ -7398,7 +7397,7 @@ export component MainWindow inherits Window {
                     if detail.show-tracks: Rectangle {
                         y: detail.list-top; height: parent.height - self.y;
                         border-top-left-radius: 14px; border-top-right-radius: 14px;
-                        clip: true; background: Theme.light ? #00000008 : #ffffff0a; backdrop-blur: 24px;
+                        clip: true; background: Theme.light ? #00000008 : #ffffff0a;
                         property <string> query: root.playlist-query;
                         changed query => {
                             App.scroll-offset = 0px;
