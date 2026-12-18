@@ -10,8 +10,16 @@ export struct PrivacyOption {
 }
 
 export enum AuthStep { Login, Register, Profile, Verify, Code, NewPassword }
+export struct SessionRow { id: string, current: bool, online: bool, name: string, activity: string }
 
 export global Auth {
+    in property <bool> sessions-enabled;
+    in property <[SessionRow]> devices;
+    in property <bool> email-change;
+    in-out property <string> pending-email;
+    in property <int> email-deadline;
+    callback manage-sessions(string, bool);
+    callback change-email(string, string, string);
     in-out property <AuthStep> step;
     in-out property <string> handle;
     in-out property <string> name-draft;
@@ -38,6 +46,11 @@ export global Auth {
     in-out property <string> display-name;
     in-out property <string> username;
     in-out property <string> email;
+    in property <string> joined;
+    in property <bool> can-reset;
+    in property <string> password-challenge;
+    in property <int> password-deadline;
+    callback change-password(bool, string, string, string);
     in-out property <string> bio;
     in-out property <[PrivacyOption]> privacy;
     in property <string> media-message;
@@ -109,7 +122,7 @@ export component AccountButton inherits Rectangle {
     }
 }
 
-component LoginField inherits Rectangle {
+export component LoginField inherits Rectangle {
     out property <bool> editing: self.visible && editor.has-focus;
     in property <string> label;
     in property <string> placeholder;

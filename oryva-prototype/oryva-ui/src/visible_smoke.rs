@@ -2272,6 +2272,94 @@ mod menu_tests {
     }
 
     #[test]
+    fn account_dialogs_open_and_escape_keeps_settings_open() {
+        use crate::{AccountDialog, Settings, SettingsPage};
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_locked(false);
+        auth.set_can_reset(true);
+        auth.set_email("listener@example.invalid".into());
+        let settings = ui.global::<Settings>();
+        settings.set_about_links_available(true);
+        settings.set_title("Account".into());
+        settings.set_description("Email, password and devices.".into());
+        settings.set_page(SettingsPage::Account);
+        let shell = ui.global::<Shell>();
+        shell.set_settings_open(true);
+        ui.show().unwrap();
+        ui.window().take_snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(32));
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+        click(ui.window(), 950., 450.);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(settings.get_page(), SettingsPage::Account);
+        assert_eq!(settings.get_account_dialog(), AccountDialog::Closed);
+        let (sent, received) = std::sync::mpsc::channel();
+        auth.on_change_password(move |request, _, _, _| sent.send(request).unwrap());
+        for (y, dialog) in [(285., AccountDialog::Email), (340., AccountDialog::Password)] {
+            click(ui.window(), 950., y);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(settings.get_account_dialog(), dialog);
+            assert!(received.try_recv().is_err());
+            if dialog == AccountDialog::Password {
+                ui.window().take_snapshot().unwrap();
+                click(ui.window(), 680., 445.);
+                assert_eq!(received.try_recv(), Ok(true));
+                auth.set_password_challenge("fixture".into());
+                slint::platform::update_timers_and_animations();
+            }
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+            assert_eq!(settings.get_account_dialog(), AccountDialog::Closed);
+            assert!(shell.get_settings_open());
+        }
+        let (listed, requests) = std::sync::mpsc::channel();
+        auth.on_manage_sessions(move |id, all| listed.send((id.to_string(), all)).unwrap());
+        auth.set_sessions_enabled(true);
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 950., 450.);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(settings.get_account_dialog(), AccountDialog::Sessions);
+        assert_eq!(requests.try_recv(), Ok((String::new(), false)));
+        assert_eq!(settings.get_page(), SettingsPage::Account);
+        auth.set_devices(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::SessionRow { current: true, online: true, name: "Linux".into(), ..Default::default() },
+            crate::SessionRow { id: "other".into(), name: "Android".into(), ..Default::default() },
+        ])));
+        ui.window().take_snapshot().unwrap();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert_eq!(settings.get_account_dialog(), AccountDialog::Closed);
+        auth.set_email_change(true);
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 950., 285.);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(settings.get_account_dialog(), AccountDialog::Email);
+        ui.window().take_snapshot().unwrap();
+        auth.set_pending_email("new@example.invalid".into());
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert_eq!(settings.get_account_dialog(), AccountDialog::Closed);
+        shell.set_settings_open(false);
+        auth.set_locked(true);
+        auth.set_reset_available(true);
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+        click(ui.window(), 860., 470.);
+        assert!(auth.get_reset());
+        assert_eq!(auth.get_step(), crate::AuthStep::Verify);
+        assert!(received.try_recv().is_err());
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn uppercase_bio_reaches_worker_and_rejects_late_profile_result() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();

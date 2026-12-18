@@ -20,7 +20,7 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 use crate::{KeyringAdapter, KeyringImpl};
 
 // Deployed service origins, independent of the desktop product name.
-pub(crate) const ACCOUNT_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
+pub(crate) const ACCOUNT_API: &str = "https://api.oryva.ink";
 pub(crate) const LEGACY_API: &str = "https://lane-app.site";
 const VAULT_SERVICE: &str = "site.oryva-app.native";
 const VAULT_ENTRY: &str = "account-session-v1";
@@ -185,6 +185,7 @@ pub enum ErrorCode {
     AccountNotFound,
     InvalidRefreshToken,
     RefreshSessionExpired,
+    SessionRefreshRequired,
     PowExpired,
     PowReused,
     #[serde(other)]
@@ -242,6 +243,8 @@ pub struct LinerAudioStream {
 }
 
 pub struct AccountClient {
+    #[cfg(test)]
+    test_origin: Option<String>,
     http: Client,
     legacy_login: Client,
     vault: Box<dyn KeyringAdapter>,
@@ -254,6 +257,7 @@ pub struct AccountClient {
 }
 
 pub mod comments;
+pub mod security;
 
 impl AccountClient {
     pub fn new() -> Result<Self, Error> {
@@ -269,6 +273,8 @@ impl AccountClient {
                 .https_only(true)
         };
         Ok(Self {
+            #[cfg(test)]
+            test_origin: None,
             http: client().build().map_err(|_| Error::Network)?,
             legacy_login: client()
                 .cookie_store(true)
@@ -508,7 +514,7 @@ impl AccountClient {
         let response = send(
             &self.http,
             Method::POST,
-            endpoint(session.backend.origin(), &["v1", "auth", "refresh"]),
+            self.api_url(&["v1", "auth", "refresh"])?,
             None,
             Some(json!({ "refreshToken": session.tokens.refresh_token })),
         );
@@ -593,6 +599,12 @@ impl AccountClient {
         url: Url,
         body: Option<Value>,
     ) -> Result<T, Error> {
+        self.request_status(method, url, body, None)
+    }
+
+    fn request_status<T: DeserializeOwned>(
+        &mut self, method: Method, url: Url, body: Option<Value>, expected: Option<u16>,
+    ) -> Result<T, Error> {
         let expiry = self.session.as_ref().ok_or(Error::Expired)?.tokens.expiry();
         let now = now_ms();
         let mut refreshed = false;
@@ -605,23 +617,32 @@ impl AccountClient {
         }
         let request = |client: &Self| {
             let session = client.session.as_ref().ok_or(Error::Expired)?;
-            send(
+            send_status(
                 &client.http,
                 method.clone(),
                 url.clone(),
                 Some(&session.tokens.access_token),
                 body.clone(),
+                expected,
             )
         };
+        if expected.is_some() && refreshed { self.save_session()?; }
         let mut result = request(self);
-        if !refreshed && matches!(result, Err(Error::Http { status: 401, .. })) {
+        let needs_refresh = matches!(result, Err(Error::Http { status: 401, .. }))
+            || (expected.is_some() && matches!(result, Err(Error::Http {
+                status: 409, code: Some(ErrorCode::SessionRefreshRequired), ..
+            })));
+        if !refreshed && needs_refresh {
             self.refresh()?;
+            if expected.is_some() { self.save_session()?; }
             result = request(self);
         }
         result
     }
 
     fn api_url(&self, path: &[&str]) -> Result<Url, Error> {
+        #[cfg(test)]
+        if let Some(origin) = &self.test_origin { return Ok(endpoint(origin, path)); }
         Ok(endpoint(
             self.session
                 .as_ref()
@@ -1436,6 +1457,13 @@ fn send<T: DeserializeOwned>(
     bearer: Option<&str>,
     body: Option<Value>,
 ) -> Result<T, Error> {
+    send_status(client, method, url, bearer, body, None)
+}
+
+fn send_status<T: DeserializeOwned>(
+    client: &Client, method: Method, url: Url, bearer: Option<&str>, body: Option<Value>,
+    expected: Option<u16>,
+) -> Result<T, Error> {
     let mut request = client
         .request(method, url)
         .header("Accept", "application/json")
@@ -1475,6 +1503,9 @@ fn send<T: DeserializeOwned>(
             code,
             retry_after,
         });
+    }
+    if expected.is_some_and(|code| code != status.as_u16()) {
+        return Err(Error::InvalidResponse);
     }
     if status.as_u16() == 204 {
         return serde_json::from_value(Value::Null).map_err(|_| Error::InvalidResponse);
@@ -1610,6 +1641,7 @@ fn solve(challenge: Challenge) -> Result<Value, Error> {
 
 #[cfg(test)]
 mod tests {
+    mod security_contract;
     use super::*;
 
     #[derive(Default)]

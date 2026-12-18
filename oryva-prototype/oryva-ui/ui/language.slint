@@ -14,6 +14,7 @@ export global Language {
     public pure function country-title(code: string, fallback: string) -> string {
         return root.country-badge() + " · " + root.country-name(root.selected, code, fallback);
     }
+    pure callback member-since(int, string) -> string;
     pure callback release-date(int, string) -> string;
     pure callback track-count(int, int) -> string;
     pure callback match-count(int, int, int) -> string;

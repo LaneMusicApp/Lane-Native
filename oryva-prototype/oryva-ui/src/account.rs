@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 mod mixed;
 mod electron_art;
 mod signup;
+mod security;
 mod library_cache;
 
 use crate::{
@@ -36,6 +37,8 @@ pub(crate) enum Command {
     Restore,
     Login(String, Zeroizing<String>),
     Signup(signup::Action),
+    Security(String, security::Action),
+    Password(String, Option<(Zeroizing<String>, oryva_platform::account::Verification)>),
     Sync,
     HistoryMore(Option<String>),
     RefreshHistory,
@@ -108,7 +111,9 @@ pub(crate) struct PrivacySave {
 }
 
 enum Event {
+    Security(String, security::Update),
     Signup(signup::Response),
+    PasswordCode(String, oryva_platform::account::EmailReceipt),
     User(User, String, bool),
     Likes(Vec<Arc<Track>>, bool),
     LikesFailed(&'static str, bool),
@@ -285,6 +290,29 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
     Ok(Checkpoint::default())
 }
 
+fn request_reset_code(
+    available: Result<oryva_platform::account::EmailCapabilities, Error>,
+    send: impl FnOnce() -> Result<oryva_platform::account::EmailReceipt, Error>,
+) -> Result<oryva_platform::account::EmailReceipt, &'static str> {
+    if !available.map_err(|e| signup::auth_message(&e))?.password_reset {
+        return Err("Password reset is unavailable.");
+    }
+    send().map_err(|e| signup::auth_message(&e))
+}
+
+#[test]
+fn password_reset_checks_capability_before_requesting_mail() {
+    use oryva_platform::account::{EmailCapabilities, EmailReceipt};
+    let caps = |enabled| Ok(EmailCapabilities { registration_verification: true, password_reset: enabled });
+    for unavailable in [caps(false), Err(Error::Network)] {
+        assert!(request_reset_code(unavailable, || panic!("unexpected mail")).is_err());
+    }
+    let receipt = request_reset_code(caps(true), || Ok(EmailReceipt {
+        challenge: "fixture".into(), retry_after: 30,
+    })).unwrap();
+    assert_eq!(receipt.retry_after, 30);
+}
+
 fn run_worker(commands: Receiver<Command>, events: Events) {
     #[cfg(not(target_os = "android"))]
     let Some(_lock) = account_lock() else {
@@ -323,6 +351,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         }
     };
     let mut library = LikedLibrary::default();
+    let mut account_email = String::new();
+    let mut security = security::Worker::default();
     let mut account_id = String::new();
     let mut account_owner = String::new();
     let mut cache = library_cache::LibraryCache::default();
@@ -339,6 +369,32 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             },
         };
         let had_session = client.has_session();
+        // The reset endpoint belongs only to the new account service. Resolve the
+        // destination from the worker's session, never from an editable field.
+        let password_changed = if let Command::Password(owner, reset) = &command {
+            if !had_session || owner != &account_owner || !owner.starts_with("hyprr:") || account_email.is_empty() {
+                let _ = events.send(Event::Failed(Error::Expired.message(), false));
+                continue;
+            }
+            let Some((password, verification)) = reset else {
+                let event = match request_reset_code(client.email_capabilities(), || {
+                    client.request_email_code(&account_email, true)
+                }) {
+                    Ok(receipt) => Event::PasswordCode(owner.clone(), receipt),
+                    Err(message) => Event::Failed(message, false),
+                };
+                let _ = events.send(event);
+                continue;
+            };
+            if let Err(error) = client.reset_password(&account_email, password, verification) {
+                let _ = events.send(Event::Failed(signup::auth_message(&error), false));
+                continue;
+            }
+            true
+        } else { false };
+        let command = if password_changed {
+            Command::Logout
+        } else { command };
         let restoring = matches!(command, Command::Restore);
         if matches!(command, Command::ImportStep { .. } | Command::CreatePlaylist { .. }
             | Command::EditPlaylist(..) | Command::DeletePlaylist(..) | Command::PlaylistCover(..)
@@ -367,6 +423,31 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 result
             }
             Command::Sync => client.me().map(Some),
+            Command::Security(owner, action) => {
+                if owner != account_owner || !owner.starts_with("hyprr:") || !had_session {
+                    let _ = events.send(Event::Failed(Error::Expired.message(), false));
+                    continue;
+                }
+                let email_action = matches!(action, security::Action::Send(_) | security::Action::Confirm(..));
+                let result = security.execute(&mut client, action);
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                    continue;
+                }
+                match result {
+                    Ok(security::Update::Changed(email)) => {
+                        account_email.clone_from(&email);
+                        let _ = events.send(Event::Security(owner, security::Update::Changed(email)));
+                        client.me().map(Some)
+                    }
+                    other => {
+                        let update = other.unwrap_or_else(|e| security::Update::Failed(e, email_action));
+                        let _ = events.send(Event::Security(owner, update));
+                        continue;
+                    }
+                }
+            }
             Command::RefreshHistory => {
                 if client.has_session() && !account_owner.is_empty() {
                     playback_delivery.deliver(&mut client, &account_owner);
@@ -603,7 +684,9 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     Error::Vault => Error::Vault.message(),
                     _ => "Signed out on this device. The server could not confirm logout.",
                 });
-                let _ = events.send(Event::SignedOut(message));
+                let _ = events.send(Event::SignedOut(if password_changed && message.is_empty() {
+                    "Password updated. Sign in with your new password."
+                } else { message }));
                 continue;
             }
             action => {
@@ -826,13 +909,26 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         let Some(owner) = client.account_key(&user) else {
             break;
         };
+        if !had_session || account_owner != owner || user.email.as_deref().unwrap_or("") != account_email {
+            security = security::Worker::default();
+        }
         account_owner.clone_from(&owner);
+        account_email = user.email.clone().unwrap_or_default();
         let mut issues = Vec::new();
         if client.save_session().is_err() {
             issues.push("The system credential store is unavailable. Unlock it and sync again to restore the session after restart.".into());
         }
-        if events.send(Event::User(user, owner, restoring)).is_err() {
+        if events.send(Event::User(user, owner.clone(), restoring)).is_err() {
             break;
+        }
+        if owner.starts_with("hyprr:") {
+            let flags = security.refresh(&mut client);
+            if !client.has_session() {
+                library = LikedLibrary::default();
+                let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                continue;
+            }
+            let _ = events.send(Event::Security(owner, security::Update::Flags(flags)));
         }
 
         // Continue independent reads if only one API surface is unavailable.
@@ -1457,6 +1553,36 @@ pub fn install(
         auth.set_message("The account service could not start. Reopen Oryva and try again.".into());
     }
     signup::install(ui, commands.clone());
+    security::install(ui, commands.clone());
+    auth.on_change_password({
+        let weak = ui.as_weak();
+        let commands = commands.clone();
+        let state = state.clone();
+        move |request, code, password, confirm| {
+            let Some(ui) = weak.upgrade() else { return };
+            let auth = ui.global::<Auth>();
+            if auth.get_busy() || auth.get_locked() || !auth.get_can_reset() { return; }
+            let owner = ui.global::<App>().get_account_profile().owner.to_string();
+            let reset = if request {
+                if auth.invoke_remaining(auth.get_password_deadline()) > 0 { return; }
+                None
+            } else {
+                let challenge = auth.get_password_challenge().to_string();
+                if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) || challenge.is_empty() {
+                    auth.set_message("Six-digit code".into()); return;
+                }
+                if let Err(message) = signup::validate_credentials(&auth.get_email(), &password) {
+                    auth.set_message(message.into()); return;
+                }
+                if password != confirm { auth.set_message("Passwords do not match.".into()); return; }
+                state.borrow_mut().desktop.checkpoint_history(true, false, false);
+                Some((Zeroizing::new(password.to_string()), oryva_platform::account::Verification {
+                    challenge, code: Zeroizing::new(code.to_string()),
+                }))
+            };
+            begin(&auth, &commands, Command::Password(owner, reset), if request { "Send code" } else { "Save new password" });
+        }
+    });
     auth.on_login({
         let weak = ui.as_weak();
         let commands = commands.clone();
@@ -1989,18 +2115,59 @@ pub(crate) fn begin(auth: &Auth, commands: &Sender<Command>, command: Command, m
     }
 }
 
+fn registration_date(value: &serde_json::Value) -> Option<chrono::NaiveDate> {
+    let stamp = if let Some(raw) = value.as_str() {
+        let raw = raw.trim();
+        if let Some(date) = raw.get(..10).and_then(|s| s.parse().ok()) {
+            return Some(date);
+        }
+        raw.parse::<i64>().ok()?
+    } else {
+        value.as_i64()?
+    };
+    if stamp <= 0 { return None; }
+    let ms = if stamp < 10_000_000_000 { stamp.checked_mul(1000)? } else { stamp };
+    chrono::DateTime::from_timestamp_millis(ms).map(|d| d.date_naive())
+}
+
+#[test]
+fn registration_date_accepts_profile_dates_and_numeric_strings() {
+    for raw in ["\"2026-01-01T04:00:00Z\"", "\"1767225600000\"", "1767225600"] {
+        let value = serde_json::from_str(raw).unwrap();
+        assert_eq!(registration_date(&value).unwrap().to_string(), "2026-01-01");
+    }
+    assert!(registration_date(&serde_json::json!(0)).is_none());
+}
+
 fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     let auth = ui.global::<Auth>();
     let app = ui.global::<App>();
     match event {
+        Event::Security(owner, update) => security::apply(ui, &owner, update),
         Event::Signup(response) => signup::apply(&auth, response),
+        Event::PasswordCode(owner, receipt) => {
+            if auth.get_locked() || app.get_account_profile().owner != owner.as_str() { return; }
+            auth.set_busy(false);
+            auth.set_message("".into());
+            auth.set_password_challenge(receipt.challenge.into());
+            auth.set_password_deadline(signup::now_seconds().wrapping_add(receipt.retry_after as i32));
+        }
         Event::User(user, owner, _) => {
             state.covers.disk = crate::desktop::profile_dir().ok()
                 .map(|root| oryva_platform::artwork_cache::ArtworkCache::new(&root, &owner));
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             state.desktop.providers.set_owner(ui, Some(&owner));
             let mut card = app.get_account_profile();
+            if user.email.as_deref().unwrap_or("") != auth.get_email().as_str() {
+                security::clear(&auth);
+                auth.set_password_challenge("".into());
+                auth.set_password_deadline(0);
+            }
             if card.owner != owner.as_str() {
+                security::clear(&auth);
+                auth.set_joined("".into());
+                auth.set_password_challenge("".into());
+                auth.set_password_deadline(0);
                 auth.set_privacy(ModelRc::default());
                 card = Default::default();
                 card.owner = owner.as_str().into();
@@ -2012,6 +2179,10 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 app.set_home_loading(true);
                 app.set_weekly_loading(state.fetches.is_some());
                 app.set_all_time_loading(state.fetches.is_some());
+            }
+            auth.set_can_reset(owner.starts_with("hyprr:") && user.email.as_ref().is_some_and(|s| !s.is_empty()));
+            if let Some(date) = user.created_at.as_ref().and_then(registration_date) {
+                auth.set_joined(date.to_string().into());
             }
             match state.desktop.restore_account_player(owner) {
                 Ok(true) => {
@@ -2353,6 +2524,12 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
         }
         Event::Profile(mut profile) => {
+            if auth.get_joined().is_empty() && !profile.id.is_empty()
+                && app.get_account_profile().owner.split_once(':').is_some_and(|(_, id)| id == profile.id)
+                && let Some(date) = profile.created_at.as_ref().and_then(registration_date)
+            {
+                auth.set_joined(date.to_string().into());
+            }
             if let Some(privacy) = &mut profile.privacy {
                 let local = auth.get_privacy().iter().collect::<Vec<_>>();
                 let preserve_local = state.privacy_save.in_flight;
@@ -2485,6 +2662,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message(message.into());
         }
         Event::SignedOut(message) => {
+            security::clear(&auth);
             if !auth.get_locked() {
                 state.clear_account(ui);
                 publish_player(ui, state);
@@ -2498,6 +2676,10 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_display_name("".into());
             auth.set_username("".into());
             auth.set_email("".into());
+            auth.set_joined("".into());
+            auth.set_can_reset(false);
+            auth.set_password_challenge("".into());
+            auth.set_password_deadline(0);
             auth.set_bio("".into());
             crate::profile_media::reset(&auth);
             auth.set_privacy(ModelRc::default());

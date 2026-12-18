@@ -1,11 +1,12 @@
 import { LineEdit, ScrollView, Slider } from "std-widgets.slint";
 import { ChromeButton, Shell, Theme } from "chrome.slint";
-import { Auth, AccountButton, PrivacyOption } from "login.slint";
+import { Auth, AccountButton, PrivacyOption, LoginField } from "login.slint";
 import { OryvaMenu, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
-export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Storage, About }
+export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Account, Storage, About }
+export enum AccountDialog { Closed, Email, Password, Delete, Sessions }
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, ConnectAccount }
@@ -20,6 +21,7 @@ export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 
 export global Settings {
+    in-out property <AccountDialog> account-dialog;
     // Opt-in comparison mode retains the original live stacked blur.
     in property <bool> legacy-effects: false;
     in property <bool> profile-scroll: false;
@@ -1289,6 +1291,236 @@ export component ProfileSettings inherits VerticalLayout {
     }
 }
 
+component AccountPrompt inherits Rectangle {
+    callback dismiss();
+    private property <bool> password: Settings.account-dialog == AccountDialog.Password;
+    private property <bool> email: Settings.account-dialog == AccountDialog.Email;
+    private property <bool> changing: root.email && Auth.email-change;
+    private property <bool> sessions: Settings.account-dialog == AccountDialog.Sessions;
+    private property <bool> support: !root.reset && !root.changing && !root.sessions;
+    private property <bool> reset: root.password && Auth.can-reset;
+    private property <int> wait;
+    private property <int> deadline: root.email ? Auth.email-deadline : Auth.password-deadline;
+    changed deadline => { root.wait = Auth.remaining(self.deadline); }
+    init => { root.wait = Auth.remaining(self.deadline); focus.focus(); }
+    Timer { interval: 1s; running: root.wait > 0; triggered => { root.wait = Auth.remaining(root.deadline); } }
+    background: #00000088;
+    backdrop-blur: 10px;
+    TouchArea { clicked => { root.dismiss(); } }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == Key.Back { root.dismiss(); }
+            return accept;
+        }
+        Rectangle {
+            width: min(400px, parent.width - 24px);
+            height: min(content.preferred-height, parent.height - 24px);
+            border-radius: 20px; background: #202022;
+            drop-shadow-color: #00000066; drop-shadow-blur: 32px; drop-shadow-offset-y: 10px;
+            TouchArea {}
+            ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                content := VerticalLayout {
+                    spacing: 12px; padding: 20px;
+                    Text {
+                        text: Language.t(root.sessions ? "Manage sessions" : root.email ? "Change email" : root.password ? "Reset password" : "Delete account");
+                        font-weight: 600; font-size: 17px; color: white; wrap: word-wrap;
+                    }
+                    if Auth.email != "": Text {
+                        text: Auth.email; font-size: 13px; color: #ceced2; wrap: char-wrap;
+                    }
+                    if root.sessions: VerticalLayout {
+                        spacing: 10px;
+                        for device in Auth.devices: VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: (device.current ? Language.t("This device") + " · " : "") + device.name;
+                                color: white; font-size: 14px; wrap: char-wrap;
+                            }
+                            Text {
+                                text: (device.online ? Language.t("Online now") : Language.t("Offline")) +
+                                    (device.activity == "" ? "" : " · " + device.activity);
+                                color: #bcbcc2; font-size: 12px; wrap: word-wrap;
+                            }
+                            if !device.current: AccountButton {
+                                label: Language.t("End session"); enabled: Auth.sessions-enabled && !Auth.busy;
+                                clicked => { Auth.manage-sessions(device.id, false); }
+                            }
+                        }
+                        if Auth.devices.length > 1: AccountButton {
+                            label: Language.t("End all other sessions"); enabled: Auth.sessions-enabled && !Auth.busy;
+                            clicked => { Auth.manage-sessions("", true); }
+                        }
+                        if Auth.message != "": Text { text: Language.t(Auth.message); color: #ff6868; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            AccountButton { label: Language.t("Close"); clicked => { root.dismiss(); } }
+                            AccountButton {
+                                label: Language.t("Refresh"); enabled: Auth.sessions-enabled && !Auth.busy;
+                                clicked => { Auth.manage-sessions("", false); }
+                            }
+                        }
+                    }
+                    if root.changing: VerticalLayout {
+                        spacing: 10px;
+                        Text { text: Language.t("Verify both addresses. Other sessions will end."); color: #bcbcc2; font-size: 13px; wrap: word-wrap; }
+                        if Auth.pending-email == "": VerticalLayout {
+                            spacing: 10px; padding-top: 24px;
+                            address := LoginField {
+                                enabled: !Auth.busy; height: 40px; label: Language.t("New email");
+                                accepted => { if root.wait == 0 { Auth.change-email(self.text, "", ""); } }
+                            }
+                            AccountButton {
+                                primary: true; enabled: !Auth.busy && root.wait == 0;
+                                label: root.wait > 0 ? Language.format("Resend in {seconds} s", "" + root.wait) : Language.t("Send codes");
+                                clicked => { Auth.change-email(address.text, "", ""); }
+                            }
+                        }
+                        if Auth.pending-email != "": VerticalLayout {
+                            spacing: 10px; padding-top: 24px;
+                            current := LoginField {
+                                enabled: !Auth.busy; digits: true; height: 40px; label: Language.t("Code for current email");
+                                accepted => { next-code.activate(); }
+                            }
+                            Text { text: Auth.pending-email; color: #ceced2; wrap: char-wrap; font-size: 13px; }
+                            Rectangle { height: 16px; }
+                            next-code := LoginField {
+                                enabled: !Auth.busy; digits: true; height: 40px; label: Language.t("Code for new email");
+                                accepted => { Auth.change-email("", current.text, self.text); }
+                            }
+                            AccountButton {
+                                primary: true; enabled: !Auth.busy; label: Language.t("Change email");
+                                clicked => { Auth.change-email("", current.text, next-code.text); }
+                            }
+                            AccountButton {
+                                enabled: !Auth.busy;
+                                label: Language.t("Back");
+                                clicked => { Auth.pending-email = ""; Auth.message = ""; }
+                            }
+                        }
+                        if Auth.message != "": Text { text: Language.t(Auth.message); color: #ff6868; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            AccountButton { label: Language.t("Cancel"); clicked => { root.dismiss(); } }
+                            if Settings.about-links-available: AccountButton {
+                                label: Language.t("Support"); clicked => { Settings.open-about-link(1); }
+                            }
+                        }
+                    }
+                    if root.support: Text {
+                        text: Language.t("Contact Oryva support on Discord. Never share your password or verification code.");
+                        color: #bcbcc2; font-size: 13px; wrap: word-wrap;
+                    }
+                    if root.reset && Auth.password-challenge == "": Text {
+                        text: Language.t("Send a code to this email to set a new password.");
+                        color: #bcbcc2; font-size: 13px; wrap: word-wrap;
+                    }
+                    if root.reset && Auth.password-challenge != "": VerticalLayout {
+                        spacing: 10px; padding-top: 24px;
+                        code := LoginField {
+                            digits: true; height: 40px; enabled: !Auth.busy;
+                            label: Language.t("Six-digit code"); placeholder: "000000";
+                            accepted => { password.activate(); }
+                            init => { self.activate(); }
+                        }
+                        AccountButton {
+                            link: true; height: 24px; enabled: !Auth.busy && root.wait == 0;
+                            label: root.wait > 0 ? Language.format("Resend in {seconds} s", "" + root.wait) : Language.t("Resend code");
+                            clicked => { Auth.change-password(true, "", "", ""); }
+                        }
+                        Rectangle { height: 16px; }
+                        password := LoginField {
+                            secret: true; height: 40px; enabled: !Auth.busy;
+                            label: Language.t("New password"); placeholder: "••••••••";
+                            accepted => { confirm.activate(); }
+                        }
+                        Rectangle { height: 16px; }
+                        confirm := LoginField {
+                            secret: true; height: 40px; enabled: !Auth.busy;
+                            label: Language.t("Confirm password"); placeholder: "••••••••";
+                            accepted => { Auth.change-password(false, code.text, password.text, self.text); }
+                        }
+                        if Auth.message != "": Text { text: Language.t(Auth.message); color: Auth.busy ? #bcbcc2 : #ff6868; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px; padding-top: 8px;
+                            AccountButton { width: 36%; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
+                            AccountButton {
+                                primary: true; enabled: !Auth.busy; label: Language.t("Reset password");
+                                clicked => { Auth.change-password(false, code.text, password.text, confirm.text); }
+                            }
+                        }
+                    }
+                    if root.reset && Auth.password-challenge == "" && Auth.message != "": Text {
+                        text: Language.t(Auth.message); color: Auth.busy ? #bcbcc2 : #ff6868; wrap: word-wrap;
+                    }
+                    if root.support || (root.reset && Auth.password-challenge == ""): HorizontalLayout {
+                        spacing: 8px; padding-top: 6px;
+                        AccountButton { width: 36%; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
+                        AccountButton {
+                            primary: true; enabled: root.reset ? !Auth.busy && root.wait == 0 : Settings.about-links-available;
+                            label: Language.t(root.reset ? "Send code" : "Open Discord");
+                            clicked => {
+                                if root.reset { Auth.change-password(true, "", "", ""); }
+                                else { Settings.open-about-link(1); root.dismiss(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AccountSettings inherits VerticalLayout {
+    spacing: 14px;
+    if !Auth.enabled: ProfileSettings {}
+    if Auth.enabled: VerticalLayout {
+        spacing: 14px;
+        SectionHeading { text: Language.t("Sign-in"); }
+        SettingCard {
+            SettingRow {
+                title: Language.t("Email"); description: Auth.email;
+                if Auth.email-change || Settings.about-links-available: AccountButton {
+                    label: Language.t("Change email"); description: Auth.email-change ? self.label : self.label + " · " + Language.t("Support");
+                    height: 32px; width: 144px; enabled: !Auth.busy;
+                    clicked => { Auth.message = ""; Settings.account-dialog = AccountDialog.Email; }
+                }
+            }
+            SettingRow {
+                title: Language.t("Password");
+                AccountButton {
+                    height: 32px; width: 144px; enabled: !Auth.busy && (Auth.can-reset || Settings.about-links-available);
+                    label: Language.t("Reset password");
+                    clicked => {
+                        Auth.message = "";
+                        Settings.account-dialog = AccountDialog.Password;
+                    }
+                }
+            }
+        }
+        SectionHeading { text: Language.t("Devices"); }
+        SettingCard {
+            SettingRow {
+                glyph: @image-url("icons/monitor.svg"); title: Settings.device-name; description: Language.t("This device");
+                AccountButton {
+                    width: 128px; height: 32px; label: Language.t("Manage sessions");
+                    enabled: Auth.sessions-enabled && !Auth.busy;
+                    clicked => { Settings.account-dialog = AccountDialog.Sessions; Auth.manage-sessions("", false); }
+                }
+            }
+        }
+        ProfileSettings {}
+        if Settings.about-links-available: HorizontalLayout {
+            alignment: center;
+            SettingButton {
+                width: 320px; text-color: #ff453a;
+                label: Language.t("Delete account") + " · " + Language.t("Support");
+                clicked => { Settings.account-dialog = AccountDialog.Delete; }
+            }
+        }
+    }
+}
+
 component ShortcutCard inherits Rectangle {
     in property <ShortcutEntry> shortcut;
     in property <image> icon;
@@ -1416,7 +1648,7 @@ export component SettingsDialog inherits Rectangle {
         Settings.show-recording-modifiers(0);
         if was-recording { Settings.refresh-shortcuts(); }
     }
-    public function activate() { scope.focus(); Settings.refresh-provider(); }
+    public function activate() { Settings.account-dialog = AccountDialog.Closed; scope.focus(); Settings.refresh-provider(); }
     function toggle-recording(target-scope: ShortcutScope, action: ShortcutAction) {
         let already-recording = Settings.recording == action && Settings.recording-scope == target-scope;
         root.cancel-recording();
@@ -1428,7 +1660,8 @@ export component SettingsDialog inherits Rectangle {
         scope.focus();
     }
     public function outside-click() {
-        if Auth.crop.width > 0 { Auth.crop = @image-url(""); scope.focus(); }
+        if Settings.account-dialog != AccountDialog.Closed { Settings.account-dialog = AccountDialog.Closed; scope.focus(); }
+        else if Auth.crop.width > 0 { Auth.crop = @image-url(""); scope.focus(); }
         else if root.confirm-shortcut-reset { root.confirm-shortcut-reset = false; scope.focus(); }
         else if body.pending-storage != "" { body.pending-storage = ""; scope.focus(); }
         else if Shell.mobile && self.detail { self.detail = false; scope.focus(); }
@@ -1605,6 +1838,7 @@ export component SettingsDialog inherits Rectangle {
                         triggered => { root.entering-page = false; self.stop(); }
                     }
                     changed page => {
+                        Settings.account-dialog = AccountDialog.Closed;
                         if self.page != SettingsPage.Profile { Auth.crop = @image-url(""); }
                         self.content-y = 0px;
                         self.pending-storage = "";
@@ -2039,6 +2273,11 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
         }
+        if Settings.account-dialog != AccountDialog.Closed && Settings.page == SettingsPage.Account && !Auth.locked: AccountPrompt {
+            z: 3; width: Shell.window-width; height: Shell.window-height;
+            x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+            dismiss => { root.outside-click(); }
+        }
         if root.confirm-shortcut-reset: Rectangle {
             z: 2; background: #00000057; backdrop-blur: Settings.legacy-effects ? 12px : 0px;
             x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
@@ -2126,6 +2365,7 @@ export component SettingsDialog inherits Rectangle {
         if page == SettingsPage.Spotify { return @image-url("icons/spotify.svg"); }
         if page == SettingsPage.Connect { return @image-url("icons/connect.svg"); }
         if page == SettingsPage.Discord { return @image-url("icons/discord.svg"); }
+        if page == SettingsPage.Account { return @image-url("icons/user-question.svg"); }
         if page == SettingsPage.Profile { return @image-url("icons/artists.svg"); }
         if page == SettingsPage.Storage { return @image-url("icons/settings-storage.svg"); }
         return @image-url("icons/settings-info.svg");
