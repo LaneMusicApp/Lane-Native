@@ -2,6 +2,7 @@ import { Palette } from "std-widgets.slint";
 import { Language } from "language.slint";
 
 export global Shell {
+    in-out property <bool> mobile;
     public pure function provider-cover(source: string) -> image {
         return source == "spotify" ? @image-url("icons/spotify-playlist-cover.svg")
             : source == "yandex" ? @image-url("icons/yandex-playlist-cover.svg") : @image-url("");
@@ -17,6 +18,35 @@ export global Shell {
     callback window-action(int);
     callback open-search();
     callback search(string, bool);
+}
+
+export component MobileNav inherits Rectangle {
+    in property <int> page;
+    callback navigate(int);
+    height: 56px;
+    background: Theme.light ? Theme.canvas : #000;
+    Rectangle { y: 0; height: 1px; background: Theme.border; }
+    HorizontalLayout {
+        for item in [
+            { label: "Home", icon: @image-url("icons/home.svg"), page: 0 },
+            { label: "Search", icon: @image-url("icons/search.svg"), page: 2 },
+            { label: "Library", icon: @image-url("icons/library.svg"), page: 3 },
+            { label: "Settings", icon: @image-url("icons/settings.svg"), page: 4 }
+        ]: TouchArea {
+            width: 25%;
+            accessible-role: tab;
+            accessible-label: Language.t(item.label);
+            accessible-item-selected: root.page == item.page;
+            property <color> tint: self.accessible-item-selected || self.pressed ? Theme.foreground : Theme.secondary;
+            Image { y: 8px; width: 22px; height: 22px; source: item.icon; colorize: parent.tint; }
+            Text {
+                y: 33px; height: 17px; text: parent.accessible-label;
+                color: parent.tint; font-size: 10px; font-weight: 500;
+                horizontal-alignment: center; overflow: elide;
+            }
+            clicked => { root.navigate(item.page); }
+        }
+    }
 }
 
 struct OryvaPalette { canvas: color, surface: color, elevated: color, panel: color, border: color }

@@ -27,3 +27,18 @@ API 26, `android-preview.sh` с одной ABI. SHA-256:
 
 `p5cap0.mp4`, `p5auth0.mp4`, `p5fx0.mp4`: сворачивание очереди эталона, IME, запуск трека и Back.
 Linux: workspace 382 прошли, 10 пропущены; release build прошёл.
+
+Повторная сборка из `c0cf1a8348dae1e43b28cc4de1cbb83c0d105d2d`
+(изменена только документация): `main.apk`, SHA-256
+`4b79dabe97f1a3a238a4c6ae2a4b9f100fa7dec69b2c39adb2550fdce971d5a6`.
+`adb -d install -r` снова вернул `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
+Для проверки обновления нужен APK с исходной подписью.
+
+## 1. Мобильная компоновка
+
+`fx1.apk` ARM64 `c5f668b72e1a81158480f452eb1a6437ae985961e6bcaf91b9a799d1b357a8e4`.
+Samsung: `p5nav1.mp4`, пары `home1`, `library1`, `search1`, `settings1`, кадр `ime1`.
+В портретном режиме контент начинается ниже часов, sidebar скрыт, четыре вкладки
+доступны над областью жестов. Проверены переходы, фокус поиска, IME и возврат.
+На этом этапе остались десктопные панели плеера, поиска и настроек.
+Linux workspace: 382 прошли, 10 пропущены; release собран.

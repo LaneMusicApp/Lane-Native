@@ -3,7 +3,7 @@
 // (virtualized grid + list), bottom player and fullscreen player.
 
 import { Button, CheckBox, Slider, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
-import { ChromeButton, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
+import { ChromeButton, MobileNav, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
 import { OryvaMenu, SortPopup, MenuItem, MenuSurface } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
@@ -6529,11 +6529,12 @@ export component MainWindow inherits Window {
     title: "Oryva";
     icon: @image-url("icons/oryva.png");
     preferred-width: 1200px; preferred-height: 780px;
-    in property <bool> mobile;
+    in-out property <bool> mobile <=> Shell.mobile;
+    property <length> nav-space: mobile && self.virtual-keyboard-size.height == 0px ? 56px : 0px;
     min-width: mobile ? 0px : 1100px; min-height: mobile ? 0px : 705px;
     no-frame: true;
-    resize-border-width: Shell.maximized ? 0px : 5px;
-    background: transparent;
+    resize-border-width: mobile || Shell.maximized ? 0px : 5px;
+    background: mobile ? Theme.canvas : transparent;
     default-font-family: Settings.ui-font;
     forward-focus: shortcuts;
 
@@ -6619,7 +6620,7 @@ export component MainWindow inherits Window {
     in property <string> history-artists;
     in property <[QueueRow]> queue-model;
     in property <length> card-width: 165px;
-    out property <length> sidebar-width: sidebar.width;
+    out property <length> sidebar-width: mobile ? 0px : sidebar.width;
     out property <length> content-height: surface.height;
     out property <length> content-width: surface.width;
     out property <length> liked-grid-width: max(0px, surface.width - 32px);
@@ -6657,7 +6658,7 @@ export component MainWindow inherits Window {
     out property <[float]> window-controls-bounds: [window-controls.x / 1px, window-controls.y / 1px, window-controls.width / 1px, window-controls.height / 1px];
     out property <[float]> fullscreen-cover-bounds: fullscreen-player.cover-bounds;
     out property <[float]> fullscreen-player-bounds: [fullscreen-player.absolute-position.x / 1px, fullscreen-player.absolute-position.y / 1px, fullscreen-player.width / 1px, fullscreen-player.height / 1px];
-    property <length> inset: Shell.edge-to-edge ? 0px : 6px;
+    property <length> inset: mobile || Shell.edge-to-edge ? 0px : 6px;
     property <bool> show-player: App.now-index >= 0;
     // Track identity is deliberately not the animation key.
     property <float> player-reveal: self.show-player ? 1 : 0;
@@ -6709,6 +6710,20 @@ export component MainWindow inherits Window {
     }
 
     shortcuts := FocusScope {
+        x: root.mobile ? root.safe-area-insets.left : 0px;
+        y: root.mobile ? root.safe-area-insets.top : 0px;
+        width: parent.width - self.x - (root.mobile ? root.safe-area-insets.right : 0px);
+        height: max(0px, parent.height - self.y - (root.mobile ? max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height) : 0px));
+        if root.mobile && !Auth.locked && !root.loading && !App.fullscreen-player && root.nav-space > 0px: MobileNav {
+            z: 6;
+            y: parent.height - self.height;
+            page: Shell.settings-open ? 4 : Shell.search-open ? 2 : App.page == 0 ? 0 : 3;
+            navigate(page) => {
+                Shell.queue-open = false;
+                shortcuts.focus();
+                if page != self.page || page == 3 { App.nav(page); }
+            }
+        }
         key-pressed(event) => {
             if root.loading { return accept; }
             if Auth.locked { return reject; }
@@ -6831,6 +6846,7 @@ export component MainWindow inherits Window {
         visible: !Auth.locked;
         background: Theme.canvas; border-radius: Shell.edge-to-edge ? 0px : 24px; clip: true;
         sidebar := OryvaSidebar {
+            visible: !root.mobile;
             x: root.inset; y: root.inset; height: parent.height - 2 * root.inset;
             z: 1;
             page: App.page;
@@ -6863,10 +6879,10 @@ export component MainWindow inherits Window {
             }
         }
         surface := Rectangle {
-            property <length> home-bleed: Shell.expanded && App.page == 0 ? sidebar.width + 6px : 0px;
-            x: sidebar.x + sidebar.width + 6px; y: root.inset;
+            property <length> home-bleed: !root.mobile && Shell.expanded && App.page == 0 ? sidebar.width + 6px : 0px;
+            x: root.mobile ? 0px : sidebar.x + sidebar.width + 6px; y: root.inset;
             width: parent.width - self.x - root.inset;
-            height: parent.height - root.inset - self.y - 76px * root.player-reveal;
+            height: max(0px, parent.height - root.inset - self.y - root.nav-space - 76px * root.player-reveal);
             border-top-left-radius: 4px; border-top-right-radius: Shell.edge-to-edge ? 0px : 12px;
             border-bottom-left-radius: 4px; border-bottom-right-radius: 4px;
             background: Theme.surface; clip: home-bleed == 0px;
@@ -7336,7 +7352,7 @@ export component MainWindow inherits Window {
             }
             WindowMoveArea {
                 x: 0; y: 0; height: 32px;
-                enabled: !Shell.maximized;
+                enabled: !root.mobile && !Shell.maximized;
             }
             if root.queue-visibility > 0: QueuePanel {
                 width: 440px; height: parent.height;
@@ -8137,7 +8153,7 @@ export component MainWindow inherits Window {
     }
     changed search-open => {
         if App.selecting { App.end-selection(); }
-        if self.search-open { search-input.focus(); }
+        if self.search-open && !root.mobile { search-input.focus(); }
         else { shortcuts.focus(); }
     }
 }
