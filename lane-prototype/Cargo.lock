@@ -3444,6 +3444,7 @@ dependencies = [
  "icu_plurals",
  "icu_properties",
  "image",
+ "jni 0.21.1",
  "lane-audio",
  "lane-core",
  "lane-platform",

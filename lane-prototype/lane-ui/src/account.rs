@@ -30,6 +30,8 @@ use crate::{
 };
 
 pub(crate) enum Command {
+    #[cfg(target_os = "android")]
+    ActivityDestroyed,
     Restore,
     Login(String, Zeroizing<String>),
     Signup(signup::Action),
@@ -283,12 +285,34 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
 }
 
 fn run_worker(commands: Receiver<Command>, events: Events) {
+    #[cfg(not(target_os = "android"))]
     let Some(_lock) = account_lock() else {
         let _ = events.send(Event::Failed(
             "Close the other Oryva window and reopen this one.",
             true,
         ));
         return;
+    };
+    // A previous NativeActivity can still be finishing a network request.
+    // Keep the receiver alive for Retry, but never access the vault without
+    // exclusive ownership or replay a write submitted while locked.
+    #[cfg(target_os = "android")]
+    let _lock = loop {
+        match commands.recv() {
+            Ok(Command::Restore) => {}
+            Ok(Command::ActivityDestroyed) | Err(_) => return,
+            _ => continue,
+        }
+        let mut acquired = account_lock();
+        for _ in 0..20 {
+            if acquired.is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            acquired = account_lock();
+        }
+        if let Some(lock) = acquired { break lock; }
+        if events.send(Event::Failed("Close the other Oryva window and reopen this one.", true)).is_err() {
+            return;
+        }
     };
     let mut client = match AccountClient::new() {
         Ok(client) => client,
@@ -301,7 +325,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
     let mut account_id = String::new();
     let mut account_owner = String::new();
     let mut playback_delivery = crate::playback_history::DeliveryState::default();
-    let mut batch = None;
+    let mut batch = cfg!(target_os = "android").then_some(Command::Restore);
     loop {
         // Yield between writes so playback lookups can still meet their deadline.
         let command = match commands.try_recv() {
@@ -315,6 +339,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         let had_session = client.has_session();
         let restoring = matches!(command, Command::Restore);
         let user = match command {
+            #[cfg(target_os = "android")]
+            Command::ActivityDestroyed => break,
             Command::Restore => client.restore(),
             Command::Signup(action) => {
                 if had_session { continue; }

@@ -1268,16 +1268,22 @@ fn android_main(app: slint::android::AndroidApp) {
             return;
         }
     }
-    if let Err(error) = slint::android::init(app) {
+    if let Err(error) = slint::android::init(app.clone()) {
         eprintln!("Oryva: Android initialization failed: {error}");
         return;
     }
-    if let Err(error) = run() {
+    if let Err(error) = run_ui(Some(app)) {
         eprintln!("Oryva: startup failed: {error}");
     }
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    run_ui(#[cfg(target_os = "android")] None)
+}
+
+fn run_ui(
+    #[cfg(target_os = "android")] activity: Option<slint::android::AndroidApp>,
+) -> Result<(), Box<dyn std::error::Error>> {
     settings::default_device_name();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -1340,6 +1346,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui = MainWindow::new()?;
     ui.set_mobile(cfg!(target_os = "android"));
+    #[cfg(target_os = "android")]
+    if let Some(activity) = activity {
+        ui.on_background_task(move || {
+            // AndroidApp owns both references for this Activity's lifetime.
+            // Background the task instead of destroying the account worker.
+            let Ok(vm) = (unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) }) else { return };
+            let Ok(mut env) = vm.attach_current_thread() else { return };
+            let object = unsafe { jni::objects::JObject::from_raw(activity.activity_as_ptr().cast()) };
+            if env.call_method(&object, "moveTaskToBack", "(Z)Z", &[jni::objects::JValue::Bool(1)]).is_err() {
+                let _ = env.exception_clear();
+                eprintln!("Oryva: could not background Android task");
+            }
+        });
+    }
     locale::install(&ui);
     ui.global::<App>().set_backdrop_grain(backdrop::grain());
     if let Some((width, height)) = std::env::var("LANE_UI_WINDOW_SIZE").ok()
@@ -1759,6 +1779,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.desktop.flush_history();
         if let Err(error) = state.desktop.save_session(ui.global::<Shell>().get_expanded()) {
             eprintln!("save native session: {error}");
+        }
+        #[cfg(target_os = "android")]
+        if let Some(commands) = state.account_commands.take() {
+            let _ = commands.send(account::Command::ActivityDestroyed);
         }
         print_metrics("exit", &state);
     }

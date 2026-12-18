@@ -1344,6 +1344,7 @@ component ShortcutScopeButton inherits Rectangle {
 }
 
 export component SettingsDialog inherits Rectangle {
+    private property <bool> detail;
     in property <bool> double-click-queues;
     callback changed-track-click(bool);
     callback dismiss();
@@ -1372,19 +1373,21 @@ export component SettingsDialog inherits Rectangle {
         if Auth.crop.width > 0 { Auth.crop = @image-url(""); scope.focus(); }
         else if root.confirm-shortcut-reset { root.confirm-shortcut-reset = false; scope.focus(); }
         else if body.confirm-cache-clear { body.confirm-cache-clear = false; scope.focus(); }
+        else if Shell.mobile && self.detail { self.detail = false; scope.focus(); }
         else { root.dismiss(); }
     }
     border-radius: 24px;
     border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
     // The full-window backdrop already blurs the scene. Only legacy mode
     // adds a second blur pass under the dialog itself.
-    background: Theme.surface.transparentize(0.50);
+    background: Shell.mobile ? Theme.canvas : Theme.surface.transparentize(0.50);
     backdrop-blur: Settings.legacy-effects ? 28px : 0px;
     drop-shadow-color: #0000007a; drop-shadow-blur: Settings.legacy-effects ? 90px : 32px;
     drop-shadow-offset-y: Settings.legacy-effects ? 28px : 12px;
 
     scope := FocusScope {
         key-pressed(event) => {
+            if Shell.mobile && event.text == Key.Back { root.outside-click(); return accept; }
             if root.confirm-shortcut-reset {
                 if event.text == Key.Escape { root.confirm-shortcut-reset = false; scope.focus(); return accept; }
                 return reject;
@@ -1411,8 +1414,20 @@ export component SettingsDialog inherits Rectangle {
             return reject;
         }
         TouchArea { clicked => { root.cancel-recording(); } }
+        if Shell.mobile: HorizontalLayout {
+            y: 0px; height: 48px; padding-left: 6px; spacing: 6px;
+            ChromeButton {
+                width: 44px; height: 44px; icon: @image-url("icons/arrow-left.svg");
+                label: Language.t("Back"); clicked => { root.outside-click(); }
+            }
+            Text {
+                text: Language.t(root.detail ? Settings.title : "Settings"); font-size: 19px; font-weight: 650;
+                color: Theme.foreground; vertical-alignment: center; overflow: elide;
+            }
+        }
         Rectangle {
-            x: 0px; y: 0px; width: 248px; height: parent.height;
+            visible: !Shell.mobile || !root.detail;
+            x: 0px; y: Shell.mobile ? 48px : 0px; width: Shell.mobile ? parent.width : 248px; height: parent.height - self.y;
             Rectangle {
                 x: 13px; y: 15px; width: parent.width - 24px; height: 40px;
                 border-radius: 10px; background: Theme.foreground.transparentize(0.94);
@@ -1462,15 +1477,18 @@ export component SettingsDialog inherits Rectangle {
                             VerticalLayout {
                                 padding: 4px; spacing: 2px;
                                 for tab in group.tabs: SettingButton {
-                                    label: Language.t(tab.title); selected: tab.page == Settings.page; left-aligned: true;
+                                    label: Language.t(tab.title); selected: !Shell.mobile && tab.page == Settings.page; left-aligned: true;
                                     corner-radius: 10px; font-family: Settings.shortcut-font;
-                                    height: self.icon-size + 16px;
+                                    height: Shell.mobile ? 44px : self.icon-size + 16px;
                                     icon-size: tab.page == SettingsPage.Yandex ? 16px : 18px;
                                     text-color: self.selected ? Theme.foreground : Theme.secondary;
                                     accessible-role: AccessibleRole.tab;
                                     accessible-item-selected: self.selected;
                                     icon: root.page-icon(tab.page);
-                                    clicked => { root.cancel-recording(); Settings.select-page(tab.page); }
+                                    clicked => {
+                                        root.cancel-recording(); Settings.select-page(tab.page);
+                                        if Shell.mobile { scope.focus(); root.detail = true; body.content-y = 0px; }
+                                    }
                                 }
                             }
                         }
@@ -1479,12 +1497,15 @@ export component SettingsDialog inherits Rectangle {
             }
         }
         Rectangle {
-            x: 251px; y: 3px; width: parent.width - self.x - 3px; height: parent.height - 6px;
+            visible: !Shell.mobile || root.detail;
+            x: Shell.mobile ? 0px : 251px; y: Shell.mobile ? 48px : 3px;
+            width: Shell.mobile ? parent.width : parent.width - self.x - 3px;
+            height: parent.height - (Shell.mobile ? 48px : 6px);
             border-radius: 20px; background: Theme.surface.transparentize(0.66); clip: true;
             VerticalLayout {
-                padding-left: 24px; padding-right: 24px; padding-top: 24px;
+                padding-left: Shell.mobile ? 14px : 24px; padding-right: self.padding-left; padding-top: Shell.mobile ? 8px : 24px;
                 spacing: 14px;
-                HorizontalLayout {
+                if !Shell.mobile: HorizontalLayout {
                     spacing: 16px;
                     VerticalLayout {
                         spacing: 3px;

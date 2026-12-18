@@ -1052,6 +1052,11 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                 .iter()
                 .copied()
                 .filter_map(|page| {
+                    if cfg!(target_os = "android") && matches!(page,
+                        SettingsPage::Shortcuts | SettingsPage::Overlay | SettingsPage::Discord
+                    ) {
+                        return None;
+                    }
                     let (title, description, keywords) = tab(page);
                     let entries = match page {
                         SettingsPage::Playback => PLAYBACK,
