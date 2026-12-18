@@ -1,0 +1,1028 @@
+use crate::{MainWindow, Settings, State, publish_player};
+use oryva_core::{client_track::Track, playback_queue::PlaybackAction, player_state::Status};
+use oryva_platform::connect::{self, Event, Health, Identity, Link, now};
+use serde_json::{Value, json};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+mod mirror;
+mod replay;
+mod theme;
+use theme::Theme;
+pub(crate) use mirror::Mirror;
+
+struct Peer {
+    id: String,
+    name: String,
+    seen: u64,
+    last_message: u64,
+    phone: bool,
+}
+
+struct Session {
+    owner: Option<String>,
+    automatic: bool,
+    link: Link,
+    id: String,
+    peers: Vec<Peer>,
+    heartbeat: u64,
+    last_sent: Cell<u64>,
+    seq: u64,
+    epoch: u64,
+    clock: u64,
+    last_session: Option<u64>,
+    was_active: bool,
+    last_state: Option<Value>,
+    health: Health,
+    started: Instant,
+    restart_at: Option<Instant>,
+    replay: replay::History,
+    probe: Option<Instant>,
+    identity: Option<Rc<Identity>>,
+    device_name: String,
+    outbox: RefCell<std::collections::VecDeque<Value>>,
+    departed: Vec<(String, u64)>,
+    theme: Theme,
+    pending: Option<(String, u64, u64)>,
+}
+
+fn wire(track: &Track) -> Option<Value> {
+    if track.id.starts_with("local:") || track.only_on_device.is_some() {
+        return None;
+    }
+    let cover = if track.cover_url.starts_with("https://")
+        && track.cover_url.len() <= 384
+        && !track.cover_url.contains(['?', '@'])
+    {
+        &track.cover_url
+    } else {
+        ""
+    };
+    Some(
+        json!({"id":track.id,"title":track.title.chars().take(160).collect::<String>(),
+            "artists":track.artists.chars().take(160).collect::<String>(),"coverUrl":cover,"durationMs":track.duration_ms,
+            "explicit":track.explicit.unwrap_or(false)}),
+    )
+}
+
+fn remote_track(value: &Value) -> Option<Track> {
+    let id = value["id"].as_str()?;
+    if id.is_empty()
+        || id.len() > 200
+        || id.starts_with("local:")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+    {
+        return None;
+    }
+    let duration_ms = value["durationMs"].as_f64()?;
+    if !(0.0..=86_400_000.).contains(&duration_ms) {
+        return None;
+    }
+    // Never use a peer-provided URL for file or network access.
+    Some(Track {
+        id: id.into(),
+        title: value["title"].as_str()?.into(),
+        artists: value["artists"].as_str()?.into(),
+        duration_ms,
+        explicit: value["explicit"].as_bool(),
+        ..Default::default()
+    })
+}
+
+impl Session {
+    fn open(
+        state: &State,
+        previous: Option<&Self>,
+        code: Option<&str>,
+        settings: &Settings,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let owner = state.desktop.account_owner();
+        let identity = match previous
+            .filter(|s| s.owner.as_deref() == owner)
+            .and_then(|s| s.identity.clone())
+        {
+            Some(identity) => identity,
+            None => Rc::new(Identity::acquire(&crate::desktop::profile_dir()?, owner)?),
+        };
+        let link = match code {
+            Some(code) => connect::start(code)?,
+            None => connect::start_account(owner.ok_or("missing account")?)?,
+        };
+        let mut session = Self::new(state, link, code.is_none(), Some(identity));
+        session.device_name = settings.get_device_name().to_string();
+        session.probe(settings);
+        Ok(session)
+    }
+
+    fn new(state: &State, link: Link, automatic: bool, identity: Option<Rc<Identity>>) -> Self {
+        Self {
+            owner: state.desktop.account_owner().map(str::to_owned),
+            automatic,
+            link,
+            id: identity
+                .as_ref()
+                .map_or_else(|| "fixture-local".to_owned(), |id| id.id.clone()),
+            identity,
+            device_name: String::new(),
+            outbox: RefCell::default(),
+            departed: vec![],
+            peers: vec![],
+            health: Health::Connecting,
+            started: Instant::now(),
+            restart_at: None,
+            replay: Default::default(),
+            probe: None,
+            heartbeat: 0,
+            last_sent: Cell::new(0),
+            seq: 0,
+            epoch: 0,
+            clock: 0,
+            last_session: None,
+            was_active: false,
+            last_state: None,
+            theme: Theme::from(&state.desktop.player.preferences),
+            pending: None,
+        }
+    }
+
+    fn probe(&mut self, settings: &Settings) {
+        if self
+            .probe
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+            && self.send(settings, json!({"t":"hello","requestState":true}))
+        {
+            self.probe = Some(Instant::now());
+        }
+    }
+
+    fn drain_outbox(&self) {
+        let mut outbox = self.outbox.borrow_mut();
+        while let Some(message) = outbox.pop_front() {
+            use std::sync::mpsc::TrySendError::*;
+            if let Err(Full(message) | Disconnected(message)) = self.link.send.try_send(message) {
+                outbox.push_front(message);
+                break;
+            }
+        }
+    }
+
+    fn send(&self, settings: &Settings, mut payload: Value) -> bool {
+        // A single UI tick can flush two deliberate, identical skips. Give
+        // each frame a distinct timestamp without changing the v1 envelope.
+        let time = now().max(self.last_sent.get().saturating_add(1));
+        payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":"desktop","lastSeen":time});
+        payload["clock"] = json!(time.max(self.clock));
+        if !connect::fit_message(&mut payload) {
+            return false;
+        }
+        if self.outbox.borrow().len() >= 32 {
+            return false;
+        }
+        self.last_sent.set(time);
+        self.outbox.borrow_mut().push_back(payload);
+        self.drain_outbox();
+        true
+    }
+
+    fn refresh_epoch(&mut self, state: &State) {
+        let p = &state.desktop.player;
+        let active = matches!(p.status, Status::Playing | Status::Loading);
+        let session = p.queue().session();
+        if active && (!self.was_active || self.last_session != Some(session)) {
+            self.clock = now().max(self.clock.saturating_add(1));
+            self.epoch = self.clock;
+        }
+        self.was_active = active;
+        self.last_session = Some(session);
+    }
+
+    fn broadcast(&mut self, settings: &Settings, state: &State, force: bool) {
+        if state.mirror.is_some() {
+            if (force || now().saturating_sub(self.heartbeat) >= 25_000)
+                && self.send(settings, json!({"t":"hello","requestState":false}))
+            {
+                self.heartbeat = now();
+            }
+            return;
+        }
+        self.refresh_epoch(state);
+        let time = now();
+        let elapsed = time.saturating_sub(self.heartbeat);
+        if !force && elapsed < 1200 {
+            return;
+        }
+        let p = &state.desktop.player;
+        let track = p.queue().current().and_then(wire);
+        let status = if track.is_none() {
+            "idle"
+        } else {
+            match p.status {
+                Status::Playing => "playing",
+                Status::Loading => "loading",
+                _ => "paused",
+            }
+        };
+        let queue: Vec<_> = p
+            .queue()
+            .entries()
+            .iter()
+            .skip(p.queue().cursor().max(0) as usize)
+            .take(8)
+            .filter_map(|t| wire(t))
+            .collect();
+        let mut snapshot = json!({"track":track,"queue":queue,"status":status,
+            "positionMs":p.position_ms,"at":time,"volume":p.preferences.volume,
+            "epoch":self.epoch,"rate":p.preferences.playback_rate,"pitch":p.preferences.pitch_semitones});
+        let changed = self.last_state.as_ref().is_none_or(|old| {
+            let expected = old["positionMs"].as_f64().unwrap_or(0.0)
+                + if old["status"] == "playing" {
+                    time.saturating_sub(old["at"].as_u64().unwrap_or(time)) as f64
+                        * old["rate"].as_f64().unwrap_or(1.0)
+                } else {
+                    0.0
+                };
+            [
+                "track", "queue", "status", "volume", "epoch", "rate", "pitch",
+            ]
+            .iter()
+            .any(|key| old[*key] != snapshot[*key])
+                || (expected - p.position_ms).abs() > 2500.0
+        });
+        if !force && !changed && elapsed < 25000 {
+            return;
+        }
+        self.seq = time.max(self.seq.saturating_add(1));
+        snapshot["seq"] = json!(self.seq);
+        let message = if snapshot["track"].is_null() {
+            json!({"t":"hello","requestState":false})
+        } else {
+            json!({"t":"state","state":snapshot.clone()})
+        };
+        if self.send(settings, message) {
+            self.heartbeat = time;
+            self.last_state = Some(snapshot);
+        }
+    }
+
+    fn transfer(&mut self, settings: &Settings, state: &State, target: &str) {
+        let p = &state.desktop.player;
+        if p.queue().current().and_then(wire).is_none() {
+            settings.set_pairing_status("Select a catalog track first.".into());
+            return;
+        }
+        let queue: Vec<_> = p
+            .queue()
+            .entries()
+            .iter()
+            .skip(p.queue().cursor().max(0) as usize)
+            .take(8)
+            .filter_map(|t| wire(t))
+            .collect();
+        if !queue.is_empty()
+            && self.send(
+                settings,
+                json!({"t":"takeover","to":target,"queue":queue,
+            "index":0,"positionMs":p.position_ms,"at":now(),"playing":matches!(p.status, Status::Playing | Status::Loading),"context":null}),
+            )
+        {
+            self.pending = Some((target.to_owned(), p.queue().session(), now()));
+            settings.set_pairing_status("Transferring…".into());
+        } else {
+            settings.set_pairing_status("Couldn’t complete this step. Try again.".into());
+        }
+    }
+
+    fn receive(&mut self, ui: &MainWindow, state: &mut State, value: Value) {
+        let settings = ui.global::<Settings>();
+        let from = &value["from"];
+        let (Some(id), Some(name), Some(sent)) = (
+            from["id"].as_str(),
+            from["name"].as_str(),
+            from["lastSeen"].as_u64(),
+        ) else {
+            return;
+        };
+        if id == self.id || id.is_empty() || id.len() > 100 || sent.abs_diff(now()) > 60_000 {
+            return;
+        }
+        // A slower relay may deliver pre-disconnect presence after bye.
+        self.departed
+            .retain(|(_, at)| now().saturating_sub(*at) <= 60_000);
+        if self
+            .departed
+            .iter()
+            .any(|(peer, at)| peer == id && sent <= *at)
+        {
+            return;
+        }
+        let is_state = value["t"] == "state";
+        if is_state
+            && (!matches!(
+                value["state"]["status"].as_str(),
+                Some("playing" | "loading" | "paused")
+            ) || remote_track(&value["state"]["track"]).is_none())
+        {
+            return;
+        }
+        let addressed = value["to"] == self.id;
+        if !self.replay.accept(id, sent, addressed, &value) {
+            return;
+        }
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
+            if sent < peer.last_message {
+                // A heartbeat on the faster relay can overtake a snapshot.
+                // Apply the snapshot without rolling back the device name.
+                if !is_state {
+                    return;
+                }
+            } else {
+                peer.phone = from["kind"] == "phone";
+                peer.seen = now();
+                peer.last_message = sent;
+                peer.name = name.chars().take(40).collect();
+            }
+        } else if self.peers.len() < 32 {
+            self.peers.push(Peer {
+                id: id.into(),
+                name: name.chars().take(40).collect(),
+                seen: now(),
+                last_message: sent,
+                phone: from["kind"] == "phone",
+            });
+        } else {
+            return;
+        }
+        self.clock = self.clock.max(
+            value["clock"]
+                .as_u64()
+                .filter(|v| *v <= now() + 60_000)
+                .unwrap_or(0),
+        );
+        self.refresh_epoch(state);
+        let playing = matches!(
+            state.desktop.player.status,
+            Status::Playing | Status::Loading
+        );
+        match value["t"].as_str().unwrap_or("") {
+            "hello" => {
+                if value["requestState"] != false {
+                    self.broadcast(&settings, state, true);
+                    self.send_theme(&settings);
+                }
+            }
+            "bye" => {
+                self.peers.retain(|p| p.id != id);
+                self.replay.forget_state(id);
+                if self.departed.len() == 32 {
+                    self.departed.remove(0);
+                }
+                self.departed.push((id.into(), sent));
+                if state.mirror.as_ref().is_some_and(|r| r.id == id) {
+                    detach(ui, state);
+                }
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(target, _, _)| target == id)
+                {
+                    self.pending = None;
+                    settings.set_pairing_status(
+                        "The other device disconnected before playback transferred.".into(),
+                    );
+                }
+            }
+            "state" => {
+                let remote_epoch = value["state"]["epoch"]
+                    .as_u64()
+                    .filter(|v| *v <= now() + 60_000)
+                    .unwrap_or(0);
+                self.clock = self.clock.max(remote_epoch);
+                let confirmed = if let Some((target, session, start)) = &self.pending
+                    && target == id
+                    && *session == state.desktop.player.queue().session()
+                    && sent >= *start
+                    && now().saturating_sub(*start) < 20_000
+                    && state
+                        .desktop
+                        .player
+                        .queue()
+                        .current()
+                        .is_some_and(|t| value["state"]["track"]["id"] == t.id)
+                {
+                    // Do not cut the source audio until the target is actually playing.
+                    if playing && value["state"]["status"] != "playing" {
+                        return;
+                    }
+                    self.pending = None;
+                    true
+                } else {
+                    false
+                };
+                let active = matches!(
+                    value["state"]["status"].as_str(),
+                    Some("playing" | "loading")
+                );
+                let follow = match &state.mirror {
+                    Some(r) => {
+                        (r.id == id && remote_epoch >= r.epoch)
+                            || (active && (remote_epoch, id) > (r.epoch, r.id.as_str()))
+                    }
+                    None if playing => {
+                        active && (remote_epoch, id) > (self.epoch, self.id.as_str())
+                    }
+                    None => active || state.desktop.player.queue().current().is_none(),
+                };
+                if (confirmed || follow)
+                    && let Some(mut remote) = Mirror::snapshot(id, remote_epoch, &value["state"])
+                {
+                    if playing {
+                        state.desktop.toggle();
+                    }
+                    self.was_active = false;
+                    if let Some(old) = &mut state.mirror
+                        && old.id == id
+                    {
+                        remote.commands = std::mem::take(&mut old.commands);
+                        remote.overloaded = old.overloaded;
+                        remote.unmuted = old.unmuted;
+                    }
+                    let missing = remote
+                        .queue
+                        .iter()
+                        .filter(|t| state.index_of(&t.id).is_none())
+                        .cloned()
+                        .collect();
+                    state.register_tracks(missing);
+                    state.mirror = Some(remote);
+                    if confirmed {
+                        settings.set_pairing_status("Playback transferred.".into());
+                        ui.global::<crate::App>().set_devices_open(false);
+                    }
+                    publish_player(ui, state);
+                }
+            }
+            "theme-settings" => {
+                let prefs = &mut state.desktop.player.preferences;
+                if !theme::merge(prefs, &value["settings"]) { return; }
+                self.theme = Theme::from(&*prefs);
+                crate::settings::publish(ui, prefs);
+                state.save_playback_preferences(ui);
+            }
+            "takeover" if addressed => {
+                let Some(tracks) = value["queue"].as_array().filter(|q| q.len() <= 8) else {
+                    return;
+                };
+                let Some(index) = value["index"]
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                else {
+                    return;
+                };
+                let Some(queue) = tracks.iter().map(remote_track).collect::<Option<Vec<_>>>()
+                else {
+                    return;
+                };
+                if index >= queue.len() {
+                    return;
+                }
+                let pos = value["positionMs"].as_f64().unwrap_or(0.0).max(0.0);
+                let transit = if value["playing"] == true {
+                    now()
+                        .saturating_sub(value["at"].as_u64().unwrap_or_else(now))
+                        .min(10_000) as f64
+                } else {
+                    0.0
+                };
+                self.was_active = false;
+                detach(ui, state);
+                state
+                    .desktop
+                    .play_tracks_at(queue, index, "connect", pos + transit);
+                if value["playing"] == false && state.desktop.player.status == Status::Loading {
+                    state.desktop.toggle();
+                }
+                publish_player(ui, state);
+                self.broadcast(&settings, state, true);
+            }
+            "cmd" if addressed && state.mirror.is_none() => {
+                let action = &value["action"];
+                match action["type"].as_str().unwrap_or("") {
+                    "toggle" => state.desktop.toggle(),
+                    "play" | "pause" => {
+                        if playing != (action["type"] == "play") {
+                            state.desktop.toggle();
+                        }
+                    }
+                    "next" => state.desktop.skip(true, false),
+                    "prev" => state.desktop.skip(false, false),
+                    "seek" => {
+                        if let Some(ms) = action["positionMs"].as_f64() {
+                            let fraction = ms / state.desktop.player.duration_ms.max(1.);
+                            state.desktop.seek(fraction.clamp(0., 1.) as f32);
+                        }
+                    }
+                    "volume" => {
+                        if let Some(v) = action["volume"].as_f64() {
+                            state.desktop.set_volume(v.clamp(0., 1.) as f32);
+                        }
+                    }
+                    "rate" | "pitch" => {
+                        let p = &mut state.desktop.player.preferences;
+                        if let Some(v) = action["rate"].as_f64() {
+                            p.set_playback_rate(v);
+                        }
+                        if let Some(v) = action["semitones"].as_f64() {
+                            p.set_pitch_semitones(v);
+                        }
+                        state.desktop.sync_effects();
+                        crate::effects::publish(
+                            ui,
+                            &state.desktop.player.preferences,
+                            &mut state.effects_view,
+                        );
+                        state.save_playback_preferences(ui);
+                    }
+                    "load" => {
+                        let Some(tracks) = action["queue"].as_array().filter(|q| q.len() <= 8)
+                        else {
+                            return;
+                        };
+                        let Some(queue) =
+                            tracks.iter().map(remote_track).collect::<Option<Vec<_>>>()
+                        else {
+                            return;
+                        };
+                        let Some(index) = action["index"]
+                            .as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|&i| i < queue.len())
+                        else {
+                            return;
+                        };
+                        state.desktop.play_tracks(queue, index, "connect");
+                    }
+                    "reorder" => {
+                        let Some(from) = action["fromIndex"]
+                            .as_i64()
+                            .and_then(|v| i32::try_from(v).ok())
+                            .filter(|v| *v >= 0)
+                        else {
+                            return;
+                        };
+                        let Some(to) = action["toIndex"]
+                            .as_i64()
+                            .and_then(|v| i32::try_from(v).ok())
+                            .filter(|v| *v >= 0)
+                        else {
+                            return;
+                        };
+                        let _ = state.desktop.player.edit_queue(0.0, |queue| {
+                            let start = queue.cursor().saturating_add(1);
+                            queue.reorder(start.saturating_add(from), start.saturating_add(to));
+                            PlaybackAction::Unchanged
+                        });
+                        state.shown_queue_session = None;
+                    }
+                    "transfer" => {
+                        if let Some(to) = action["to"].as_str()
+                            && self.peers.iter().any(|p| p.id == to)
+                        {
+                            self.transfer(&settings, state, to);
+                        }
+                    }
+                    _ => return,
+                }
+                publish_player(ui, state);
+                self.broadcast(&settings, state, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn send_theme(&self, settings: &Settings) {
+        if self.theme.preference_version > 0 {
+            self.send(settings, json!({"t":"theme-settings","settings":self.theme}));
+        }
+    }
+
+    fn select(&mut self, settings: &Settings, state: &State, index: i32) {
+        let target = if index == -1 {
+            self.id.clone()
+        } else if let Some(peer) = self.peers.get(index as usize) {
+            peer.id.clone()
+        } else {
+            return;
+        };
+        if let Some(remote) = &state.mirror {
+            if target != remote.id {
+                self.send(
+                    settings,
+                    json!({"t":"cmd","to":remote.id,"action":{"type":"transfer","to":target}}),
+                );
+            }
+        } else if target != self.id {
+            self.transfer(settings, state, &target);
+        }
+    }
+
+    fn flush(&self, settings: &Settings, remote: &mut Mirror) {
+        if std::mem::take(&mut remote.overloaded) {
+            settings.set_pairing_status("Couldn’t complete this step. Try again.".into());
+        }
+        while let Some(action) = remote.commands.first() {
+            if !self.send(settings, json!({"t":"cmd","to":remote.id,"action":action})) {
+                settings.set_pairing_status(
+                    "Unable to reach the server. Please check your connection.".into(),
+                );
+                break;
+            }
+            remote.commands.remove(0);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.identity.is_some() {
+            // Never read a replacement account's preferences for the old channel.
+            let time = now().max(self.last_sent.get().saturating_add(1));
+            let _ = self
+                .link
+                .send
+                .try_send(json!({"t":"bye", "clock":time.max(self.clock),
+                "from":{"id":self.id,"name":self.device_name,"kind":"desktop","lastSeen":time}}));
+        }
+    }
+}
+
+fn detach(ui: &MainWindow, state: &mut State) {
+    if state.mirror.take().is_some() {
+        state.effects_view = Default::default();
+        ui.global::<Settings>().set_playing_peer(-1);
+        publish_player(ui, state);
+    }
+}
+
+pub(super) fn clear(settings: &Settings) {
+    settings.set_connect_channel("".into());
+    settings.set_connect_linked(false);
+    settings.set_peer_phones(ModelRc::default());
+    settings.set_playing_peer(-1);
+    settings.set_peers(ModelRc::default());
+    settings.set_pairing_code("".into());
+    settings.set_pairing_status("".into());
+}
+
+/// Exercise the production receiver and its state responses against the PCM
+/// fixture without opening a network connection or using an account.
+pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
+    let (link, replies) = Link::fixture(8);
+    let mut session = Session::new(state, link, false, None);
+    let peer = json!({"id":"fixture","name":"Fixture","lastSeen":now()});
+    let local = session.id.clone();
+    let command = |action: Value| json!({"t":"cmd","from":peer,"to":local,"action":action});
+    let mut wrong = command(json!({"type":"pause"}));
+    wrong["to"] = json!("elsewhere");
+    session.receive(ui, state, wrong);
+    assert!(replies.try_recv().is_err());
+    assert_eq!(state.desktop.player.status, Status::Playing);
+    let mut remote = json!({"t":"state","from":peer,"state":{
+        "track":wire(state.desktop.player.queue().current().unwrap()),
+        "status":"paused","seq":5,"epoch":now()+1000}});
+    session.receive(ui, state, remote.clone());
+    remote["state"]["status"] = json!("playing");
+    remote["state"]["seq"] = json!(4);
+    session.receive(ui, state, remote);
+    assert_eq!(state.desktop.player.status, Status::Playing);
+    for action in [
+        json!({"type":"pause"}),
+        json!({"type":"pause"}),
+        json!({"type":"volume","volume":0.25}),
+        json!({"type":"seek","positionMs":3000}),
+    ] {
+        session.receive(ui, state, command(action));
+        let reply = replies.try_recv().expect("missing Connect state response");
+        assert_eq!(reply["state"]["status"], "paused");
+    }
+    let app = ui.global::<crate::App>();
+    assert!(!app.get_playing());
+    assert!((app.get_volume() - 0.25).abs() < 0.001);
+    assert!((state.desktop.player.position_ms - 3000.).abs() < 2.);
+    let settings = ui.global::<Settings>();
+    let track =
+        json!({"id":"fixture:phone","title":"Remote track","artists":"Fixture","durationMs":12000});
+    let snapshot = json!({"t":"state","from":peer,"state":{
+        "track":track,"queue":[track,wire(state.desktop.player.queue().current().unwrap())],
+        "positionMs":6000,"volume":0.75,"status":"playing","seq":6,"epoch":now()+2000}});
+    // A faster presence relay overtakes the snapshot after reconnection.
+    session.peers.clear();
+    let mut heartbeat = peer.clone();
+    heartbeat["lastSeen"] = json!(peer["lastSeen"].as_u64().unwrap() + 1);
+    heartbeat["name"] = json!("Renamed");
+    session.receive(ui, state, json!({"t":"hello","from":heartbeat,"requestState":false}));
+    session.receive(ui, state, snapshot.clone());
+    assert_eq!(session.peers.len(), 1);
+    assert_eq!(session.peers[0].name, "Renamed");
+    assert_eq!(app.get_now_title(), "Remote track");
+    assert!(app.get_playing());
+    assert_eq!(state.mirror.as_ref().unwrap().queue.len(), 2);
+    // The phone is the active device: Discord must follow it, not the local
+    // queue that was paused when the snapshot arrived.
+    let (device, track, transport) = crate::discord::active_snapshot(state).expect("discord presence");
+    assert_eq!(device, "fixture");
+    assert_eq!(track, "fixture:phone");
+    assert_eq!(transport, crate::discord::PresenceState::Playing);
+    let local_count = state.desktop.player.queue().entries().len();
+    let local_session = state.desktop.player.queue().session();
+    state.enqueue(&[0], true);
+    assert!(state.remote_notice_until.is_some());
+    state.play_selection(vec![Track { id: "local:test".into(), ..Track::default() }], 0, "local");
+    assert!(state.mirror.as_ref().unwrap().commands.is_empty());
+    let tracks = (0..30).map(|i| Track {
+        id: format!("fixture:{i}"), title: "Test".into(), ..Track::default()
+    }).collect();
+    state.shuffle_selection(tracks, "mix");
+    session.flush(&settings, state.mirror.as_mut().unwrap());
+    let load = replies.try_recv().unwrap();
+    assert_eq!(load["action"]["type"], "load");
+    assert_eq!(load["action"]["queue"].as_array().unwrap().len(), 8);
+    assert_eq!(state.desktop.player.queue().entries().len(), local_count);
+    assert_eq!(state.desktop.player.queue().session(), local_session);
+    let remote = state.mirror.as_mut().unwrap();
+    remote.toggle();
+    remote.seek(0.25);
+    remote.seek(0.5);
+    remote.volume(0.8);
+    session.flush(&settings, remote);
+    for kind in ["pause", "seek", "volume"] {
+        let cmd = replies.try_recv().unwrap();
+        assert_eq!(cmd["to"], "fixture");
+        assert_eq!(cmd["action"]["type"], kind);
+        if kind == "seek" {
+            assert_eq!(cmd["action"]["positionMs"], 6000.);
+        }
+    }
+    let mut paused = snapshot;
+    paused["state"]["status"] = json!("paused");
+    paused["state"]["seq"] = json!(7);
+    session.receive(ui, state, paused);
+    assert!(!app.get_playing() && state.mirror.is_some());
+    let (device, track, transport) = crate::discord::active_snapshot(state).expect("discord presence");
+    assert_eq!(device, "fixture", "a paused phone must not fall back to the stale local player");
+    assert_eq!(track, "fixture:phone");
+    assert_eq!(transport, crate::discord::PresenceState::Paused);
+    session.select(&settings, state, -1);
+    let request = replies.try_recv().unwrap();
+    assert_eq!(request["to"], "fixture");
+    assert_eq!(request["action"], json!({"type":"transfer","to":local}));
+    session.receive(ui, state, json!({"t":"bye","from":heartbeat}));
+    assert!(state.mirror.is_none());
+    assert_eq!(crate::discord::active_snapshot(state).map(|(device, _, _)| device).as_deref(), Some("local"));
+    session.receive(ui, state, json!({"t":"hello","from":peer}));
+    assert!(
+        session.peers.is_empty(),
+        "delayed presence resurrected a departed peer"
+    );
+    for n in 0..12 {
+        assert!(session.send(&settings, json!({"t":"cmd","action":{"type":"next","n":n}})));
+    }
+    for n in 0..12 {
+        session.drain_outbox();
+        assert_eq!(replies.try_recv().unwrap()["action"]["n"], n);
+    }
+    assert_eq!(app.get_now_index(), 1);
+    assert!((app.get_volume() - 0.25).abs() < 0.001);
+    assert!((state.desktop.player.position_ms - 3000.).abs() < 2.);
+}
+
+pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account: bool) -> Timer {
+    let active = Rc::new(RefCell::new(None::<Session>));
+    let settings = ui.global::<Settings>();
+    settings.on_pair({
+        let active = active.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        move |input| {
+            let Some(ui) = weak.upgrade() else { return };
+            let settings = ui.global::<Settings>();
+            if input.is_empty() {
+                detach(&ui, &mut state.borrow_mut());
+                active.borrow_mut().take();
+                clear(&settings);
+                return;
+            }
+            let Some(code) = connect::code(&input) else {
+                settings.set_pairing_status("That code doesn't look right".into());
+                return;
+            };
+            if settings.get_pairing_code().as_str() == code
+                && active
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.owner.as_deref() == state.borrow().desktop.account_owner())
+            {
+                return;
+            }
+            let Ok(session) = Session::open(
+                &state.borrow(),
+                active.borrow().as_ref(),
+                Some(&code),
+                &settings,
+            ) else {
+                settings.set_pairing_status(
+                    "Unable to reach the server. Please check your connection.".into(),
+                );
+                return;
+            };
+            detach(&ui, &mut state.borrow_mut());
+            clear(&settings);
+            settings.set_pairing_code(code.into());
+            settings.set_connect_channel(session.link.fingerprint.as_str().into());
+            settings.set_pairing_status("Connecting…".into());
+            *active.borrow_mut() = Some(session);
+        }
+    });
+    settings.on_transfer({
+        let active = active.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        move |index| {
+            let mut active = active.borrow_mut();
+            if let Some(session) = active.as_mut()
+                && let Some(ui) = weak.upgrade()
+                && session.health == Health::Connected
+                && session.owner.as_deref() == state.borrow().desktop.account_owner()
+            {
+                session.select(&ui.global::<Settings>(), &state.borrow(), index);
+            }
+        }
+    });
+    let timer = Timer::default();
+    let weak = ui.as_weak();
+    let mut retry_at = 0;
+    timer.start(TimerMode::Repeated, Duration::from_millis(180), move || {
+        let mut active = active.borrow_mut();
+        let Some(ui) = weak.upgrade() else { return };
+        let settings = ui.global::<Settings>();
+        {
+            let mut state = state.borrow_mut();
+            let owner = state.desktop.account_owner().map(str::to_owned);
+            let locked = state.session_restore_error || ui.global::<crate::Auth>().get_locked();
+            let auto = allow_account && state.desktop.player.preferences.connect_account && !locked;
+            // Drop old event queues before draining anything for a new owner.
+            if active.as_ref().is_some_and(|s| locked || s.owner != owner || (s.automatic && !auto)) {
+                active.take();
+                detach(&ui, &mut state);
+                clear(&settings);
+                retry_at = 0;
+            }
+            if auto && active.is_none() && now() >= retry_at && owner.is_some() {
+                match Session::open(&state, None, None, &settings) {
+                    Ok(session) => {
+                        settings.set_connect_channel(session.link.fingerprint.as_str().into());
+                        *active = Some(session);
+                        settings.set_connect_linked(false);
+                        settings.set_pairing_status("Connecting…".into());
+                    }
+                    Err(_) => {
+                        settings.set_pairing_status("Unable to reach the server. Please check your connection.".into());
+                        retry_at = now() + 30_000;
+                    }
+                }
+            }
+        }
+        let Some(session) = active.as_mut() else { return };
+        // A stopped worker is different from a transient relay outage. Reopen
+        // the original channel only after the owner/lock checks above.
+        if let Some(deadline) = session.restart_at {
+            if Instant::now() < deadline {
+                return;
+            }
+            let link = if session.automatic {
+                let Some(owner) = session.owner.as_deref() else { return };
+                connect::start_account(owner)
+            } else {
+                let code = settings.get_pairing_code();
+                if code.is_empty() {
+                    active.take();
+                    clear(&settings);
+                    return;
+                }
+                connect::start(code.as_str())
+            };
+            let Ok(link) = link else {
+                session.restart_at = Some(Instant::now() + Duration::from_secs(30));
+                return;
+            };
+            session.link = link;
+            session.restart_at = None;
+            session.health = Health::Connecting;
+            session.started = Instant::now();
+            session.probe = None;
+            settings.set_pairing_status("Connecting…".into());
+        }
+        let mut changed = false;
+        session.drain_outbox();
+        let mut sync = false;
+        for _ in 0..32 {
+            let event = match session.link.events.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    session.restart_at = Some(Instant::now() + Duration::from_secs(6));
+                    session.health = Health::Offline;
+                    session.pending = None;
+                    session.peers.clear();
+                    session.outbox.get_mut().clear();
+                    detach(&ui, &mut state.borrow_mut());
+                    settings.set_connect_linked(false);
+                    settings.set_peer_phones(ModelRc::default());
+                    settings.set_peers(ModelRc::default());
+                    settings.set_pairing_status("Offline · Retrying…".into());
+                    return;
+                }
+            };
+            match event {
+                Event::Status(health) => {
+                    changed |= health != session.health;
+                    session.health = health;
+                    sync = health == Health::Connected;
+                    if !sync {
+                        session.pending = None;
+                        session.peers.clear();
+                    }
+                }
+                Event::Incoming(value) if session.health == Health::Connected => {
+                    session.receive(&ui, &mut state.borrow_mut(), value);
+                    changed = true;
+                }
+                Event::Incoming(_) => {}
+            }
+        }
+        if session.health == Health::Connecting && session.started.elapsed() >= Duration::from_secs(12) {
+            session.health = Health::Offline;
+            changed = true;
+        }
+        let online = session.health == Health::Connected;
+        if !online {
+            session.probe(&settings);
+        } else {
+            let name = settings.get_device_name();
+            if sync || name.as_str() != session.device_name {
+                session.device_name = name.to_string();
+                session.send(&settings, json!({"t":"hello","requestState":true}));
+                session.broadcast(&settings, &state.borrow(), true);
+                session.send_theme(&settings);
+            }
+            if let Some(remote) = &mut state.borrow_mut().mirror {
+                session.flush(&settings, remote);
+                if remote.needs_snapshot(session.probe) {
+                    session.probe(&settings);
+                }
+            }
+        }
+        let old = session.peers.len();
+        session.peers.retain(|p| now().saturating_sub(p.seen) < 150_000);
+        let mut state = state.borrow_mut();
+        if state.mirror.as_ref().is_some_and(|r| !session.peers.iter().any(|p| p.id == r.id)) {
+            detach(&ui, &mut state);
+        }
+        if changed || old != session.peers.len() {
+            settings.set_connect_linked(online);
+            session.peers.sort_by_cached_key(|p| p.name.to_lowercase());
+            settings.set_peer_phones(ModelRc::new(VecModel::from(session.peers.iter().map(|p| p.phone).collect::<Vec<_>>())));
+            settings.set_peers(ModelRc::new(VecModel::from(session.peers.iter().map(|p| p.name.as_str().into()).collect::<Vec<_>>())));
+            settings.set_pairing_status(if !online {
+                match session.health {
+                    Health::Connecting => "Connecting…",
+                    Health::RateLimited => "Rate limited · Retrying…",
+                    _ => "Offline · Retrying…",
+                }
+            } else if session.pending.is_some() {
+                "Transferring…"
+            } else if session.peers.is_empty() {
+                if session.automatic { "No other devices online. Open Oryva on another device signed in to this account." }
+                else { "Use the same code on all your devices. Anyone with the code can control your playback, so keep it to yourself." }
+            } else { "Connected" }.into());
+        }
+        settings.set_playing_peer(state.mirror.as_ref().and_then(|r| session.peers.iter().position(|p| p.id == r.id)).map_or(-1, |i| i as i32));
+        if session.pending.as_ref().is_some_and(|(_, _, start)| now().saturating_sub(*start) >= 20_000) {
+            session.pending = None;
+            settings.set_pairing_status("Couldn’t complete this step. Try again.".into());
+        }
+        if online {
+            session.broadcast(&settings, &state, false);
+        }
+        let prefs = &state.desktop.player.preferences;
+        if !session.theme.matches(prefs) {
+            session.theme = Theme::from(prefs);
+            if online { session.send_theme(&settings); }
+        }
+    });
+    timer
+}

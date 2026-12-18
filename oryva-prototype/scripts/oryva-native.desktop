@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Oryva Native 2.0.0 (Dev)
+Comment=Oryva music player
+Comment[ru]=Музыкальный плеер Oryva
+Exec=oryva-native
+TryExec=oryva-native
+Icon=oryva-native
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true

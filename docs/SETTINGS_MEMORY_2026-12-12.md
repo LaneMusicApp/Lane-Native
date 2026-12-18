@@ -1,4 +1,4 @@
-# Lane Native: Linux settings and memory check, 12 December 2026
+# Oryva Native: Linux settings and memory check, 12 December 2026
 
 Release builds `ab8fde1` (combined settings and playback) and `bfad349`
 (optimized), Rust 1.99.1, Linux 7.3.8 x86_64, headless Weston 15 with the
@@ -25,21 +25,21 @@ memory consumption, authenticated playback performance or an Electron comparison
 
 ## Reproduction
 
-From `lane-prototype/`, build each revision with
-`cargo build --locked --release -p lane-ui -j 2`, saving the first executable
-as `target/release/lane-before` on the **same filesystem** as the second.
+From `oryva-prototype/`, build each revision with
+`cargo build --locked --release -p oryva-ui -j 2`, saving the first executable
+as `target/release/oryva-before` on the **same filesystem** as the second.
 Use a private headless display:
 
 ```sh
-weston --backend=headless-backend.so --renderer=gl --socket=lane-measure-gl \
+weston --backend=headless-backend.so --renderer=gl --socket=oryva-measure-gl \
   --width=1600 --height=960 --idle-time=0
 ```
 
 In another terminal:
 
 ```sh
-env -u DISPLAY WAYLAND_DISPLAY=lane-measure-gl python3 scripts/profile-memory.py \
-  target/release/lane-before target/release/lane-ui
+env -u DISPLAY WAYLAND_DISPLAY=oryva-measure-gl python3 scripts/profile-memory.py \
+  target/release/oryva-before target/release/oryva-ui
 ```
 
 The script warms both executable files and alternates launch order. It reads
@@ -47,7 +47,7 @@ The script warms both executable files and alternates launch order. It reads
 per-run medians from 2 seconds until the configured deadline (4.5 seconds
 for Home and Library, 12 seconds for Settings). Peaks include startup.
 Settings exercises real wheel events in both panes and eight tab selections;
-incomplete runs fail. Only Lane is sampled, not the compositor. An initial
+incomplete runs fail. Only Oryva is sampled, not the compositor. An initial
 comparison between tmpfs and Btrfs was discarded because executable mappings
 were not comparable.
 

@@ -1,12 +1,12 @@
-# Lane desktop page parity audit — 2026-12-10
+# Oryva desktop page parity audit — 2026-12-10
 
 Reference: Electron/React main revision `e88f753ffe4ad9a0bfa1f9ce0ae5b0eb3b27ef58` (original source, paths below).
-Native baseline: [Rust/Slint main 2143757](https://github.com/flufi230/Lane-Native/tree/2143757795775e9c4948a39923ad161bb87d5abe).
-Scope: source comparison of routes, rendered sections, callbacks and data flows, not a measured screenshot comparison. Linux, Windows and macOS completed the baseline [Native Rust CI](https://github.com/flufi230/Lane-Native/actions/runs/48500556160), including library launch, local WAV import/reopen and the macOS window regression. Android debug [CI](https://github.com/flufi230/Lane-Native/actions/runs/48500556057) passed; it is not the full mobile product. Live authenticated provider, physical audio and visual acceptance remain open. No percentages are implied by this audit.
+Native baseline: [Rust/Slint main 2143757](https://github.com/flufi230/Oryva-Native/tree/2143757795775e9c4948a39923ad161bb87d5abe).
+Scope: source comparison of routes, rendered sections, callbacks and data flows, not a measured screenshot comparison. Linux, Windows and macOS completed the baseline [Native Rust CI](https://github.com/flufi230/Oryva-Native/actions/runs/48500556160), including library launch, local WAV import/reopen and the macOS window regression. Android debug [CI](https://github.com/flufi230/Oryva-Native/actions/runs/48500556057) passed; it is not the full mobile product. Live authenticated provider, physical audio and visual acceptance remain open. No percentages are implied by this audit.
 
 ## Page matrix
 
-Native UI sources: `lane-prototype/lane-ui/ui/app.slint`, `chrome.slint`, `login.slint`; data/controller source files are under `lane-prototype/lane-ui/src/`. Original paths below are relative to the reference repository.
+Native UI sources: `oryva-prototype/oryva-ui/ui/app.slint`, `chrome.slint`, `login.slint`; data/controller source files are under `oryva-prototype/oryva-ui/src/`. Original paths below are relative to the reference repository.
 
 | Screen / original route | Present in native | Concrete gaps and acceptance criteria |
 |---|---|---|
@@ -38,11 +38,11 @@ Native UI sources: `lane-prototype/lane-ui/ui/app.slint`, `chrome.slint`, `login
 6. **P1 Settings and player:** implement original tabs incrementally, finish functional speed/pitch, provider cascade, lyrics, comments and Connect, with device/audio acceptance.
 7. **P2 Visual and platform acceptance:** capture both apps in the same viewport and scale (1200x780 at 1x, then 1280x820 and HiDPI), same synthetic content and state, compare matching components on Linux/Windows/macOS; reference screenshots for Home, Search, Library, Liked Songs, History, Local, artist, album, playlist, login, profiles, settings, mini/fullscreen. Record actual dimensions/visual differences and interaction traces, no invented pixel scores. Mobile layouts and signed upgrade remain separate gates.
 
-No stable release or production API changes are authorized by an audit; existing stable Lane remains the reference. 
+No stable release or production API changes are authorized by an audit; existing stable Oryva remains the reference. 
 
 ## Desktop settings follow-up
 
-Scope: Electron/React 1.8.19 source at the revision above versus the current Native working tree (`lane-ui/ui/settings.slint`, `lane-ui/ui/app.slint`, `lane-ui/src/settings.rs`). Includes settings opened from the desktop frame and the `/settings/:tab?` route. The route uses `SettingsPageFrame`; its phone layout puts the list and the selected tab on separate screens. The desktop sidebar opens `SettingsModal` through the modal store and does not change the route.
+Scope: Electron/React 1.8.19 source at the revision above versus the current Native working tree (`oryva-ui/ui/settings.slint`, `oryva-ui/ui/app.slint`, `oryva-ui/src/settings.rs`). Includes settings opened from the desktop frame and the `/settings/:tab?` route. The route uses `SettingsPageFrame`; its phone layout puts the list and the selected tab on separate screens. The desktop sidebar opens `SettingsModal` through the modal store and does not change the route.
 
 | Group / tab | Electron controls and deeper states | Native gap |
 |---|---|---|
@@ -54,7 +54,7 @@ Scope: Electron/React 1.8.19 source at the revision above versus the current Nat
 | Integrations / YouTube | Account card, prompt, playback and Library sync | Uses an existing linked session. First-time provider authorization and live playback require separate testing. |
 | Integrations / Yandex Music | Account import, cancel, optional likes, visibility, progress and results | Existing linked session required. Matching, review and save are wired to the account worker; live verification pending. |
 | Integrations / Spotify | Account and Exportify CSV imports | Native handles CSV selection, review, import and visibility. Direct Spotify account authorization remains open. |
-| Integrations / Lane Connect | Theme sync, device name, online device list, transfer, account discovery and manual pairing | Session-only manual pairing, encrypted messages and playback transfer are wired. Account discovery and two-device acceptance remain open. |
+| Integrations / Oryva Connect | Theme sync, device name, online device list, transfer, account discovery and manual pairing | Session-only manual pairing, encrypted messages and playback transfer are wired. Account discovery and two-device acceptance remain open. |
 | Integrations / Discord RPC | Presence, display preset, progress, artwork, paused status and buttons | Opt-in desktop IPC; verify against a running Discord client. |
 | Application / Profile | Crop, edit, share, social lists, favorite music and sign-out | See profile rows above. Upload and sharing need authenticated verification. |
 | Application / Cache & Storage | Usage split, free space, downloads and cache limits, local page and folders, cleanup | Separate liked-song downloads and streaming cache, usage chart, folder actions and confirmation. Cache `0` still means Off. Verify actual downloads and quota transitions on device. |

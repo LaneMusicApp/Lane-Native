@@ -1,0 +1,2313 @@
+//! Public catalog and media transports already used by the original Oryva client.
+
+#[path = "music_search.rs"]
+mod music_search;
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
+
+use crate::chart_match;
+
+use oryva_core::{catalog, client_track::Track};
+use reqwest::{
+    Url,
+    blocking::{Client, RequestBuilder, Response},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+const ORYVA_API: &str = "https://oryva-account-api.nidenseekn.workers.dev";
+const ORYVA_PUBLIC_API: &str = "https://oryva-app.site";
+const AUDIUS_API: &str = "https://api.audius.co/v1";
+const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
+const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
+
+pub(crate) fn yandex_full_cover(url: &str) -> Option<String> {
+    static SIZE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^https://avatars(?:\.mds)?\.yandex\.(?:net|ru)/get-music-content/[^?#]+/([0-9]+)x([0-9]+)([?#].*)?$").unwrap()
+    });
+    let m = SIZE.captures(url)?;
+    if m[1] != m[2] || m[1].parse::<u32>().ok()? >= 600 { return None; }
+    Some(format!("{}600x600{}", &url[..m.get(1)?.start()], &url[m.get(2)?.end()..]))
+}
+
+#[test]
+fn upgrades_only_small_square_yandex_artwork() {
+    let base = "https://avatars.mds.yandex.net/get-music-content/42/foo/";
+    assert_eq!(yandex_full_cover(&format!("{base}100x100?a=1")), Some(format!("{base}600x600?a=1")));
+    for suffix in ["900x900", "100x200", "100x100/other"] {
+        assert!(yandex_full_cover(&format!("{base}{suffix}")).is_none());
+    }
+    assert!(yandex_full_cover("https://cdn.invalid/get-music-content/a/50x50").is_none());
+}
+pub const COUNTRY_TRACKS: usize = 25;
+pub const TREND_TRACKS: usize = 30;
+
+#[derive(Debug)]
+pub struct AppleFeed {
+    pub songs: Vec<AppleSong>,
+    pub stale: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MixSource {
+    Chart,
+    Stale,
+    Search,
+}
+
+fn load_apple(request: RequestBuilder, size: usize) -> Result<AppleFeed, String> {
+    #[derive(Deserialize)]
+    struct Response {
+        feed: Feed,
+        #[serde(default)]
+        stale: bool,
+    }
+    #[derive(Deserialize)]
+    struct Feed {
+        results: Vec<serde_json::Value>,
+    }
+    let response: Response = json(request, "Apple Music charts")?;
+    let mut seen = HashSet::new();
+    let songs: Vec<_> = response
+        .feed
+        .results
+        .into_iter()
+        .filter_map(|row| serde_json::from_value::<AppleSong>(row).ok())
+        .filter(|song| {
+            !song.id.trim().is_empty()
+                && !song.title.trim().is_empty()
+                && seen.insert(song.id.clone())
+        })
+        .take(size)
+        .map(|mut song| {
+            if let Some((base, file)) = song.cover.rsplit_once('/')
+                && let Some((size, extension)) = file.rsplit_once('.')
+                && size.ends_with("bb")
+                && matches!(extension, "jpg" | "png" | "webp")
+            {
+                song.cover = format!("{base}/300x300bb.{extension}");
+            }
+            song
+        })
+        .collect();
+    if songs.is_empty() {
+        Err("Apple Music chart is empty".into())
+    } else {
+        Ok(AppleFeed {
+            songs,
+            stale: response.stale,
+        })
+    }
+}
+
+fn require_country_tracks(mut tracks: Vec<Track>) -> Result<Vec<Track>, String> {
+    let mut seen = HashSet::new();
+    tracks.retain(|track| !track.id.is_empty()
+        && track.catalog_unavailable != Some(true)
+        && track.only_on_device.is_none()
+        && seen.insert(track.id.clone()));
+    if tracks.len() < COUNTRY_TRACKS {
+        return Err(format!("Only {} of {COUNTRY_TRACKS} playable tracks found", tracks.len()));
+    }
+    tracks.truncate(COUNTRY_TRACKS);
+    Ok(tracks)
+}
+
+#[cfg(test)]
+mod country_mix_tests {
+    use super::*;
+
+    #[test]
+    fn country_mix_requires_thirty_tracks_and_caps_extra_results() {
+        let tracks = |count| (0..count).map(|n| Track {
+            id: n.to_string(), ..Track::default()
+        }).collect::<Vec<_>>();
+        assert!(require_country_tracks(tracks(COUNTRY_TRACKS - 1)).is_err());
+        assert_eq!(require_country_tracks(tracks(COUNTRY_TRACKS)).unwrap().len(), COUNTRY_TRACKS);
+        assert_eq!(require_country_tracks(tracks(COUNTRY_TRACKS + 2)).unwrap().len(), COUNTRY_TRACKS);
+        let mut duplicates = tracks(COUNTRY_TRACKS);
+        let first_id = duplicates[0].id.clone();
+        duplicates[1].id = first_id;
+        assert!(require_country_tracks(duplicates).is_err());
+    }
+}
+
+fn extend_country(tracks: &mut Vec<Track>, candidates: impl IntoIterator<Item = Track>) {
+    let mut seen: HashSet<_> = tracks.iter().map(|track| track.id.clone()).collect();
+    tracks.extend(candidates.into_iter()
+        .filter(|track| chart_match::is_playable(track) && track.duration_ms <= 900_000.0 && seen.insert(track.id.clone()))
+        .take(COUNTRY_TRACKS.saturating_sub(tracks.len())));
+}
+
+/// Opt-in local diagnostics. Never emit request URLs, headers, tokens or bodies.
+pub fn playback_debug(args: std::fmt::Arguments<'_>) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var("ORYVA_PLAYBACK_DEBUG").as_deref() == Ok("1")) {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let us = START.get_or_init(Instant::now).elapsed().as_micros();
+        eprintln!("ORYVA_PLAYBACK {args} monotonic_us={us}");
+    }
+}
+
+pub fn encode_id(id: &str) -> String {
+    let mut url = Url::parse("https://example.invalid").expect("valid base URL");
+    url.query_pairs_mut().append_pair("id", id);
+    url.query().unwrap_or_default().trim_start_matches("id=").replace('+', "%20")
+}
+
+pub fn public_playlist_target(input: &str) -> Option<String> {
+    let input = input.trim();
+    if let Ok(url) = Url::parse(input) {
+        if !matches!(url.scheme(), "http" | "https") || url.host_str() != Some("oryva-app.site") {
+            return None;
+        }
+        if let Some(token) = url.path().strip_prefix("/s/").filter(|token| valid_id(token)) {
+            return Some(format!("share:{token}"));
+        }
+        return url.query_pairs().find(|(key, value)| key == "id" && valid_id(value))
+            .map(|(_, value)| value.into_owned());
+    }
+    valid_id(input).then(|| input.to_owned())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicProfile {
+    #[serde(flatten)]
+    pub social: oryva_core::account::Profile,
+    pub display_name: Option<String>,
+    pub bio: Option<String>,
+    pub avatar_url: Option<String>,
+    #[serde(flatten)]
+    pub customization: ProfileCustomization,
+    #[serde(default, rename = "authBackend")]
+    pub backend: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileCustomization {
+    pub banner: Option<String>,
+    pub artist: Option<PublicProfileArtist>,
+    #[serde(default)]
+    tracks: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicProfileArtist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cover_url: String,
+}
+
+impl ProfileCustomization {
+    pub fn tracks(&self) -> Vec<Track> {
+        self.tracks.iter().filter_map(|item| {
+            serde_json::from_value::<Track>(item.clone()).ok().or_else(||
+                serde_json::from_value::<catalog::Track>(item.clone()).ok().map(Track::from))
+        }).filter(|item| !item.id.is_empty() && item.catalog_unavailable != Some(true)
+            && item.duration_ms.is_finite() && item.duration_ms > 0.0).collect()
+    }
+}
+
+pub(crate) fn valid_profile_query(username: &str, exact: bool) -> bool {
+    (1..=64).contains(&username.chars().count()) && username.chars().all(|c|
+        c.is_alphanumeric() || matches!(c, '_' | '.' | '-') || (!exact && c == ' '))
+}
+
+#[derive(Clone)]
+pub struct Catalog {
+    client: Client,
+    youtube_direct: Client,
+    youtube_visitor: Arc<Mutex<YoutubeVisitor>>,
+    oryva: Url,
+    soundcloud: crate::soundcloud::SoundCloud,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct AppleSong {
+    pub id: String,
+    #[serde(rename = "name")]
+    pub title: String,
+    #[serde(rename = "artistName", default)]
+    pub artist: String,
+    #[serde(rename = "artworkUrl100", default)]
+    pub cover: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartWindow { Week, AllTime }
+
+impl ChartWindow {
+    fn parameter(self) -> &'static str {
+        match self { Self::Week => "7d", Self::AllTime => "all" }
+    }
+}
+
+pub struct ChartEntry {
+    pub track: Track,
+    pub played_duration_ms: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ChartResponse { items: Vec<RawChartEntry> }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChartEntry {
+    track: catalog::Track,
+    play_count: f64,
+    played_duration_ms: Option<f64>,
+}
+
+pub(crate) enum AudioStream {
+    Ranges(crate::remote_audio::RemoteAudio),
+    Hls(crate::soundcloud::HlsAudio),
+}
+
+pub struct AudioFile(pub(crate) tempfile::NamedTempFile, pub(crate) Option<AudioStream>);
+
+impl AudioFile {
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+    pub fn is_streaming(&self) -> bool { self.1.is_some() }
+    fn streaming(remote: crate::remote_audio::RemoteAudio, suffix: &str) -> Result<Self, String> {
+        // Keep a unique path identity for repeat/reopen; this is not a cache file.
+        let identity = tempfile::Builder::new().prefix("oryva-stream-").suffix(suffix)
+            .tempfile().map_err(|_| "Could not create stream identity")?;
+        Ok(Self(identity, Some(AudioStream::Ranges(remote))))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectivityCheck {
+    pub service: &'static str,
+    pub reachable: bool,
+    pub http_status: Option<u16>,
+    pub elapsed_ms: u64,
+    pub result: &'static str,
+}
+
+impl Catalog {
+    pub fn new() -> Result<Self, String> {
+        let origin = std::env::var("ORYVA_CATALOG_API_URL").unwrap_or_else(|_| ORYVA_API.into());
+        Self::with_origin(&origin)
+    }
+
+    fn with_origin(origin: &str) -> Result<Self, String> {
+        let oryva = Url::parse(origin.trim()).map_err(|_| "Invalid Oryva catalog API URL")?;
+        if oryva.host().is_none()
+            || !(oryva.scheme() == "https"
+                || (oryva.scheme() == "http"
+                    && matches!(oryva.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+        {
+            return Err("The Oryva catalog API requires HTTPS or a loopback URL".into());
+        }
+        // DNS/TLS and proxy negotiation can exceed three seconds even when
+        // the catalog is healthy. Requests run on bounded background workers.
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .user_agent("Oryva/1.8 (native)")
+            .build()
+            .map_err(|_| "Could not initialize the catalog HTTP client")?;
+        // Keep the anonymous player/media transport independent of the Oryva
+        // API and restrict redirects to the provider's own media hosts.
+        let youtube_direct = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 5
+                    && ((youtube_media_url(attempt.url()) && attempt.previous().iter().all(youtube_media_url))
+                        || (liner_media_url(attempt.url()) && attempt.previous().iter().all(liner_media_url))) {
+                    attempt.follow()
+                } else {
+                    attempt.error("unexpected YouTube redirect")
+                }
+            }))
+            .build().map_err(|_| "Could not initialize direct audio HTTP client")?;
+        Ok(Self { client, youtube_direct, youtube_visitor: Arc::new(Mutex::new(YoutubeVisitor::default())),
+            oryva, soundcloud: crate::soundcloud::SoundCloud::new()? })
+    }
+
+    pub fn check_connectivity(&self) -> Result<Vec<ConnectivityCheck>, String> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .build().map_err(|_| "Could not initialize connectivity checks")?;
+        let public = [
+            ("Cover service", "https://covers.tryliner.fun/"),
+            ("Share service", "https://oryva-app.site/health"),
+            ("YouTube Music", "https://music.youtube.com/"),
+            ("SoundCloud", "https://soundcloud.com/"),
+        ];
+        let health = self.oryva.join("/health").expect("valid endpoint");
+        let requests = std::iter::once(("Oryva API", client.get(health), true))
+            .chain(public.into_iter().map(|(service, url)| (service, client.head(url), false)));
+        Ok(std::thread::scope(|scope| {
+            let workers = requests.map(|(service, request, require_success)| scope.spawn(move || {
+                let start = Instant::now();
+                let (reachable, http_status, result) = match request.send() {
+                    Ok(response) => {
+                        let status = response.status();
+                        let ok = !require_success || status.is_success();
+                        (ok, Some(status.as_u16()), if ok { "responded" } else { "unhealthy" })
+                    }
+                    Err(error) if error.is_timeout() => (false, None, "timeout"),
+                    Err(error) if error.is_connect() => (false, None, "connection_failed"),
+                    Err(_) => (false, None, "request_failed"),
+                };
+                ConnectivityCheck { service, reachable, http_status, elapsed_ms: start.elapsed().as_millis() as u64, result }
+            })).collect::<Vec<_>>();
+            workers.into_iter().filter_map(|worker| worker.join().ok()).collect()
+        }))
+    }
+
+    /// Public Apple Music chart, identical to the web client's source.
+    pub fn apple_chart(&self, country: &str, size: usize) -> Result<Vec<AppleSong>, String> {
+        self.apple_feed(country, size).map(|feed| feed.songs)
+    }
+
+    pub fn apple_feed(&self, country: &str, size: usize) -> Result<AppleFeed, String> {
+        if country.len() != 2
+            || !country.bytes().all(|c| c.is_ascii_lowercase())
+            || !matches!(size, 50 | 100)
+        {
+            return Err("Invalid chart market".into());
+        }
+        let direct = || {
+            self.client.get(format!("https://rss.marketingtools.apple.com/api/v2/{country}/music/most-played/{size}/songs.json"))
+        };
+        let proxy = || {
+            self.client
+                .get(
+                    self.oryva
+                        .join("/v1/public/charts/apple")
+                        .expect("valid endpoint"),
+                )
+                .query(&[("country", country), ("size", &size.to_string())])
+        };
+        let load =
+            |request: RequestBuilder| load_apple(request.timeout(Duration::from_secs(12)), size);
+        let primary_direct = self.oryva.as_str().trim_end_matches('/') == ORYVA_API;
+        let primary = load(if primary_direct { direct() } else { proxy() });
+        match primary {
+            Ok(ref feed) if !feed.stale && feed.songs.len() >= TREND_TRACKS => primary,
+            Err(ref error) if is_rate_limited(error) => primary,
+            _ => {
+                let other = load(if primary_direct { proxy() } else { direct() });
+                match (&primary, &other) {
+                    (Ok(first), Ok(second))
+                        if (
+                            first.songs.len() >= TREND_TRACKS,
+                            !first.stale,
+                            first.songs.len(),
+                        ) >= (
+                            second.songs.len() >= TREND_TRACKS,
+                            !second.stale,
+                            second.songs.len(),
+                        ) =>
+                    {
+                        primary
+                    }
+                    (Ok(_), Err(_)) => primary,
+                    _ => other,
+                }
+            }
+        }
+    }
+
+    pub fn popular(&self) -> Result<Vec<Track>, String> {
+        self.chart(ChartWindow::Week).map(|items| items.into_iter().map(|item| item.track).collect())
+    }
+
+    /// Keep weekly and lifetime charts separate, including server listen time.
+    pub fn chart(&self, window: ChartWindow) -> Result<Vec<ChartEntry>, String> {
+        let url = self.oryva.join("/v1/explore/popular").expect("valid endpoint");
+        let request = self.client.get(url).query(&[("window", window.parameter()), ("limit", "20")]);
+        let mut response: ChartResponse = json(request, "Oryva charts")?;
+        response.items.retain(|entry| entry.play_count.is_finite() && entry.play_count >= 0.0);
+        response.items.sort_by(|a, b| b.play_count.total_cmp(&a.play_count));
+        Ok(response.items.into_iter().take(20).map(|item| {
+            let mut track = self.oryva_track(item.track);
+            track.play_count = item.play_count;
+            ChartEntry { track, played_duration_ms: item.played_duration_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) }
+        }).collect())
+    }
+
+    /// Original Oryva server's radio endpoint. No account credentials are sent
+    /// through the public catalog client.
+    pub fn radio(&self, seed_id: &str, history: &[String]) -> Result<Vec<Track>, String> {
+        #[derive(Deserialize)]
+        struct Radio { items: Vec<catalog::Track> }
+        if seed_id.is_empty() || seed_id.len() > 200 {
+            return Err("Invalid radio seed".into());
+        }
+        let url = self.oryva.join(&format!("/v1/tracks/{}/radio", encode_id(seed_id)))
+            .map_err(|_| "Invalid radio endpoint")?;
+        let request = self.client.post(url).json(&serde_json::json!({
+            "k": 30, "history": history,
+        }));
+        let response: Radio = json(request, "Oryva radio")?;
+        Ok(response.items.into_iter()
+            .filter(|item| item.catalog_unavailable != Some(true))
+            .take(30).map(|track| self.oryva_track(track)).collect())
+    }
+
+    pub fn trending(&self) -> Result<Vec<Track>, String> {
+        self.audius_tracks("trending", &[("limit", "12")], 12)
+    }
+
+    fn country_fallback_tracks(&self, query: &str) -> Result<Vec<Track>, String> {
+        let oryva = self.search_catalog(query, "track").map(|items| {
+            items.into_iter().filter_map(|item| match item {
+                catalog::SearchResult::Track { track, .. } if track.catalog_unavailable != Some(true) => Some(self.oryva_track(track)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        });
+        let audius = self.audius_tracks("search", &[("query", query), ("limit", "30")], COUNTRY_TRACKS);
+        let mut tracks = match (oryva, audius) {
+            (Ok(mut oryva), Ok(audius)) => { oryva.extend(audius); oryva }
+            (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) if !tracks.is_empty() => tracks,
+            (Ok(_), Err(error)) | (Err(error), Ok(_)) => return Err(error),
+            (Err(oryva), Err(audius)) => return Err(format!("{oryva}; {audius}")),
+        };
+        let mut seen = HashSet::new();
+        tracks.retain(|track| seen.insert(track.id.clone()));
+        Ok(tracks)
+    }
+
+    pub fn search_music(&self, query: &str, mixed: bool) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
+        let (songs, general, artists) = std::thread::scope(|scope| {
+            let songs = scope.spawn(|| self.search_catalog(query, "track"));
+            let artists = (mixed && self.oryva.as_str().trim_end_matches('/') == ORYVA_API)
+                .then(|| scope.spawn(|| self.search_catalog(query, "artist")));
+            let general = if mixed { self.search_catalog(query, "all") } else { Ok(Vec::new()) };
+            let artists = artists.and_then(|task| task.join().ok()?.ok()).unwrap_or_default();
+            (songs.join().unwrap_or_else(|_| Err("Music search stopped".into())), general, artists)
+        });
+        let (songs, general) = match (songs, general) {
+            (Ok(songs), Ok(general)) => (songs, general),
+            (Ok(songs), Err(_)) => (songs, Vec::new()),
+            (Err(_), Ok(general)) if mixed => (Vec::new(), general),
+            (Err(_), Err(_)) if !artists.is_empty() => (Vec::new(), Vec::new()),
+            (Err(error), _) => return Err(error),
+        };
+        let general = music_search::merge_artists(query, general, artists);
+        let (songs, collections) = music_search::ordered_music(query, songs, general);
+        Ok((songs.into_iter().map(|track| self.oryva_track(track)).collect(), collections))
+    }
+
+    /// The original My Vibe pool searches Oryva's catalog (not arbitrary
+    /// videos) and grows from at most two playlists per query.
+    pub fn vibe_song_search(&self, query: &str) -> Vec<Track> {
+        self.try_vibe_song_search(query).unwrap_or_default()
+    }
+
+    pub fn try_vibe_song_search(&self, query: &str) -> Result<Vec<Track>, String> {
+        // The legacy /v1/search may return HTTP 200 with no rows. Use the
+        // same typed Music catalog as Search, including its provider metadata.
+        Ok(self.search_catalog(query, "track")?.into_iter().filter_map(|item| match item {
+            catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
+            _ => None,
+        }).take(30).collect())
+    }
+
+    pub fn vibe_playlist_search(&self, query: &str) -> Vec<Track> {
+        self.try_vibe_playlist_search(query).unwrap_or_default()
+    }
+
+    pub fn try_vibe_playlist_search(&self, query: &str) -> Result<Vec<Track>, String> {
+        let ids = self.search_catalog(query, "playlist")?.into_iter().filter_map(|item| match item {
+            catalog::SearchResult::Playlist(playlist) => Some(playlist.id),
+            _ => None,
+        }).take(2).collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = ids.iter().map(|id| scope.spawn(move || {
+                match self.details(catalog::DetailKind::Playlist, id) {
+                    Ok(catalog::Details::Playlist(details)) => Some(details.tracks.into_iter().take(30)
+                        .map(|track| self.oryva_track(track.track)).collect::<Vec<_>>()),
+                    _ => None,
+                }
+            })).collect();
+            let lists: Vec<_> = jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect();
+            if !ids.is_empty() && lists.is_empty() { return Err("Vibe playlists unavailable".into()); }
+            Ok(lists.into_iter().flatten().collect())
+        })
+    }
+
+    fn search_oryva(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+        self.search_oryva_with_timeout(query, kind, None)
+    }
+
+    fn search_oryva_with_timeout(&self, query: &str, kind: &str, timeout: Option<Duration>) -> Result<Vec<catalog::SearchResult>, String> {
+        #[derive(Deserialize)]
+        struct Results {
+            items: Vec<catalog::SearchResult>,
+        }
+        let mut request = self.client.get(self.oryva.join("/v1/search").expect("valid endpoint"))
+            .query(&[("q", query), ("type", kind)]);
+        if let Some(timeout) = timeout {
+            if timeout.is_zero() { return Err("Oryva search timed out".into()); }
+            request = request.timeout(timeout);
+        }
+        Ok(json::<Results>(request, "Oryva search")?.items)
+    }
+
+    fn search_catalog(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+        // Custom catalog origins retain their configured /v1/search contract.
+        if self.oryva.as_str().trim_end_matches('/') != ORYVA_API {
+            return self.search_oryva(query, kind);
+        }
+        music_search::search(&self.client, &self.oryva, query, kind)
+            .or_else(|error| self.search_oryva(query, kind).and_then(|items| {
+                if items.is_empty() { Err(error) } else { Ok(items) }
+            }))
+    }
+
+    /// Resolve name-only artist credits without selecting an unrelated artist.
+    pub fn artist_id_by_name(&self, name: &str) -> Result<Option<String>, String> {
+        let expected = name.trim().to_lowercase();
+        Ok(self.search_catalog(name, "artist")?.into_iter().find_map(|item| match item {
+            catalog::SearchResult::Artist(artist) if artist.name.trim().to_lowercase() == expected => Some(artist.id),
+            _ => None,
+        }))
+    }
+
+    /// Resolve only canonical public Oryva shares, never a URL supplied by a bio.
+    pub fn shared_profile(&self, token: &str) -> Option<PublicProfile> {
+        if token.len() != 22 || !valid_id(token) { return None; }
+        #[derive(Deserialize)]
+        struct Share {
+            id: String,
+            #[serde(rename = "type")]
+            kind: String,
+            profile: PublicProfile,
+        }
+        let response = self.client.get(format!("https://oryva-app.site/v1/public/shares/{token}"))
+            .send().ok()?.error_for_status().ok()?;
+        let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024))).ok()?;
+        let mut profile = share.profile;
+        if share.id != token || share.kind != "profile" || !matches!(profile.backend.as_str(), "liner" | "hyprr")
+            || profile.social.id.is_empty() || !valid_profile_query(&profile.social.username, true)
+            || profile.social.is_public == Some(false)
+            || profile.social.privacy.as_ref().and_then(|p| p.is_public) == Some(false) {
+            return None;
+        }
+        profile.avatar_url = profile.avatar_url.map(|url| self.profile_media_url(&url));
+        Some(profile)
+    }
+
+    /// Use the same public username lookup as the original Oryva SearchPage.
+    /// No account token is attached; the server decides what is public.
+    pub fn public_profile(&self, username: &str, backend: &str, exact: bool) -> Result<Option<PublicProfile>, String> {
+        if !matches!(backend, "liner" | "hyprr") || !valid_profile_query(username, exact) { return Ok(None); }
+        #[derive(Deserialize)]
+        struct Share { #[serde(rename = "type")] kind: String, profile: Option<PublicProfile> }
+        let mut request = self.client.get("https://oryva-app.site/v1/public/profile-by-username")
+            .query(&[("username", username), ("backend", backend)])
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::CACHE_CONTROL, "no-store");
+        if exact { request = request.query(&[("exact", "1")]); }
+        let response = request.send().map_err(|_| "Public profile unavailable".to_owned())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        if !response.status().is_success() { return Err(format!("Public profile: HTTP {}", response.status().as_u16())); }
+        let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024)))
+            .map_err(|_| "Invalid public profile response".to_owned())?;
+        if share.kind != "profile" { return Ok(None); }
+        Ok(share.profile.filter(|profile| !profile.social.id.is_empty() && valid_profile_query(&profile.social.username, true)
+            && profile.social.is_public != Some(false) && profile.social.privacy.as_ref().and_then(|p| p.is_public) != Some(false)).map(|mut profile| {
+            profile.backend = backend.to_owned();
+            profile.avatar_url = profile.avatar_url.map(|url| self.profile_media_url(&url));
+            profile
+        }))
+    }
+
+    pub fn search_soundcloud(&self, query: &str) -> Result<Vec<Track>, String> {
+        self.soundcloud.search(query)
+    }
+
+    pub fn search_audius(&self, query: &str) -> Result<Vec<Track>, String> {
+        self.audius_tracks("search", &[("query", query), ("limit", "8")], 8)
+    }
+
+    pub fn search_typed_collections(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+        if !matches!(kind, "artist" | "album" | "playlist") { return Err("Invalid search type".into()); }
+        Ok(self.search_catalog(query, kind)?.into_iter().filter(|item| matches!((kind, item),
+            ("artist", catalog::SearchResult::Artist(_)) | ("album", catalog::SearchResult::Album(_)) |
+            ("playlist", catalog::SearchResult::Playlist(_)))).take(30).collect())
+    }
+
+    /// The original browser fallback for regular YouTube video search.
+    fn youtube_videos(&self, query: &str) -> Result<Vec<Track>, String> {
+        self.youtube_videos_with_timeout(query, None)
+    }
+
+    fn youtube_videos_with_timeout(&self, query: &str, timeout: Option<Duration>) -> Result<Vec<Track>, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Video {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            video_id: Option<String>,
+            title: Option<String>,
+            author: Option<String>,
+            author_id: Option<String>,
+            length_seconds: Option<f64>,
+            view_count: Option<f64>,
+        }
+        let mut request = self.client.get(format!("{INVIDIOUS}/api/v1/search")).query(&[("q", query), ("type", "video")]);
+        if let Some(timeout) = timeout {
+            if timeout.is_zero() { return Err("YouTube video search timed out".into()); }
+            request = request.timeout(timeout);
+        }
+        let videos: Vec<Video> = json(request, "YouTube video search")?;
+        Ok(videos.into_iter().filter_map(|video| {
+            if video.kind.as_deref() != Some("video") { return None; }
+            let id = video.video_id.filter(|id| id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))?;
+            let title = video.title.filter(|title| !title.trim().is_empty())?;
+            let duration = video.length_seconds.filter(|duration| duration.is_finite() && *duration > 0.0)?;
+            let author = video.author.unwrap_or_else(|| "YouTube".into());
+            let name = author.trim().strip_suffix(" - Topic").unwrap_or(author.trim()).to_owned();
+            let cover_url = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+            Some(Track { id, title, artists: name.clone(), duration_ms: duration * 1000.0, cover_url,
+                artist_id: video.author_id.clone(), artist_list: Some(vec![oryva_core::client_track::ArtistCredit { id: video.author_id, name }]),
+                plays: video.view_count.filter(|v| v.is_finite() && *v >= 0.0), ..Default::default() })
+        }).take(20).collect())
+    }
+
+    pub fn search_youtube(&self, query: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
+        let (music, videos) = std::thread::scope(|scope| {
+            let music = scope.spawn(|| self.search_catalog(query, "all"));
+            let videos = self.youtube_videos(query);
+            (music.join().unwrap_or_else(|_| Err("Music catalog search stopped".into())), videos)
+        });
+        if music.is_err() && videos.is_err() { return Err("YouTube search unavailable".into()); }
+        let mut tracks = Vec::new();
+        let mut collections = Vec::new();
+        for item in music.unwrap_or_default() {
+            match item {
+                catalog::SearchResult::Track { track, .. } if track.catalog_unavailable != Some(true)
+                    && track.id.len() == 11 && track.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') =>
+                    tracks.push(self.oryva_track(track)),
+                catalog::SearchResult::Artist(ref artist) if artist.id.starts_with("UC") => collections.push(item),
+                catalog::SearchResult::Album(ref album) if album.id.starts_with("MPRE") || album.id.starts_with("OLAK") => collections.push(item),
+                catalog::SearchResult::Playlist(ref playlist) if ["VL","PL","RD","OLAK"].iter().any(|prefix| playlist.id.starts_with(*prefix)) => collections.push(item),
+                _ => {}
+            }
+        }
+        tracks.extend(videos.unwrap_or_default());
+        let mut ids = HashSet::new();
+        tracks.retain(|track| ids.insert(track.id.clone()));
+        Ok((tracks, collections))
+    }
+
+    pub fn search_people(&self, query: &str, primary: &str) -> Result<Vec<PublicProfile>, String> {
+        let exact = query.starts_with('@');
+        let username = query.strip_prefix('@').unwrap_or(query);
+        if !valid_profile_query(username, exact) { return Ok(Vec::new()); }
+        let primary = if primary == "hyprr" { "hyprr" } else { "liner" };
+        let other = if primary == "liner" { "hyprr" } else { "liner" };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.public_profile(username, primary, exact));
+            let second = self.public_profile(username, other, exact);
+            (first.join().unwrap_or_else(|_| Err("Public profile lookup stopped".into())), second)
+        });
+        if first.is_err() && second.is_err() { return Err("User search unavailable".into()); }
+        Ok([first, second].into_iter().filter_map(Result::ok).flatten().collect())
+    }
+
+    pub fn search_audius_collections(&self, query: &str) -> Vec<catalog::SearchResult> {
+        use catalog::SearchResult;
+        let mut results = Vec::new();
+        let (artists, playlists) = std::thread::scope(|scope| {
+            let artists = scope.spawn(|| self.audius::<Vec<AudiusUser>>("users/search", &[("query", query)]));
+            let playlists = self.audius::<Vec<AudiusPlaylist>>("playlists/search", &[("query", query)]);
+            (artists.join().unwrap_or_else(|_| Err("Artist search stopped".into())), playlists)
+        });
+        results.extend(artists.unwrap_or_default().into_iter().take(6).filter_map(|artist| {
+            Some(SearchResult::Artist(catalog::Artist {
+                id: format!("au_user_{}", artist.id?),
+                name: artist.name.or(artist.handle)?,
+                cover: artist.profile_picture.and_then(AudiusArtwork::cover),
+            }))
+        }));
+        results.extend(playlists.unwrap_or_default().into_iter().take(12).map(|playlist| {
+            let cover = playlist.artwork.and_then(AudiusArtwork::cover);
+            let artists = playlist.user.and_then(AudiusUser::credit).into_iter().collect::<Vec<_>>();
+            if playlist.is_album {
+                SearchResult::Album(catalog::Album { id: format!("au_playlist_{}", playlist.id),
+                    title: playlist.playlist_name, cover, artists, year: None })
+            } else {
+                SearchResult::Playlist(catalog::Playlist { id: format!("au_playlist_{}", playlist.id),
+                    title: playlist.playlist_name, cover, author: artists.into_iter().next().map(|artist| artist.name) })
+            }
+        }));
+        results
+    }
+
+    pub fn details(&self, kind: catalog::DetailKind, id: &str) -> Result<catalog::Details, String> {
+        if kind == catalog::DetailKind::Artist && self.oryva.as_str().trim_end_matches('/') == ORYVA_API
+            && id.starts_with("UC") && valid_id(id) {
+            return self.music_artist(id);
+        }
+        if kind == catalog::DetailKind::Album && self.oryva.as_str().trim_end_matches('/') == ORYVA_API
+            && let Some(raw) = id.strip_prefix("sc_playlist_").and_then(|s| s.parse::<u64>().ok()) {
+            return self.soundcloud_album(raw);
+        }
+        if kind == catalog::DetailKind::Album && let Some(album) = self.music_album(id) {
+            return Ok(album);
+        }
+        let mut url = self.oryva.clone();
+        url.path_segments_mut().expect("HTTP base URL").clear().extend(["v1", kind.endpoint(), id]);
+        json(self.client.get(url), "Oryva collection")
+    }
+
+    pub fn public_playlist(&self, id: &str) -> Result<oryva_core::account::UserPlaylistDetails, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Share {
+            #[serde(rename = "type")]
+            kind: String,
+            entity_id: String,
+        }
+        let id = if let Some(token) = id.strip_prefix("share:") {
+            let url = format!("https://oryva-app.site/v1/public/shares/{}", encode_id(token));
+            let share: Share = json(self.client.get(url), "Shared playlist")?;
+            if share.kind != "playlist" { return Err("This link does not point to a playlist.".into()); }
+            share.entity_id
+        } else {
+            id.to_owned()
+        };
+        let url = format!("https://oryva-app.site/v1/public/playlists/{}", encode_id(&id));
+        let mut detail: oryva_core::account::UserPlaylistDetails = json(self.client.get(url), "Public playlist")?;
+        for item in &mut detail.items {
+            item.track.map_cover_url(|value| {
+                if value.starts_with('/') && !value.starts_with("//") {
+                    format!("https://oryva-app.site{value}")
+                } else {
+                    self.media_url(value)
+                }
+            });
+        }
+        Ok(detail)
+    }
+
+    /// Resolve a chart recording using the same provider order as Electron.
+    /// No video-tab search: versions with different audio are not interchangeable.
+    pub fn chart_track(&self, title: &str, artist: &str) -> Result<Option<Track>, String> {
+        self.chart_track_until(title, artist, Instant::now() + Duration::from_secs(18))
+    }
+
+    fn chart_track_until(&self, title: &str, artist: &str, deadline: Instant) -> Result<Option<Track>, String> {
+        if title.trim().is_empty() || artist.trim().is_empty() { return Ok(None); }
+        let query = format!("{} {}", artist.trim(), title.trim());
+        let mut successful = false;
+        let mut last_error = String::new();
+        let mut attempted = HashSet::new();
+        for (text, kind) in [(query.as_str(), "track"), (query.as_str(), "all"), (title, "track")] {
+            if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
+            if !attempted.insert((text, kind)) { continue; }
+            match self.search_catalog(text, kind) {
+                Ok(items) => {
+                    successful = true;
+                    let candidates = items.into_iter().filter_map(|item| match item {
+                        catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
+                        _ => None,
+                    });
+                    if let Some(track) = chart_match::select(title, artist, candidates) { return Ok(Some(track)); }
+                }
+                Err(error) => {
+                    if error.contains("429") { return Err(error); }
+                    last_error = error;
+                }
+            }
+        }
+        if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
+        match self.audius_tracks("search", &[("query", query.as_str()), ("limit", "20")], 20) {
+            Ok(tracks) => {
+                successful = true;
+                if let Some(track) = chart_match::select(title, artist, tracks) { return Ok(Some(track)); }
+            }
+            Err(error) => last_error = error,
+        }
+        if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
+        match self.search_soundcloud(&query) {
+            Ok(tracks) => {
+                successful = true;
+                if let Some(track) = chart_match::select(title, artist, tracks.into_iter().filter(|t| t.duration_ms > 60_000.0).take(10)) {
+                    return Ok(Some(track));
+                }
+            }
+            Err(error) => last_error = error,
+        }
+        if successful { Ok(None) } else { Err(last_error) }
+    }
+
+    pub fn country_mix(&self, code: &str, name: &str) -> Result<Vec<Track>, String> {
+        self.country_mix_with_source(code, name)
+            .map(|(tracks, _)| tracks)
+    }
+
+    pub fn country_mix_with_source(
+        &self,
+        code: &str,
+        name: &str,
+    ) -> Result<(Vec<Track>, MixSource), String> {
+        if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            return Err("Invalid country code".into());
+        }
+        let code = code.to_ascii_lowercase();
+        let mut tracks = Vec::new();
+        let mut source = MixSource::Chart;
+        if let Ok(chart) = self.apple_feed(&code, 50) {
+            if chart.stale {
+                source = MixSource::Stale;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(9);
+            for batch in chart.songs.chunks(8) {
+                if tracks.len() == COUNTRY_TRACKS || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                let matches = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = batch
+                        .iter()
+                        .map(|song| {
+                            scope.spawn(move || {
+                                let mut track = self
+                                    .chart_track_until(&song.title, &song.artist, deadline)
+                                    .ok()??;
+                                if track.cover_url.is_empty() {
+                                    track.cover_url = song.cover.clone();
+                                }
+                                Some(track)
+                            })
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .filter_map(|job| job.join().ok().flatten())
+                        .collect::<Vec<_>>()
+                });
+                extend_country(&mut tracks, matches);
+            }
+        }
+        if tracks.len() < COUNTRY_TRACKS {
+            source = MixSource::Search;
+            let query = if code == "ru" {
+                "популярные русские песни".into()
+            } else {
+                format!("popular songs {name}")
+            };
+            if let Ok(results) = self.country_fallback_tracks(&query) {
+                extend_country(&mut tracks, results);
+            }
+            if tracks.len() < COUNTRY_TRACKS
+                && let Ok(results) = self.search_catalog(&format!("Top 50 {name}"), "playlist")
+            {
+                for item in results.into_iter().take(2) {
+                    if tracks.len() == COUNTRY_TRACKS {
+                        break;
+                    }
+                    if let catalog::SearchResult::Playlist(playlist) = item
+                        && let Ok(catalog::Details::Playlist(details)) =
+                            self.details(catalog::DetailKind::Playlist, &playlist.id)
+                    {
+                        extend_country(
+                            &mut tracks,
+                            details
+                                .tracks
+                                .into_iter()
+                                .map(|item| self.oryva_track(item.track)),
+                        );
+                    }
+                }
+            }
+            if tracks.len() < COUNTRY_TRACKS
+                && let Ok(results) = self.country_fallback_tracks(&format!("{name} top hits"))
+            {
+                extend_country(&mut tracks, results);
+            }
+        }
+        require_country_tracks(tracks).map(|tracks| (tracks, source))
+    }
+
+    pub fn soundcloud_artist_tracks(&self, id: &str) -> Result<(String, Vec<Track>), String> {
+        let user = id.strip_prefix("sc_user_").and_then(|s| s.parse().ok()).ok_or("Invalid SoundCloud artist")?;
+        self.soundcloud.artist_tracks(user)
+    }
+
+    pub fn audius_collection(&self, kind: catalog::DetailKind, id: &str) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
+        use catalog::{DetailKind, SearchResult};
+        if kind == DetailKind::Artist {
+            let id = id.strip_prefix("au_user_").filter(|id| valid_id(id))
+                .ok_or("Invalid Audius artist")?;
+            let tracks: Vec<AudiusTrack> = self.audius(&format!("users/{id}/tracks"), &[])?;
+            let albums: Vec<AudiusPlaylist> = self.audius(&format!("users/{id}/albums"), &[]).unwrap_or_default();
+            let related = albums.into_iter().map(|album| SearchResult::Album(catalog::Album {
+                id: format!("au_playlist_{}", album.id),
+                title: album.playlist_name,
+                artists: album.user.and_then(AudiusUser::credit).into_iter().collect(),
+                year: None,
+                cover: album.artwork.and_then(AudiusArtwork::cover),
+            })).collect();
+            Ok((tracks.into_iter().filter_map(AudiusTrack::into_track).collect(), related))
+        } else {
+            let id = id.strip_prefix("au_playlist_").filter(|id| valid_id(id))
+                .ok_or("Invalid Audius collection")?;
+            let tracks: Vec<AudiusTrack> = self.audius(&format!("playlists/{id}/tracks"), &[])?;
+            Ok((tracks.into_iter().filter_map(AudiusTrack::into_track).collect(), Vec::new()))
+        }
+    }
+
+    fn audius<T: DeserializeOwned>(&self, path: &str, params: &[(&str, &str)]) -> Result<T, String> {
+        #[derive(Deserialize)]
+        struct Response<T> {
+            data: T,
+        }
+        let request = self.client.get(format!("{AUDIUS_API}/{path}"))
+            .query(params).query(&[("app_name", "Oryva")]);
+        Ok(json::<Response<T>>(request, "Audius catalog")?.data)
+    }
+
+    pub fn profile_media_url(&self, value: &str) -> String {
+        if value.starts_with("data:image/") && value.len() <= 2 * 1024 * 1024 {
+            return value.to_owned();
+        }
+        self.media_url(value)
+    }
+
+    pub fn media_url(&self, value: &str) -> String {
+        if value.is_empty() { return String::new(); }
+        self.oryva.join(value).ok()
+            .filter(|url| matches!(url.scheme(), "https" | "http"))
+            .map_or_else(String::new, |url| url.to_string())
+    }
+
+    pub fn oryva_track(&self, track: catalog::Track) -> Track {
+        let mut track = Track::from(track);
+        track.cover_url = self.media_url(&track.cover_url);
+        track
+    }
+
+    fn audius_tracks(
+        &self,
+        kind: &str,
+        params: &[(&str, &str)],
+        limit: usize,
+    ) -> Result<Vec<Track>, String> {
+        #[derive(Deserialize)]
+        struct Results {
+            data: Vec<AudiusTrack>,
+        }
+        let request = self
+            .client
+            .get(format!("{AUDIUS_API}/tracks/{kind}"))
+            .query(params)
+            .query(&[("app_name", "Oryva")]);
+        let response: Results = json(request, "Audius catalog")?;
+        Ok(response
+            .data
+            .into_iter()
+            .filter_map(AudiusTrack::into_track)
+            .take(limit)
+            .collect())
+    }
+
+    pub fn cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        if let Some(full) = yandex_full_cover(url)
+            && let Ok(bytes) = self.fetch_cover(&full)
+        {
+            return Ok(bytes);
+        }
+        self.fetch_cover(url)
+    }
+
+    /// Local playlist artwork also works without a configured catalog.
+    pub fn inline_cover(url: &str) -> Result<Vec<u8>, String> {
+        use base64::{Engine, engine::general_purpose};
+        if let Some((kind, data)) = url.split_once(',')
+            && matches!(kind, "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64")
+            && data.len() <= 2 * 1024 * 1024
+        {
+            return general_purpose::STANDARD.decode(data)
+                .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(data))
+                .map_err(|_| "Invalid playlist cover".into());
+        }
+        Err("Invalid playlist cover".into())
+    }
+
+    fn fetch_cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        if url.starts_with("data:") { return Self::inline_cover(url); }
+        let url = Url::parse(url).map_err(|_| "Invalid cover URL")?;
+        if !matches!(url.scheme(), "https" | "http") {
+            return Err("Unsupported cover URL".into());
+        }
+        let response = send(self.client.get(url), "Cover")?;
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_COVER_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Could not read cover")?;
+        if bytes.len() as u64 > MAX_COVER_BYTES {
+            return Err("Cover exceeds the download limit".into());
+        }
+        Ok(bytes)
+    }
+
+    /// Download the authenticated server's presigned media without passing
+    /// account credentials into the catalog or following arbitrary redirects.
+    pub fn download_liner_audio(
+        &self, stream: &crate::account::LinerAudioStream, duration_ms: f64, cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        use oryva_core::player_state::AudioQuality;
+        let url = Url::parse(&stream.url).ok().filter(liner_media_url)
+            .ok_or("Oryva server returned an unsupported media URL")?;
+        if stream.size == 0 || stream.size > MAX_AUDIO_BYTES {
+            return Err("Oryva server returned an unsupported media size".into());
+        }
+        let mime = stream.mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let codec = stream.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+        let suffix = match mime.as_str() {
+            "audio/mpeg" | "audio/mp3" => ".mp3",
+            "audio/mp4" | "audio/aac" | "audio/x-m4a" => ".m4a",
+            "audio/flac" | "audio/x-flac" => ".flac",
+            "audio/wav" | "audio/x-wav" => ".wav",
+            "audio/ogg" if codec == "vorbis" => ".ogg",
+            _ => return Err("Oryva server audio codec is not supported by the native decoder".into()),
+        };
+        if codec.contains("opus") || mime.contains("webm") { return Err("Oryva server audio codec is not supported by the native decoder".into()); }
+        let file = match crate::remote_audio::RemoteAudio::probe_with_timeout(
+            self.youtube_direct.clone(), url.clone(), "Oryva/1.8 (native)", Some(stream.size),
+            cancelled, Duration::from_secs(5)) {
+            Ok(remote) => AudioFile::streaming(remote, suffix)?,
+            Err(error) if error == "Remote audio source does not support verified byte ranges"
+                && !cancelled.load(Ordering::Relaxed) => {
+                self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Oryva server audio",
+                    Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?
+            }
+            Err(error) => return Err(error),
+        };
+        let size = match &file.1 {
+            Some(AudioStream::Ranges(remote)) => remote.len(),
+            _ => std::fs::metadata(file.path()).map_err(|_| "Could not inspect Oryva server audio")?.len(),
+        };
+        if size != stream.size { return Err("Oryva server audio size mismatch".into()); }
+        let bitrate = if duration_ms.is_finite() && duration_ms > 0.0 { size as f64 * 8_000.0 / duration_ms } else { 128_000.0 };
+        let quality = if suffix == ".flac" || suffix == ".wav" || bitrate >= 192_000.0 { AudioQuality::High }
+            else if bitrate <= 80_000.0 { AudioQuality::Low } else { AudioQuality::Standard };
+        Ok((file, quality))
+    }
+
+    pub fn download_audio(&self, id: &str, cancelled_flag: &AtomicBool) -> Result<AudioFile, String> {
+        self.download_audio_with_quality(id, oryva_core::player_state::AudioQuality::Standard, cancelled_flag)
+            .map(|(audio, _)| audio)
+    }
+
+    /// Keep the requested catalog identity, but try an equivalent recording
+    /// on the alternate provider if the ordinary source fails.
+    pub fn download_track_audio_with_quality(
+        &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.retrieve_track_audio(track, quality, cancelled, false)
+    }
+
+    /// Interactive playback may use a validated seekable remote media source;
+    /// explicit download callers retain the complete-file contract.
+    pub fn playable_track_audio_with_quality(
+        &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.retrieve_track_audio(track, quality, cancelled, true)
+    }
+
+    /// Look-ahead is opportunistic: resolve only directly playable ranges.
+    /// Full fallback/retry chains belong to foreground selections, never a
+    /// pending queue entry that can make Next wait for an unrelated timeout.
+    pub fn prefetch_track_audio_with_quality(
+        &self, track: &Track, quality: oryva_core::player_state::AudioQuality, cancelled: &AtomicBool,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.retrieve_audio(&track.id, quality, cancelled, true, true, None)
+    }
+
+    fn retrieve_track_audio(
+        &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool, progressive: bool,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        playback_debug(format_args!("stage=resolve track={:?} quality={quality:?}", track.id));
+        let direct = self.retrieve_audio(&track.id, quality, cancelled, progressive, false, None);
+        let Err(primary_error) = direct else { return direct; };
+        playback_debug(format_args!("stage=primary_failed track={:?} error={primary_error}", track.id));
+        if cancelled.load(Ordering::Relaxed) || is_rate_limited(&primary_error) {
+            return Err(primary_error);
+        }
+        let fallback = || {
+            // Leave the slow public proxy until after independent catalog
+            // alternatives. Do not retry explicit YouTube restrictions.
+            if progressive && !youtube_unavailable(&primary_error)
+                && let Some(AudioSourceId::YouTube(id)) = audio_source_id(&track.id)
+                && !cancelled.load(Ordering::Relaxed) {
+                playback_debug(format_args!("stage=provider track={id} source=Invidious"));
+                let request = self.client.get(format!("{INVIDIOUS}/latest_version"))
+                    .query(&[("id", id), ("itag", "140"), ("local", "true")]);
+                return self.save_audio_with_timeout(request, ".m4a", "Invidious audio",
+                    Duration::from_secs(6), || cancelled.load(Ordering::Relaxed))
+                    .map(|audio| (audio, oryva_core::player_state::AudioQuality::Standard))
+                    .map_err(|error| format!("{primary_error}; {error}"));
+            }
+            Err(primary_error.clone())
+        };
+        let query = chart_match::playback_search_query(track);
+        if track.title.trim().is_empty() || track.artists.trim().is_empty() {
+            return fallback();
+        }
+        let alternate_deadline = progressive.then(|| Instant::now() + Duration::from_secs(12));
+        let candidates = match audio_source_id(&track.id) {
+            Some(AudioSourceId::YouTube(_)) => match self.soundcloud.search_until(&query, cancelled, alternate_deadline) {
+                Ok(tracks) => tracks,
+                Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
+                Err(error) => {
+                    playback_debug(format_args!("stage=alternate_search_failed track={:?} error={error}", track.id));
+                    Vec::new()
+                },
+            }.into_iter().filter(|t| matches!(audio_source_id(&t.id), Some(AudioSourceId::SoundCloud(_)))).collect(),
+            Some(AudioSourceId::SoundCloud(_)) => {
+                let timeout = alternate_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3)));
+                let mut tracks = match self.search_oryva_with_timeout(&query, "track", timeout) {
+                    Ok(items) => items.into_iter().filter_map(|item| match item {
+                        catalog::SearchResult::Track { track, .. } if matches!(audio_source_id(&track.id), Some(AudioSourceId::YouTube(_))) => Some(self.oryva_track(track)),
+                        _ => None,
+                    }).collect::<Vec<_>>(),
+                    Err(error) => {
+                        playback_debug(format_args!("stage=alternate_search_failed track={:?} provider=Oryva error={error}", track.id));
+                        Vec::new()
+                    }
+                };
+                if chart_match::playback_candidates(track, tracks.iter().cloned()).is_empty() && !cancelled.load(Ordering::Relaxed) {
+                    let timeout = alternate_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3)));
+                    match self.youtube_videos_with_timeout(&query, timeout) {
+                        Ok(videos) => tracks.extend(videos),
+                        Err(error) => playback_debug(format_args!("stage=alternate_search_failed track={:?} provider=YouTube error={error}", track.id)),
+                    }
+                }
+                tracks
+            },
+            _ => return fallback(),
+        };
+        let matches = chart_match::playback_candidates(track, candidates);
+        playback_debug(format_args!("stage=alternate_matches track={:?} count={}", track.id, matches.len()));
+        for candidate in matches {
+            if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+            if alternate_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
+            playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
+            match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, alternate_deadline) {
+                Ok(audio) => return Ok(audio),
+                Err(error) if is_rate_limited(&error) => return Err(error),
+                Err(error) => playback_debug(format_args!("stage=alternate_failed original={:?} candidate={:?} error={error}", track.id, candidate.id)),
+            }
+        }
+        // SoundCloud may contain an independently available upload of the
+        // exact same recording even when its original candidate is unusable.
+        // Match identity and duration; never substitute a preview or remix.
+        if matches!(audio_source_id(&track.id), Some(AudioSourceId::SoundCloud(_)))
+            && !cancelled.load(Ordering::Relaxed)
+            && alternate_deadline.is_none_or(|deadline| Instant::now() < deadline) {
+            match self.soundcloud.search_until(&query, cancelled, alternate_deadline) {
+                Ok(tracks) => {
+                    let matches = chart_match::playback_candidates(track, tracks);
+                    playback_debug(format_args!("stage=alternate_matches track={:?} provider=SoundCloud count={}", track.id, matches.len()));
+                    for candidate in matches {
+                        if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+                        if alternate_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
+                        playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
+                        match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, alternate_deadline) {
+                            Ok(audio) => return Ok(audio),
+                            Err(error) if is_rate_limited(&error) => return Err(error),
+                            Err(error) => playback_debug(format_args!("stage=alternate_failed original={:?} candidate={:?} error={error}", track.id, candidate.id)),
+                        }
+                    }
+                }
+                Err(error) => playback_debug(format_args!("stage=alternate_search_failed track={:?} provider=SoundCloud error={error}", track.id)),
+            }
+        }
+        fallback()
+    }
+
+    /// Acquire the same genuine anonymous visitor context as the desktop
+    /// client. Keep it in memory only, never an account token or signed URL.
+    fn youtube_visitor(&self, cancelled: &AtomicBool, limit: Option<Instant>) -> Option<String> {
+        let mut session = self.youtube_visitor.lock().ok()?;
+        let now = Instant::now();
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        if session.expires.is_some_and(|until| now < until) {
+            return session.id.clone();
+        }
+        let started = Instant::now();
+        let timeout = limit.map_or(Duration::from_secs(6), |deadline| deadline.saturating_duration_since(started).min(Duration::from_secs(6)));
+        if timeout.is_zero() { return None; }
+        let request = self.youtube_direct.get("https://www.youtube.com/sw.js_data")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .timeout(timeout);
+        let result = send(request, "YouTube visitor session").ok().and_then(|response| {
+            let mut raw = String::new();
+            response.take(2 * 1024 * 1024).read_to_string(&mut raw).ok()?;
+            parse_youtube_visitor(&raw)
+        });
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        playback_debug(format_args!("stage=visitor_context available={} elapsed_ms={}", result.is_some(), started.elapsed().as_millis()));
+        if let Some(id) = result {
+            session.id = Some(id);
+            session.expires = Some(Instant::now() + Duration::from_secs(19800));
+        } else {
+            // Avoid repeatedly requesting a broken session endpoint.
+            session.expires = Some(Instant::now() + Duration::from_secs(15));
+        }
+        session.id.clone()
+    }
+
+    /// Desktop parity: use the existing Oryva client's anonymous direct player
+    /// profiles. Only already-available direct audio URLs are accepted; no
+    /// signature deciphering, access-gate overrides or token minting.
+    pub fn linked_youtube_audio(
+        &self, access: &crate::integrations::Access, id: &str, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Option<(AudioFile, oryva_core::player_state::AudioQuality)> {
+        let video = youtube_video_id(id)?;
+        let data = access.youtube("player", serde_json::json!({"videoId":video})).ok()?;
+        let (url, quality, suffix) = direct_audio_format(&data, quality)?;
+        let remote = crate::remote_audio::RemoteAudio::probe_with_timeout(
+            self.youtube_direct.clone(), url, "Oryva", None, cancelled, Duration::from_secs(5),
+        ).ok()?;
+        Some((AudioFile::streaming(remote, suffix).ok()?, quality))
+    }
+
+    /// Only the foreground account profile receives authorization. Never pass
+    /// its headers to media probes, downloads, relays or guest profiles.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn youtube_account_stream(
+        &self, owner: &str, track: &Track, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool,
+    ) -> Option<AudioFile> {
+        use crate::provider_auth::{Attempt, youtube::{TV_AGENT, TV_VERSION}};
+        let id = youtube_video_id(&track.id)?;
+        if cancelled.load(Ordering::Relaxed) || !matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://oryva-app.site") {
+            return None;
+        }
+        let (access, page, _) = Attempt::youtube_access(owner)?;
+        let mut context = serde_json::json!({"client":{
+            "clientName":"TVHTML5", "clientVersion":TV_VERSION, "userAgent":TV_AGENT,
+            "hl":"ru", "gl":"US"
+        }});
+        if let Some(page) = page {
+            context["user"] = serde_json::json!({"onBehalfOfUser":page});
+        }
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        let request = self.youtube_direct.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", TV_AGENT)
+            .header("X-YouTube-Client-Name", "7")
+            .header("X-YouTube-Client-Version", TV_VERSION)
+            .header("Origin", "https://www.youtube.com")
+            .bearer_auth(access.as_str())
+            .timeout(Duration::from_secs(8))
+            .json(&serde_json::json!({"videoId":id, "context":context}));
+        let body = json::<serde_json::Value>(request, "YouTube account player").ok()?;
+        let (url, _, suffix) = direct_audio_format(&body, quality)?;
+        let remote = crate::remote_audio::RemoteAudio::probe(self.youtube_direct.clone(), url,
+            TV_AGENT, None, cancelled).ok()?;
+        AudioFile::streaming(remote, suffix).ok()
+    }
+
+
+    fn download_direct_youtube(
+        &self, id: &str, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool, progressive: bool, prefetch: bool, limit: Option<Instant>,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        let visitor = self.youtube_visitor(cancelled, limit);
+        let deadline = Instant::now() + Duration::from_secs(if prefetch { 8 } else if progressive { 18 } else { 40 });
+        let deadline = deadline.min(limit.unwrap_or(deadline));
+        let mut last_error = "YouTube direct audio unavailable".to_owned();
+        let mut login_required = false;
+        for profile in YOUTUBE_AUDIO_PROFILES {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Audio load cancelled".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            let mut context = serde_json::json!({
+                "clientName": profile.name, "clientVersion": profile.version,
+                "hl": "ru", "gl": "US"
+            });
+            // Preserve the same guest profile context as the existing client.
+            let extra = if profile.name == "VISIONOS" {
+                serde_json::json!({
+                    "osName": "visionOS", "osVersion": "26.6.0.23O770",
+                    "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+                    "platform": "MOBILE"
+                })
+            } else {
+                serde_json::json!({
+                    "osName": "Android", "osVersion": "12L",
+                    "deviceMake": "Oculus", "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32, "buildId": "SQ3A.220605.009.A1",
+                    "packageName": "com.google.android.apps.youtube.vr.oculus",
+                    "userAgent": profile.user_agent
+                })
+            };
+            if let (Some(client), Some(extra)) = (context.as_object_mut(), extra.as_object()) {
+                client.extend(extra.clone());
+            }
+            if let Some(visitor) = &visitor {
+                context["visitorData"] = serde_json::json!(visitor);
+            }
+            let mut request = self.youtube_direct
+                .post(format!("{}/youtubei/v1/player?prettyPrint=false", profile.origin))
+                .header("User-Agent", profile.user_agent)
+                .header("X-YouTube-Client-Name", profile.header_id)
+                .header("X-YouTube-Client-Version", profile.version)
+                .header("X-Origin", profile.origin)
+                .header("Origin", profile.origin)
+                .timeout(remaining.min(Duration::from_secs(if prefetch { 3 } else { 8 })))
+                .json(&serde_json::json!({
+                    "videoId": id,
+                    "context": { "client": context }
+                }));
+            if let Some(visitor) = &visitor {
+                request = request.header("X-Goog-Visitor-Id", visitor.as_str());
+            }
+            let started = Instant::now();
+            playback_debug(format_args!("stage=direct_resolve track={id} profile={}", profile.name));
+            let response = json::<serde_json::Value>(request, "YouTube direct player");
+            playback_debug(format_args!("stage=direct_response track={id} profile={} elapsed_ms={} result={}",
+                profile.name, started.elapsed().as_millis(),
+                match &response { Ok(_) => "ok", Err(error) => error.as_str() }));
+            let body = match response {
+                Ok(body) => body,
+                Err(error) if is_rate_limited(&error) => return Err(error),
+                Err(error) => { last_error = error; continue; }
+            };
+            let summary = youtube_player_summary(&body);
+            login_required |= summary.status == "LOGIN_REQUIRED";
+            playback_debug(format_args!("stage=direct_formats track={id} profile={} status={} audio_itags={:?} aac_direct={} aac_cipher={} opus_direct={}",
+                profile.name, summary.status, summary.itags, summary.aac_direct, summary.aac_cipher, summary.opus_direct));
+            let Some((url, actual_quality, suffix)) = direct_audio_format(&body, quality) else {
+                playback_debug(format_args!("stage=direct_no_format profile={}", profile.name));
+                last_error = format!("YouTube direct player: {} (no supported direct audio)", summary.status);
+                continue;
+            };
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            playback_debug(format_args!("stage=direct_selected track={id} profile={} quality={actual_quality:?}", profile.name));
+            if progressive {
+                let length_hint = body.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array())
+                    .and_then(|formats| formats.iter().find(|f| f.get("url").and_then(|v| v.as_str()).and_then(|raw| Url::parse(raw).ok()).as_ref() == Some(&url)))
+                    .and_then(|f| f.get("contentLength")).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+                let probe_timeout = deadline.saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(if prefetch { 3 } else { 8 }));
+                match crate::remote_audio::RemoteAudio::probe_with_timeout(self.youtube_direct.clone(), url.clone(),
+                    profile.user_agent, length_hint, cancelled, probe_timeout) {
+                    Ok(remote) => {
+                        playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={}", profile.name, remote.len()));
+                        return AudioFile::streaming(remote, suffix).map(|audio| (audio, actual_quality));
+                    }
+                    Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
+                    Err(error) => {
+                        playback_debug(format_args!("stage=stream_probe_failed track={id} error={error}"));
+                        last_error = error;
+                        // Try the other direct profile rather than downloading a
+                        // throttled complete file before the user hears audio.
+                        continue;
+                    }
+                }
+            }
+            let request = self.youtube_direct.get(url).header("User-Agent", profile.user_agent);
+            match self.save_audio_with_timeout(request, suffix, "YouTube direct audio",
+                timeout.min(Duration::from_secs(30)), || cancelled.load(Ordering::Relaxed)) {
+                Ok(audio) => return Ok((audio, actual_quality)),
+                Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
+                Err(error) => { last_error = error; }
+            }
+        }
+        if login_required { return Err("YouTube direct player: LOGIN_REQUIRED".into()); }
+        Err(last_error)
+    }
+
+    pub fn download_audio_with_quality(
+        &self, id: &str, quality: oryva_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.retrieve_audio(id, quality, cancelled_flag, false, false, None)
+    }
+
+    fn retrieve_audio(
+        &self, id: &str, quality: oryva_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
+        progressive: bool, prefetch: bool, alternate_deadline: Option<Instant>,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        use oryva_core::player_state::AudioQuality;
+        let cancelled = || cancelled_flag.load(Ordering::Relaxed);
+        if cancelled() {
+            return Err("Audio load cancelled".into());
+        }
+        let source = audio_source_id(id).ok_or("No native playback source for this provider")?;
+        if let AudioSourceId::Audius(raw) = source {
+            if prefetch { return Err("Audius deferred to foreground".into()); }
+            playback_debug(format_args!("stage=provider track={id} source=Audius"));
+            let url = Url::parse(&format!("{AUDIUS_API}/tracks/{raw}/stream?app_name=Oryva"))
+                .map_err(|_| "Invalid Audius stream endpoint")?;
+            if progressive {
+                match crate::remote_audio::RemoteAudio::probe(self.client.clone(), url.clone(),
+                    "Oryva/1.8 (native)", None, cancelled_flag) {
+                    Ok(remote) => return AudioFile::streaming(remote, ".mp3").map(|audio| (audio, quality)),
+                    Err(error) if error == "Remote audio source does not support verified byte ranges" && !cancelled() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let request = self.client.get(url);
+            return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
+        }
+        if let AudioSourceId::SoundCloud(raw) = source {
+            if prefetch && !self.soundcloud.can_prefetch() {
+                return Err("SoundCloud cold discovery deferred to foreground".into());
+            }
+            // Warm public identifiers can resolve and stage a clear stream
+            // ahead of playback, but speculative work never runs a full
+            // alternate-provider chain or an unbounded HLS transfer.
+            let alternate_deadline = if prefetch { Some(Instant::now() + Duration::from_secs(3)) }
+                else { alternate_deadline };
+            playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
+            return self.soundcloud.download(raw, cancelled_flag, alternate_deadline, |client, url, suffix, hls| {
+                if hls {
+                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline, progressive);
+                }
+                if progressive {
+                    let probe = if let Some(deadline) = alternate_deadline {
+                        crate::remote_audio::RemoteAudio::probe_with_timeout(client.clone(), url.clone(),
+                            crate::soundcloud::USER_AGENT, None, cancelled_flag,
+                            deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(8)))
+                    } else {
+                        crate::remote_audio::RemoteAudio::probe(client.clone(), url.clone(),
+                            crate::soundcloud::USER_AGENT, None, cancelled_flag)
+                    };
+                    match probe {
+                        Ok(remote) => {
+                            playback_debug(format_args!("stage=sc_stream_ready track={id} bytes={}", remote.len()));
+                            return AudioFile::streaming(remote, suffix);
+                        }
+                        Err(error) if error.contains("HTTP ") || cancelled() => return Err(error),
+                        Err(error) => playback_debug(format_args!("stage=sc_stream_probe_failed track={id} error={error}")),
+                    }
+                }
+                let timeout = alternate_deadline.map_or(Duration::from_secs(35), |deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(35)));
+                self.save_audio_with_timeout(client.get(url), suffix, "SoundCloud audio", timeout, cancelled)
+            }).map(|audio| (audio, quality));
+        }
+        if let AudioSourceId::YouTube(id) = source {
+            // The desktop client resolves a direct stream first. Keep explicit
+            // catalog overrides (including loopback tests) isolated from it.
+            let mut direct_error = None;
+            if matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://oryva-app.site") {
+                match self.download_direct_youtube(id, quality, cancelled_flag, progressive, prefetch, alternate_deadline) {
+                    Ok(audio) => return Ok(audio),
+                    Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
+                    Err(error) => direct_error = Some(error),
+                }
+            }
+            if prefetch {
+                return Err(direct_error.unwrap_or_else(|| "YouTube look-ahead unavailable".into()));
+            }
+            // An explicit player restriction/unavailability is not resolved by
+            // retrying the same recording against every proxy. The caller
+            // may still find an independently available matched recording.
+            if progressive && direct_error.as_deref().is_some_and(youtube_unavailable) {
+                return Err(direct_error.expect("checked direct error"));
+            }
+            // The browser reference uses oryva-app.site for its public relay,
+            // not the account-worker origin. Keep configured overrides intact.
+            let mut relays = vec![self.oryva.clone()];
+            if self.oryva.as_str().trim_end_matches('/') == ORYVA_API {
+                relays.insert(0, Url::parse(ORYVA_PUBLIC_API).expect("valid public origin"));
+            }
+            let mut relay_error = "Oryva audio relay unavailable".to_owned();
+            for relay in relays {
+                playback_debug(format_args!("stage=provider track={id} source=OryvaRelay host={}", relay.host_str().unwrap_or("unknown")));
+                let proxy = relay.join(&format!("/v1/public/youtube/stream/{id}")).expect("valid endpoint");
+                // 141 is not offered by Electron's supported Invidious relay
+                // formats. High falls back to actual standard AAC, not 141.
+                let itags: &[(&str, AudioQuality)] = if quality == AudioQuality::Low {
+                    &[("139", AudioQuality::Low), ("140", AudioQuality::Standard)]
+                } else {
+                    &[("140", AudioQuality::Standard)]
+                };
+                for &(itag, actual_quality) in itags {
+                    if cancelled() { return Err("Audio load cancelled".into()); }
+                    let request = self.client.get(proxy.clone()).query(&[("itag", itag)]);
+                    playback_debug(format_args!("stage=relay_format track={id} itag={itag} quality={actual_quality:?}"));
+                    let timeout = Duration::from_secs(if progressive { 6 } else { 12 });
+                    let timeout = alternate_deadline.map_or(timeout, |deadline| timeout.min(deadline.saturating_duration_since(Instant::now())));
+                    match self.save_audio_with_timeout(request, ".m4a", "Oryva YouTube audio",
+                        timeout, cancelled) {
+                        Ok(audio) => return Ok((audio, actual_quality)),
+                        Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
+                        Err(error) => relay_error = error,
+                    }
+                }
+            }
+            if progressive {
+                return Err(match direct_error {
+                    Some(error) => format!("{error}; {relay_error}"),
+                    None => relay_error,
+                });
+            }
+            playback_debug(format_args!("stage=provider track={id} source=Invidious"));
+            let request = self
+                .client
+                .get(format!("{INVIDIOUS}/latest_version"))
+                .query(&[("id", id), ("itag", "140"), ("local", "true")]);
+            return self
+                .save_audio_with_timeout(request, ".m4a", "Invidious audio", Duration::from_secs(45), cancelled)
+                .map(|audio| (audio, AudioQuality::Standard))
+                .map_err(|fallback| {
+                    match direct_error {
+                        Some(error) => format!("{error}; {relay_error}; {fallback}"),
+                        None => format!("{relay_error}; {fallback}"),
+                    }
+                });
+        }
+        Err("No native playback source for this provider".into())
+    }
+
+    fn save_audio(
+        &self,
+        request: RequestBuilder,
+        suffix: &str,
+        service: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<AudioFile, String> {
+        self.save_audio_with_timeout(request, suffix, service, Duration::from_secs(35), cancelled)
+    }
+
+    fn save_audio_with_timeout(
+        &self, request: RequestBuilder, suffix: &str, service: &str, timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<AudioFile, String> {
+        if cancelled() { return Err("Audio load cancelled".into()); }
+        if timeout.is_zero() { return Err(format!("{service}: request timed out")); }
+        let request = request.timeout(timeout);
+        let started = Instant::now();
+        playback_debug(format_args!("stage=http_start source={service:?} timeout_ms={}", timeout.as_millis()));
+        let mut response = match send(request, service) {
+            Ok(response) => response,
+            Err(error) => {
+                playback_debug(format_args!("stage=http_failed source={service:?} elapsed_ms={} error={error}", started.elapsed().as_millis()));
+                return Err(error);
+            }
+        };
+        playback_debug(format_args!("stage=http_headers source={service:?} status={} elapsed_ms={} bytes={:?}",
+            response.status().as_u16(), started.elapsed().as_millis(), response.content_length()));
+        if cancelled() { return Err("Audio load cancelled".into()); }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if response.status() != reqwest::StatusCode::OK
+            || response.headers().contains_key(reqwest::header::CONTENT_RANGE)
+            || !(mime.starts_with("audio/") || mime == "application/octet-stream" || mime == "video/mp4")
+        {
+            return Err(format!(
+                "{service}: incomplete or unsupported audio response"
+            ));
+        }
+        let content_length = response.content_length();
+        if content_length.is_some_and(|length| length > MAX_AUDIO_BYTES) {
+            return Err(format!("{service}: audio exceeds the download limit"));
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("oryva-audio-")
+            .suffix(suffix)
+            .tempfile()
+            .map_err(|error| format!("Create temporary audio: {error}"))?;
+        let mut buffer = [0; 32 * 1024];
+        let mut total = 0;
+        let mut next_progress = started + Duration::from_secs(2);
+        loop {
+            if cancelled() {
+                return Err("Audio load cancelled".into());
+            }
+            let read = match response.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) => {
+                    playback_debug(format_args!("stage=transfer_failed source={service:?} bytes={total} expected={content_length:?} elapsed_ms={} kind={:?}",
+                        started.elapsed().as_millis(), error.kind()));
+                    return Err(format!("{service}: audio transfer failed ({total} bytes received)"));
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            if total > MAX_AUDIO_BYTES {
+                return Err(format!("{service}: audio exceeds the download limit"));
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|error| format!("Write temporary audio: {error}"))?;
+            if Instant::now() >= next_progress {
+                playback_debug(format_args!("stage=transfer_progress source={service:?} bytes={total} expected={content_length:?} elapsed_ms={}", started.elapsed().as_millis()));
+                next_progress = Instant::now() + Duration::from_secs(2);
+            }
+        }
+        if cancelled() { return Err("Audio load cancelled".into()); }
+        if total == 0 || content_length.is_some_and(|length| length != total) {
+            return Err(format!("{service}: incomplete audio"));
+        }
+        file.flush().map_err(|_| format!("{service}: audio file flush failed"))?;
+        crate::streaming::validate_audio_file(file.path())
+            .map_err(|error| format!("{service}: invalid audio: {error}"))?;
+        if cancelled() { return Err("Audio load cancelled".into()); }
+        playback_debug(format_args!("stage=media_ready source={service:?} bytes={total} elapsed_ms={}", started.elapsed().as_millis()));
+        Ok(AudioFile(file, None))
+    }
+}
+
+#[derive(Default)]
+struct YoutubeVisitor {
+    id: Option<String>,
+    expires: Option<Instant>,
+}
+
+fn parse_youtube_visitor(raw: &str) -> Option<String> {
+    // The guest bootstrap is JSON with an anti-XSSI prefix. Match only the
+    // expected identifier alphabet; never return a complete response or URL.
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let regex = PATTERN.get_or_init(|| regex::Regex::new(r"Cg[s-v][A-Za-z0-9_-]{20,}(?:%3D|=){0,2}").expect("valid visitor regex"));
+    let json = if raw.starts_with(")]}'") { raw.split_once('\n').map_or("", |(_, body)| body) } else { raw };
+    let parsed = serde_json::from_str::<serde_json::Value>(json).ok();
+    let candidate = parsed.as_ref().and_then(|body| body.pointer("/0/2/0/0/13")).and_then(|value| value.as_str());
+    candidate.and_then(|id| regex.find(id).filter(|m| m.as_str() == id))
+        .or_else(|| regex.find(raw))
+        .filter(|m| m.as_str().len() <= 2048)
+        .map(|m| m.as_str().to_owned())
+}
+
+struct YoutubePlayerSummary {
+    status: &'static str,
+    itags: Vec<u64>,
+    aac_direct: usize,
+    aac_cipher: usize,
+    opus_direct: usize,
+}
+
+fn youtube_player_summary(body: &serde_json::Value) -> YoutubePlayerSummary {
+    let status = match body.pointer("/playabilityStatus/status").and_then(|v| v.as_str()) {
+        Some("OK") => "OK",
+        Some("LOGIN_REQUIRED") => "LOGIN_REQUIRED",
+        Some("UNPLAYABLE") => "UNPLAYABLE",
+        Some("ERROR") => "ERROR",
+        Some("AGE_CHECK_REQUIRED") => "AGE_CHECK_REQUIRED",
+        Some("CONTENT_CHECK_REQUIRED") => "CONTENT_CHECK_REQUIRED",
+        _ => "UNKNOWN",
+    };
+    let mut summary = YoutubePlayerSummary { status, itags: Vec::new(), aac_direct: 0, aac_cipher: 0, opus_direct: 0 };
+    if let Some(formats) = body.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array()) {
+        for format in formats {
+            let mime = format.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            if !mime.starts_with("audio/") { continue; }
+            if summary.itags.len() < 24 {
+                if let Some(itag) = format.get("itag").and_then(|v| v.as_u64()) { summary.itags.push(itag); }
+            }
+            let direct = format.get("url").and_then(|v| v.as_str())
+                .and_then(|url| Url::parse(url).ok()).is_some_and(|url| youtube_media_url(&url));
+            if mime.split(';').next() == Some("audio/mp4") {
+                if direct { summary.aac_direct += 1; }
+                if format.get("signatureCipher").and_then(|v| v.as_str()).is_some() { summary.aac_cipher += 1; }
+            } else if mime.contains("opus") && direct { summary.opus_direct += 1; }
+        }
+    }
+    summary
+}
+
+struct YoutubeAudioProfile {
+    name: &'static str,
+    version: &'static str,
+    header_id: &'static str,
+    origin: &'static str,
+    user_agent: &'static str,
+}
+
+// Same publicly used playback profiles as Electron's playbackProfiles.ts.
+// Only direct AAC responses are usable with the current Symphonia decoder.
+const YOUTUBE_AUDIO_PROFILES: &[YoutubeAudioProfile] = &[
+    YoutubeAudioProfile {
+        name: "VISIONOS", version: "1.04", header_id: "101",
+        origin: "https://music.youtube.com",
+        user_agent: "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; en_US)",
+    },
+    YoutubeAudioProfile {
+        name: "ANDROID_VR", version: "1.65.10", header_id: "28",
+        origin: "https://www.youtube.com",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    },
+];
+
+fn liner_media_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.host_str().is_some_and(|host| host == "r2.cloudflarestorage.com"
+            || host.ends_with(".r2.cloudflarestorage.com") || host == "oryva-app.site"
+            || host == "oryva-account-api.nidenseekn.workers.dev")
+}
+
+pub fn youtube_video_id(id: &str) -> Option<&str> {
+    match audio_source_id(id) {
+        Some(AudioSourceId::YouTube(video_id)) => Some(video_id),
+        _ => None,
+    }
+}
+
+fn youtube_media_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.host_str().is_some_and(|host| host == "googlevideo.com" || host.ends_with(".googlevideo.com"))
+        && url.path() == "/videoplayback"
+}
+
+fn direct_audio_format(
+    body: &serde_json::Value,
+    requested: oryva_core::player_state::AudioQuality,
+) -> Option<(Url, oryva_core::player_state::AudioQuality, &'static str)> {
+    use oryva_core::player_state::AudioQuality;
+    if body.pointer("/playabilityStatus/status")?.as_str()? != "OK" { return None; }
+    let formats = body.pointer("/streamingData/adaptiveFormats")?.as_array()?;
+    let order = match requested {
+        AudioQuality::High => [141, 140, 251, 250, 139, 249],
+        AudioQuality::Standard => [140, 251, 141, 250, 139, 249],
+        AudioQuality::Low => [139, 249, 250, 140, 251, 141],
+    };
+    for itag in order {
+        for format in formats {
+            if format.get("itag").and_then(|v| v.as_u64()) != Some(itag) { continue; }
+            let Some(mime) = format.get("mimeType").and_then(|v| v.as_str()) else { continue };
+            let suffix = match (itag, mime.split(';').next()) {
+                (139..=141, Some("audio/mp4")) => ".m4a",
+                (249..=251, Some("audio/webm")) if mime.split(';').skip(1)
+                    .any(|param| matches!(param.trim(), "codecs=\"opus\"" | "codecs=opus")) => ".webm",
+                _ => continue,
+            };
+            let Some(url) = format.get("url").and_then(|v| v.as_str())
+                .and_then(|url| Url::parse(url).ok()).filter(youtube_media_url) else { continue; };
+            let quality = match itag {
+                141 => AudioQuality::High,
+                139 | 249 | 250 => AudioQuality::Low,
+                _ => AudioQuality::Standard,
+            };
+            return Some((url, quality, suffix));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioSourceId<'a> {
+    Audius(&'a str),
+    SoundCloud(&'a str),
+    YouTube(&'a str),
+}
+
+fn audio_source_id(id: &str) -> Option<AudioSourceId<'_>> {
+    if let Some(raw) = id.strip_prefix("au:") {
+        return (raw.len() <= 128 && valid_id(raw)).then_some(AudioSourceId::Audius(raw));
+    }
+    if id.starts_with("sc:") || id.starts_with("soundcloud:") || id.bytes().all(|b| b.is_ascii_digit()) {
+        return crate::soundcloud::track_id(id).map(AudioSourceId::SoundCloud);
+    }
+    let raw = id.strip_prefix("yt:").or_else(|| id.strip_prefix("youtube:")).unwrap_or(id);
+    (raw.len() == 11 && valid_id(raw)).then_some(AudioSourceId::YouTube(raw))
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn youtube_unavailable(error: &str) -> bool {
+    matches!(error.strip_prefix("YouTube direct player: ").and_then(|rest| rest.split_whitespace().next()),
+        Some("LOGIN_REQUIRED" | "UNPLAYABLE" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED"))
+}
+
+fn is_rate_limited(error: &str) -> bool {
+    error.contains("HTTP 429") || error.contains("rate limited")
+}
+
+fn send(request: RequestBuilder, service: &str) -> Result<Response, String> {
+    let response = request.send().map_err(|error| {
+        let reason = if error.is_timeout() {
+            "request timed out"
+        } else {
+            "network request failed"
+        };
+        format!("{service}: {reason}")
+    })?;
+    if !response.status().is_success() {
+        return Err(format!("{service}: HTTP {}", response.status().as_u16()));
+    }
+    Ok(response)
+}
+
+fn json<T: DeserializeOwned>(request: RequestBuilder, service: &str) -> Result<T, String> {
+    let response = send(
+        request.header(reqwest::header::ACCEPT, "application/json"),
+        service,
+    )?;
+    read_json(response).map_err(|error| {
+        eprintln!("{service} response: {error}");
+        format!("{service}: invalid catalog response")
+    })
+}
+
+fn read_json<T: DeserializeOwned>(response: Response) -> serde_json::Result<T> {
+    // serde_json's reader requests individual bytes. Buffer below the
+    // parser so a large chart/search body doesn't re-enter reqwest's
+    // blocking runtime for every byte within the same request deadline.
+    let reader = std::io::BufReader::new(response.take(2 * 1024 * 1024));
+    serde_json::from_reader(reader)
+}
+
+#[derive(Deserialize)]
+struct AudiusTrack {
+    id: String,
+    title: String,
+    duration: Option<f64>,
+    is_streamable: Option<bool>,
+    is_delete: Option<bool>,
+    access: Option<AudiusAccess>,
+    stream_conditions: Option<serde_json::Value>,
+    artwork: Option<AudiusArtwork>,
+    user: Option<AudiusUser>,
+}
+
+#[derive(Deserialize)]
+struct AudiusUser {
+    id: Option<String>,
+    name: Option<String>,
+    handle: Option<String>,
+    profile_picture: Option<AudiusArtwork>,
+}
+
+impl AudiusUser {
+    fn credit(self) -> Option<catalog::ArtistCredit> {
+        Some(catalog::ArtistCredit { id: format!("au_user_{}", self.id?), name: self.name.or(self.handle)? })
+    }
+}
+
+#[derive(Deserialize)]
+struct AudiusPlaylist {
+    id: String,
+    playlist_name: String,
+    #[serde(default)]
+    is_album: bool,
+    artwork: Option<AudiusArtwork>,
+    user: Option<AudiusUser>,
+}
+
+#[derive(Deserialize)]
+struct AudiusAccess {
+    stream: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct AudiusArtwork {
+    #[serde(rename = "480x480")]
+    medium: Option<String>,
+    #[serde(rename = "1000x1000")]
+    large: Option<String>,
+    #[serde(rename = "150x150")]
+    small: Option<String>,
+}
+
+impl AudiusArtwork {
+    fn cover(self) -> Option<catalog::Cover> {
+        [(self.medium, 480.0), (self.large, 1000.0), (self.small, 150.0)]
+            .into_iter().find_map(|(url, size)| Some(catalog::Cover {
+                url: url.filter(|url| !url.is_empty())?, width: size, height: size, fallback_url: None,
+            }))
+    }
+}
+
+impl AudiusTrack {
+    fn into_track(self) -> Option<Track> {
+        if !valid_id(&self.id)
+            || self.title.is_empty()
+            || self.is_delete == Some(true)
+            || self.is_streamable == Some(false)
+            || self.stream_conditions.is_some()
+            || self.access.and_then(|access| access.stream) == Some(false)
+        {
+            return None;
+        }
+        let cover_url = self.artwork.and_then(|artwork| {
+            [artwork.medium, artwork.large, artwork.small]
+                .into_iter()
+                .flatten()
+                .find(|url| !url.is_empty())
+        });
+        let (artist_id, artist) = self.user.map_or((None, None), |user| {
+            (
+                user.id.map(|id| format!("au_user_{id}")),
+                user.name.filter(|name| !name.is_empty()).or(user.handle),
+            )
+        });
+        let artists = artist.unwrap_or_else(|| "Audius".into());
+        Some(Track {
+            id: format!("au:{}", self.id),
+            title: self.title,
+            artist_list: Some(vec![oryva_core::client_track::ArtistCredit {
+                id: artist_id.clone(),
+                name: artists.clone(),
+            }]),
+            artist_id,
+            artists,
+            cover_url: cover_url.unwrap_or_default(),
+            duration_ms: (self.duration.unwrap_or_default() * 1000.0).round(),
+            ..Track::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod audio_transport_tests {
+    use super::*;
+    use oryva_core::player_state::AudioQuality;
+    use std::{io::{BufRead, BufReader}, net::TcpListener};
+
+    #[test]
+    fn country_results_fill_gaps_without_reordering_the_chart() {
+        let track = |id: usize| Track { id: id.to_string(), duration_ms: 180_000.0, ..Default::default() };
+        let mut tracks = Vec::new();
+        extend_country(&mut tracks, [track(3), track(2), Track::default(), track(3)]);
+        extend_country(&mut tracks, (1..50).map(track));
+        assert_eq!(tracks.len(), 25);
+        assert_eq!(tracks.iter().take(4).map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3", "2", "1", "4"]);
+        assert_eq!(tracks.last().unwrap().id, "25");
+    }
+
+    /// An isolated loopback provider: no account, public service or licensed
+    /// media. Responses are deliberately controllable for failure tests.
+    fn serve(responses: Vec<(&'static str, &'static str, Vec<u8>)>)
+        -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, mime, body) in responses {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("fixture HTTP accept: {error}"),
+                    }
+                };
+                // On Windows the accepted socket inherits the listener's nonblocking mode.
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                requests.push(request);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                drop(reader);
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            requests
+        });
+        (origin, worker)
+    }
+
+    #[test]
+    fn rate_limit_does_not_trigger_another_chart_request() {
+        let (origin, server) = serve(vec![("429 Too Many Requests", "application/json", vec![])]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        assert!(is_rate_limited(&catalog.apple_feed("ru", 50).unwrap_err()));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn apple_feed_skips_invalid_rows_and_preserves_staleness() {
+        let body = br#"{"stale":true,"feed":{"results":[{},null,{"id":"1","name":"Song","artworkUrl100":"https://example.invalid/100x100bb.jpg"},{"id":"1","name":"Duplicate"}]}}"#;
+        let (origin, server) = serve(vec![("200 OK", "application/json", body.to_vec())]);
+        let feed = load_apple(Client::new().get(origin), 50).unwrap();
+        assert!(feed.stale);
+        assert_eq!(feed.songs.len(), 1);
+        assert!(feed.songs[0].cover.ends_with("/300x300bb.jpg"));
+        server.join().unwrap();
+    }
+
+    fn fixture() -> Vec<u8> {
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../oryva-ui/assets/data/oryva-fixture.wav")).unwrap()
+    }
+
+    #[test]
+    fn authenticated_media_urls_are_limited_to_known_https_services() {
+        for allowed in ["https://bucket.r2.cloudflarestorage.com/audio?fixture=1", "https://oryva-app.site/media"] {
+            assert!(liner_media_url(&Url::parse(allowed).unwrap()));
+        }
+        for blocked in ["http://bucket.r2.cloudflarestorage.com/audio", "https://r2.cloudflarestorage.com.evil.invalid/audio", "https://user@oryva-app.site/audio", "https://127.0.0.1/audio"] {
+            assert!(!liner_media_url(&Url::parse(blocked).unwrap()));
+        }
+        assert_eq!(youtube_video_id("yt:abcdefghijk"), Some("abcdefghijk"));
+        assert_eq!(youtube_video_id("12345678901"), None);
+    }
+
+    #[test]
+    fn source_ids_are_validated_without_reinterpreting_explicit_provider() {
+        for id in ["abcdefghijk", "yt:abcdefghijk", "youtube:abcdefghijk", "yt:12345678901"] {
+            assert!(matches!(audio_source_id(id), Some(AudioSourceId::YouTube(_))));
+        }
+        assert_eq!(audio_source_id("12345678901"), Some(AudioSourceId::SoundCloud("12345678901")));
+        assert_eq!(audio_source_id("soundcloud:tracks:123"), Some(AudioSourceId::SoundCloud("123")));
+        assert_eq!(audio_source_id("au:abc_123"), Some(AudioSourceId::Audius("abc_123")));
+        for id in ["", "yt:short", "au:../x", "sc:bad", "local:abcdefghijk", "https://example.com/x"] {
+            assert_eq!(audio_source_id(id), None);
+        }
+    }
+
+    #[test]
+    fn direct_aac_selection_respects_quality_and_rejects_untrusted_media() {
+        use oryva_core::player_state::AudioQuality;
+        let mut body = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": 141, "mimeType": "audio/mp4", "url": "https://googlevideo.com.evil.invalid/videoplayback" },
+                { "itag": 141, "mimeType": "audio/mp4", "signatureCipher": "not-a-direct-url" },
+                { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://rr1.googlevideo.com/videoplayback?fixture=1" },
+                { "itag": 139, "mimeType": "audio/mp4", "url": "https://rr2.googlevideo.com/videoplayback?fixture=2" },
+                { "itag": 251, "mimeType": "audio/webm", "url": "https://rr3.googlevideo.com/videoplayback" }
+            ]}
+        });
+        let (url, quality, suffix) = direct_audio_format(&body, AudioQuality::High).unwrap();
+        assert_eq!(suffix, ".m4a");
+        assert_eq!(quality, AudioQuality::Standard);
+        assert_eq!(url.host_str(), Some("rr1.googlevideo.com"));
+        assert_eq!(direct_audio_format(&body, AudioQuality::Low).unwrap().1, AudioQuality::Low);
+        let formats = body["streamingData"]["adaptiveFormats"].as_array_mut().unwrap();
+        formats.drain(..4);
+        assert!(direct_audio_format(&body, AudioQuality::High).is_none());
+        body["streamingData"]["adaptiveFormats"][0]["mimeType"] = serde_json::json!("audio/webm; codecs=\"opus\"");
+        assert_eq!(direct_audio_format(&body, AudioQuality::High).unwrap().2, ".webm");
+        body["playabilityStatus"]["status"] = serde_json::json!("LOGIN_REQUIRED");
+        assert!(direct_audio_format(&body, AudioQuality::Standard).is_none());
+        for raw in [
+            "http://rr1.googlevideo.com/videoplayback",
+            "https://user@rr1.googlevideo.com/videoplayback",
+            "https://rr1.googlevideo.com:8443/videoplayback",
+            "https://rr1.googlevideo.com/other",
+        ] {
+            assert!(!youtube_media_url(&Url::parse(raw).unwrap()));
+        }
+    }
+
+    #[test]
+    fn corrupt_preferred_response_falls_back_to_valid_audio_and_actual_quality() {
+        let bytes = fixture();
+        let (origin, server) = serve(vec![
+            ("200 OK", "audio/mp4", b"<html>not audio</html>".to_vec()),
+            ("200 OK", "Audio/WAV; charset=binary", bytes.clone()),
+        ]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let (file, quality) = catalog.download_audio_with_quality("yt:abcdefghijk", AudioQuality::Low, &AtomicBool::new(false)).unwrap();
+        assert_eq!(quality, AudioQuality::Standard);
+        assert_eq!(std::fs::read(file.path()).unwrap(), bytes);
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("/v1/public/youtube/stream/abcdefghijk?itag=139"));
+        assert!(requests[1].contains("/v1/public/youtube/stream/abcdefghijk?itag=140"));
+    }
+
+    #[test]
+    fn guest_context_and_player_summary_are_bounded_and_do_not_expose_urls() {
+        let visitor = "CgsABCDEFGHIJKLMNOPQRSTUV1234567890%3D";
+        assert_eq!(parse_youtube_visitor(&format!(")]}}'\n[\"{visitor}\"]")).as_deref(), Some(visitor));
+        assert!(parse_youtube_visitor("invalid guest bootstrap").is_none());
+        let body = serde_json::json!({
+            "playabilityStatus": { "status": "LOGIN_REQUIRED" },
+            "streamingData": { "adaptiveFormats": [
+                {"itag": 140, "mimeType": "audio/mp4", "signatureCipher": "private-fixture"},
+                {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "url": "https://rr1.googlevideo.com/videoplayback"}
+            ]}
+        });
+        let summary = youtube_player_summary(&body);
+        assert_eq!(summary.status, "LOGIN_REQUIRED");
+        assert_eq!(summary.itags, vec![140, 251]);
+        assert_eq!(summary.aac_cipher, 1);
+        assert_eq!(summary.opus_direct, 1);
+        assert!(direct_audio_format(&body, oryva_core::player_state::AudioQuality::Standard).is_none());
+    }
+
+    #[test]
+    fn high_quality_relay_uses_supported_aac_and_reports_actual_quality() {
+        use oryva_core::player_state::AudioQuality;
+        let (origin, server) = serve(vec![("200 OK", "audio/wav", fixture())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let (_, actual) = catalog.download_audio_with_quality("yt:abcdefghijk", AudioQuality::High, &AtomicBool::new(false)).unwrap();
+        assert_eq!(actual, AudioQuality::Standard);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("itag=140"));
+    }
+
+    #[test]
+    fn rate_limit_stops_quality_and_provider_fallback() {
+        let (origin, server) = serve(vec![("429 Too Many Requests", "text/plain", Vec::new())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let track = Track { id: "yt:abcdefghijk".into(), title: "Synthetic title".into(),
+            artists: "Synthetic artist".into(), duration_ms: 60_000.0, ..Default::default() };
+        let error = catalog.download_track_audio_with_quality(&track, AudioQuality::High, &AtomicBool::new(false)).err().unwrap();
+        assert!(is_rate_limited(&error));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a configured output device (CI uses ALSA null)"]
+    fn actual_output_transport_http_cache_and_playback() {
+        use crate::{audio_cache::AudioCache, streaming::StreamingPlayer};
+        let profile = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(profile.path(), "synthetic-account", 1024 * 1024);
+        let id = "yt:abcdefghijk";
+        let bytes = fixture();
+        let (origin, server) = serve(vec![("200 OK", "audio/wav", bytes.clone())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let (downloaded, quality) = catalog.download_audio_with_quality(id, AudioQuality::Standard, &AtomicBool::new(false)).unwrap();
+        assert_eq!(quality, AudioQuality::Standard);
+        assert_eq!(server.join().unwrap().len(), 1);
+        cache.put(id, quality, &downloaded, cache.generation()).unwrap();
+        let mut audio = StreamingPlayer::new().unwrap();
+        audio.play_file(downloaded.path()).unwrap();
+        let wait_pcm = |audio: &StreamingPlayer| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while audio.submitted_ms() < 400 && !audio.failed() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(audio.is_playing() && audio.submitted_ms() >= 400, "no PCM from fixture");
+        };
+        wait_pcm(&audio);
+        // Keep the source alive until the first stream has stopped.
+        drop(audio);
+        drop(downloaded);
+        let cached = cache.get_playable(id, quality).unwrap();
+        assert_eq!(std::fs::read(cached.path()).unwrap(), bytes);
+        let mut audio = StreamingPlayer::new().unwrap();
+        audio.play_file(cached.path()).unwrap();
+        wait_pcm(&audio);
+        println!("HTTP_AUDIO_TRANSPORT_OK download=true cache=true pcm=true");
+    }
+
+    #[test]
+    fn rejects_partial_media_and_cancelled_requests() {
+        let (origin, server) = serve(vec![("206 Partial Content", "audio/wav", fixture()[..44].to_vec())]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        assert!(catalog.save_audio(catalog.client.get(&origin), ".wav", "fixture", || false).is_err());
+        assert_eq!(server.join().unwrap().len(), 1);
+        // No server is listening now; cancellation must happen before I/O.
+        assert_eq!(catalog.save_audio(catalog.client.get(&origin), ".wav", "fixture", || true).err().as_deref(), Some("Audio load cancelled"));
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+    #[test]
+    fn original_chart_windows_and_statistics() {
+        assert_eq!(ChartWindow::Week.parameter(), "7d");
+        assert_eq!(ChartWindow::AllTime.parameter(), "all");
+        let response: ChartResponse = serde_json::from_str(r#"{"items":[{"track":{"id":"track-id","title":"A","artists":[],"durationMs":180000},"playCount":42,"playedDurationMs":120000},{"track":{"id":"other","title":"B","artists":[],"durationMs":1000},"playCount":1}]}"#).unwrap();
+        assert_eq!(response.items[0].play_count, 42.0);
+        assert_eq!(response.items[0].played_duration_ms, Some(120000.0));
+        assert_eq!(response.items[1].played_duration_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod public_profile_tests {
+    #[test]
+    fn public_card_keeps_music_and_nullable_statistics() {
+        let profile: super::PublicProfile = serde_json::from_value(serde_json::json!({
+            "id": "test", "username": "listener", "displayName": null,
+            "followersCount": 17, "listenedDurationMs": null, "banner": "cover.jpg",
+            "artist": {"id": "artist", "name": "Artist"},
+            "tracks": [
+                {"id": "example", "title": "Title", "artists": "Artist", "coverUrl": "", "playCount": 0, "durationMs": 40000},
+                {"id": "unavailable"}
+            ]
+        })).unwrap();
+        assert_eq!(profile.social.followers_count, Some(17));
+        assert_eq!(profile.social.listened_duration_ms, None);
+        assert_eq!(profile.customization.banner.as_deref(), Some("cover.jpg"));
+        assert_eq!(profile.customization.tracks().len(), 1);
+        assert_eq!(profile.customization.artist.unwrap().name, "Artist");
+    }
+
+    use super::*;
+    #[test]
+    fn original_username_search_validates_exact_and_partial_queries() {
+        assert!(valid_profile_query("Рикки_1", true));
+        assert!(valid_profile_query("public name", false));
+        assert!(!valid_profile_query("public name", true));
+        assert!(!valid_profile_query("a?backend=x", false));
+        assert!(!valid_profile_query(&"a".repeat(65), false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires public network; no credentials or account writes"]
+fn live_home_catalog_smoke() {
+    let catalog = Catalog::new().expect("public catalog client");
+    for (period, window) in [("weekly", ChartWindow::Week), ("all-time", ChartWindow::AllTime)] {
+        let entries = catalog.chart(window).expect("public Oryva chart");
+        assert!(!entries.is_empty(), "{period} chart is empty");
+        assert!(entries.len() <= 20);
+        assert!(entries.iter().all(|entry| !entry.track.id.is_empty() && !entry.track.title.is_empty()));
+        assert!(entries.windows(2).all(|pair| pair[0].track.play_count >= pair[1].track.play_count));
+        println!("LIVE_HOME_CHART {period} count={}", entries.len());
+    }
+    let apple = catalog.apple_chart("ru", 50).expect("public Apple chart");
+    assert!(!apple.is_empty());
+    println!("LIVE_HOME_APPLE count={}", apple.len());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "public catalog metadata only; requires network access"]
+fn live_music_search_smoke() {
+    let catalog = Catalog::new().expect("public catalog client");
+    for (query, expected_title, expected_artist) in [
+        ("Daft Punk One More Time", "one more time", "daft punk"),
+        ("Кино Группа крови", "группа крови", "кино"),
+    ] {
+        let (tracks, collections) = catalog.search_music(query, true).expect("public Music results");
+        assert!(tracks.iter().take(10).any(|track| {
+            track.title.to_lowercase().contains(expected_title)
+                && track.artists.to_lowercase().contains(expected_artist)
+        }), "no matching song near the top for {query}");
+        println!("LIVE_MUSIC_SEARCH query={query:?} songs={} collections={}", tracks.len(), collections.len());
+    }
+}

@@ -13,6 +13,6 @@ The full-file staging path remains; a progressive source that can seek safely wh
 still downloading is not yet implemented. The original authenticated Liner
 playback resolver and its request-signing contract, direct YouTube Opus,
 320 kbps/lossless preference, full visual modes, lyrics provider picker and
-Lane Connect also remain open. No signing material, private track audio, account
+Oryva Connect also remain open. No signing material, private track audio, account
 session data, or production changes are included. Synthetic acceptance is separate
 from actual provider and physical-device acceptance.

@@ -267,7 +267,7 @@ T265: playback_history::tests::playback_ids_and_listening_ids_are_account_scoped
 T266: playback_history::tests::seek_does_not_inflate_listened_duration PASS
 T267: profile::tests::private_or_mismatched_social_response_cannot_publish_public_card PASS
 T268: profile::tests::relationships_are_scoped_to_the_viewers_service PASS
-T269: profile::tests::inline_and_repeated_lane_shares_preserve_surrounding_text PASS
+T269: profile::tests::inline_and_repeated_oryva_shares_preserve_surrounding_text PASS
 T270: playback_history::tests::only_latest_checkpoint_is_sent_and_newer_revision_survives_ack PASS
 T271: covers::tests::remote_artwork_reopens_offline_bypasses_saturated_http_and_repairs_corruption PASS
 T272: provider_accounts::tests::cancelled_and_previous_owner_results_do_not_replace_the_active_card PASS

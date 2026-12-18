@@ -1,0 +1,462 @@
+//! Desktop provider accounts. Credentials stay in the OS vault, scoped to
+//! both the Oryva backend/user and the provider, never in player snapshots.
+mod callback;
+pub(crate) mod youtube;
+
+use crate::{KeyringAdapter, KeyringImpl};
+use reqwest::{StatusCode, blocking::Client, redirect::Policy};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+const SERVICE: &str = "oryva-native.provider.v1";
+// Public PKCE application registration and callback used by Oryva desktop.
+const SPOTIFY_ID: &str = "9ec2cf6893ff411a8c7bef0fbc5a9fd2";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Provider {
+    Spotify,
+    Yandex,
+    Youtube,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Cancelled,
+    Browser,
+    Port,
+    Timeout,
+    Configuration,
+    Network,
+    Vault,
+    Expired,
+    Forbidden,
+    YoutubePermission,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
+pub struct Registration {
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+}
+
+impl Registration {
+    pub fn spotify() -> Self {
+        Self {
+            client_id: std::env::var("ORYVA_SPOTIFY_CLIENT_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| SPOTIFY_ID.to_owned()),
+            client_secret: String::new(),
+        }
+    }
+
+    pub fn yandex(id: &str) -> Result<Self, Error> {
+        let id = id.trim();
+        if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            client_id: id.into(),
+            client_secret: String::new(),
+        })
+    }
+
+    pub fn youtube(path: &Path) -> Result<Self, Error> {
+        // Only accept desktop client credentials. In particular, never use
+        // endpoints supplied by a downloaded configuration file.
+        #[derive(Deserialize)]
+        struct Desktop {
+            installed: Registration,
+        }
+        let file = std::fs::File::open(path).map_err(|_| Error::Configuration)?;
+        let Desktop { installed } = read_json(file).map_err(|_| Error::Configuration)?;
+        if !installed.client_id.ends_with(".apps.googleusercontent.com")
+            || installed.client_secret.trim().is_empty()
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(installed)
+    }
+}
+
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
+struct Tokens {
+    #[serde(default)]
+    scope: Option<String>,
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    expires_in: u64,
+}
+
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
+struct Session {
+    registration: Registration,
+    tokens: Tokens,
+    issued: u64,
+    #[serde(default)]
+    page_id: Option<String>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn read_json<T: DeserializeOwned>(reader: impl Read) -> Result<T, Error> {
+    let mut buffer = Zeroizing::new(Vec::new());
+    reader
+        .take(65537)
+        .read_to_end(&mut buffer)
+        .map_err(|_| Error::Network)?;
+    if buffer.len() > 65536 {
+        return Err(Error::Failed);
+    }
+    serde_json::from_slice(&buffer).map_err(|_| Error::Failed)
+}
+
+fn http() -> Result<Client, Error> {
+    Client::builder()
+        .https_only(true)
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| Error::Network)
+}
+
+fn exchange(
+    http: &Client,
+    provider: Provider,
+    registration: &Registration,
+    grant: Option<&callback::Grant>,
+    refresh: &str,
+) -> Result<Tokens, Error> {
+    let endpoint = match provider {
+        Provider::Spotify => "https://accounts.spotify.com/api/token",
+        Provider::Yandex => "https://oauth.yandex.ru/token",
+        Provider::Youtube => "https://oauth2.googleapis.com/token",
+    };
+    let mut params = vec![("client_id", registration.client_id.as_str())];
+    if provider == Provider::Youtube {
+        params.push(("client_secret", &registration.client_secret));
+    }
+    if let Some(grant) = grant {
+        params.extend([
+            ("grant_type", "authorization_code"),
+            ("code", grant.code.as_str()),
+            ("code_verifier", grant.verifier.as_str()),
+        ]);
+        if provider != Provider::Yandex {
+            params.push(("redirect_uri", &grant.redirect));
+        }
+    } else {
+        params.extend([("grant_type", "refresh_token"), ("refresh_token", refresh)]);
+    }
+    let response = http
+        .post(endpoint)
+        .form(&params)
+        .send()
+        .map_err(|_| Error::Network)?;
+    if !response.status().is_success() {
+        #[derive(Deserialize)]
+        struct Rejected {
+            error: String,
+        }
+        return match read_json::<Rejected>(response)
+            .ok()
+            .map(|r| r.error)
+            .as_deref()
+        {
+            Some("invalid_grant") if grant.is_none() => Err(Error::Expired),
+            Some("invalid_client" | "unauthorized_client" | "invalid_scope") => {
+                Err(Error::Configuration)
+            }
+            _ => Err(Error::Failed),
+        };
+    }
+    let mut tokens: Tokens = read_json(response)?;
+    if tokens.access_token.is_empty() || tokens.expires_in == 0 {
+        return Err(Error::Failed);
+    }
+    if tokens.refresh_token.is_empty() {
+        tokens.refresh_token = refresh.to_owned();
+    }
+    Ok(tokens)
+}
+
+fn profile(http: &Client, provider: Provider, tokens: &Tokens) -> Result<String, Error> {
+    let access = &tokens.access_token;
+    let get = |url: &str| -> Result<Value, Error> {
+        let request = http.get(url);
+        let request = if provider == Provider::Yandex {
+            request.header("Authorization", format!("OAuth {access}"))
+        } else {
+            request.bearer_auth(access)
+        };
+        let response = request.send().map_err(|_| Error::Network)?;
+        match response.status() {
+            StatusCode::OK => read_json(response),
+            StatusCode::UNAUTHORIZED => Err(Error::Expired),
+            StatusCode::FORBIDDEN => Err(Error::Forbidden),
+            _ => Err(Error::Failed),
+        }
+    };
+    let name = match provider {
+        Provider::Spotify => {
+            let user = get("https://api.spotify.com/v1/me")?;
+            display_name(&user, &["display_name", "id"])
+        }
+        Provider::Yandex => {
+            let user = get("https://login.yandex.ru/info?format=json")?;
+            display_name(&user, &["display_name", "login", "id"])
+        }
+        Provider::Youtube => return youtube::profile_name(tokens.scope.as_deref(), get),
+    };
+    name.ok_or(Error::Failed)
+}
+
+fn display_name(user: &Value, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|field| {
+        let name: String = user[*field]
+            .as_str()?
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(96)
+            .collect();
+        (!name.trim().is_empty()).then(|| name.trim().to_owned())
+    })
+}
+
+/// One operation per card. Cancellation and the final vault mutation have
+/// a single winner, including when a Oryva account changes mid-request.
+pub struct Attempt {
+    activation: std::sync::Mutex<Option<String>>,
+    provider: Provider,
+    entry: String,
+    vault: Box<dyn KeyringAdapter>,
+    finished: AtomicBool,
+}
+
+impl Attempt {
+    pub fn new(provider: Provider, owner: &str) -> Self {
+        let prefix = match provider {
+            Provider::Spotify => "spotify",
+            Provider::Yandex => "yandex",
+            Provider::Youtube => "youtube",
+        };
+        Self {
+            activation: Default::default(),
+            provider,
+            entry: format!("{prefix}:{:x}", Sha256::digest(owner)),
+            vault: Box::new(KeyringImpl),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.finish().is_ok()
+    }
+
+    fn finish(&self) -> Result<(), Error> {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self.finished.load(Ordering::Acquire) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn save(&self, session: &Session) -> Result<(), Error> {
+        let data = Zeroizing::new(serde_json::to_string(session).map_err(|_| Error::Vault)?);
+        self.finish()?;
+        self.vault
+            .set_password(SERVICE, &self.entry, &data)
+            .map_err(|_| Error::Vault)
+    }
+
+    pub fn disconnect(&self) -> Result<(), Error> {
+        self.finish()?;
+        self.vault
+            .delete_password(SERVICE, &self.entry)
+            .map_err(|_| Error::Vault)
+    }
+
+    pub fn sign_in(
+        &self,
+        registration: Registration,
+        open: impl FnOnce(&str) -> bool,
+    ) -> Result<String, Error> {
+        self.check()?;
+        let grant = callback::authorize(self, &registration.client_id, open)?;
+        self.check()?;
+        let http = http()?;
+        let tokens = exchange(&http, self.provider, &registration, Some(&grant), "")?;
+        self.check()?;
+        let session = Session {
+            registration,
+            tokens,
+            issued: now(),
+            page_id: None,
+        };
+        let name = self.account_name(&http, &session)?;
+        self.save(&session)?;
+        Ok(name)
+    }
+
+    fn load(&self) -> Result<Option<Session>, Error> {
+        self.check()?;
+        let Some(data) = self
+            .vault
+            .get_password(SERVICE, &self.entry)
+            .map_err(|_| Error::Vault)?
+            .map(Zeroizing::new)
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(&data)
+            .map(Some)
+            .map_err(|_| Error::Vault)
+    }
+
+    pub fn restore(&self) -> Result<Option<String>, Error> {
+        let Some(mut session) = self.load()? else {
+            return Ok(None);
+        };
+        self.check()?;
+        let http = http()?;
+        if session.issued.saturating_add(session.tokens.expires_in) > now() + 30 {
+            match self.account_name(&http, &session) {
+                Err(Error::Expired) => {}
+                result => return result.map(Some),
+            }
+        }
+        // Yandex's refresh grant requires a confidential client. Public
+        // desktop clients reauthorize with PKCE instead.
+        if self.provider == Provider::Yandex || session.tokens.refresh_token.is_empty() {
+            return Err(Error::Expired);
+        }
+        self.check()?;
+        session.tokens = exchange(
+            &http,
+            self.provider,
+            &session.registration,
+            None,
+            &session.tokens.refresh_token,
+        )?;
+        session.issued = now();
+        // Preserve rotated refresh tokens even on subsequent profile failure.
+        self.save(&session)?;
+        self.account_name(&http, &session).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Default, Clone)]
+    struct Vault(Arc<Mutex<HashMap<String, String>>>);
+
+    impl KeyringAdapter for Vault {
+        fn set_password(&self, _: &str, user: &str, data: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(user.into(), data.into());
+            Ok(())
+        }
+        fn get_password(&self, _: &str, user: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(user).cloned())
+        }
+        fn delete_password(&self, _: &str, user: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(user);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn youtube_page_and_disconnect_are_scoped_to_the_current_owner() {
+        let vault = Vault::default();
+        let job = |owner| Attempt {
+            vault: Box::new(vault.clone()),
+            ..Attempt::new(Provider::Youtube, owner)
+        };
+        let first = job("liner:first");
+        let second = job("liner:second");
+        let mut session = Session {
+            registration: Registration {
+                client_id: "fixture".into(),
+                client_secret: String::new(),
+            },
+            tokens: Tokens {
+                scope: None,
+                access_token: "fixture".into(),
+                refresh_token: String::new(),
+                expires_in: 60,
+            },
+            issued: now(),
+            page_id: None,
+        };
+        second.save(&session).unwrap();
+        session.page_id = Some("fixture-brand".into());
+        first.save(&session).unwrap();
+        assert_eq!(
+            job("liner:first").load().unwrap().unwrap().page_id.as_deref(),
+            Some("fixture-brand")
+        );
+        assert!(job("liner:second").load().unwrap().unwrap().page_id.is_none());
+        job("liner:first").disconnect().unwrap();
+        assert!(job("liner:first").load().unwrap().is_none());
+        assert!(job("liner:second").load().unwrap().is_some());
+    }
+
+    #[test]
+    fn sessions_are_isolated_and_a_late_login_cannot_undo_disconnect() {
+        let vault = Vault::default();
+        let job = |provider, owner| Attempt {
+            vault: Box::new(vault.clone()),
+            ..Attempt::new(provider, owner)
+        };
+        let session = Session {
+            registration: Registration::yandex("0123456789abcdef0123456789abcdef").unwrap(),
+            tokens: Tokens {
+                scope: None,
+                access_token: "fixture".into(),
+                refresh_token: String::new(),
+                expires_in: 1,
+            },
+            issued: 0,
+            page_id: None,
+        };
+        let yandex = || job(Provider::Yandex, "liner:one");
+        yandex().save(&session).unwrap();
+        assert_eq!(job(Provider::Yandex, "hyprr:one").restore(), Ok(None));
+        assert_eq!(job(Provider::Yandex, "liner:two").restore(), Ok(None));
+        assert_eq!(job(Provider::Youtube, "liner:one").restore(), Ok(None));
+        assert_eq!(yandex().restore(), Err(Error::Expired));
+        let stale = yandex();
+        assert!(stale.cancel());
+        yandex().disconnect().unwrap();
+        assert_eq!(stale.save(&session), Err(Error::Cancelled));
+        assert_eq!(yandex().restore(), Ok(None));
+    }
+}

@@ -1,0 +1,355 @@
+use crate::{App, CommentRow, Comments, MainWindow, State, account::Command};
+use oryva_platform::account::comments::{Action, Comment, Update, supported};
+use slint::{ComponentHandle, VecModel};
+use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+type Prepared = (image::DynamicImage, Vec<u8>);
+
+fn prepare_photo(image: image::DynamicImage) -> Option<Prepared> {
+    let mut rgba = image
+        .resize(512, 512, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    for pixel in rgba.pixels_mut() {
+        let a = u32::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * a + 255 * (255 - a)) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let image = image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(rgba).into_rgb8());
+    for quality in [84, 68, 50] {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+            .encode_image(&image)
+            .ok()?;
+        if bytes.len() <= 164_982 {
+            return Some((image, bytes));
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct Discussion {
+    navigate: Option<(String, String)>,
+    key: Option<(String, String)>,
+    pending: Option<mpsc::Receiver<Result<Update, &'static str>>>,
+    items: Vec<Comment>,
+    before: Option<u64>,
+    loaded: bool,
+    photo: Option<Vec<u8>>,
+    picker: Option<mpsc::Receiver<Result<Option<Prepared>, ()>>>,
+}
+
+impl Discussion {
+    fn apply(&mut self, update: Update) {
+        match update {
+            Update::Page(page) => {
+                self.before = page.next;
+                let mut ids: std::collections::HashSet<_> =
+                    self.items.iter().map(|c| c.id).collect();
+                self.items
+                    .extend(page.items.into_iter().filter(|c| ids.insert(c.id)));
+                self.loaded = true;
+            }
+            Update::Posted(item) => {
+                self.items.retain(|c| c.id != item.id);
+                self.items.insert(0, item);
+            }
+            Update::Deleted(id) => self.items.retain(|c| c.id != id),
+            Update::Photo(_) => {}
+            Update::Profile(backend, name) => self.navigate = Some((backend, name)),
+        }
+    }
+
+    fn refresh(&mut self, ui: &MainWindow, state: &mut State, action: Option<Action>) {
+        let panel = ui.global::<Comments>();
+        let index = ui.global::<App>().get_now_index();
+        let track = usize::try_from(index).ok().and_then(|i| state.track(i));
+        let key = state
+            .desktop
+            .account_owner()
+            .zip(track)
+            .filter(|(_, track)| panel.get_active() && supported(&track.id))
+            .map(|(owner, track)| (owner.to_owned(), track.id.clone()));
+        let changed = self.key != key;
+        if changed || !panel.get_active() {
+            // Dropping the receiver invalidates every reply for the previous owner/track.
+            *self = Self {
+                key,
+                ..Default::default()
+            };
+            panel.set_rows(Default::default());
+            panel.set_preview(Default::default());
+            panel.set_attached(false);
+            panel.set_viewer(Default::default());
+            panel.set_draft("".into());
+            panel.set_confirm("".into());
+            panel.set_error("".into());
+            panel.set_more(false);
+            panel.set_busy(false);
+            panel.set_available(self.key.is_some());
+        }
+        if !panel.get_active() {
+            return;
+        }
+        let Some((owner, track)) = &self.key else {
+            panel.set_error(
+                if state.desktop.account_owner().is_none() {
+                    "Sign in to leave a comment"
+                } else {
+                    "Comments are unavailable for this track"
+                }
+                .into(),
+            );
+            return;
+        };
+        if let Some(rx) = &self.picker {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(Ok(Some((image, bytes)))) => {
+                    panel.set_preview(crate::profile_media::display(&image));
+                    self.photo = Some(bytes);
+                    panel.set_attached(true);
+                }
+                Ok(Ok(None)) => {}
+                _ => panel.set_error("Could not load or prepare the photo.".into()),
+            }
+            self.picker = None;
+            panel.set_busy(false);
+            return;
+        }
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err("Account unavailable"),
+            };
+            self.pending = None;
+            panel.set_busy(false);
+            match result {
+                Ok(Update::Photo(bytes)) => {
+                    let mut reader = image::ImageReader::with_format(
+                        std::io::Cursor::new(bytes),
+                        image::ImageFormat::Jpeg,
+                    );
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(512);
+                    limits.max_image_height = Some(512);
+                    reader.limits(limits);
+                    if let Ok(image) = reader.decode() {
+                        panel.set_viewer(crate::profile_media::display(&image));
+                    } else {
+                        panel.set_error("Could not load or prepare the photo.".into());
+                    }
+                }
+                Ok(update) => {
+                    if matches!(update, Update::Posted(_)) {
+                        panel.set_draft("".into());
+                        self.photo = None;
+                        panel.set_preview(Default::default());
+                        panel.set_attached(false);
+                    }
+                    self.apply(update);
+                    panel.set_more(self.before.is_some());
+                    panel.set_rows(
+                        Rc::new(VecModel::from(
+                            self.items
+                                .iter()
+                                .map(|c| CommentRow {
+                                    id: c.id.to_string().into(),
+                                    author: c.author.as_str().into(),
+                                    avatar: c
+                                        .avatar
+                                        .as_deref()
+                                        .map(|url| {
+                                            url.strip_prefix("https://oryva-app.site").unwrap_or(url)
+                                        })
+                                        .filter(|path| {
+                                            path.starts_with("/v1/") && !path.contains(['?', '#'])
+                                        })
+                                        .map_or(0, |path| {
+                                            state.register_cover(&format!(
+                                                "https://oryva-app.site{path}"
+                                            ))
+                                        }),
+                                    body: c.text.as_str().into(),
+                                    mine: c.mine,
+                                    photo: c.has_photo,
+                                })
+                                .collect::<Vec<_>>(),
+                        ))
+                        .into(),
+                    );
+                }
+                Err(error) => panel.set_error(error.into()),
+            }
+            return;
+        }
+        let action = if changed {
+            Action::Read(None)
+        } else if let Some(action) = action {
+            action
+        } else {
+            return;
+        };
+        let action = match action {
+            Action::Read(_) if self.loaded && self.before.is_none() => return,
+            Action::Read(_) => Action::Read(self.before),
+            Action::Delete(id) if !self.items.iter().any(|c| c.id == id && c.mine) => return,
+            Action::Photo(id) if !self.items.iter().any(|c| c.id == id && c.has_photo) => return,
+            Action::Profile(id) if !self.items.iter().any(|c| c.id == id) => return,
+            Action::Post(text, _) => {
+                if (text.trim().is_empty() && self.photo.is_none())
+                    || text.encode_utf16().count() > 500
+                {
+                    return;
+                }
+                Action::Post(text, self.photo.clone())
+            }
+            other => other,
+        };
+        panel.set_confirm("".into());
+        let (result, rx) = mpsc::sync_channel(1);
+        let command = Command::Comments {
+            owner: owner.clone(),
+            track: track.clone(),
+            action,
+            result,
+        };
+        if state
+            .account_commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok())
+        {
+            self.pending = Some(rx);
+            panel.set_error("".into());
+            panel.set_busy(true);
+        } else {
+            panel.set_error("Account unavailable".into());
+        }
+    }
+}
+
+pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    let panel = ui.global::<Comments>();
+    let discussion = Rc::new(RefCell::new(Discussion::default()));
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    panel.on_attach({
+        let discussion = discussion.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let panel = ui.global::<Comments>();
+            if panel.get_busy() || !panel.get_available() {
+                return;
+            }
+            let mut d = discussion.borrow_mut();
+            if d.photo.take().is_some() {
+                panel.set_attached(false);
+                panel.set_preview(Default::default());
+                return;
+            }
+            let (send, receive) = mpsc::sync_channel(1);
+            panel.set_busy(true);
+            d.picker = Some(receive);
+            std::thread::spawn(move || {
+                let (picked, image) = crate::profile_media::pick_image();
+                let result = if picked {
+                    image.and_then(prepare_photo).map(Some).ok_or(())
+                } else {
+                    Ok(None)
+                };
+                let _ = send.send(result);
+            });
+        }
+    });
+    let weak = ui.as_weak();
+    let run = move |action| {
+        if let Some(ui) = weak.upgrade() {
+            discussion
+                .borrow_mut()
+                .refresh(&ui, &mut state.borrow_mut(), action);
+            let target = discussion.borrow_mut().navigate.take();
+            if let Some((backend, username)) = target {
+                let app = ui.global::<App>();
+                ui.global::<crate::Shell>().set_queue_open(false);
+                app.set_fullscreen_queue_open(false);
+                if app.get_fullscreen_player() {
+                    app.invoke_close_fullscreen();
+                }
+                app.invoke_open_collection(crate::collections::row(
+                    crate::collections::USER,
+                    &format!("{backend}:{username}"),
+                    &username,
+                    "",
+                    "",
+                ));
+            }
+        }
+    };
+    let tick = run.clone();
+    panel.on_refresh(move || tick(None));
+    let load = run.clone();
+    panel.on_load(move || load(Some(Action::Read(None))));
+    let post = run.clone();
+    panel.on_post(move |text| post(Some(Action::Post(text.to_string(), None))));
+    let photo = run.clone();
+    let profile = run.clone();
+    panel.on_profile(move |id| {
+        if let Ok(id) = id.parse() {
+            profile(Some(Action::Profile(id)));
+        }
+    });
+    panel.on_photo(move |id| {
+        if let Ok(id) = id.parse() {
+            photo(Some(Action::Photo(id)));
+        }
+    });
+    panel.on_remove(move |id| {
+        if let Ok(id) = id.parse() {
+            run(Some(Action::Delete(id)));
+        }
+    });
+    panel.on_valid(move |text, attached| {
+        (attached || !text.trim().is_empty()) && text.encode_utf16().count() <= 500
+    });
+}
+
+#[test]
+fn photo_preview_composites_transparency_and_preserves_aspect_ratio() {
+    let (preview, jpg) = prepare_photo(image::DynamicImage::new_rgba8(32, 16)).unwrap();
+    assert_eq!((preview.width(), preview.height()), (512, 256));
+    assert!(jpg.len() <= 164_982);
+    let decoded = image::load_from_memory(&jpg).unwrap().to_rgb8();
+    assert_eq!(decoded.get_pixel(0, 0).0, [255; 3]);
+}
+
+#[test]
+fn overlapping_comment_pages_keep_order_and_remove_only_acknowledged_id() {
+    use oryva_platform::account::comments::Feed;
+    let item = |id| Comment {
+        id,
+        author: "Test".into(),
+        avatar: None,
+        text: "Text".into(),
+        mine: true,
+        has_photo: false,
+    };
+    let mut discussion = Discussion::default();
+    discussion.apply(Update::Page(Feed {
+        items: vec![item(5), item(4)],
+        next: Some(4),
+    }));
+    discussion.apply(Update::Page(Feed {
+        items: vec![item(4), item(3)],
+        next: None,
+    }));
+    discussion.apply(Update::Posted(item(6)));
+    discussion.apply(Update::Deleted(4));
+    assert_eq!(
+        discussion.items.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [6, 5, 3]
+    );
+    assert!(discussion.before.is_none());
+}

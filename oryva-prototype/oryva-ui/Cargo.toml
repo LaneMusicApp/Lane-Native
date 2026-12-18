@@ -1,0 +1,80 @@
+[package]
+name = "oryva-ui"
+version = "2.0.0-dev"
+description = "Oryva UI prototype: Slint-based native shell"
+publish = false
+edition = "2024"
+build = "build.rs"
+default-run = "oryva-native"
+autobins = false
+
+[features]
+android-fixture = []
+
+[lib]
+path = "src/main.rs"
+doctest = false
+
+[[bin]]
+name = "oryva-native"
+path = "src/bin/oryva-native.rs"
+test = false
+
+[[bin]]
+name = "oryva-ui"
+path = "src/bin/oryva-ui.rs"
+test = false
+
+[dependencies]
+chrono = "0.4"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+tiny-skia = "0.11"
+ttf-parser = "0.25"
+unicode-segmentation = "1"
+fastrand = "2"
+fontique = "0.12"
+icu_locale_core = "2.4"
+icu_plurals = "2.4"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
+zeroize = "1"
+sys-locale = "0.3"
+fs2 = "0.4"
+sha2 = "0.10"
+webbrowser = "1.2"
+
+[dependencies.oryva-core]
+path = "../oryva-core"
+
+[dependencies.oryva-storage]
+path = "../oryva-storage"
+
+[dependencies.oryva-audio]
+path = "../oryva-audio"
+
+[dependencies.oryva-platform]
+path = "../oryva-platform"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+tempfile = "3"
+slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06", "renderer-femtovg", "compat-1-18"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["backend-winit", "unstable-winit-030", "renderer-winit-femtovg", "renderer-software", "compat-1-18"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+blocking = "1"
+global-hotkey = "0.8"
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+tao = "0.38"
+wry = "0.58"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[build-dependencies]
+slint-build = "1.19"

@@ -3,14 +3,14 @@ on:
   push:
     branches: [main]
     paths:
-      - 'lane-prototype/**'
-      - 'native/lane-queue/**'
-      - 'native/lane-desktop/**'
+      - 'oryva-prototype/**'
+      - 'native/oryva-queue/**'
+      - 'native/oryva-desktop/**'
       - 'native/snap-preview/**'
       - '.github/workflows/rust.yml'
   pull_request:
     paths:
-      - 'lane-prototype/**'
+      - 'oryva-prototype/**'
       - 'native/**'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
@@ -42,8 +42,8 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           cargo install cargo-ndk --version 3.5.4 --locked
       - name: Check platform adapters including Opus and TLS (not APK or device tests)
-        working-directory: lane-prototype
-        run: cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 check --locked -p lane-platform -j 2
+        working-directory: oryva-prototype
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 check --locked -p oryva-platform -j 2
   rust:
     strategy:
       fail-fast: false
@@ -77,123 +77,123 @@ jobs:
           "SQLITE3_INCLUDE_DIR=$(Join-Path $sqlite 'include')" >> $env:GITHUB_ENV
           "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
       - name: Test native queue
-        run: cargo test --locked --manifest-path native/lane-queue/Cargo.toml
+        run: cargo test --locked --manifest-path native/oryva-queue/Cargo.toml
       - name: Build queue WASM
-        run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path native/lane-queue/Cargo.toml
+        run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path native/oryva-queue/Cargo.toml
       - name: Test desktop cache utility
-        run: cargo test --locked --manifest-path native/lane-desktop/Cargo.toml
+        run: cargo test --locked --manifest-path native/oryva-desktop/Cargo.toml
       - name: Test Rust workspace
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         run: cargo test --locked --workspace -j 2
       - if: runner.os == 'Linux'
         name: Verify native PCM transport using virtual ALSA
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         run: |
           set -euo pipefail
-          printf 'pcm.!default { type null }\n' > "$RUNNER_TEMP/lane-alsa-null.conf"
-          ALSA_CONFIG_PATH="$RUNNER_TEMP/lane-alsa-null.conf" cargo test --locked -p lane-platform actual_output_transport -j 2 -- --ignored --nocapture
+          printf 'pcm.!default { type null }\n' > "$RUNNER_TEMP/oryva-alsa-null.conf"
+          ALSA_CONFIG_PATH="$RUNNER_TEMP/oryva-alsa-null.conf" cargo test --locked -p oryva-platform actual_output_transport -j 2 -- --ignored --nocapture
       - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke
         name: Compile debug client for the account smoke
-        working-directory: lane-prototype
-        run: cargo build --locked -p lane-ui -j 2
+        working-directory: oryva-prototype
+        run: cargo build --locked -p oryva-ui -j 2
       - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke
         name: Verify native Home with test account (read-only)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 8
         id: home_account
         continue-on-error: true
         shell: bash
         env:
-          LANE_NATIVE_TEST_EMAIL: ${{ secrets.LANE_NATIVE_TEST_EMAIL }}
-          LANE_NATIVE_TEST_PASSWORD: ${{ secrets.LANE_NATIVE_TEST_PASSWORD }}
-          LANE_UI_SCENARIO: home-account-smoke
+          ORYVA_NATIVE_TEST_EMAIL: ${{ secrets.ORYVA_NATIVE_TEST_EMAIL }}
+          ORYVA_NATIVE_TEST_PASSWORD: ${{ secrets.ORYVA_NATIVE_TEST_PASSWORD }}
+          ORYVA_UI_SCENARIO: home-account-smoke
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-account-home.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-account-home.XXXXXX")"
           # Keep private data and any unexpected application diagnostics off the CI log.
-          private_log="$(mktemp "$RUNNER_TEMP/lane-account-smoke.XXXXXX")"
-          trap 'rm -rf -- "$LANE_SLINT_DATA_DIR" "$private_log"' EXIT
-          if [[ -z "$LANE_NATIVE_TEST_EMAIL" || -z "$LANE_NATIVE_TEST_PASSWORD" ]]; then
+          private_log="$(mktemp "$RUNNER_TEMP/oryva-account-smoke.XXXXXX")"
+          trap 'rm -rf -- "$ORYVA_SLINT_DATA_DIR" "$private_log"' EXIT
+          if [[ -z "$ORYVA_NATIVE_TEST_EMAIL" || -z "$ORYVA_NATIVE_TEST_PASSWORD" ]]; then
             echo "HOME_ACCOUNT_SMOKE_FAIL no test credentials configured for requested acceptance"
             exit 1
           fi
           status=0
           dbus-run-session -- bash -ec '
             printf "%s" "ephemeral-ci-keyring" | gnome-keyring-daemon --unlock >/dev/null 2>&1
-            xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/lane-ui
-            unset LANE_NATIVE_TEST_EMAIL LANE_NATIVE_TEST_PASSWORD
-            export LANE_TEST_RESTORE=1
-            exec xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/lane-ui
+            xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/oryva-ui
+            unset ORYVA_NATIVE_TEST_EMAIL ORYVA_NATIVE_TEST_PASSWORD
+            export ORYVA_TEST_RESTORE=1
+            exec xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/oryva-ui
           ' >"$private_log" 2>&1 || status=$?
           grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|empty_session=true|restore=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
           test "$status" -eq 0
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true' "$private_log"
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK restore=true same_owner=true sync=true profile=true' "$private_log"
       - name: Compile native client
-        working-directory: lane-prototype
-        run: cargo build --locked --release -p lane-ui -j 2
+        working-directory: oryva-prototype
+        run: cargo build --locked --release -p oryva-ui -j 2
       - if: runner.os == 'Linux'
         name: Exercise player controls with live PCM output (offline smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: audio-transport-smoke
-          LANE_UI_WINDOW_SIZE: 1200x780
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_SCENARIO: audio-transport-smoke
+          ORYVA_UI_WINDOW_SIZE: 1200x780
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export ALSA_CONFIG_PATH="$RUNNER_TEMP/lane-alsa-null.conf"
-          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-audio.XXXXXX")"
-          trap 'rm -rf -- "$LANE_SLINT_DATA_DIR"' EXIT
-          xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee audio-transport.log
+          export ALSA_CONFIG_PATH="$RUNNER_TEMP/oryva-alsa-null.conf"
+          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-audio.XXXXXX")"
+          trap 'rm -rf -- "$ORYVA_SLINT_DATA_DIR"' EXIT
+          xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee audio-transport.log
           grep -F 'AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true' audio-transport.log
           grep -F 'CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true' audio-transport.log
       - name: Launch native library window (offline smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_PROFILE: '1'
-          LANE_UI_SCENARIO: library
-          LANE_UI_DURATION_MS: '3500'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_PROFILE: '1'
+          ORYVA_UI_SCENARIO: library
+          ORYVA_UI_DURATION_MS: '3500'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee smoke.log
+            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee smoke.log
           elif [[ "$RUNNER_OS" == 'Windows' ]]; then
-            ./target/release/lane-ui.exe | tee smoke.log
+            ./target/release/oryva-ui.exe | tee smoke.log
           else
-            ./target/release/lane-ui | tee smoke.log
+            ./target/release/oryva-ui | tee smoke.log
           fi
           grep -F 'SCENARIO_DEADLINE scenario=library' smoke.log
       - if: runner.os == 'Linux'
         name: Profile repeated native page switches and My Vibe
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_PROFILE: '1'
-          LANE_UI_SCENARIO: nav-cycles
-          LANE_UI_DURATION_MS: '10000'
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_VIBE_TIMING: '1'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_PROFILE: '1'
+          ORYVA_UI_SCENARIO: nav-cycles
+          ORYVA_UI_DURATION_MS: '10000'
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
+          ORYVA_UI_VIBE_TIMING: '1'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-nav.XXXXXX")"
-          trap 'rm -rf -- "$LANE_SLINT_DATA_DIR"' EXIT
+          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-nav.XXXXXX")"
+          trap 'rm -rf -- "$ORYVA_SLINT_DATA_DIR"' EXIT
           for mode in retimed layered; do
-            export LANE_UI_VIBE_RENDER="$mode"
+            export ORYVA_UI_VIBE_RENDER="$mode"
             log="nav-cycles-$mode.log"
-            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee "$log"
+            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee "$log"
             for page in 1 3 5 0; do grep -F "NAV_SWITCH page=$page " "$log"; done
             grep -F 'VIBE_FRAME render_us=' "$log"
             grep -F 'SCENARIO_DEADLINE scenario=nav-cycles' "$log"
@@ -221,248 +221,248 @@ jobs:
           PYPROFILE
       - if: runner.os == 'macOS'
         name: Maximize and restore native macOS window (regression smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: window-state-smoke
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_SCENARIO: window-state-smoke
         run: |
           set -euo pipefail
-          ./target/release/lane-ui | tee window-state-smoke.log
+          ./target/release/oryva-ui | tee window-state-smoke.log
           grep -F 'WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true' window-state-smoke.log
       - name: Exercise My tracks and playlist search (offline smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
+          ORYVA_UI_OFFLINE: '1'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          launcher=(./target/release/lane-ui)
+          launcher=(./target/release/oryva-ui)
           case "$RUNNER_OS" in
             Linux) launcher=(xvfb-run -a -s '-screen 0 1280x800x24' "${launcher[@]}") ;;
-            Windows) launcher=(./target/release/lane-ui.exe) ;;
+            Windows) launcher=(./target/release/oryva-ui.exe) ;;
           esac
           run_smoke() (
-            export LANE_UI_SCENARIO="$1"
-            export LANE_SLINT_DATA_DIR="$RUNNER_TEMP/lane-$1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            export ORYVA_UI_SCENARIO="$1"
+            export ORYVA_SLINT_DATA_DIR="$RUNNER_TEMP/oryva-$1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             "${launcher[@]}" | tee "$1.log"
             grep -F "$2" "$1.log"
           )
           run_smoke local-smoke 'LOCAL_MEDIA_SMOKE_OK imported=2 metadata=true reopen=true search=true queue=true remove=true'
           run_smoke playlist-search-smoke 'PLAYLIST_SEARCH_SMOKE_OK matches=3 queue=4 keyboard=true'
       - name: Exercise Settings controls and persistence (offline smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: settings-smoke
-          LANE_UI_WINDOW_SIZE: 1200x780
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_SCENARIO: settings-smoke
+          ORYVA_UI_WINDOW_SIZE: 1200x780
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-settings.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings.XXXXXX")"
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee settings-smoke.log
-            export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-settings-minimum.XXXXXX")"
-            LANE_UI_WINDOW_SIZE=1100x705 xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee settings-minimum-smoke.log
+            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee settings-smoke.log
+            export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings-minimum.XXXXXX")"
+            ORYVA_UI_WINDOW_SIZE=1100x705 xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee settings-minimum-smoke.log
             grep -F 'SETTINGS_SMOKE_OK' settings-minimum-smoke.log
           elif [[ "$RUNNER_OS" == 'Windows' ]]; then
-            ./target/release/lane-ui.exe | tee settings-smoke.log
+            ./target/release/oryva-ui.exe | tee settings-smoke.log
           else
-            ./target/release/lane-ui | tee settings-smoke.log
+            ./target/release/oryva-ui | tee settings-smoke.log
           fi
           grep -F 'SETTINGS_SMOKE_OK' settings-smoke.log
       - if: runner.os == 'Linux'
         name: Compare settings scrolling and page animations
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_PROFILE: '1'
-          LANE_UI_SCENARIO: settings-profile
-          LANE_UI_DURATION_MS: '20000'
-          LANE_UI_WINDOW_SIZE: '1100x705'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_PROFILE: '1'
+          ORYVA_UI_SCENARIO: settings-profile
+          ORYVA_UI_DURATION_MS: '20000'
+          ORYVA_UI_WINDOW_SIZE: '1100x705'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
           for mode in legacy fast; do
-            export LANE_UI_SETTINGS_RENDER="$mode"
-            export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-settings-profile.XXXXXX")"
+            export ORYVA_UI_SETTINGS_RENDER="$mode"
+            export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings-profile.XXXXXX")"
             log="settings-profile-$mode.log"
-            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/lane-ui | tee "$log"
+            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee "$log"
             grep -F "SETTINGS_PROFILE mode=$mode" "$log"
             grep -F 'SETTINGS_PROFILE_OK nav=true body=true pages=8' "$log"
             for label in settings-nav-scroll settings-body-scroll settings-page-animations; do
               grep -F "FRAME_STATS label=$label " "$log"
             done
-            rm -rf -- "$LANE_SLINT_DATA_DIR"
+            rm -rf -- "$ORYVA_SLINT_DATA_DIR"
           done
           # Runner rendering/load vary; report actual frame intervals without
           # imposing a hardware-specific 60 FPS threshold.
       - name: Exercise the synthetic Home page (offline smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: home-smoke
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_SCENARIO: home-smoke
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee home-smoke.log
+            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee home-smoke.log
           elif [[ "$RUNNER_OS" == 'Windows' ]]; then
-            ./target/release/lane-ui.exe | tee home-smoke.log
+            ./target/release/oryva-ui.exe | tee home-smoke.log
           else
-            ./target/release/lane-ui | tee home-smoke.log
+            ./target/release/oryva-ui | tee home-smoke.log
           fi
           grep -F 'HOME_SMOKE_OK library=1850 charts=60 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
       - name: Exercise global music search (offline smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: global-search-smoke
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_SCENARIO: global-search-smoke
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export LANE_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/lane-search.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-search.XXXXXX")"
           case "$RUNNER_OS" in
-            Linux) xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui ;;
-            Windows) ./target/release/lane-ui.exe ;;
-            *) ./target/release/lane-ui ;;
+            Linux) xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui ;;
+            Windows) ./target/release/oryva-ui.exe ;;
+            *) ./target/release/oryva-ui ;;
           esac | tee global-search-smoke.log
           grep -F 'GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false' global-search-smoke.log
       - if: runner.os == 'Linux'
         name: Exercise Daily Mix with real X11 pointer events (fresh process)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: home-native-pointer-smoke
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_WINDOW_SIZE: '1200x780'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_SCENARIO: home-native-pointer-smoke
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
+          ORYVA_UI_WINDOW_SIZE: '1200x780'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui | tee home-native-pointer-smoke.log
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee home-native-pointer-smoke.log
           grep -F 'DAILY_MIX_CONTEXT_SMOKE_OK' home-native-pointer-smoke.log
       - if: runner.os == 'Linux'
         name: Exercise lower Home cards (offline click smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_PARITY: '1'
-          LANE_UI_SCENARIO: home-lower-smoke
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_WINDOW_SIZE: '1920x1164'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_PARITY: '1'
+          ORYVA_UI_SCENARIO: home-lower-smoke
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
+          ORYVA_UI_WINDOW_SIZE: '1920x1164'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui | tee home-lower-smoke.log
+          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/oryva-ui | tee home-lower-smoke.log
           grep -F 'HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true' home-lower-smoke.log
       - if: runner.os == 'Linux'
         name: Verify live public Home feeds (read-only network smoke)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         continue-on-error: true
-        run: cargo test --locked -p lane-platform live_home_catalog_smoke -- --ignored --nocapture
+        run: cargo test --locked -p oryva-platform live_home_catalog_smoke -- --ignored --nocapture
       - if: runner.os == 'Linux'
         name: Capture the native Home screen
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_SCREENSHOT: home.png
-          LANE_UI_SCREENSHOT_DELAY_MS: '2000'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
+          ORYVA_UI_SCREENSHOT: home.png
+          ORYVA_UI_SCREENSHOT_DELAY_MS: '2000'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui
           test -s home.png
       - if: runner.os == 'Linux'
         name: Capture the wide native Home screen for Electron comparison
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_WINDOW_SIZE: '1920x1164'
-          LANE_UI_SCREENSHOT: home-wide.png
-          LANE_UI_SCREENSHOT_DELAY_MS: '2000'
-          LANE_UI_VIBE_TIMING: '1'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
+          ORYVA_UI_WINDOW_SIZE: '1920x1164'
+          ORYVA_UI_SCREENSHOT: home-wide.png
+          ORYVA_UI_SCREENSHOT_DELAY_MS: '2000'
+          ORYVA_UI_VIBE_TIMING: '1'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui | tee home-wide-timing.log
+          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/oryva-ui | tee home-wide-timing.log
           test -s home-wide.png
       - if: runner.os == 'Linux'
         name: Capture lower Home shelves
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_WINDOW_SIZE: '1920x1164'
-          LANE_UI_PARITY: '1'
-          LANE_PARITY_HOME_SCROLL: '1400'
-          LANE_UI_SCREENSHOT: home-lower.png
-          LANE_UI_SCREENSHOT_DELAY_MS: '2000'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
+          ORYVA_UI_WINDOW_SIZE: '1920x1164'
+          ORYVA_UI_PARITY: '1'
+          ORYVA_PARITY_HOME_SCROLL: '1400'
+          ORYVA_UI_SCREENSHOT: home-lower.png
+          ORYVA_UI_SCREENSHOT_DELAY_MS: '2000'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/lane-ui | tee home-lower.log
+          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/oryva-ui | tee home-lower.log
           test -s home-lower.png
           python3 -c 'import json; lines=open("home-lower.log").read().splitlines(); g=json.loads(next(l[9:] for l in lines if l.startswith("GEOMETRY "))); assert g["homeScroll"] >= 600, g'
       - if: runner.os == 'Linux'
         name: Capture the native History screen
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         env:
-          LANE_UI_OFFLINE: '1'
-          LANE_UI_SCENARIO: history-screenshot
-          LANE_UI_HOME_SNAPSHOT: lane-ui/assets/home-fixture
-          LANE_UI_SCREENSHOT: history.png
-          LANE_UI_SCREENSHOT_DELAY_MS: '2000'
+          ORYVA_UI_OFFLINE: '1'
+          ORYVA_UI_SCENARIO: history-screenshot
+          ORYVA_UI_HOME_SNAPSHOT: oryva-ui/assets/home-fixture
+          ORYVA_UI_SCREENSHOT: history.png
+          ORYVA_UI_SCREENSHOT_DELAY_MS: '2000'
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/lane-ui
+          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui
           test -s history.png
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: native-home-screenshot
           path: |
-            lane-prototype/home.png
-            lane-prototype/home-wide.png
-            lane-prototype/home-lower.png
-            lane-prototype/history.png
-            lane-prototype/home-wide-timing.log
-            lane-prototype/nav-cycles-*.log
-            lane-prototype/settings-profile-*.log
+            oryva-prototype/home.png
+            oryva-prototype/home-wide.png
+            oryva-prototype/home-lower.png
+            oryva-prototype/history.png
+            oryva-prototype/home-wide-timing.log
+            oryva-prototype/nav-cycles-*.log
+            oryva-prototype/settings-profile-*.log
       - if: always() && runner.os == 'Linux' && steps.home_account.outcome == 'failure'
         name: Require live account smoke when credentials are configured
         run: exit 1
       - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os != 'Linux'
         name: Package Oryva development client (no release or update feed)
-        working-directory: lane-prototype
+        working-directory: oryva-prototype
         shell: bash
         run: |
           set -euo pipefail
@@ -475,7 +475,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Oryva-Native-dev-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          path: lane-prototype/target/preview/*
+          path: oryva-prototype/target/preview/*
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

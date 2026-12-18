@@ -6,10 +6,10 @@
 
 Experimental native Rust/Slint client for Oryva. This development snapshot is not a production release.
 
-Oryva is an independent project and is not affiliated with Lane (sklane.com). Existing release links and technical identifiers remain valid during the transition.
+Oryva is an independent project and is not affiliated with Oryva (skoryva.com). Existing release links and technical identifiers remain valid during the transition.
 
-Build and test instructions: [lane-prototype/README.md](lane-prototype/README.md).
-Migration and acceptance gates: [lane-prototype/MIGRATION_PLAN.md](lane-prototype/MIGRATION_PLAN.md).
+Build and test instructions: [oryva-prototype/README.md](oryva-prototype/README.md).
+Migration and acceptance gates: [oryva-prototype/MIGRATION_PLAN.md](oryva-prototype/MIGRATION_PLAN.md).
 
 Android: the obsolete standalone Kotlin/Compose audio demo has been removed. The Rust Android ARM64/ARMv7 platform checks remain in Native Rust CI; they do not produce an installable Oryva APK.
 

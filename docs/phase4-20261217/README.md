@@ -51,7 +51,7 @@ Electron FCP 896 мс от навигации: начало отсчёта ра�
 полный экран, перемещение текущего трека без смены `first_output_at`
 и с ростом `submitted_ms`. Отдельно прошли CPAL transport и HTTP → кеш →
 воспроизведение. Результаты реальных источников и переноса плеера —
-в [матрице](../../lane-prototype/PHASE_4.md).
+в [матрице](../../oryva-prototype/PHASE_4.md).
 
 ## Историческая сверка
 
@@ -72,7 +72,7 @@ Electron FCP 896 мс от навигации: начало отсчёта ра�
   заменяет визуальную приёмку.
 - `tests.txt` — журнал `cargo test --locked --workspace -j 2` на `0d2658e`:
   354 прошли, 9 пропущены; дополнительные прогоны находятся в конце файла.
-- Скрипты стенда: `lane-prototype/scripts/phase4-desktop.py`,
+- Скрипты стенда: `oryva-prototype/scripts/phase4-desktop.py`,
   `phase4-electron.cjs`, `phase4-output.py` и `phase4-vibe.py`.
 
 ## Дополнительная проверка рабочего дерева
