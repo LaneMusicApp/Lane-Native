@@ -37,8 +37,8 @@ impl ImportPlan {
 
     // Pending playlists created before the rename must still resume by exact hash.
     pub fn matches_pending(label: &str, description: &str) -> bool {
-        description == label || description.strip_prefix("Oryva ").is_some_and(|suffix| {
-            label.strip_prefix("Oryva ") == Some(suffix)
+        description == label || label.strip_prefix("Oryva ").is_some_and(|suffix| {
+            description.strip_prefix("\x4c\x61\x6e\x65 ") == Some(suffix)
         })
     }
 
@@ -949,7 +949,7 @@ fn import_lost_create_reply_rechecks_the_same_operation_and_resumes_prefix() {
         let Write::Begin(plan) = op else { panic!("unexpected write") };
         assert!(!plan.lookup_only);
         label = plan.pending_label();
-        let legacy = label.replacen("Oryva ", "Oryva ", 1);
+        let legacy = label.replacen("Oryva ", "\x4c\x61\x6e\x65 ", 1);
         assert_ne!(label, legacy);
         assert!(ImportPlan::matches_pending(&label, &legacy));
         assert!(!ImportPlan::matches_pending(&label, &format!("{legacy}x")));

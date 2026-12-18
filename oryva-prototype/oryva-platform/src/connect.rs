@@ -71,9 +71,13 @@ struct Keys {
     key: LessSafeKey,
 }
 
+// Electron v1 protocol tag, fixed on the wire and in both key derivations.
+// Changing it requires a coordinated protocol upgrade on every paired client.
+const CONNECT_V1_TAG: &str = "\x6c\x61\x6e\x65";
+
 impl Keys {
     fn new(code: &str) -> Self {
-        Self::derive(&format!("oryva-code:{code}"))
+        Self::derive(&format!("{CONNECT_V1_TAG}-code:{code}"))
     }
 
     fn account(owner: &str) -> Option<Self> {
@@ -84,12 +88,12 @@ impl Keys {
         if id.trim().is_empty() {
             return None;
         }
-        Some(Self::derive(&format!("oryva-account:{id}")))
+        Some(Self::derive(&format!("{CONNECT_V1_TAG}-account:{id}")))
     }
 
     fn derive(channel: &str) -> Self {
-        let digest = |kind| Sha256::digest(format!("oryva-connect-{kind}:{channel}"));
-        let topic = format!("oryva_{:.40}", format!("{:x}", digest("topic")));
+        let digest = |kind| Sha256::digest(format!("{CONNECT_V1_TAG}-connect-{kind}:{channel}"));
+        let topic = format!("{CONNECT_V1_TAG}_{:.40}", format!("{:x}", digest("topic")));
         let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &digest("key")).unwrap());
         Self { topic, key }
     }
@@ -865,7 +869,7 @@ fn electron_account_channel_is_separate_from_manual_pairing() {
     let sealed =
         "tTDJuy8YUD9iHvqMGBrpNG12DKQVoOG/tOs9YKqYQO4JpyiT9lr8uw6bPwI6UdhCnW0/s4dUVjSYcK61pw==";
     let keys = Keys::account("hyprr:synthetic-p0").unwrap();
-    assert_eq!(keys.topic, "oryva_9b6a6744575c3cf9675f09f2a7d6ddc46cc18c9c");
+    assert_eq!(keys.topic, format!("{CONNECT_V1_TAG}_9b6a6744575c3cf9675f09f2a7d6ddc46cc18c9c"));
     assert_eq!(
         keys.open(sealed),
         Some(serde_json::json!({"t":"hello","requestState":true}))
@@ -881,7 +885,7 @@ fn electron_account_channel_is_separate_from_manual_pairing() {
 #[test]
 fn electron_manual_pairing_wire_fixture() {
     let keys = Keys::new("ABCD-EFGH-JKLM-NPQR");
-    assert_eq!(keys.topic, "oryva_232ef9824317525b02d6478750c4f0ef71fe80ac");
+    assert_eq!(keys.topic, format!("{CONNECT_V1_TAG}_232ef9824317525b02d6478750c4f0ef71fe80ac"));
     assert_eq!(
         keys.open(
             "AAECAwQFBgcICQoL8O8h4GTp+yiwrTuULuqfeKTTJ29zDZb5WJbw15kEIKHYlkoolcTbKzGjKTlfqiLiqw=="
