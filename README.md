@@ -6,7 +6,7 @@
 
 Experimental native Rust/Slint client for Oryva. This development snapshot is not a production release.
 
-Oryva is an independent project and is not affiliated with Oryva (skoryva.com). Existing release links and technical identifiers remain valid during the transition.
+Oryva is an independent project.
 
 Build and test instructions: [oryva-prototype/README.md](oryva-prototype/README.md).
 Migration and acceptance gates: [oryva-prototype/MIGRATION_PLAN.md](oryva-prototype/MIGRATION_PLAN.md).

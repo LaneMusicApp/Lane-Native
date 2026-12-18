@@ -6,6 +6,25 @@ use oryva_storage::{Error, SqliteStorage, decode_legacy_player};
 use rusqlite::Connection;
 
 #[test]
+fn upgrades_old_database_id_without_losing_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshots.sqlite3");
+    let mut store = SqliteStorage::open(&path).unwrap();
+    store.save(SnapshotKey::Player, None, b"{}").unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "application_id", 0x4c41_4e45).unwrap();
+    let reopened = SqliteStorage::open(&path).unwrap();
+    let snapshot = reopened.load(SnapshotKey::Player).unwrap().unwrap();
+    assert_eq!(snapshot.bytes, b"{}");
+    assert_eq!(snapshot.version, 1);
+    let id: i32 = db
+        .pragma_query_value(None, "application_id", |r| r.get(0))
+        .unwrap();
+    assert_eq!(id.to_be_bytes(), *b"ORYV");
+}
+
+#[test]
 fn snapshot_versions_prevent_stale_writes_across_connections_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshots.sqlite3");

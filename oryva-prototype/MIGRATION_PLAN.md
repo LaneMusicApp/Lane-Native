@@ -1551,3 +1551,11 @@ The public repository contains a clean source snapshot of the latest stacked des
 - Music search merges matching artist-filtered results with the top result and mixed shelf by ID. The artist page uses localized catalog text, public play counts, an immersive banner, expandable release shelves and track selection. The most recent artist is cached for up to three minutes in account-scoped state.
 - Linux desktop, isolated test account: BLACKPINK search and artist page, BORN PINK navigation, follow/unfollow, and two selected tracks added to a new playlist. Reopened the playlist to check its contents, then deleted the temporary playlist. Live Music test covered the decodable banner, artwork, extended track list and eight album tracks.
 - Compare against Electron after artwork and supplemental catalog data settle. Electron may initially show provider album order; Native sorts newest first. Extra Native actions, menu positioning and the playlist picker still differ. No Windows/macOS, real-device playback or other provider sign-off from this check.
+
+## Oryva SQLite migration
+
+SQLite snapshot databases use `ORYV` as the four-byte Oryva application ID.
+Opening a previous v1 database for writing updates its ID transactionally.
+Read-only import verification accepts both IDs. For rollback to an older
+client, retain a pre-upgrade backup of the database. Linux synthetic tests
+verified that the snapshot bytes and version survive the ID change.

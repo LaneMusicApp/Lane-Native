@@ -11,9 +11,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use thiserror::Error;
 
-// Keep the legacy 4-byte SQLite application_id so existing Oryva/Lane databases remain readable.
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"LANE");
+// SQLite reserves four bytes for the application ID.
+const APPLICATION_ID: i32 = i32::from_be_bytes(*b"ORYV");
+const LEGACY_APPLICATION_ID: i32 = 0x4c41_4e45;
 const SCHEMA_VERSION: i32 = 1;
+
+pub fn is_snapshot_application(id: i32) -> bool {
+    matches!(id, APPLICATION_ID | LEGACY_APPLICATION_ID)
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -68,7 +73,10 @@ impl SqliteStorage {
                 migration.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             (APPLICATION_ID, SCHEMA_VERSION) => {}
-            (APPLICATION_ID, other) => return Err(Error::UnsupportedSchema(other)),
+            (LEGACY_APPLICATION_ID, SCHEMA_VERSION) => {
+                migration.pragma_update(None, "application_id", APPLICATION_ID)?;
+            }
+            (id, other) if is_snapshot_application(id) => return Err(Error::UnsupportedSchema(other)),
             _ => return Err(Error::ForeignDatabase),
         }
         migration.commit()?;

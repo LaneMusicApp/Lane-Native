@@ -109,7 +109,7 @@ fn verify_retry(
     let db = connection.transaction()?;
     let application: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let schema: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if application != i32::from_be_bytes(*b"LANE") /* legacy on-disk magic */ || schema != 1 {
+    if !oryva_storage::is_snapshot_application(application) || schema != 1 {
         return Err("unrecognized import database".into());
     }
     let ddl: String = db.query_row(
