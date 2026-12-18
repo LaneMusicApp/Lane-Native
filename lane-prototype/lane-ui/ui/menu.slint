@@ -16,24 +16,32 @@ export component MenuSurface inherits Rectangle {
 // Coordinates are local to the trigger's parent. Clamp against the window,
 // rather than a scrolling row or carousel that can clip the trigger.
 export component OryvaMenu inherits PopupWindow {
+    in property <bool> sheet;
     in property <Point> origin;
     in property <length> anchor-x;
     in property <length> anchor-y;
     in property <length> trigger-height: 0px;
     in property <length> inset: 6px;
     width: 184px;
-    height: rows.preferred-height;
-    x: clamp(origin.x + anchor-x, 8px, max(8px, Shell.window-width - self.width - 8px)) - origin.x;
-    y: clamp(origin.y + anchor-y + self.height > Shell.window-height - 8px
+    height: root.sheet ? min(Shell.window-height * 0.88, rows.preferred-height + Shell.bottom-inset) : rows.preferred-height;
+    x: root.sheet ? -origin.x : clamp(origin.x + anchor-x, 8px, max(8px, Shell.window-width - self.width - 8px)) - origin.x;
+    y: root.sheet ? Shell.window-height - self.height - origin.y : clamp(origin.y + anchor-y + self.height > Shell.window-height - 8px
         ? origin.y + anchor-y - self.height - trigger-height - 8px
         : origin.y + anchor-y, 8px, max(8px, Shell.window-height - self.height - 8px)) - origin.y;
     close-policy: close-on-click-outside;
 
     MenuSurface {
-        rows := VerticalLayout {
-            padding: root.inset;
-            spacing: 2px;
-            @children
+        Flickable {
+            interactive: root.sheet;
+            content-width: self.width;
+            content-height: rows.preferred-height + (root.sheet ? Shell.bottom-inset : 0px);
+            rows := VerticalLayout {
+                y: 0px;
+                height: self.preferred-height;
+                padding: root.inset;
+                spacing: 2px;
+                @children
+            }
         }
     }
 }
@@ -86,7 +94,7 @@ export component MenuItem inherits Rectangle {
     in property <bool> separator: false;
     in property <length> row-height: 34px;
     callback clicked();
-    height: row-height + (separator ? 11px : 0px);
+    height: (Shell.mobile ? max(44px, row-height) : row-height) + (separator ? 11px : 0px);
     accessible-role: button;
     accessible-label: text;
     accessible-enabled: enabled;

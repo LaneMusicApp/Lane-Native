@@ -817,7 +817,19 @@ component TrackActions inherits VerticalLayout {
     }
 }
 
+component SheetHandle inherits TouchArea {
+    callback dismiss();
+    height: 46px; y: 0px;
+    Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.tertiary; }
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.up && self.mouse-y - self.pressed-y > 48px { root.dismiss(); }
+    }
+}
+
 component TrackMenu inherits Rectangle {
+    in property <string> title;
+    in property <string> artists;
+    in property <string> date;
     in property <int> artist-position: -1;
     in property <bool> frost;
     in property <bool> context-only;
@@ -864,8 +876,20 @@ component TrackMenu inherits Rectangle {
     actions := OryvaMenu {
         origin: root.absolute-position;
         anchor-x: root.menu-x; anchor-y: root.menu-y; trigger-height: root.menu-trigger-height;
-        width: root.menu-width;
+        sheet: Shell.mobile;
+        width: Shell.mobile ? Shell.window-width : root.menu-width;
         inset: 4px;
+        if Shell.mobile && root.title != "": Rectangle {
+            height: 92px;
+            CoverArt { x: 14px; y: 22px; width: 58px; height: 58px; radius: 8px; track-index: root.index; }
+            VerticalLayout {
+                x: 86px; y: 22px; height: 58px; width: parent.width - 100px; alignment: center;
+                Text { text: root.title; color: Theme.foreground; font-size: 16px; font-weight: 600; overflow: elide; }
+                Text { text: root.artists; color: Theme.secondary; font-size: 14px; overflow: elide; }
+                if root.date != "": Text { text: root.date; color: Theme.tertiary; font-size: 12px; }
+            }
+            SheetHandle { height: 20px; dismiss => { actions.close(); } }
+        }
         TrackActions {
             artist-position: root.artist-position;
             mix: root.mix; recent-key: root.recent-key;
@@ -1017,6 +1041,7 @@ component TrackCard inherits Rectangle {
         }
     }
     options := TrackMenu {
+        title: root.track.title; artists: root.track.artists;
         visible: !root.selecting;
         opacity: !root.liked-actions || card-hit.has-hover || self.hovering ? 1 : 0;
         x: parent.width - self.width - 4px; y: 4px;
@@ -1390,6 +1415,7 @@ component TrackListRow inherits Rectangle {
     }
     artist-hit-label := Text { visible: false; text: root.track.artists; font-size: 15px; font-weight: 350; }
     options := TrackMenu {
+        title: root.track.title; artists: root.track.artists; date: root.date-added;
         artist-position: root.artist-row ? root.position : -1;
         mix: root.mix-row; recent-key: root.recent-key;
         visible: root.track-actions && !root.selecting;
@@ -2409,15 +2435,6 @@ component DiscussionPanel inherits VerticalLayout {
     }
 }
 
-component SheetHandle inherits TouchArea {
-    callback dismiss();
-    height: 46px; y: 0px;
-    Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.tertiary; }
-    pointer-event(e) => {
-        if e.kind == PointerEventKind.up && self.mouse-y - self.pressed-y > 48px { root.dismiss(); }
-    }
-}
-
 component QueuePanel inherits Rectangle {
     in property <[QueueRow]> queue-model;
     in property <bool> fullscreen: false;
@@ -3153,7 +3170,7 @@ component HomeShortcut inherits Rectangle {
     in property <bool> likes;
     in property <string> history-artists;
     in property <[TrackRow]> thumbs;
-    height: 72px;
+    height: Shell.mobile ? 60px : 72px;
     border-radius: 18px;
     background: pointer.pressed ? Theme.active : pointer.has-hover ? Theme.panel : Theme.elevated;
     accessible-role: button;
@@ -3165,9 +3182,9 @@ component HomeShortcut inherits Rectangle {
         padding-right: 10px;
         spacing: 14px;
         cross-axis-alignment: center;
-        if root.likes: LikedTile { width: 52px; height: 52px; border-radius: 10px; heart-ratio: 0.5; }
+        if root.likes: LikedTile { width: Shell.mobile ? 44px : 52px; height: self.width; border-radius: 10px; heart-ratio: 0.5; }
         if !root.likes: Rectangle {
-            width: 52px; height: 52px; border-radius: 10px; background: Theme.hover;
+            width: Shell.mobile ? 44px : 52px; height: self.width; border-radius: 10px; background: Theme.hover;
             Image { source: @image-url("icons/history.svg"); colorize: Theme.foreground; width: 22px; height: 22px; }
         }
         VerticalLayout {
@@ -3177,7 +3194,7 @@ component HomeShortcut inherits Rectangle {
             HorizontalLayout {
                 alignment: start;
                 spacing: 2px;
-                Text { text: Language.t(root.likes ? "Liked Songs" : "History"); font-size: 15px; font-weight: 650; color: Theme.foreground; }
+                Text { text: Language.t(root.likes ? "Liked Songs" : "History"); font-size: 15px; font-weight: 650; color: Theme.foreground; overflow: elide; }
                 Image { source: @image-url("icons/right.svg"); width: 16px; height: 16px; opacity: 0.45; }
             }
             if root.likes || root.history-artists != "": Text {
@@ -3491,8 +3508,11 @@ component VibeLanguagePicker inherits Rectangle {
 component VibeSettingsPanel inherits Rectangle {
     border-radius: 16px; border-width: 1px; border-color: Theme.border; background: Theme.panel.transparentize(0.06);
     TouchArea {}
+    if Shell.mobile: SheetHandle {
+        dismiss => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; }
+    }
     Flickable {
-        x: 18px; y: 16px; width: parent.width - 36px; height: parent.height - 36px;
+        x: 18px; y: Shell.mobile ? 46px : 16px; width: parent.width - 36px; height: parent.height - self.y - 20px;
         content-height: max(self.height, vibe-settings-content.preferred-height);
         content-width: self.width;
         vibe-settings-content := VerticalLayout {
@@ -3505,7 +3525,7 @@ component VibeSettingsPanel inherits Rectangle {
                     enabled: App.vibe-character != 0 || App.vibe-mood != 0 || App.vibe-language != 0;
                     clicked => { App.reset-vibe-settings(); }
                 }
-                ChromeButton { width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
+                if !Shell.mobile: ChromeButton { width: 34px; height: 34px; radius: 17px; rest: Theme.panel;
                     icon: @image-url("icons/close.svg"); label: "Close My Vibe settings"; clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; }
                 }
             }
@@ -4459,7 +4479,7 @@ component VisibleHome inherits Rectangle {
         content-layout := VerticalLayout {
         // Match the desktop Home scroller's gutter so carousel pages use
         // the same visible width as the Electron rows.
-        width: root.width - (root.vibe-expanded ? 0px : 10px);
+        width: root.width - (root.vibe-expanded || Shell.mobile ? 0px : 10px);
         spacing: 0px;
         padding-left: root.sidebar-bleed;
         padding-bottom: root.vibe-expanded ? 0px : 16px;
@@ -4483,7 +4503,12 @@ component VisibleHome inherits Rectangle {
         }
         }
         // Two shortcuts: liked songs and history (mt-[18px] mb-[12px] px-8).
-        if !root.vibe-expanded: Rectangle {
+        if !root.vibe-expanded && Shell.mobile: VerticalLayout {
+            padding: 14px; spacing: 10px;
+            HomeShortcut { likes: true; thumbs: root.liked-thumbs; }
+            HomeShortcut { history-artists: root.history-artists; thumbs: root.history-thumbs; }
+        }
+        if !root.vibe-expanded && !Shell.mobile: Rectangle {
             height: 102px;
             HorizontalLayout {
                 x: 32px;
@@ -5107,8 +5132,9 @@ component LibraryIndex inherits Rectangle {
     }
     property <int> tab <=> App.library-tab;
     property <bool> list-layout <=> App.library-list;
-    property <int> columns: max(1, floor((self.width - 40px) / 189px));
-    property <length> tile-width: (self.width - 64px - (self.columns - 1) * 24px) / self.columns;
+    property <int> columns: Shell.mobile ? 3 : max(1, floor((self.width - 40px) / 189px));
+    property <length> gap: Shell.mobile ? 9px : 24px;
+    property <length> tile-width: (self.width - (Shell.mobile ? 32px : 64px) - (self.columns - 1) * self.gap) / self.columns;
     property <[CollectionRow]> entries: App.library-rows;
     property <int> stride: self.list-layout ? 1 : self.columns;
     function select-tab(index: int) {
@@ -5116,7 +5142,8 @@ component LibraryIndex inherits Rectangle {
         App.select-library-tab(index); Settings.save-library-display(index, root.list-layout);
     }
     property <bool> narrow: self.width < tabs.width + 468px;
-    property <length> header-height: self.narrow ? 151px : 107px;
+    property <bool> filtering;
+    property <length> header-height: Shell.mobile ? (filtering ? 112px : 68px) : self.narrow ? 151px : 107px;
     Rectangle {
         z: 1; y: 0px; height: root.header-height;
         background: transparent;
@@ -5124,10 +5151,49 @@ component LibraryIndex inherits Rectangle {
         TouchArea {}
     }
     Text {
-        z: 2; x: 32px; y: 20px; text: Language.t("Library"); color: Theme.foreground;
-        font-size: 26px; font-weight: 700; letter-spacing: -0.65px;
+        z: 2; x: Shell.mobile ? 16px : 32px; y: Shell.mobile ? 10px : 20px; text: Language.t("Library"); color: Theme.foreground;
+        font-size: Shell.mobile ? 21px : 26px; font-weight: 700; letter-spacing: -0.65px;
+    }
+    Rectangle {
+        visible: Shell.mobile; z: 2; y: 0px; height: 64px;
+        Text {
+            x: 16px; y: 39px; color: Theme.secondary; font-size: 12px;
+            text: Language.t(root.tab == 0 ? "All" : root.tab == 1 ? "Playlists" : root.tab == 2 ? "Albums" : "Artists");
+        }
+        HorizontalLayout {
+            x: parent.width - 140px; width: 132px; height: 44px;
+            ChromeButton {
+                width: 44px; height: 44px; icon: @image-url("icons/add.svg"); label: Language.t("Create playlist");
+                enabled: App.catalog-enabled; clicked => { App.nav(7); }
+            }
+            ChromeButton {
+                width: 44px; height: 44px; icon: @image-url("icons/search.svg"); label: Language.t("Search");
+                clicked => {
+                    root.filtering = !root.filtering;
+                    if root.filtering { library-query.focus(); }
+                    else { App.library-query = ""; App.filter-library(); root.restart-view(); }
+                }
+            }
+            more := ChromeButton {
+                width: 44px; height: 44px; icon: @image-url("icons/more-vertical.svg"); label: Language.t("Library");
+                clicked => { display.show(); }
+            }
+        }
+        display := OryvaMenu {
+            origin: parent.absolute-position; anchor-x: root.width - self.width - 12px; anchor-y: 54px;
+            for name[i] in ["All", "Playlists", "Albums", "Artists"]: MenuItem {
+                text: Language.t(name); row-height: 44px;
+                clicked => { display.close(); root.select-tab(i); }
+            }
+            for name[i] in ["Grid", "List"]: MenuItem {
+                text: Language.t(name); row-height: 44px;
+                icon: i == 0 ? @image-url("icons/grid.svg") : @image-url("icons/list-check.svg");
+                clicked => { display.close(); root.list-layout = i == 1; Settings.save-library-display(root.tab, root.list-layout); }
+            }
+        }
     }
     tabs := Rectangle {
+        visible: !Shell.mobile;
         z: 2; x: 32px; y: 63px; width: artists.x + artists.width; height: 32px;
         SlidingIndicator {
             x: root.tab == 1 ? playlists.x : root.tab == 2 ? albums.x : root.tab == 3 ? artists.x : 0px;
@@ -5139,15 +5205,17 @@ component LibraryIndex inherits Rectangle {
         artists := LibraryTab { x: albums.x + albums.width + 8px; label: "Artists"; selected: root.tab == 3; activate => { root.select-tab(3); } }
     }
     HorizontalLayout {
-        z: 2; x: root.narrow ? 32px : parent.width - self.width - 32px; y: root.header-height - 44px; width: 394px; height: 34px;
+        visible: !Shell.mobile || root.filtering;
+        z: 2; x: Shell.mobile ? 16px : root.narrow ? 32px : parent.width - self.width - 32px;
+        y: root.header-height - 44px; width: Shell.mobile ? parent.width - 32px : 394px; height: 34px;
         spacing: 10px;
-        ChromeButton {
+        if !Shell.mobile: ChromeButton {
             icon: @image-url("icons/add.svg"); icon-size: 20px; label: "Playlist actions";
             width: 34px; height: 34px; radius: 10px; rest: Theme.hover; enabled: App.catalog-enabled;
             clicked => { App.nav(7); }
         }
         Rectangle {
-            width: 260px; height: 34px; border-radius: 8px; background: Theme.elevated;
+            width: Shell.mobile ? parent.width : 260px; height: 34px; border-radius: 8px; background: Theme.elevated;
             border-width: 1px; border-color: library-query.has-focus ? Theme.active : Theme.border;
             Image { x: 14px; width: 16px; height: 16px; source: @image-url("icons/search-library.svg"); colorize: Theme.tertiary; }
             Text {
@@ -5167,7 +5235,7 @@ component LibraryIndex inherits Rectangle {
                 }
             }
         }
-        Rectangle {
+        if !Shell.mobile: Rectangle {
             width: 80px;
             HorizontalLayout {
                 y: 1px; height: 32px; spacing: 8px;
@@ -5197,10 +5265,10 @@ component LibraryIndex inherits Rectangle {
                 App.remember-library-position(root.view-key, max(0px, -self.content-y));
             }
         }
-        x: root.list-layout ? 24px : 32px; y: 6px * (1 - root.view-progress);
+        x: Shell.mobile ? 16px : root.list-layout ? 24px : 32px; y: 6px * (1 - root.view-progress);
         opacity: root.view-progress;
         animate opacity, y { duration: root.view-progress == 0 ? 0ms : 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-        width: parent.width - (root.list-layout ? 48px : 56px); height: parent.height - self.y;
+        width: parent.width - (Shell.mobile ? 24px : root.list-layout ? 48px : 56px); height: parent.height - self.y;
         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
         vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
         for line in ceil(root.entries.length / root.stride): Rectangle {
@@ -5211,7 +5279,7 @@ component LibraryIndex inherits Rectangle {
                 entry: root.entries[line * root.stride + column];
                 list-layout: root.list-layout;
                 library-actions: true;
-                x: column * (root.tile-width + 24px); y: parent.inset;
+                x: column * (root.tile-width + root.gap); y: parent.inset;
                 width: root.list-layout ? parent.width - 8px : root.tile-width;
             }
         }
@@ -6800,7 +6868,9 @@ export component MainWindow inherits Window {
         Settings.search("");
         shortcuts.focus();
     }
-    init => { Shell.window-width = self.width; Shell.window-height = self.height; }
+    property <length> bottom-inset: mobile ? max(self.safe-area-insets.bottom, self.virtual-keyboard-size.height) : 0px;
+    changed bottom-inset => { Shell.bottom-inset = self.bottom-inset; }
+    init => { Shell.window-width = self.width; Shell.window-height = self.height; Shell.bottom-inset = self.bottom-inset; }
     changed width => { Shell.window-width = self.width; pin-options.close(); App.daily-context-mix = -1; App.queue-context-position = -1; App.library-context-open = false; }
     changed height => { Shell.window-height = self.height; pin-options.close(); App.daily-context-mix = -1; App.queue-context-position = -1; App.library-context-open = false; }
     changed sidebar-pins => { pin-options.close(); }
@@ -7484,18 +7554,41 @@ export component MainWindow inherits Window {
         }
         if Shell.search-open || search-box.opacity > 0: Rectangle {
             x: surface.x; y: surface.y; width: surface.width; height: surface.height;
-            background: #0000001f;
-            backdrop-blur: 2px;
+            background: root.mobile ? Theme.canvas : #0000001f;
+            backdrop-blur: root.mobile ? 0px : 2px;
             opacity: search-box.opacity;
-            TouchArea { clicked => { Shell.search-open = false; shortcuts.focus(); } }
+            TouchArea { clicked => { if !root.mobile { Shell.search-open = false; } shortcuts.focus(); } }
+            if root.mobile: Text {
+                x: 16px; y: 14px; text: Language.t("Search"); color: Theme.foreground;
+                font-weight: 700; font-size: 22px;
+            }
+            if root.mobile && !App.has-query(search-input.text): VerticalLayout {
+                x: 12px; width: parent.width - 24px;
+                y: search-box.panel-y + search-box.history-space;
+                height: max(0px, search-box.available-panel-height - search-box.history-space);
+                if App.popular-model.length > 0 || App.trending-model.length > 0: Text {
+                    height: 40px; text: Language.t("Popular"); font-size: 18px; font-weight: 650;
+                    color: Theme.foreground; vertical-alignment: center;
+                }
+                ListView {
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    for track in (App.popular-model.length > 0 ? App.popular-model : App.trending-model): TrackListRow {
+                        track: track; track-actions: true;
+                        activate => { Shell.search-open = false; App.play-chart(track.index); }
+                    }
+                }
+            }
         }
         search-box := Rectangle {
-            x: surface.x + (surface.width - self.width) / 2 - 3px; y: Shell.search-open ? 68px : 56px;
-            width: min(660px, surface.width - 24px); height: 54px;
+            x: surface.x + (surface.width - self.width) / 2 - (root.mobile ? 0px : 3px);
+            y: root.mobile ? 54px : Shell.search-open ? 68px : 56px;
+            width: min(660px, surface.width - 24px); height: root.mobile ? 44px : 54px;
             opacity: Shell.search-open ? 1 : 0;
             property <length> panel-y: self.y + self.height + 8px;
             property <length> available-panel-height: max(0px, surface.y + surface.height - self.panel-y - 8px - root.selection-space);
-            property <length> panel-blur: 40px;
+            property <length> history-space: App.search-history.length == 0 ? 0px
+                : min(self.available-panel-height, root.mobile ? 300px : 480px, 42px + App.search-history-height);
+            property <length> panel-blur: root.mobile ? 0px : 40px;
             property <color> panel-tint: Theme.panel.transparentize(0.10);
             property <bool> loading: root.search-status == "Searching catalog…" || root.search-status == "Searching people…";
             animate opacity, y { duration: 180ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
@@ -7541,7 +7634,7 @@ export component MainWindow inherits Window {
         // Each panel needs to sample the page behind its own opacity group during the fade.
         if (Shell.search-open || search-box.opacity > 0) && !App.has-query(search-input.text) && App.search-history.length > 0: Rectangle {
             x: search-box.x; y: search-box.panel-y; width: search-box.width;
-            height: min(search-box.available-panel-height, 480px, 42px + App.search-history-height);
+            height: search-box.history-space;
             opacity: search-box.opacity;
             border-radius: 14px; background: search-box.panel-tint; clip: true;
             backdrop-blur: search-box.panel-blur;
@@ -7584,7 +7677,7 @@ export component MainWindow inherits Window {
                         clicked => { App.open-search-item(item.key); if item.kind == 0 { search-input.focus(); } }
                     }
                     if item.kind == 0: ChromeButton { x: parent.width - 39px; width: 32px; height: 32px;
-                        opacity: history-hit.has-hover || self.hovered || self.focused ? 1 : 0;
+                        opacity: root.mobile || history-hit.has-hover || self.hovered || self.focused ? 1 : 0;
                         icon: @image-url("icons/close.svg"); label: Language.t("Remove");
                         clicked => { App.remove-search-item(item.key); }
                     }
@@ -7595,7 +7688,7 @@ export component MainWindow inherits Window {
         }
         if (Shell.search-open || search-box.opacity > 0) && App.has-query(search-input.text): Rectangle {
             x: search-box.x; y: search-box.panel-y; width: search-box.width;
-            height: min(search-box.available-panel-height, 500px);
+            height: root.mobile ? search-box.available-panel-height : min(search-box.available-panel-height, 500px);
             opacity: search-box.opacity;
             border-radius: 14px; background: search-box.panel-tint; clip: true;
             backdrop-blur: search-box.panel-blur;
@@ -7900,8 +7993,10 @@ export component MainWindow inherits Window {
             z: 6; background: #0006.transparentize(1 - self.progress); backdrop-blur: 16px * self.progress;
             TouchArea { clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; shortcuts.focus(); } }
             if vibe-overlay.visible: VibeSettingsPanel {
-                x: parent.width - (self.width + 12px) * vibe-overlay.progress; y: 12px;
-                width: min(440px, parent.width - 24px); height: parent.height - 24px;
+                x: root.mobile ? 0px : parent.width - (self.width + 12px) * vibe-overlay.progress;
+                y: root.mobile ? parent.height - self.height * vibe-overlay.progress : 12px;
+                width: root.mobile ? parent.width : min(440px, parent.width - 24px);
+                height: root.mobile ? min(parent.height, max(parent.height * 0.51, 416px)) : parent.height - 24px;
                 opacity: vibe-overlay.progress;
             }
         }

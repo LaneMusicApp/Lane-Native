@@ -3,6 +3,7 @@ import { Language } from "language.slint";
 
 export global Shell {
     in-out property <bool> mobile;
+    in-out property <length> bottom-inset;
     public pure function provider-cover(source: string) -> image {
         return source == "spotify" ? @image-url("icons/spotify-playlist-cover.svg")
             : source == "yandex" ? @image-url("icons/yandex-playlist-cover.svg") : @image-url("");
